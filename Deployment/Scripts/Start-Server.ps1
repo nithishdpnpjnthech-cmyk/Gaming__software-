@@ -1,0 +1,39 @@
+# Start-Server.ps1 - Starts GamingCafe-RC1 Server
+[CmdletBinding()]
+param([switch]$Foreground)
+
+$ErrorActionPreference = "Stop"
+$rc1Root = Split-Path -Parent $PSScriptRoot
+$serverDir = Join-Path $rc1Root "Server"
+$serverExe = Join-Path $serverDir "GamingCafe.Api.exe"
+$configPath = Join-Path $serverDir "appsettings.json"
+
+if (-not (Test-Path $serverExe)) {
+    Write-Error "Server binary not found: $serverExe"
+    exit 1
+}
+if (-not (Test-Path $configPath)) {
+    Write-Error "Configuration missing: $configPath. Run Scripts\Install-Server.ps1 first."
+    exit 1
+}
+
+$rawCfg = Get-Content $configPath -Raw
+if ($rawCfg -match "\{\{.*\}\}" -or $rawCfg -match "ReplaceInProduction") {
+    Write-Error "appsettings.json still contains template placeholders. Re-run Install-Server.ps1 -ForceOverwriteConfig."
+    exit 1
+}
+
+$existing = Get-Process -Name "GamingCafe.Api" -ErrorAction SilentlyContinue
+if ($existing) {
+    Write-Host "GamingCafe.Api is already running (PID: $($existing.Id))." -ForegroundColor Yellow
+    exit 0
+}
+
+if ($Foreground) {
+    Push-Location $serverDir
+    try { & $serverExe } finally { Pop-Location }
+} else {
+    $proc = Start-Process -FilePath $serverExe -WorkingDirectory $serverDir -PassThru
+    Write-Host "[OK] GamingCafe.Api started (PID: $($proc.Id))." -ForegroundColor Green
+    Write-Host "     Check health: Invoke-RestMethod http://localhost:5022/api/health" -ForegroundColor Cyan
+}

@@ -1,0 +1,209 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading.Tasks;
+using FluentAssertions;
+using Microsoft.EntityFrameworkCore;
+using GamingCafe.Api.Data;
+using GamingCafe.Api.Models;
+using GamingCafe.Api.Repositories;
+using GamingCafe.Api.Services;
+using GamingCafe.Shared.Constants;
+using GamingCafe.Shared.DTOs;
+using Xunit;
+
+namespace GamingCafe.Api.Tests;
+
+public class DeviceRegistrationTests
+{
+    private GamingCafeDbContext CreateInMemoryDbContext()
+    {
+        var options = new DbContextOptionsBuilder<GamingCafeDbContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString())
+            .Options;
+        return new GamingCafeDbContext(options);
+    }
+
+    [Fact]
+    public async Task RegisterDevice_WithValidPayload_CreatesPendingDeviceAndCredentials()
+    {
+        // Arrange
+        using var db = CreateInMemoryDbContext();
+        var deviceRepo = new DeviceRepository(db);
+        var logRepo = new LogRepository(db);
+        var service = new DeviceService(deviceRepo, logRepo);
+
+        var request = new DeviceRegistrationRequestDto
+        {
+            DeviceCode = "PC-TEST01",
+            DisplayName = "Gaming Station 01",
+            Hostname = "DESKTOP-TEST",
+            AgentVersion = "1.0.0",
+            CertificateThumbprint = "A1B2C3D4E5F67890",
+            CertificateSerialNumber = "12345",
+            CertificateSubject = "CN=GamingCafe-Device-PC-TEST01"
+        };
+
+        // Act
+        var result = await service.RegisterDeviceAsync(request);
+
+        // Assert
+        result.Should().NotBeNull();
+        result.BackendDeviceId.Should().NotBeEmpty();
+        result.DeviceCode.Should().Be("PC-TEST01");
+        result.RegistrationStatus.Should().Be("PENDING");
+
+        var saved = await db.Devices.Include(d => d.Credentials).FirstOrDefaultAsync(d => d.Id == result.BackendDeviceId);
+        saved.Should().NotBeNull();
+        saved!.RegistrationStatus.Should().Be("PENDING");
+        saved.Credentials.Should().HaveCount(1);
+        saved.Credentials.First().CredentialStatus.Should().Be("PENDING");
+    }
+
+    [Fact]
+    public async Task ApproveDevice_SetsRegistrationApproved_AndCredentialActive()
+    {
+        // Arrange
+        using var db = CreateInMemoryDbContext();
+        var deviceRepo = new DeviceRepository(db);
+        var logRepo = new LogRepository(db);
+        var service = new DeviceService(deviceRepo, logRepo);
+        var adminId = Guid.NewGuid();
+
+        var reg = await service.RegisterDeviceAsync(new DeviceRegistrationRequestDto
+        {
+            DeviceCode = "PC-APPROVE01",
+            DisplayName = "Station 1",
+            CertificateThumbprint = "THUMBPRINT123"
+        });
+
+        // Act
+        bool approved = await service.ApproveDeviceAsync(reg.BackendDeviceId, adminId);
+
+        // Assert
+        approved.Should().BeTrue();
+
+        var device = await db.Devices.Include(d => d.Credentials).FirstAsync(d => d.Id == reg.BackendDeviceId);
+        device.RegistrationStatus.Should().Be("APPROVED");
+        device.ApprovedBy.Should().Be(adminId);
+        device.ApprovedAt.Should().NotBeNull();
+        device.Credentials.First().CredentialStatus.Should().Be("ACTIVE");
+        device.Credentials.First().IssuedAt.Should().NotBeNull();
+    }
+
+    [Fact]
+    public async Task RejectDevice_SetsRegistrationRejected_AndCredentialRevoked()
+    {
+        // Arrange
+        using var db = CreateInMemoryDbContext();
+        var deviceRepo = new DeviceRepository(db);
+        var logRepo = new LogRepository(db);
+        var service = new DeviceService(deviceRepo, logRepo);
+        var adminId = Guid.NewGuid();
+
+        var reg = await service.RegisterDeviceAsync(new DeviceRegistrationRequestDto
+        {
+            DeviceCode = "PC-REJECT01",
+            DisplayName = "Station Reject",
+            CertificateThumbprint = "THUMBPRINT_REJ"
+        });
+
+        // Act
+        bool rejected = await service.RejectDeviceAsync(reg.BackendDeviceId, adminId);
+
+        // Assert
+        rejected.Should().BeTrue();
+        var device = await db.Devices.Include(d => d.Credentials).FirstAsync(d => d.Id == reg.BackendDeviceId);
+        device.RegistrationStatus.Should().Be("REJECTED");
+        device.Credentials.First().CredentialStatus.Should().Be("REVOKED");
+    }
+
+    [Fact]
+    public async Task RevokeDevice_RevokesCredentials_AndLogsSecurityEvent()
+    {
+        // Arrange
+        using var db = CreateInMemoryDbContext();
+        var deviceRepo = new DeviceRepository(db);
+        var logRepo = new LogRepository(db);
+        var service = new DeviceService(deviceRepo, logRepo);
+        var adminId = Guid.NewGuid();
+
+        var reg = await service.RegisterDeviceAsync(new DeviceRegistrationRequestDto
+        {
+            DeviceCode = "PC-REVOKE01",
+            DisplayName = "Station Revoke",
+            CertificateThumbprint = "THUMBPRINT_REV"
+        });
+
+        await service.ApproveDeviceAsync(reg.BackendDeviceId, adminId);
+
+        // Act
+        bool revoked = await service.RevokeDeviceAsync(reg.BackendDeviceId, adminId);
+
+        // Assert
+        revoked.Should().BeTrue();
+        var device = await db.Devices.Include(d => d.Credentials).FirstAsync(d => d.Id == reg.BackendDeviceId);
+        device.RegistrationStatus.Should().Be("REVOKED");
+        device.Credentials.First().CredentialStatus.Should().Be("REVOKED");
+
+        var events = await db.SecurityEvents.Where(e => e.DeviceId == reg.BackendDeviceId).ToListAsync();
+        events.Should().Contain(e => e.EventType == "DEVICE_CREDENTIAL_REVOKED" && e.Outcome == "DENIED");
+    }
+
+    [Fact]
+    public async Task DashboardSummary_CorrectlyComputesOnlineVsOfflineDevices()
+    {
+        // Arrange
+        using var db = CreateInMemoryDbContext();
+        var deviceRepo = new DeviceRepository(db);
+        var logRepo = new LogRepository(db);
+        var settingsRepo = new SystemSettingsRepository(db);
+        var dashboard = new DashboardService(deviceRepo, logRepo, settingsRepo);
+
+        await settingsRepo.SetSettingValueAsync("heartbeat_timeout_seconds", "10");
+
+        // Device 1: Approved and seen 2 seconds ago (ONLINE)
+        var d1 = new Device
+        {
+            Id = Guid.NewGuid(),
+            DeviceCode = "PC-ONLINE",
+            DisplayName = "Online Station",
+            RegistrationStatus = "APPROVED",
+            Status = new DeviceStatus { LastSeenAt = DateTime.UtcNow.AddSeconds(-2) }
+        };
+
+        // Device 2: Approved but seen 60 seconds ago (OFFLINE)
+        var d2 = new Device
+        {
+            Id = Guid.NewGuid(),
+            DeviceCode = "PC-OFFLINE",
+            DisplayName = "Offline Station",
+            RegistrationStatus = "APPROVED",
+            Status = new DeviceStatus { LastSeenAt = DateTime.UtcNow.AddSeconds(-60) }
+        };
+
+        // Device 3: Pending approval
+        var d3 = new Device
+        {
+            Id = Guid.NewGuid(),
+            DeviceCode = "PC-PENDING",
+            DisplayName = "Pending Station",
+            RegistrationStatus = "PENDING"
+        };
+
+        await db.Devices.AddRangeAsync(d1, d2, d3);
+        await db.SaveChangesAsync();
+
+        // Act
+        var summary = await dashboard.GetDashboardSummaryAsync();
+
+        // Assert
+        summary.TotalDevices.Should().Be(3);
+        summary.OnlineDevices.Should().Be(1);
+        summary.OfflineDevices.Should().Be(1);
+        summary.PendingApprovals.Should().Be(1);
+
+        summary.Devices.First(d => d.DeviceCode == "PC-ONLINE").IsOnline.Should().BeTrue();
+        summary.Devices.First(d => d.DeviceCode == "PC-OFFLINE").IsOnline.Should().BeFalse();
+    }
+}

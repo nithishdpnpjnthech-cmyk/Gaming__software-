@@ -1,0 +1,8 @@
+{
+  "ServerHost": "{{SERVER_LAN_IP}}",
+  "ServerPort": 5022,
+  "UseHttps": false,
+  "HeartbeatIntervalSeconds": 5,
+  "TokenRefreshMarginSeconds": 180,
+  "BackendDeviceId": null
+}

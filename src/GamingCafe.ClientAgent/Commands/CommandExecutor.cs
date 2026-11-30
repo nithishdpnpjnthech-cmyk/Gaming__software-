@@ -1,0 +1,144 @@
+using System;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Threading.Tasks;
+using Microsoft.Extensions.Logging;
+using GamingCafe.ClientAgent.LockScreen;
+using GamingCafe.Shared.Constants;
+using GamingCafe.Shared.DTOs;
+
+namespace GamingCafe.ClientAgent.Commands;
+
+public interface ICommandExecutor
+{
+    Task<CommandAckDto> ExecuteCommandAsync(DeviceCommandDto command);
+}
+
+public class CommandExecutor : ICommandExecutor
+{
+    private readonly ILogger<CommandExecutor> _logger;
+    private readonly ILockScreenIpcServer? _ipcServer;
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool LockWorkStation();
+
+    [DllImport("PowrProf.dll", SetLastError = true)]
+    private static extern bool SetSuspendState(bool hibernate, bool forceCritical, bool disableWakeEvent);
+
+    public CommandExecutor(ILogger<CommandExecutor> logger, ILockScreenIpcServer? ipcServer = null)
+    {
+        _logger = logger;
+        _ipcServer = ipcServer;
+    }
+
+    public async Task<CommandAckDto> ExecuteCommandAsync(DeviceCommandDto command)
+    {
+        var ack = new CommandAckDto
+        {
+            CommandId = command.CommandId,
+            DeviceId = command.DeviceId,
+            ExecutedAtUtc = DateTime.UtcNow
+        };
+
+        if (command.ExpiresAtUtc < DateTime.UtcNow)
+        {
+            ack.Status = "EXPIRED";
+            ack.ErrorMessage = "Command expired before execution.";
+            _logger.LogWarning("Command {CommandId} ({Type}) expired.", command.CommandId, command.CommandType);
+            return ack;
+        }
+
+        try
+        {
+            _logger.LogInformation("Executing permitted command: {Type} for CommandId {CommandId}",
+                command.CommandType, command.CommandId);
+
+            switch (command.CommandType.ToUpper())
+            {
+                case CommandTypes.GetStatus:
+                    // Handled by agent triggering an immediate heartbeat
+                    ack.Status = "SUCCEEDED";
+                    break;
+
+                case CommandTypes.Lock:
+                    if (_ipcServer != null)
+                    {
+                        await _ipcServer.BroadcastMessageAsync("LOCK", new { reason = command.Reason ?? "Locked by administrator" });
+                        ack.Status = "SUCCEEDED";
+                    }
+                    else
+                    {
+                        bool locked = LockWorkStation();
+                        ack.Status = locked ? "SUCCEEDED" : "FAILED";
+                        if (!locked) ack.ErrorMessage = $"LockWorkStation returned false (Win32: {Marshal.GetLastWin32Error()})";
+                    }
+                    break;
+
+                case CommandTypes.Restart:
+                    Process.Start(new ProcessStartInfo
+                    {
+                        FileName = "shutdown.exe",
+                        Arguments = "/r /t 5 /c \"Restart requested by Cafe Admin\"",
+                        CreateNoWindow = true,
+                        UseShellExecute = false
+                    });
+                    ack.Status = "SUCCEEDED";
+                    break;
+
+                case CommandTypes.Shutdown:
+                    Process.Start(new ProcessStartInfo
+                    {
+                        FileName = "shutdown.exe",
+                        Arguments = "/s /t 5 /c \"Shutdown requested by Cafe Admin\"",
+                        CreateNoWindow = true,
+                        UseShellExecute = false
+                    });
+                    ack.Status = "SUCCEEDED";
+                    break;
+
+                case CommandTypes.Sleep:
+                    bool slept = SetSuspendState(false, true, false);
+                    ack.Status = slept ? "SUCCEEDED" : "FAILED";
+                    break;
+
+                case CommandTypes.Hibernate:
+                    bool hibernated = SetSuspendState(true, true, false);
+                    ack.Status = hibernated ? "SUCCEEDED" : "FAILED";
+                    break;
+
+                case CommandTypes.Unlock:
+                    // Station unlocked for authorized gaming session
+                    if (_ipcServer != null)
+                    {
+                        await _ipcServer.BroadcastMessageAsync("UNLOCK", new { reason = command.Reason ?? "Authorized unlock" });
+                    }
+                    _logger.LogInformation("Workstation unlocked for active gaming session.");
+                    ack.Status = "SUCCEEDED";
+                    break;
+
+                case CommandTypes.StartSession:
+                case CommandTypes.PauseSession:
+                case CommandTypes.ResumeSession:
+                case CommandTypes.EndSession:
+                case CommandTypes.UpdateSessionTimer:
+                    _logger.LogInformation("Session operational command processed: {Type}", command.CommandType);
+                    ack.Status = "SUCCEEDED";
+                    break;
+
+                default:
+                    ack.Status = "FAILED";
+                    ack.ErrorMessage = $"Command type '{command.CommandType}' not permitted.";
+                    _logger.LogWarning("Command type {Type} rejected by security allowlist.", command.CommandType);
+                    break;
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Error executing command {CommandId}", command.CommandId);
+            ack.Status = "FAILED";
+            ack.ErrorMessage = ex.Message;
+        }
+
+        return await Task.FromResult(ack);
+    }
+}

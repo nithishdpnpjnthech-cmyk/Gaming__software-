@@ -1,0 +1,27 @@
+using System.Collections.Generic;
+using System.Threading.Tasks;
+using GamingCafe.Shared.DTOs;
+
+namespace GamingCafe.Shared.Contracts;
+
+public interface IAgentHubClient
+{
+    Task ReceiveCommand(DeviceCommandDto command);
+    Task RequestHeartbeat();
+    Task ForceDisconnect(string reason);
+    Task SessionCreated(ClientSessionNotificationDto session);
+    Task SessionStarted(ClientSessionNotificationDto session);
+    Task SessionUpdated(ClientSessionNotificationDto session);
+    Task SessionPaused(ClientSessionNotificationDto session);
+    Task SessionResumed(ClientSessionNotificationDto session);
+    Task SessionExpired(ClientSessionEndedNotificationDto session);
+    Task SessionEnded(ClientSessionEndedNotificationDto session);
+}
+
+public interface IAgentHubServer
+{
+    Task SendHeartbeat(HeartbeatDto heartbeat);
+    Task AcknowledgeCommand(CommandAckDto ack);
+    Task ForwardLogs(List<AgentLogDto> logs);
+    Task RequestSessionExtension(ClientExtensionRequestDto request);
+}

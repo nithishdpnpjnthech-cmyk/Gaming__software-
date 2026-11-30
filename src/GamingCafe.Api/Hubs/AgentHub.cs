@@ -1,0 +1,298 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Security.Claims;
+using System.Threading.Tasks;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.SignalR;
+using Microsoft.Extensions.Logging;
+using GamingCafe.Api.Interfaces;
+using GamingCafe.Api.Models;
+using GamingCafe.Api.Services;
+using GamingCafe.Shared.Contracts;
+using GamingCafe.Shared.DTOs;
+
+namespace GamingCafe.Api.Hubs;
+
+[Authorize]
+public class AgentHub : Hub, IAgentHubServer
+{
+    private readonly IDeviceRepository _deviceRepo;
+    private readonly ICommandRepository _commandRepo;
+    private readonly ILogRepository _logRepo;
+    private readonly IDeviceCommandService _commandService;
+    private readonly ILogger<AgentHub> _logger;
+
+    public AgentHub(
+        IDeviceRepository deviceRepo,
+        ICommandRepository commandRepo,
+        ILogRepository logRepo,
+        IDeviceCommandService commandService,
+        ILogger<AgentHub> logger)
+    {
+        _deviceRepo = deviceRepo;
+        _commandRepo = commandRepo;
+        _logRepo = logRepo;
+        _commandService = commandService;
+        _logger = logger;
+    }
+
+    public override async Task OnConnectedAsync()
+    {
+        var user = Context.User;
+        var tokenType = user?.FindFirstValue("token_type");
+
+        if (tokenType == "device" || user?.IsInRole("Device") == true)
+        {
+            var deviceIdClaim = user?.FindFirstValue("device_id") ?? user?.FindFirstValue(ClaimTypes.NameIdentifier);
+            if (!Guid.TryParse(deviceIdClaim, out var deviceId))
+            {
+                _logger.LogWarning("Device connected without valid device_id claim. Aborting connection.");
+                Context.Abort();
+                return;
+            }
+
+            var device = await _deviceRepo.GetByIdAsync(deviceId);
+            if (device == null || device.RegistrationStatus != "APPROVED")
+            {
+                _logger.LogWarning("Unapproved device {DeviceId} attempted SignalR connection. Aborting.", deviceId);
+                Context.Abort();
+                return;
+            }
+
+            var remoteIp = Context.GetHttpContext()?.Connection.RemoteIpAddress?.ToString();
+
+            // Add to device-specific group
+            await Groups.AddToGroupAsync(Context.ConnectionId, $"device_{deviceId}");
+            await Groups.AddToGroupAsync(Context.ConnectionId, "AllDevices");
+
+            // Update device status
+            await _deviceRepo.UpdateDeviceStatusAsync(new DeviceStatus
+            {
+                DeviceId = deviceId,
+                LastSeenAt = DateTime.UtcNow,
+                LastIpAddress = remoteIp,
+                ReportedPowerState = "ON",
+                LastStatusChangeAt = DateTime.UtcNow
+            });
+
+            // Log connection
+            await _deviceRepo.AddConnectionLogAsync(new DeviceConnectionLog
+            {
+                DeviceId = deviceId,
+                EventType = "CONNECTED",
+                EventTime = DateTime.UtcNow,
+                Details = $"SignalR Connected from {remoteIp}"
+            });
+
+            await _logRepo.AddSecurityEventAsync(new SecurityEvent
+            {
+                DeviceId = deviceId,
+                EventType = "SIGNALR_CONNECTED",
+                Outcome = "SUCCESS",
+                Details = $"Device {device.DeviceCode} connected via SignalR"
+            });
+
+            _logger.LogInformation("Device {DeviceCode} ({DeviceId}) connected to AgentHub.", device.DeviceCode, deviceId);
+
+            // Notify Admin Dashboard
+            await Clients.Group("AdminDashboard").SendAsync("DeviceConnected", new
+            {
+                deviceId,
+                deviceCode = device.DeviceCode,
+                ipAddress = remoteIp,
+                timestamp = DateTime.UtcNow
+            });
+
+            // Recover pending non-expired commands on reconnect
+            var pendingCommands = await _commandRepo.GetPendingCommandsForDeviceAsync(deviceId);
+            foreach (var cmd in pendingCommands)
+            {
+                await Clients.Caller.SendAsync("ReceiveCommand", new DeviceCommandDto
+                {
+                    CommandId = cmd.Id,
+                    DeviceId = cmd.DeviceId,
+                    CommandType = cmd.CommandType,
+                    Reason = cmd.Reason,
+                    ExpiresAtUtc = cmd.ExpiresAt
+                });
+            }
+        }
+        else
+        {
+            // Admin connection
+            await Groups.AddToGroupAsync(Context.ConnectionId, "AdminDashboard");
+            _logger.LogInformation("Admin user {User} joined AdminDashboard group.", Context.User?.Identity?.Name);
+        }
+
+        await base.OnConnectedAsync();
+    }
+
+    public override async Task OnDisconnectedAsync(Exception? exception)
+    {
+        var user = Context.User;
+        var tokenType = user?.FindFirstValue("token_type");
+
+        if (tokenType == "device" || user?.IsInRole("Device") == true)
+        {
+            var deviceIdClaim = user?.FindFirstValue("device_id") ?? user?.FindFirstValue(ClaimTypes.NameIdentifier);
+            if (Guid.TryParse(deviceIdClaim, out var deviceId))
+            {
+                await _deviceRepo.AddConnectionLogAsync(new DeviceConnectionLog
+                {
+                    DeviceId = deviceId,
+                    EventType = "DISCONNECTED",
+                    EventTime = DateTime.UtcNow,
+                    Details = exception != null ? $"Disconnected: {exception.Message}" : "Graceful disconnect"
+                });
+
+                _logger.LogInformation("Device {DeviceId} disconnected from AgentHub.", deviceId);
+
+                await Clients.Group("AdminDashboard").SendAsync("DeviceDisconnected", new
+                {
+                    deviceId,
+                    timestamp = DateTime.UtcNow
+                });
+            }
+        }
+
+        await base.OnDisconnectedAsync(exception);
+    }
+
+    public async Task SendHeartbeat(HeartbeatDto heartbeat)
+    {
+        var user = Context.User;
+        var deviceIdClaim = user?.FindFirstValue("device_id") ?? user?.FindFirstValue(ClaimTypes.NameIdentifier);
+
+        if (!Guid.TryParse(deviceIdClaim, out var deviceId) || deviceId != heartbeat.DeviceId)
+        {
+            _logger.LogWarning("Heartbeat rejected: Authenticated ID {AuthId} does not match payload {PayloadId}",
+                deviceIdClaim, heartbeat.DeviceId);
+            return;
+        }
+
+        var remoteIp = Context.GetHttpContext()?.Connection.RemoteIpAddress?.ToString();
+
+        // 1. Record in device_heartbeats
+        await _deviceRepo.AddHeartbeatAsync(new DeviceHeartbeat
+        {
+            DeviceId = deviceId,
+            ReceivedAt = DateTime.UtcNow,
+            AgentVersion = heartbeat.AgentVersion,
+            SourceIp = remoteIp
+        });
+
+        // 2. Update device_status
+        await _deviceRepo.UpdateDeviceStatusAsync(new DeviceStatus
+        {
+            DeviceId = deviceId,
+            LastSeenAt = DateTime.UtcNow,
+            LastIpAddress = remoteIp,
+            ReportedPowerState = heartbeat.PowerState,
+            LastStatusChangeAt = DateTime.UtcNow
+        });
+
+        // 3. Update network interfaces if provided
+        if (heartbeat.NetworkInterfaces != null && heartbeat.NetworkInterfaces.Count > 0)
+        {
+            var nics = heartbeat.NetworkInterfaces.Select(n => new DeviceNetworkInterface
+            {
+                DeviceId = deviceId,
+                InterfaceName = n.InterfaceName,
+                MacAddress = n.MacAddress,
+                IpAddress = n.IpAddress,
+                SubnetCidr = n.SubnetCidr,
+                IsPrimary = n.IsPrimary,
+                WolEnabled = n.WolEnabled,
+                WolSupported = n.WolSupported,
+                LastReportedAt = DateTime.UtcNow
+            });
+            await _deviceRepo.AddNetworkInterfacesAsync(nics);
+        }
+
+        // 4. Forward real-time telemetry to Admin Dashboard
+        await Clients.Group("AdminDashboard").SendAsync("HeartbeatReceived", new
+        {
+            deviceId,
+            timestamp = DateTime.UtcNow,
+            heartbeat.PowerState,
+            heartbeat.CpuUsagePercent,
+            heartbeat.RamUsagePercent,
+            heartbeat.DiskUsagePercent,
+            heartbeat.GpuName,
+            heartbeat.GpuUsagePercent,
+            heartbeat.ActiveWindowsUser,
+            ipAddress = remoteIp
+        });
+    }
+
+    public async Task AcknowledgeCommand(CommandAckDto ack)
+    {
+        var user = Context.User;
+        var deviceIdClaim = user?.FindFirstValue("device_id") ?? user?.FindFirstValue(ClaimTypes.NameIdentifier);
+
+        if (!Guid.TryParse(deviceIdClaim, out var deviceId) || deviceId != ack.DeviceId)
+        {
+            _logger.LogWarning("Command ack rejected: Authenticated ID {AuthId} does not match payload {PayloadId}",
+                deviceIdClaim, ack.DeviceId);
+            return;
+        }
+
+        await _commandService.AcknowledgeCommandAsync(ack);
+
+        // Notify Admin Dashboard
+        await Clients.Group("AdminDashboard").SendAsync("CommandAcknowledged", ack);
+    }
+
+    public async Task ForwardLogs(List<AgentLogDto> logs)
+    {
+        var user = Context.User;
+        var deviceIdClaim = user?.FindFirstValue("device_id") ?? user?.FindFirstValue(ClaimTypes.NameIdentifier);
+
+        if (!Guid.TryParse(deviceIdClaim, out var deviceId) || logs == null || logs.Count == 0)
+            return;
+
+        var entities = logs.Select(l => new AgentLog
+        {
+            EventId = l.EventId == Guid.Empty ? Guid.NewGuid() : l.EventId,
+            DeviceId = deviceId,
+            LogLevel = l.LogLevel,
+            EventType = l.EventType,
+            Message = l.Message,
+            ExceptionDetails = l.ExceptionDetails,
+            CorrelationId = l.CorrelationId,
+            OccurredAt = l.OccurredAt,
+            ReceivedAt = DateTime.UtcNow
+        });
+
+        await _logRepo.AddAgentLogsAsync(entities);
+    }
+
+    public async Task RequestSessionExtension(ClientExtensionRequestDto request)
+    {
+        var user = Context.User;
+        var deviceIdClaim = user?.FindFirstValue("device_id") ?? user?.FindFirstValue(ClaimTypes.NameIdentifier);
+
+        if (!Guid.TryParse(deviceIdClaim, out var deviceId))
+            return;
+
+        // Resolve IGamingSessionService from IServiceProvider
+        var sessionService = Context.GetHttpContext()?.RequestServices.GetService<IGamingSessionService>();
+        if (sessionService != null)
+        {
+            var session = await sessionService.GetSessionByIdAsync(request.SessionId);
+            if (session == null || session.DeviceId != deviceId)
+            {
+                _logger.LogWarning("Rejected cross-device extension request: Device {DeviceId} requested extension for Session {SessionId}",
+                    deviceId, request.SessionId);
+                return;
+            }
+
+            var extReq = await sessionService.RequestExtensionAsync(request.SessionId, request.AdditionalMinutes);
+
+            // Broadcast to Admin Dashboard immediately!
+            await Clients.Group("AdminDashboard").SendAsync("ExtensionRequestReceived", extReq);
+            _logger.LogInformation("Extension request received for Session {SessionId} (+{Minutes}m)", request.SessionId, request.AdditionalMinutes);
+        }
+    }
+}

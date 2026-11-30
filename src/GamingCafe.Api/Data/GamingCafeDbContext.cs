@@ -1,0 +1,822 @@
+using System;
+using System.Linq;
+using System.Net;
+using System.Net.NetworkInformation;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
+using GamingCafe.Api.Models;
+
+namespace GamingCafe.Api.Data;
+
+public class GamingCafeDbContext : DbContext
+{
+    public GamingCafeDbContext(DbContextOptions<GamingCafeDbContext> options) : base(options)
+    {
+    }
+
+    public DbSet<User> Users => Set<User>();
+    public DbSet<Role> Roles => Set<Role>();
+    public DbSet<Permission> Permissions => Set<Permission>();
+    public DbSet<UserRole> UserRoles => Set<UserRole>();
+    public DbSet<RolePermission> RolePermissions => Set<RolePermission>();
+    public DbSet<AuditLog> AuditLogs => Set<AuditLog>();
+    public DbSet<SystemSetting> SystemSettings => Set<SystemSetting>();
+    public DbSet<Device> Devices => Set<Device>();
+    public DbSet<DeviceCredential> DeviceCredentials => Set<DeviceCredential>();
+    public DbSet<DeviceStatus> DeviceStatuses => Set<DeviceStatus>();
+    public DbSet<DeviceNetworkInterface> DeviceNetworkInterfaces => Set<DeviceNetworkInterface>();
+    public DbSet<DeviceHeartbeat> DeviceHeartbeats => Set<DeviceHeartbeat>();
+    public DbSet<DeviceConnectionLog> DeviceConnectionLogs => Set<DeviceConnectionLog>();
+    public DbSet<AgentLog> AgentLogs => Set<AgentLog>();
+    public DbSet<DeviceCommand> DeviceCommands => Set<DeviceCommand>();
+    public DbSet<DeviceCommandLog> DeviceCommandLogs => Set<DeviceCommandLog>();
+    public DbSet<SecurityEvent> SecurityEvents => Set<SecurityEvent>();
+
+    // Business Entities
+    public DbSet<Customer> Customers => Set<Customer>();
+    public DbSet<SessionRate> SessionRates => Set<SessionRate>();
+    public DbSet<SessionPackage> SessionPackages => Set<SessionPackage>();
+    public DbSet<GamingSession> GamingSessions => Set<GamingSession>();
+    public DbSet<SessionExtensionRequest> SessionExtensionRequests => Set<SessionExtensionRequest>();
+    public DbSet<SessionInvoice> SessionInvoices => Set<SessionInvoice>();
+    public DbSet<SessionPayment> SessionPayments => Set<SessionPayment>();
+    public DbSet<SessionTransaction> SessionTransactions => Set<SessionTransaction>();
+    public DbSet<SessionEvent> SessionEvents => Set<SessionEvent>();
+
+    protected override void OnModelCreating(ModelBuilder modelBuilder)
+    {
+        base.OnModelCreating(modelBuilder);
+
+        bool isNpgsql = Database.ProviderName?.Contains("Npgsql", StringComparison.OrdinalIgnoreCase) == true;
+
+        var inetConverter = new ValueConverter<string?, IPAddress?>(
+            v => string.IsNullOrWhiteSpace(v) ? null : IPAddress.Parse(v),
+            v => v == null ? null : v.ToString());
+
+        var macConverter = new ValueConverter<string, PhysicalAddress>(
+            v => PhysicalAddress.Parse((v ?? "00:00:00:00:00:00").Replace(":", "-")),
+            v => string.Join(":", v.GetAddressBytes().Select(b => b.ToString("X2"))));
+
+        var cidrConverter = new ValueConverter<string?, IPNetwork?>(
+            v => string.IsNullOrWhiteSpace(v) ? null : IPNetwork.Parse(v),
+            v => v == null ? null : v.ToString());
+
+        // 1. Roles
+        modelBuilder.Entity<Role>(entity =>
+        {
+            entity.ToTable("roles");
+            entity.HasKey(e => e.Id);
+            entity.Property(e => e.Id).HasColumnName("id");
+            entity.Property(e => e.Code).HasColumnName("code").HasMaxLength(50).IsRequired();
+            entity.HasIndex(e => e.Code).IsUnique();
+            entity.Property(e => e.Name).HasColumnName("name").HasMaxLength(100).IsRequired();
+            entity.Property(e => e.IsSystemRole).HasColumnName("is_system_role").HasDefaultValue(false);
+            entity.Property(e => e.CreatedAt).HasColumnName("created_at");
+            if (isNpgsql) entity.Property(e => e.CreatedAt).HasColumnType("timestamptz");
+        });
+
+        // 2. Permissions
+        modelBuilder.Entity<Permission>(entity =>
+        {
+            entity.ToTable("permissions");
+            entity.HasKey(e => e.Id);
+            entity.Property(e => e.Id).HasColumnName("id");
+            entity.Property(e => e.Code).HasColumnName("code").HasMaxLength(100).IsRequired();
+            entity.HasIndex(e => e.Code).IsUnique();
+            entity.Property(e => e.Module).HasColumnName("module").HasMaxLength(50).IsRequired();
+            entity.Property(e => e.Action).HasColumnName("action").HasMaxLength(50).IsRequired();
+            entity.Property(e => e.Description).HasColumnName("description");
+            entity.HasIndex(e => new { e.Module, e.Action }).IsUnique();
+        });
+
+        // 3. Users
+        modelBuilder.Entity<User>(entity =>
+        {
+            entity.ToTable("users");
+            entity.HasKey(e => e.Id);
+            entity.Property(e => e.Id).HasColumnName("id");
+            entity.Property(e => e.Username).HasColumnName("username").HasMaxLength(100).IsRequired();
+            entity.HasIndex(e => e.Username).IsUnique();
+            entity.Property(e => e.Email).HasColumnName("email").HasMaxLength(255);
+            entity.HasIndex(e => e.Email).IsUnique();
+            entity.Property(e => e.PasswordHash).HasColumnName("password_hash").IsRequired();
+            entity.Property(e => e.IsActive).HasColumnName("is_active").HasDefaultValue(true);
+            entity.Property(e => e.CreatedAt).HasColumnName("created_at");
+            entity.Property(e => e.UpdatedAt).HasColumnName("updated_at");
+            if (isNpgsql)
+            {
+                entity.Property(e => e.CreatedAt).HasColumnType("timestamptz");
+                entity.Property(e => e.UpdatedAt).HasColumnType("timestamptz");
+            }
+        });
+
+        // 4. User Roles
+        modelBuilder.Entity<UserRole>(entity =>
+        {
+            entity.ToTable("user_roles");
+            entity.HasKey(e => new { e.UserId, e.RoleId });
+            entity.Property(e => e.UserId).HasColumnName("user_id");
+            entity.Property(e => e.RoleId).HasColumnName("role_id");
+            entity.Property(e => e.AssignedAt).HasColumnName("assigned_at");
+            if (isNpgsql) entity.Property(e => e.AssignedAt).HasColumnType("timestamptz");
+
+            entity.HasOne(e => e.User)
+                .WithMany(u => u.UserRoles)
+                .HasForeignKey(e => e.UserId)
+                .OnDelete(DeleteBehavior.Cascade);
+
+            entity.HasOne(e => e.Role)
+                .WithMany(r => r.UserRoles)
+                .HasForeignKey(e => e.RoleId)
+                .OnDelete(DeleteBehavior.Restrict);
+
+            entity.HasIndex(e => e.RoleId).HasDatabaseName("idx_user_roles_role");
+        });
+
+        // 5. Role Permissions
+        modelBuilder.Entity<RolePermission>(entity =>
+        {
+            entity.ToTable("role_permissions");
+            entity.HasKey(e => new { e.RoleId, e.PermissionId });
+            entity.Property(e => e.RoleId).HasColumnName("role_id");
+            entity.Property(e => e.PermissionId).HasColumnName("permission_id");
+
+            entity.HasOne(e => e.Role)
+                .WithMany(r => r.RolePermissions)
+                .HasForeignKey(e => e.RoleId)
+                .OnDelete(DeleteBehavior.Cascade);
+
+            entity.HasOne(e => e.Permission)
+                .WithMany(p => p.RolePermissions)
+                .HasForeignKey(e => e.PermissionId)
+                .OnDelete(DeleteBehavior.Cascade);
+
+            entity.HasIndex(e => e.PermissionId).HasDatabaseName("idx_role_permissions_permission");
+        });
+
+        // 6. Audit Logs
+        modelBuilder.Entity<AuditLog>(entity =>
+        {
+            entity.ToTable("audit_logs");
+            entity.HasKey(e => e.Id);
+            entity.Property(e => e.Id).HasColumnName("id").ValueGeneratedOnAdd();
+            if (isNpgsql) entity.Property(e => e.Id).UseIdentityAlwaysColumn();
+
+            entity.Property(e => e.UserId).HasColumnName("user_id");
+            entity.Property(e => e.Action).HasColumnName("action").HasMaxLength(100).IsRequired();
+            entity.Property(e => e.TargetType).HasColumnName("target_type").HasMaxLength(50);
+            entity.Property(e => e.TargetId).HasColumnName("target_id");
+            entity.Property(e => e.Details).HasColumnName("details");
+            if (isNpgsql) entity.Property(e => e.Details).HasColumnType("jsonb");
+            entity.Property(e => e.OccurredAt).HasColumnName("occurred_at");
+            if (isNpgsql) entity.Property(e => e.OccurredAt).HasColumnType("timestamptz");
+
+            entity.HasOne(e => e.User)
+                .WithMany()
+                .HasForeignKey(e => e.UserId)
+                .OnDelete(DeleteBehavior.SetNull);
+
+            entity.HasIndex(e => new { e.UserId, e.OccurredAt }).HasDatabaseName("idx_audit_logs_user_time");
+        });
+
+        // 7. System Settings
+        modelBuilder.Entity<SystemSetting>(entity =>
+        {
+            entity.ToTable("system_settings");
+            entity.HasKey(e => e.SettingKey);
+            entity.Property(e => e.SettingKey).HasColumnName("setting_key").HasMaxLength(100);
+            entity.Property(e => e.SettingValue).HasColumnName("setting_value").IsRequired();
+            if (isNpgsql) entity.Property(e => e.SettingValue).HasColumnType("jsonb");
+            entity.Property(e => e.UpdatedBy).HasColumnName("updated_by");
+            entity.Property(e => e.UpdatedAt).HasColumnName("updated_at");
+            if (isNpgsql) entity.Property(e => e.UpdatedAt).HasColumnType("timestamptz");
+
+            entity.HasOne(e => e.UpdatedByUser)
+                .WithMany()
+                .HasForeignKey(e => e.UpdatedBy)
+                .OnDelete(DeleteBehavior.SetNull);
+        });
+
+        // 8. Devices
+        modelBuilder.Entity<Device>(entity =>
+        {
+            entity.ToTable("devices");
+            entity.HasKey(e => e.Id);
+            entity.Property(e => e.Id).HasColumnName("id");
+            entity.Property(e => e.DeviceCode).HasColumnName("device_code").HasMaxLength(50).IsRequired();
+            entity.HasIndex(e => e.DeviceCode).IsUnique();
+            entity.Property(e => e.DisplayName).HasColumnName("display_name").HasMaxLength(100).IsRequired();
+            entity.Property(e => e.Hostname).HasColumnName("hostname").HasMaxLength(255);
+            entity.Property(e => e.HardwareFingerprintHash).HasColumnName("hardware_fingerprint_hash").HasMaxLength(128);
+            entity.Property(e => e.AgentVersion).HasColumnName("agent_version").HasMaxLength(30);
+            entity.Property(e => e.RegistrationStatus).HasColumnName("registration_status").HasMaxLength(20).HasDefaultValue("PENDING").IsRequired();
+            entity.Property(e => e.ApprovedBy).HasColumnName("approved_by");
+            entity.Property(e => e.ApprovedAt).HasColumnName("approved_at");
+            entity.Property(e => e.CreatedAt).HasColumnName("created_at");
+            entity.Property(e => e.UpdatedAt).HasColumnName("updated_at");
+            if (isNpgsql)
+            {
+                entity.Property(e => e.ApprovedAt).HasColumnType("timestamptz");
+                entity.Property(e => e.CreatedAt).HasColumnType("timestamptz");
+                entity.Property(e => e.UpdatedAt).HasColumnType("timestamptz");
+            }
+
+            entity.HasOne(e => e.ApprovedByUser)
+                .WithMany()
+                .HasForeignKey(e => e.ApprovedBy)
+                .OnDelete(DeleteBehavior.SetNull);
+        });
+
+        // 9. Device Credentials
+        modelBuilder.Entity<DeviceCredential>(entity =>
+        {
+            entity.ToTable("device_credentials");
+            entity.HasKey(e => e.Id);
+            entity.Property(e => e.Id).HasColumnName("id");
+            entity.Property(e => e.DeviceId).HasColumnName("device_id");
+            entity.Property(e => e.CertificateThumbprint).HasColumnName("certificate_thumbprint").HasMaxLength(128).IsRequired();
+            entity.HasIndex(e => e.CertificateThumbprint).IsUnique();
+            entity.Property(e => e.CertificateSerialNumber).HasColumnName("certificate_serial_number").HasMaxLength(128);
+            entity.Property(e => e.CertificateSubject).HasColumnName("certificate_subject");
+            entity.Property(e => e.CredentialStatus).HasColumnName("credential_status").HasMaxLength(20).HasDefaultValue("PENDING").IsRequired();
+            entity.Property(e => e.IssuedAt).HasColumnName("issued_at");
+            entity.Property(e => e.ExpiresAt).HasColumnName("expires_at");
+            entity.Property(e => e.RevokedAt).HasColumnName("revoked_at");
+            entity.Property(e => e.CreatedAt).HasColumnName("created_at");
+            if (isNpgsql)
+            {
+                entity.Property(e => e.IssuedAt).HasColumnType("timestamptz");
+                entity.Property(e => e.ExpiresAt).HasColumnType("timestamptz");
+                entity.Property(e => e.RevokedAt).HasColumnType("timestamptz");
+                entity.Property(e => e.CreatedAt).HasColumnType("timestamptz");
+            }
+
+            entity.HasOne(e => e.Device)
+                .WithMany(d => d.Credentials)
+                .HasForeignKey(e => e.DeviceId)
+                .OnDelete(DeleteBehavior.Cascade);
+
+            entity.HasIndex(e => e.DeviceId).HasDatabaseName("idx_device_credentials_device");
+        });
+
+        // 10. Device Status
+        modelBuilder.Entity<DeviceStatus>(entity =>
+        {
+            entity.ToTable("device_status");
+            entity.HasKey(e => e.DeviceId);
+            entity.Property(e => e.DeviceId).HasColumnName("device_id");
+            entity.Property(e => e.LastSeenAt).HasColumnName("last_seen_at");
+            entity.Property(e => e.LastIpAddress).HasColumnName("last_ip_address");
+            entity.Property(e => e.ReportedPowerState).HasColumnName("reported_power_state").HasMaxLength(20);
+            entity.Property(e => e.LastStatusChangeAt).HasColumnName("last_status_change_at");
+            entity.Property(e => e.UpdatedAt).HasColumnName("updated_at");
+            if (isNpgsql)
+            {
+                entity.Property(e => e.LastSeenAt).HasColumnType("timestamptz");
+                entity.Property(e => e.LastIpAddress).HasColumnType("inet").HasConversion(inetConverter);
+                entity.Property(e => e.LastStatusChangeAt).HasColumnType("timestamptz");
+                entity.Property(e => e.UpdatedAt).HasColumnType("timestamptz");
+            }
+
+            entity.HasOne(e => e.Device)
+                .WithOne(d => d.Status)
+                .HasForeignKey<DeviceStatus>(e => e.DeviceId)
+                .OnDelete(DeleteBehavior.Cascade);
+        });
+
+        // 11. Device Network Interfaces
+        modelBuilder.Entity<DeviceNetworkInterface>(entity =>
+        {
+            entity.ToTable("device_network_interfaces");
+            entity.HasKey(e => e.Id);
+            entity.Property(e => e.Id).HasColumnName("id");
+            entity.Property(e => e.DeviceId).HasColumnName("device_id");
+            entity.Property(e => e.InterfaceName).HasColumnName("interface_name").HasMaxLength(100);
+            entity.Property(e => e.MacAddress).HasColumnName("mac_address").IsRequired();
+            entity.Property(e => e.IpAddress).HasColumnName("ip_address");
+            entity.Property(e => e.SubnetCidr).HasColumnName("subnet_cidr");
+            entity.Property(e => e.IsPrimary).HasColumnName("is_primary").HasDefaultValue(false);
+            entity.Property(e => e.WolEnabled).HasColumnName("wol_enabled").HasDefaultValue(false);
+            entity.Property(e => e.WolSupported).HasColumnName("wol_supported");
+            entity.Property(e => e.LastReportedAt).HasColumnName("last_reported_at");
+            if (isNpgsql)
+            {
+                entity.Property(e => e.MacAddress).HasColumnType("macaddr").HasConversion(macConverter);
+                entity.Property(e => e.IpAddress).HasColumnType("inet").HasConversion(inetConverter);
+                entity.Property(e => e.SubnetCidr).HasColumnType("cidr").HasConversion(cidrConverter);
+                entity.Property(e => e.LastReportedAt).HasColumnType("timestamptz");
+            }
+
+            entity.HasOne(e => e.Device)
+                .WithMany(d => d.NetworkInterfaces)
+                .HasForeignKey(e => e.DeviceId)
+                .OnDelete(DeleteBehavior.Cascade);
+
+            entity.HasIndex(e => new { e.DeviceId, e.MacAddress }).IsUnique();
+        });
+
+        // 12. Device Heartbeats
+        modelBuilder.Entity<DeviceHeartbeat>(entity =>
+        {
+            entity.ToTable("device_heartbeats");
+            entity.HasKey(e => e.Id);
+            entity.Property(e => e.Id).HasColumnName("id").ValueGeneratedOnAdd();
+            if (isNpgsql) entity.Property(e => e.Id).UseIdentityAlwaysColumn();
+
+            entity.Property(e => e.DeviceId).HasColumnName("device_id");
+            entity.Property(e => e.ReceivedAt).HasColumnName("received_at");
+            entity.Property(e => e.AgentVersion).HasColumnName("agent_version").HasMaxLength(30);
+            entity.Property(e => e.SourceIp).HasColumnName("source_ip");
+            if (isNpgsql)
+            {
+                entity.Property(e => e.ReceivedAt).HasColumnType("timestamptz");
+                entity.Property(e => e.SourceIp).HasColumnType("inet").HasConversion(inetConverter);
+            }
+
+            entity.HasOne(e => e.Device)
+                .WithMany(d => d.Heartbeats)
+                .HasForeignKey(e => e.DeviceId)
+                .OnDelete(DeleteBehavior.Cascade);
+
+            entity.HasIndex(e => new { e.DeviceId, e.ReceivedAt }).HasDatabaseName("idx_device_heartbeats_device_time");
+        });
+
+        // 13. Device Connection Logs
+        modelBuilder.Entity<DeviceConnectionLog>(entity =>
+        {
+            entity.ToTable("device_connection_logs");
+            entity.HasKey(e => e.Id);
+            entity.Property(e => e.Id).HasColumnName("id").ValueGeneratedOnAdd();
+            if (isNpgsql) entity.Property(e => e.Id).UseIdentityAlwaysColumn();
+
+            entity.Property(e => e.DeviceId).HasColumnName("device_id");
+            entity.Property(e => e.EventType).HasColumnName("event_type").HasMaxLength(30).IsRequired();
+            entity.Property(e => e.EventTime).HasColumnName("event_time");
+            entity.Property(e => e.Details).HasColumnName("details");
+            if (isNpgsql) entity.Property(e => e.EventTime).HasColumnType("timestamptz");
+
+            entity.HasOne(e => e.Device)
+                .WithMany(d => d.ConnectionLogs)
+                .HasForeignKey(e => e.DeviceId)
+                .OnDelete(DeleteBehavior.Cascade);
+
+            entity.HasIndex(e => new { e.DeviceId, e.EventTime }).HasDatabaseName("idx_device_connections_device_time");
+        });
+
+        // 14. Agent Logs
+        modelBuilder.Entity<AgentLog>(entity =>
+        {
+            entity.ToTable("agent_logs");
+            entity.HasKey(e => e.Id);
+            entity.Property(e => e.Id).HasColumnName("id").ValueGeneratedOnAdd();
+            if (isNpgsql) entity.Property(e => e.Id).UseIdentityAlwaysColumn();
+
+            entity.Property(e => e.EventId).HasColumnName("event_id").IsRequired();
+            entity.HasIndex(e => e.EventId).IsUnique();
+            entity.Property(e => e.DeviceId).HasColumnName("device_id");
+            entity.Property(e => e.LogLevel).HasColumnName("log_level").HasMaxLength(20).IsRequired();
+            entity.Property(e => e.EventType).HasColumnName("event_type").HasMaxLength(50).IsRequired();
+            entity.Property(e => e.Message).HasColumnName("message").IsRequired();
+            entity.Property(e => e.ExceptionDetails).HasColumnName("exception_details");
+            entity.Property(e => e.CorrelationId).HasColumnName("correlation_id");
+            entity.Property(e => e.OccurredAt).HasColumnName("occurred_at");
+            entity.Property(e => e.ReceivedAt).HasColumnName("received_at");
+            if (isNpgsql)
+            {
+                entity.Property(e => e.OccurredAt).HasColumnType("timestamptz");
+                entity.Property(e => e.ReceivedAt).HasColumnType("timestamptz");
+            }
+
+            entity.HasOne(e => e.Device)
+                .WithMany(d => d.AgentLogs)
+                .HasForeignKey(e => e.DeviceId)
+                .OnDelete(DeleteBehavior.Cascade);
+
+            entity.HasIndex(e => new { e.DeviceId, e.OccurredAt }).HasDatabaseName("idx_agent_logs_device_time");
+        });
+
+        // 15. Device Commands
+        modelBuilder.Entity<DeviceCommand>(entity =>
+        {
+            entity.ToTable("device_commands");
+            entity.HasKey(e => e.Id);
+            entity.Property(e => e.Id).HasColumnName("id");
+            entity.Property(e => e.DeviceId).HasColumnName("device_id");
+            entity.Property(e => e.RequestedBy).HasColumnName("requested_by");
+            entity.Property(e => e.CommandType).HasColumnName("command_type").HasMaxLength(30).IsRequired();
+            entity.Property(e => e.CommandStatus).HasColumnName("command_status").HasMaxLength(30).HasDefaultValue("PENDING").IsRequired();
+            entity.Property(e => e.Reason).HasColumnName("reason");
+            entity.Property(e => e.RequestedAt).HasColumnName("requested_at");
+            entity.Property(e => e.ExpiresAt).HasColumnName("expires_at");
+            entity.Property(e => e.DispatchedAt).HasColumnName("dispatched_at");
+            entity.Property(e => e.CompletedAt).HasColumnName("completed_at");
+            entity.Property(e => e.ErrorMessage).HasColumnName("error_message");
+            if (isNpgsql)
+            {
+                entity.Property(e => e.RequestedAt).HasColumnType("timestamptz");
+                entity.Property(e => e.ExpiresAt).HasColumnType("timestamptz");
+                entity.Property(e => e.DispatchedAt).HasColumnType("timestamptz");
+                entity.Property(e => e.CompletedAt).HasColumnType("timestamptz");
+            }
+
+            entity.HasOne(e => e.Device)
+                .WithMany(d => d.Commands)
+                .HasForeignKey(e => e.DeviceId)
+                .OnDelete(DeleteBehavior.Restrict);
+
+            entity.HasOne(e => e.RequestedByUser)
+                .WithMany()
+                .HasForeignKey(e => e.RequestedBy)
+                .OnDelete(DeleteBehavior.Restrict);
+
+            entity.HasIndex(e => new { e.DeviceId, e.CommandStatus, e.RequestedAt }).HasDatabaseName("idx_device_commands_device_status");
+        });
+
+        // 16. Device Command Logs
+        modelBuilder.Entity<DeviceCommandLog>(entity =>
+        {
+            entity.ToTable("device_command_logs");
+            entity.HasKey(e => e.Id);
+            entity.Property(e => e.Id).HasColumnName("id").ValueGeneratedOnAdd();
+            if (isNpgsql) entity.Property(e => e.Id).UseIdentityAlwaysColumn();
+
+            entity.Property(e => e.CommandId).HasColumnName("command_id");
+            entity.Property(e => e.EventType).HasColumnName("event_type").HasMaxLength(30).IsRequired();
+            entity.Property(e => e.Details).HasColumnName("details");
+            entity.Property(e => e.EventTime).HasColumnName("event_time");
+            if (isNpgsql) entity.Property(e => e.EventTime).HasColumnType("timestamptz");
+
+            entity.HasOne(e => e.Command)
+                .WithMany(c => c.CommandLogs)
+                .HasForeignKey(e => e.CommandId)
+                .OnDelete(DeleteBehavior.Cascade);
+
+            entity.HasIndex(e => new { e.CommandId, e.EventTime }).HasDatabaseName("idx_device_command_logs_command_time");
+        });
+
+        // 17. Security Events
+        modelBuilder.Entity<SecurityEvent>(entity =>
+        {
+            entity.ToTable("security_events");
+            entity.HasKey(e => e.Id);
+            entity.Property(e => e.Id).HasColumnName("id").ValueGeneratedOnAdd();
+            if (isNpgsql) entity.Property(e => e.Id).UseIdentityAlwaysColumn();
+
+            entity.Property(e => e.DeviceId).HasColumnName("device_id");
+            entity.Property(e => e.EventType).HasColumnName("event_type").HasMaxLength(60).IsRequired();
+            entity.Property(e => e.Outcome).HasColumnName("outcome").HasMaxLength(20).IsRequired();
+            entity.Property(e => e.Details).HasColumnName("details");
+            entity.Property(e => e.OccurredAt).HasColumnName("occurred_at");
+            if (isNpgsql) entity.Property(e => e.OccurredAt).HasColumnType("timestamptz");
+
+            entity.HasOne(e => e.Device)
+                .WithMany()
+                .HasForeignKey(e => e.DeviceId)
+                .OnDelete(DeleteBehavior.SetNull);
+
+            entity.HasIndex(e => new { e.DeviceId, e.OccurredAt }).HasDatabaseName("idx_security_events_device_time");
+        });
+
+        // 18. Session Rates
+        modelBuilder.Entity<SessionRate>(entity =>
+        {
+            entity.ToTable("session_rates");
+            entity.HasKey(e => e.Id);
+            entity.Property(e => e.Id).HasColumnName("id");
+            entity.Property(e => e.Name).HasColumnName("name").HasMaxLength(100).IsRequired();
+            entity.Property(e => e.Description).HasColumnName("description");
+            entity.Property(e => e.HourlyRate).HasColumnName("hourly_rate").HasPrecision(10, 2);
+            entity.Property(e => e.WeekendRate).HasColumnName("weekend_rate").HasPrecision(10, 2);
+            entity.Property(e => e.PeakRate).HasColumnName("peak_rate").HasPrecision(10, 2);
+            entity.Property(e => e.PeakStartHour).HasColumnName("peak_start_hour");
+            entity.Property(e => e.PeakEndHour).HasColumnName("peak_end_hour");
+            entity.Property(e => e.IsActive).HasColumnName("is_active").HasDefaultValue(true);
+            entity.Property(e => e.IsDefault).HasColumnName("is_default").HasDefaultValue(false);
+            entity.Property(e => e.CreatedAt).HasColumnName("created_at");
+            entity.Property(e => e.UpdatedAt).HasColumnName("updated_at");
+            if (isNpgsql)
+            {
+                entity.Property(e => e.CreatedAt).HasColumnType("timestamptz");
+                entity.Property(e => e.UpdatedAt).HasColumnType("timestamptz");
+            }
+        });
+
+        // 19. Session Packages
+        modelBuilder.Entity<SessionPackage>(entity =>
+        {
+            entity.ToTable("session_packages");
+            entity.HasKey(e => e.Id);
+            entity.Property(e => e.Id).HasColumnName("id");
+            entity.Property(e => e.Name).HasColumnName("name").HasMaxLength(100).IsRequired();
+            entity.Property(e => e.Description).HasColumnName("description");
+            entity.Property(e => e.DurationMinutes).HasColumnName("duration_minutes");
+            entity.Property(e => e.Price).HasColumnName("price").HasPrecision(10, 2);
+            entity.Property(e => e.IsActive).HasColumnName("is_active").HasDefaultValue(true);
+            entity.Property(e => e.SortOrder).HasColumnName("sort_order").HasDefaultValue(0);
+            entity.Property(e => e.CreatedAt).HasColumnName("created_at");
+            entity.Property(e => e.UpdatedAt).HasColumnName("updated_at");
+            if (isNpgsql)
+            {
+                entity.Property(e => e.CreatedAt).HasColumnType("timestamptz");
+                entity.Property(e => e.UpdatedAt).HasColumnType("timestamptz");
+            }
+        });
+
+        // 20. Gaming Sessions
+        modelBuilder.Entity<GamingSession>(entity =>
+        {
+            entity.ToTable("gaming_sessions");
+            entity.HasKey(e => e.Id);
+            entity.Property(e => e.Id).HasColumnName("id");
+            entity.Property(e => e.DeviceId).HasColumnName("device_id");
+            entity.Property(e => e.CustomerId).HasColumnName("customer_id");
+            entity.Property(e => e.CustomerName).HasColumnName("customer_name").HasMaxLength(100).IsRequired();
+            entity.Property(e => e.CustomerPhone).HasColumnName("customer_phone").HasMaxLength(20);
+            entity.Property(e => e.SessionStatus).HasColumnName("session_status").HasMaxLength(30).IsRequired();
+            entity.Property(e => e.PricingType).HasColumnName("pricing_type").HasMaxLength(30).IsRequired();
+            
+            entity.Property(e => e.RateId).HasColumnName("rate_id");
+            entity.Property(e => e.AppliedRateName).HasColumnName("applied_rate_name").HasMaxLength(100).IsRequired();
+            entity.Property(e => e.AppliedHourlyRate).HasColumnName("applied_hourly_rate").HasPrecision(10, 2);
+
+            entity.Property(e => e.PackageId).HasColumnName("package_id");
+            entity.Property(e => e.PackageNameSnapshot).HasColumnName("package_name_snapshot").HasMaxLength(100);
+            entity.Property(e => e.PackageDurationMinutesSnapshot).HasColumnName("package_duration_minutes_snapshot");
+            entity.Property(e => e.PackagePriceSnapshot).HasColumnName("package_price_snapshot").HasPrecision(10, 2);
+
+            entity.Property(e => e.AllocatedDurationMinutes).HasColumnName("allocated_duration_minutes");
+            entity.Property(e => e.ElapsedSeconds).HasColumnName("elapsed_seconds");
+            entity.Property(e => e.StartTimeUtc).HasColumnName("start_time_utc");
+            entity.Property(e => e.EndTimeUtc).HasColumnName("end_time_utc");
+            entity.Property(e => e.ActualEndTimeUtc).HasColumnName("actual_end_time_utc");
+            entity.Property(e => e.PausedAtUtc).HasColumnName("paused_at_utc");
+            entity.Property(e => e.TotalPausedSeconds).HasColumnName("total_paused_seconds");
+            entity.Property(e => e.BaseAmount).HasColumnName("base_amount").HasPrecision(10, 2);
+            entity.Property(e => e.DiscountAmount).HasColumnName("discount_amount").HasPrecision(10, 2);
+            entity.Property(e => e.GstPercentageSnapshot).HasColumnName("gst_percentage_snapshot").HasPrecision(5, 2).HasDefaultValue(18.00m);
+            entity.Property(e => e.TaxAmount).HasColumnName("tax_amount").HasPrecision(10, 2);
+            entity.Property(e => e.TotalAmount).HasColumnName("total_amount").HasPrecision(10, 2);
+            entity.Property(e => e.PaymentStatus).HasColumnName("payment_status").HasMaxLength(30).IsRequired();
+            entity.Property(e => e.PaymentMethod).HasColumnName("payment_method").HasMaxLength(30);
+            entity.Property(e => e.CreatedByUserId).HasColumnName("created_by_user_id");
+            entity.Property(e => e.Notes).HasColumnName("notes");
+            entity.Property(e => e.CreatedAt).HasColumnName("created_at");
+            entity.Property(e => e.UpdatedAt).HasColumnName("updated_at");
+
+            if (isNpgsql)
+            {
+                entity.Property(e => e.StartTimeUtc).HasColumnType("timestamptz");
+                entity.Property(e => e.EndTimeUtc).HasColumnType("timestamptz");
+                entity.Property(e => e.ActualEndTimeUtc).HasColumnType("timestamptz");
+                entity.Property(e => e.PausedAtUtc).HasColumnType("timestamptz");
+                entity.Property(e => e.CreatedAt).HasColumnType("timestamptz");
+                entity.Property(e => e.UpdatedAt).HasColumnType("timestamptz");
+            }
+
+            entity.HasOne(e => e.Device)
+                .WithMany()
+                .HasForeignKey(e => e.DeviceId)
+                .OnDelete(DeleteBehavior.Restrict);
+
+            entity.HasOne(e => e.Customer)
+                .WithMany(c => c.Sessions)
+                .HasForeignKey(e => e.CustomerId)
+                .OnDelete(DeleteBehavior.SetNull);
+
+            entity.HasOne(e => e.Rate)
+                .WithMany()
+                .HasForeignKey(e => e.RateId)
+                .OnDelete(DeleteBehavior.SetNull);
+
+            entity.HasOne(e => e.Package)
+                .WithMany()
+                .HasForeignKey(e => e.PackageId)
+                .OnDelete(DeleteBehavior.SetNull);
+
+            entity.HasOne(e => e.CreatedByUser)
+                .WithMany()
+                .HasForeignKey(e => e.CreatedByUserId)
+                .OnDelete(DeleteBehavior.SetNull);
+
+            entity.HasIndex(e => new { e.Id, e.DeviceId }).IsUnique().HasDatabaseName("uq_gaming_session_device_composite");
+            entity.HasIndex(e => new { e.DeviceId, e.SessionStatus }).HasDatabaseName("idx_gaming_sessions_device_status");
+        });
+
+        // 21. Session Extension Requests
+        modelBuilder.Entity<SessionExtensionRequest>(entity =>
+        {
+            entity.ToTable("session_extension_requests");
+            entity.HasKey(e => e.Id);
+            entity.Property(e => e.Id).HasColumnName("id");
+            entity.Property(e => e.SessionId).HasColumnName("session_id");
+            entity.Property(e => e.DeviceId).HasColumnName("device_id");
+            entity.Property(e => e.RequestedDurationMinutes).HasColumnName("requested_duration_minutes");
+            entity.Property(e => e.CalculatedAmount).HasColumnName("calculated_amount").HasPrecision(10, 2);
+            entity.Property(e => e.RequestStatus).HasColumnName("request_status").HasMaxLength(30).IsRequired();
+            entity.Property(e => e.AdminNotes).HasColumnName("admin_notes");
+            entity.Property(e => e.ReviewedByUserId).HasColumnName("reviewed_by_user_id");
+            entity.Property(e => e.RequestedAt).HasColumnName("requested_at");
+            entity.Property(e => e.ReviewedAt).HasColumnName("reviewed_at");
+
+            if (isNpgsql)
+            {
+                entity.Property(e => e.RequestedAt).HasColumnType("timestamptz");
+                entity.Property(e => e.ReviewedAt).HasColumnType("timestamptz");
+            }
+
+            entity.HasOne(e => e.Session)
+                .WithMany(s => s.ExtensionRequests)
+                .HasForeignKey(e => e.SessionId)
+                .OnDelete(DeleteBehavior.Restrict);
+
+            entity.HasOne(e => e.Device)
+                .WithMany()
+                .HasForeignKey(e => e.DeviceId)
+                .OnDelete(DeleteBehavior.Restrict);
+
+            entity.HasOne(e => e.ReviewedByUser)
+                .WithMany()
+                .HasForeignKey(e => e.ReviewedByUserId)
+                .OnDelete(DeleteBehavior.SetNull);
+        });
+
+        // 22. Session Transactions (PostgreSQL View over session_payments)
+        modelBuilder.Entity<SessionTransaction>(entity =>
+        {
+            if (isNpgsql)
+                entity.ToView("session_transactions");
+            else
+                entity.ToTable("session_transactions");
+
+            entity.HasKey(e => e.Id);
+            entity.Property(e => e.Id).HasColumnName("id");
+            entity.Property(e => e.SessionId).HasColumnName("session_id");
+            entity.Property(e => e.TransactionType).HasColumnName("transaction_type").HasMaxLength(30).IsRequired();
+            entity.Property(e => e.Amount).HasColumnName("amount").HasPrecision(10, 2);
+            entity.Property(e => e.Currency).HasColumnName("currency").HasMaxLength(10).HasDefaultValue("INR");
+            entity.Property(e => e.PaymentStatus).HasColumnName("payment_status").HasMaxLength(30).IsRequired();
+            entity.Property(e => e.PaymentMethod).HasColumnName("payment_method").HasMaxLength(30);
+            entity.Property(e => e.ReferenceId).HasColumnName("reference_id").HasMaxLength(100);
+            entity.Property(e => e.IdempotencyKey).HasColumnName("idempotency_key").HasMaxLength(128).IsRequired();
+            entity.Property(e => e.ProcessedByUserId).HasColumnName("processed_by_user_id");
+            entity.Property(e => e.Notes).HasColumnName("notes");
+            entity.Property(e => e.CreatedAt).HasColumnName("created_at");
+
+            if (isNpgsql) entity.Property(e => e.CreatedAt).HasColumnType("timestamptz");
+
+            entity.HasIndex(e => e.IdempotencyKey).IsUnique();
+
+            entity.HasOne(e => e.Session)
+                .WithMany(s => s.Transactions)
+                .HasForeignKey(e => e.SessionId)
+                .OnDelete(DeleteBehavior.Restrict);
+
+            entity.HasOne(e => e.ProcessedByUser)
+                .WithMany()
+                .HasForeignKey(e => e.ProcessedByUserId)
+                .OnDelete(DeleteBehavior.SetNull);
+        });
+
+        // 23. Session Events
+        modelBuilder.Entity<SessionEvent>(entity =>
+        {
+            entity.ToTable("session_events");
+            entity.HasKey(e => e.Id);
+            entity.Property(e => e.Id).HasColumnName("id");
+            entity.Property(e => e.SessionId).HasColumnName("session_id");
+            entity.Property(e => e.DeviceId).HasColumnName("device_id");
+            entity.Property(e => e.EventType).HasColumnName("event_type").HasMaxLength(50).IsRequired();
+            entity.Property(e => e.ElapsedSecondsAtEvent).HasColumnName("elapsed_seconds_at_event");
+            entity.Property(e => e.RemainingSecondsAtEvent).HasColumnName("remaining_seconds_at_event");
+            entity.Property(e => e.TriggeredByUserId).HasColumnName("triggered_by_user_id");
+            entity.Property(e => e.ActorType).HasColumnName("actor_type").HasMaxLength(20).HasDefaultValue("SYSTEM");
+            entity.Property(e => e.EventData).HasColumnName("event_data");
+            entity.Property(e => e.OccurredAt).HasColumnName("occurred_at");
+
+            if (isNpgsql)
+            {
+                entity.Property(e => e.OccurredAt).HasColumnType("timestamptz");
+                entity.Property(e => e.EventData).HasColumnType("jsonb");
+            }
+
+            entity.HasOne(e => e.Session)
+                .WithMany(s => s.Events)
+                .HasForeignKey(e => e.SessionId)
+                .OnDelete(DeleteBehavior.Restrict);
+
+            entity.HasOne(e => e.Device)
+                .WithMany()
+                .HasForeignKey(e => e.DeviceId)
+                .OnDelete(DeleteBehavior.Restrict);
+
+            entity.HasOne(e => e.TriggeredByUser)
+                .WithMany()
+                .HasForeignKey(e => e.TriggeredByUserId)
+                .OnDelete(DeleteBehavior.SetNull);
+
+            entity.HasIndex(e => new { e.SessionId, e.OccurredAt }).HasDatabaseName("idx_session_events_session_timeline");
+            entity.HasIndex(e => new { e.DeviceId, e.OccurredAt }).HasDatabaseName("idx_session_events_device_time");
+        });
+
+        // 24. Customers
+        modelBuilder.Entity<Customer>(entity =>
+        {
+            entity.ToTable("customers");
+            entity.HasKey(e => e.Id);
+            entity.Property(e => e.Id).HasColumnName("id");
+            entity.Property(e => e.CustomerCode).HasColumnName("customer_code").HasMaxLength(50).IsRequired();
+            entity.HasIndex(e => e.CustomerCode).IsUnique();
+            entity.Property(e => e.Name).HasColumnName("name").HasMaxLength(100).IsRequired();
+            entity.Property(e => e.Phone).HasColumnName("phone").HasMaxLength(20);
+            entity.HasIndex(e => e.Phone);
+            entity.Property(e => e.Email).HasColumnName("email").HasMaxLength(100);
+            entity.Property(e => e.IsActive).HasColumnName("is_active").HasDefaultValue(true);
+            entity.Property(e => e.Notes).HasColumnName("notes");
+            entity.Property(e => e.CreatedAtUtc).HasColumnName("created_at_utc");
+            entity.Property(e => e.UpdatedAtUtc).HasColumnName("updated_at_utc");
+
+            if (isNpgsql)
+            {
+                entity.Property(e => e.CreatedAtUtc).HasColumnType("timestamptz");
+                entity.Property(e => e.UpdatedAtUtc).HasColumnType("timestamptz");
+            }
+        });
+
+        // 25. Session Invoices
+        modelBuilder.Entity<SessionInvoice>(entity =>
+        {
+            entity.ToTable("session_invoices");
+            entity.HasKey(e => e.Id);
+            entity.Property(e => e.Id).HasColumnName("id");
+            entity.Property(e => e.SessionId).HasColumnName("session_id");
+            entity.Property(e => e.InvoiceNumber).HasColumnName("invoice_number").HasMaxLength(100).IsRequired();
+            entity.HasIndex(e => e.InvoiceNumber).IsUnique();
+            entity.Property(e => e.Subtotal).HasColumnName("subtotal").HasPrecision(10, 2);
+            entity.Property(e => e.DiscountAmount).HasColumnName("discount_amount").HasPrecision(10, 2).HasDefaultValue(0.00m);
+            entity.Property(e => e.TaxAmount).HasColumnName("tax_amount").HasPrecision(10, 2).HasDefaultValue(0.00m);
+            entity.Property(e => e.TotalAmount).HasColumnName("total_amount").HasPrecision(10, 2);
+            entity.Property(e => e.Currency).HasColumnName("currency").HasMaxLength(10).HasDefaultValue("INR");
+            entity.Property(e => e.InvoiceStatus).HasColumnName("invoice_status").HasMaxLength(50).IsRequired();
+            entity.Property(e => e.CreatedAtUtc).HasColumnName("created_at_utc");
+            entity.Property(e => e.UpdatedAtUtc).HasColumnName("updated_at_utc");
+
+            if (isNpgsql)
+            {
+                entity.Property(e => e.CreatedAtUtc).HasColumnType("timestamptz");
+                entity.Property(e => e.UpdatedAtUtc).HasColumnType("timestamptz");
+            }
+
+            entity.HasOne(e => e.Session)
+                .WithMany(s => s.Invoices)
+                .HasForeignKey(e => e.SessionId)
+                .OnDelete(DeleteBehavior.Restrict);
+
+            entity.HasIndex(e => e.SessionId).HasDatabaseName("idx_session_invoices_session");
+        });
+
+        // 26. Session Payments
+        modelBuilder.Entity<SessionPayment>(entity =>
+        {
+            entity.ToTable("session_payments");
+            entity.HasKey(e => e.Id);
+            entity.Property(e => e.Id).HasColumnName("id");
+            entity.Property(e => e.InvoiceId).HasColumnName("invoice_id");
+            entity.Property(e => e.SessionId).HasColumnName("session_id");
+            entity.Property(e => e.PaymentType).HasColumnName("payment_type").HasMaxLength(30).IsRequired();
+            entity.Property(e => e.Amount).HasColumnName("amount").HasPrecision(10, 2);
+            entity.Property(e => e.Currency).HasColumnName("currency").HasMaxLength(10).HasDefaultValue("INR");
+            entity.Property(e => e.PaymentMethod).HasColumnName("payment_method").HasMaxLength(30).IsRequired();
+            entity.Property(e => e.PaymentReference).HasColumnName("payment_reference").HasMaxLength(100);
+            entity.Property(e => e.PaymentStatus).HasColumnName("payment_status").HasMaxLength(30).IsRequired();
+            entity.Property(e => e.IdempotencyKey).HasColumnName("idempotency_key").HasMaxLength(128).IsRequired();
+            entity.HasIndex(e => e.IdempotencyKey).IsUnique();
+            entity.Property(e => e.RecordedByUserId).HasColumnName("recorded_by_user_id");
+            entity.Property(e => e.PaidAt).HasColumnName("paid_at");
+            entity.Property(e => e.CreatedAt).HasColumnName("created_at");
+
+            if (isNpgsql)
+            {
+                entity.Property(e => e.PaidAt).HasColumnType("timestamptz");
+                entity.Property(e => e.CreatedAt).HasColumnType("timestamptz");
+            }
+
+            entity.HasOne(e => e.Invoice)
+                .WithMany(i => i.Payments)
+                .HasForeignKey(e => e.InvoiceId)
+                .OnDelete(DeleteBehavior.Restrict);
+
+            entity.HasOne(e => e.Session)
+                .WithMany(s => s.Payments)
+                .HasForeignKey(e => e.SessionId)
+                .OnDelete(DeleteBehavior.Restrict);
+
+            entity.HasOne(e => e.RecordedByUser)
+                .WithMany()
+                .HasForeignKey(e => e.RecordedByUserId)
+                .OnDelete(DeleteBehavior.SetNull);
+
+            entity.HasIndex(e => e.InvoiceId).HasDatabaseName("idx_session_payments_invoice");
+            entity.HasIndex(e => e.SessionId).HasDatabaseName("idx_session_payments_session");
+        });
+    }
+}
