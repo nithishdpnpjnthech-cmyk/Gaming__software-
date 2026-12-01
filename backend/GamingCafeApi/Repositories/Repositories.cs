@@ -1,0 +1,568 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.EntityFrameworkCore;
+using Npgsql;
+using GamingCafe.Api.Data;
+using GamingCafe.Api.Interfaces;
+using GamingCafe.Api.Models;
+
+namespace GamingCafe.Api.Repositories;
+
+public class UserRepository : IUserRepository
+{
+    private readonly GamingCafeDbContext _db;
+    public UserRepository(GamingCafeDbContext db) => _db = db;
+
+    public async Task<User?> GetByIdAsync(Guid id, CancellationToken ct = default)
+        => await _db.Users
+            .Include(u => u.UserRoles)
+            .ThenInclude(ur => ur.Role)
+            .FirstOrDefaultAsync(u => u.Id == id, ct);
+
+    public async Task<User?> GetByUsernameAsync(string username, CancellationToken ct = default)
+        => await _db.Users
+            .Include(u => u.UserRoles)
+            .ThenInclude(ur => ur.Role)
+            .FirstOrDefaultAsync(u => u.Username.ToLower() == username.ToLower(), ct);
+
+    public async Task<List<User>> GetAllAsync(CancellationToken ct = default)
+        => await _db.Users
+            .Include(u => u.UserRoles)
+            .ThenInclude(ur => ur.Role)
+            .OrderBy(u => u.Username)
+            .ToListAsync(ct);
+
+    public async Task AddAsync(User user, CancellationToken ct = default)
+    {
+        await _db.Users.AddAsync(user, ct);
+        await _db.SaveChangesAsync(ct);
+    }
+
+    public async Task UpdateAsync(User user, CancellationToken ct = default)
+    {
+        user.UpdatedAt = DateTime.UtcNow;
+        _db.Users.Update(user);
+        await _db.SaveChangesAsync(ct);
+    }
+
+    public async Task DeleteAsync(User user, CancellationToken ct = default)
+    {
+        _db.Users.Remove(user);
+        await _db.SaveChangesAsync(ct);
+    }
+
+    public async Task<List<string>> GetUserPermissionsAsync(Guid userId, CancellationToken ct = default)
+    {
+        var roleIds = await _db.UserRoles
+            .Where(ur => ur.UserId == userId)
+            .Select(ur => ur.RoleId)
+            .ToListAsync(ct);
+
+        return await _db.RolePermissions
+            .Where(rp => roleIds.Contains(rp.RoleId))
+            .Select(rp => rp.Permission!.Code)
+            .Distinct()
+            .ToListAsync(ct);
+    }
+}
+
+public class DeviceRepository : IDeviceRepository
+{
+    private readonly GamingCafeDbContext _db;
+    public DeviceRepository(GamingCafeDbContext db) => _db = db;
+
+    public async Task<Device?> GetByIdAsync(Guid id, CancellationToken ct = default)
+        => await _db.Devices
+            .Include(d => d.Status)
+            .Include(d => d.Credentials)
+            .Include(d => d.NetworkInterfaces)
+            .Include(d => d.ApprovedByUser)
+            .FirstOrDefaultAsync(d => d.Id == id, ct);
+
+    public async Task<Device?> GetByCodeAsync(string deviceCode, CancellationToken ct = default)
+        => await _db.Devices
+            .Include(d => d.Status)
+            .Include(d => d.Credentials)
+            .Include(d => d.NetworkInterfaces)
+            .FirstOrDefaultAsync(d => d.DeviceCode.ToUpper() == deviceCode.ToUpper(), ct);
+
+    public async Task<List<Device>> GetAllAsync(string? status = null, CancellationToken ct = default)
+    {
+        var query = _db.Devices
+            .Include(d => d.Status)
+            .Include(d => d.Credentials)
+            .Include(d => d.NetworkInterfaces)
+            .Include(d => d.ApprovedByUser)
+            .AsQueryable();
+
+        if (!string.IsNullOrWhiteSpace(status))
+        {
+            query = query.Where(d => d.RegistrationStatus == status.ToUpper());
+        }
+
+        return await query.OrderByDescending(d => d.CreatedAt).ToListAsync(ct);
+    }
+
+    public async Task AddAsync(Device device, CancellationToken ct = default)
+    {
+        await _db.Devices.AddAsync(device, ct);
+        if (device.Status != null)
+        {
+            await _db.DeviceStatuses.AddAsync(device.Status, ct);
+        }
+        await _db.SaveChangesAsync(ct);
+    }
+
+    public async Task UpdateAsync(Device device, CancellationToken ct = default)
+    {
+        device.UpdatedAt = DateTime.UtcNow;
+        _db.Devices.Update(device);
+        await _db.SaveChangesAsync(ct);
+    }
+
+    public async Task<DeviceCredential?> GetCredentialByThumbprintAsync(string thumbprint, CancellationToken ct = default)
+        => await _db.DeviceCredentials
+            .Include(c => c.Device)
+            .FirstOrDefaultAsync(c => c.CertificateThumbprint.ToUpper() == thumbprint.ToUpper(), ct);
+
+    public async Task<DeviceCredential?> GetActiveCredentialByDeviceIdAsync(Guid deviceId, CancellationToken ct = default)
+        => await _db.DeviceCredentials
+            .Where(c => c.DeviceId == deviceId && c.CredentialStatus == "ACTIVE")
+            .OrderByDescending(c => c.CreatedAt)
+            .FirstOrDefaultAsync(ct);
+
+    public async Task AddCredentialAsync(DeviceCredential credential, CancellationToken ct = default)
+    {
+        await _db.DeviceCredentials.AddAsync(credential, ct);
+        await _db.SaveChangesAsync(ct);
+    }
+
+    public async Task UpdateCredentialAsync(DeviceCredential credential, CancellationToken ct = default)
+    {
+        _db.DeviceCredentials.Update(credential);
+        await _db.SaveChangesAsync(ct);
+    }
+
+    public async Task UpdateDeviceStatusAsync(DeviceStatus status, CancellationToken ct = default)
+    {
+        status.UpdatedAt = DateTime.UtcNow;
+        var existing = await _db.DeviceStatuses.FindAsync([status.DeviceId], ct);
+        if (existing == null)
+        {
+            await _db.DeviceStatuses.AddAsync(status, ct);
+        }
+        else
+        {
+            existing.LastSeenAt = status.LastSeenAt;
+            existing.LastIpAddress = status.LastIpAddress;
+            existing.ReportedPowerState = status.ReportedPowerState;
+            existing.LastStatusChangeAt = status.LastStatusChangeAt;
+            existing.UpdatedAt = DateTime.UtcNow;
+            _db.DeviceStatuses.Update(existing);
+        }
+        await _db.SaveChangesAsync(ct);
+    }
+
+    public async Task AddHeartbeatAsync(DeviceHeartbeat heartbeat, CancellationToken ct = default)
+    {
+        await _db.DeviceHeartbeats.AddAsync(heartbeat, ct);
+        await _db.SaveChangesAsync(ct);
+    }
+
+    public async Task AddConnectionLogAsync(DeviceConnectionLog log, CancellationToken ct = default)
+    {
+        await _db.DeviceConnectionLogs.AddAsync(log, ct);
+        await _db.SaveChangesAsync(ct);
+    }
+
+    public async Task AddNetworkInterfacesAsync(IEnumerable<DeviceNetworkInterface> nics, CancellationToken ct = default)
+    {
+        foreach (var nic in nics)
+        {
+            var existing = await _db.DeviceNetworkInterfaces
+                .FirstOrDefaultAsync(n => n.DeviceId == nic.DeviceId && n.MacAddress == nic.MacAddress, ct);
+
+            if (existing != null)
+            {
+                existing.IpAddress = nic.IpAddress;
+                existing.SubnetCidr = nic.SubnetCidr;
+                existing.InterfaceName = nic.InterfaceName;
+                existing.IsPrimary = nic.IsPrimary;
+                existing.WolEnabled = nic.WolEnabled;
+                existing.WolSupported = nic.WolSupported;
+                existing.LastReportedAt = DateTime.UtcNow;
+            }
+            else
+            {
+                await _db.DeviceNetworkInterfaces.AddAsync(nic, ct);
+            }
+        }
+        await _db.SaveChangesAsync(ct);
+    }
+}
+
+public class CommandRepository : ICommandRepository
+{
+    private readonly GamingCafeDbContext _db;
+    public CommandRepository(GamingCafeDbContext db) => _db = db;
+
+    public async Task<DeviceCommand?> GetByIdAsync(Guid id, CancellationToken ct = default)
+        => await _db.DeviceCommands
+            .Include(c => c.Device)
+            .Include(c => c.RequestedByUser)
+            .Include(c => c.CommandLogs)
+            .FirstOrDefaultAsync(c => c.Id == id, ct);
+
+    public async Task<List<DeviceCommand>> GetByDeviceIdAsync(Guid deviceId, int limit = 50, CancellationToken ct = default)
+        => await _db.DeviceCommands
+            .Where(c => c.DeviceId == deviceId)
+            .OrderByDescending(c => c.RequestedAt)
+            .Take(limit)
+            .ToListAsync(ct);
+
+    public async Task<List<DeviceCommand>> GetPendingCommandsForDeviceAsync(Guid deviceId, CancellationToken ct = default)
+        => await _db.DeviceCommands
+            .Where(c => c.DeviceId == deviceId && c.CommandStatus == "PENDING" && c.ExpiresAt > DateTime.UtcNow)
+            .OrderBy(c => c.RequestedAt)
+            .ToListAsync(ct);
+
+    public async Task AddCommandAsync(DeviceCommand command, CancellationToken ct = default)
+    {
+        await _db.DeviceCommands.AddAsync(command, ct);
+        await _db.SaveChangesAsync(ct);
+    }
+
+    public async Task UpdateCommandAsync(DeviceCommand command, CancellationToken ct = default)
+    {
+        _db.DeviceCommands.Update(command);
+        await _db.SaveChangesAsync(ct);
+    }
+
+    public async Task AddCommandLogAsync(DeviceCommandLog log, CancellationToken ct = default)
+    {
+        await _db.DeviceCommandLogs.AddAsync(log, ct);
+        await _db.SaveChangesAsync(ct);
+    }
+}
+
+public class LogRepository : ILogRepository
+{
+    private readonly GamingCafeDbContext _db;
+    public LogRepository(GamingCafeDbContext db) => _db = db;
+
+    public async Task AddAuditLogAsync(AuditLog log, CancellationToken ct = default)
+    {
+        await _db.AuditLogs.AddAsync(log, ct);
+        await _db.SaveChangesAsync(ct);
+    }
+
+    public async Task<List<AuditLog>> GetAuditLogsAsync(int limit = 100, CancellationToken ct = default)
+        => await _db.AuditLogs
+            .Include(a => a.User)
+            .OrderByDescending(a => a.OccurredAt)
+            .Take(limit)
+            .ToListAsync(ct);
+
+    public async Task AddSecurityEventAsync(SecurityEvent securityEvent, CancellationToken ct = default)
+    {
+        await _db.SecurityEvents.AddAsync(securityEvent, ct);
+        await _db.SaveChangesAsync(ct);
+    }
+
+    public async Task<List<SecurityEvent>> GetSecurityEventsAsync(int limit = 100, CancellationToken ct = default)
+        => await _db.SecurityEvents
+            .Include(s => s.Device)
+            .OrderByDescending(s => s.OccurredAt)
+            .Take(limit)
+            .ToListAsync(ct);
+
+    public async Task AddAgentLogsAsync(IEnumerable<AgentLog> logs, CancellationToken ct = default)
+    {
+        await _db.AgentLogs.AddRangeAsync(logs, ct);
+        await _db.SaveChangesAsync(ct);
+    }
+
+    public async Task<List<AgentLog>> GetAgentLogsByDeviceIdAsync(Guid deviceId, int limit = 100, CancellationToken ct = default)
+        => await _db.AgentLogs
+            .Where(a => a.DeviceId == deviceId)
+            .OrderByDescending(a => a.OccurredAt)
+            .Take(limit)
+            .ToListAsync(ct);
+}
+
+public class SystemSettingsRepository : ISystemSettingsRepository
+{
+    private readonly GamingCafeDbContext _db;
+    public SystemSettingsRepository(GamingCafeDbContext db) => _db = db;
+
+    public async Task<string?> GetSettingValueAsync(string key, CancellationToken ct = default)
+    {
+        var setting = await _db.SystemSettings.FindAsync([key], ct);
+        return setting?.SettingValue;
+    }
+
+    public async Task SetSettingValueAsync(string key, string jsonValue, Guid? updatedBy = null, CancellationToken ct = default)
+    {
+        var existing = await _db.SystemSettings.FindAsync([key], ct);
+        if (existing == null)
+        {
+            await _db.SystemSettings.AddAsync(new SystemSetting
+            {
+                SettingKey = key,
+                SettingValue = jsonValue,
+                UpdatedBy = updatedBy,
+                UpdatedAt = DateTime.UtcNow
+            }, ct);
+        }
+        else
+        {
+            existing.SettingValue = jsonValue;
+            existing.UpdatedBy = updatedBy;
+            existing.UpdatedAt = DateTime.UtcNow;
+            _db.SystemSettings.Update(existing);
+        }
+        await _db.SaveChangesAsync(ct);
+    }
+
+    public async Task<Dictionary<string, string>> GetAllSettingsAsync(CancellationToken ct = default)
+        => await _db.SystemSettings
+            .ToDictionaryAsync(s => s.SettingKey, s => s.SettingValue, ct);
+}
+
+public class SessionRepository : ISessionRepository
+{
+    private readonly GamingCafeDbContext _db;
+    public SessionRepository(GamingCafeDbContext db) => _db = db;
+
+    public async Task<GamingSession?> GetByIdAsync(Guid id, CancellationToken ct = default)
+        => await _db.GamingSessions
+            .Include(s => s.Device)
+            .Include(s => s.Package)
+            .Include(s => s.CreatedByUser)
+            .Include(s => s.ExtensionRequests)
+            .Include(s => s.Transactions)
+            .Include(s => s.Invoices)
+            .Include(s => s.Payments)
+            .FirstOrDefaultAsync(s => s.Id == id, ct);
+
+    public async Task<GamingSession?> GetActiveSessionForDeviceAsync(Guid deviceId, CancellationToken ct = default)
+        => await _db.GamingSessions
+            .Include(s => s.Device)
+            .Include(s => s.Package)
+            .Include(s => s.CreatedByUser)
+            .FirstOrDefaultAsync(s => s.DeviceId == deviceId && (s.SessionStatus == "CREATED" || s.SessionStatus == "ACTIVE" || s.SessionStatus == "PAUSED"), ct);
+
+    public async Task<List<GamingSession>> GetAllSessionsAsync(string? status = null, int limit = 100, CancellationToken ct = default)
+    {
+        var query = _db.GamingSessions
+            .Include(s => s.Device)
+            .Include(s => s.Package)
+            .AsQueryable();
+
+        if (!string.IsNullOrWhiteSpace(status))
+        {
+            query = query.Where(s => s.SessionStatus == status.ToUpper());
+        }
+
+        return await query
+            .OrderByDescending(s => s.CreatedAt)
+            .Take(limit)
+            .ToListAsync(ct);
+    }
+
+    public async Task<List<GamingSession>> GetActiveSessionsAsync(CancellationToken ct = default)
+        => await _db.GamingSessions
+            .Include(s => s.Device)
+            .Include(s => s.Package)
+            .Where(s => s.SessionStatus == "ACTIVE" || s.SessionStatus == "PAUSED")
+            .ToListAsync(ct);
+
+    public async Task CreateSessionAsync(GamingSession session, AuditLog auditLog, CancellationToken ct = default)
+    {
+        _db.GamingSessions.Add(session);
+        _db.AuditLogs.Add(auditLog);
+        try
+        {
+            await _db.SaveChangesAsync(ct);
+        }
+        catch (DbUpdateException ex) when (ex.InnerException is PostgresException
+        {
+            SqlState: PostgresErrorCodes.UniqueViolation,
+            ConstraintName: "uq_single_active_session_per_device"
+        })
+        {
+            throw new InvalidOperationException("This PC already has an active or paused session.", ex);
+        }
+    }
+
+    public async Task UpdateSessionAsync(GamingSession session, CancellationToken ct = default)
+    {
+        _db.GamingSessions.Update(session);
+        await _db.SaveChangesAsync(ct);
+    }
+
+    public async Task<List<SessionPackage>> GetActivePackagesAsync(CancellationToken ct = default)
+        => await _db.SessionPackages.Where(p => p.IsActive).OrderBy(p => p.DurationMinutes).ToListAsync(ct);
+
+    public async Task<SessionPackage?> GetPackageByIdAsync(Guid id, CancellationToken ct = default)
+        => await _db.SessionPackages.FirstOrDefaultAsync(p => p.Id == id, ct);
+
+    public async Task<SessionRate?> GetDefaultRateAsync(CancellationToken ct = default)
+        => await _db.SessionRates.FirstOrDefaultAsync(r => r.IsDefault && r.IsActive, ct)
+           ?? await _db.SessionRates.FirstOrDefaultAsync(r => r.IsActive, ct);
+
+    public async Task<SessionRate?> GetRateByIdAsync(Guid id, CancellationToken ct = default)
+        => await _db.SessionRates.FirstOrDefaultAsync(r => r.Id == id, ct);
+
+    public async Task<List<SessionRate>> GetActiveRatesAsync(CancellationToken ct = default)
+        => await _db.SessionRates.Where(r => r.IsActive).OrderBy(r => r.Name).ToListAsync(ct);
+
+    public async Task<SessionExtensionRequest?> GetExtensionRequestByIdAsync(Guid id, CancellationToken ct = default)
+        => await _db.SessionExtensionRequests
+            .Include(e => e.Session)
+            .Include(e => e.Device)
+            .FirstOrDefaultAsync(e => e.Id == id, ct);
+
+    public async Task<List<SessionExtensionRequest>> GetPendingExtensionRequestsAsync(CancellationToken ct = default)
+        => await _db.SessionExtensionRequests
+            .Include(e => e.Session)
+            .Include(e => e.Device)
+            .Where(e => e.RequestStatus == "PENDING")
+            .OrderByDescending(e => e.RequestedAt)
+            .ToListAsync(ct);
+
+    public async Task AddExtensionRequestAsync(SessionExtensionRequest request, CancellationToken ct = default)
+    {
+        await _db.SessionExtensionRequests.AddAsync(request, ct);
+        await _db.SaveChangesAsync(ct);
+    }
+
+    public async Task UpdateExtensionRequestAsync(SessionExtensionRequest request, CancellationToken ct = default)
+    {
+        _db.SessionExtensionRequests.Update(request);
+        await _db.SaveChangesAsync(ct);
+    }
+
+    public async Task AddTransactionAsync(SessionTransaction transaction, CancellationToken ct = default)
+    {
+        if (!_db.Database.IsRelational())
+        {
+            await _db.SessionTransactions.AddAsync(transaction, ct);
+            await _db.SaveChangesAsync(ct);
+        }
+    }
+
+    public async Task<List<SessionTransaction>> GetTransactionsForSessionAsync(Guid sessionId, CancellationToken ct = default)
+    {
+        if (_db.Database.IsRelational())
+        {
+            return await _db.SessionTransactions
+                .AsNoTracking()
+                .Where(t => t.SessionId == sessionId)
+                .OrderBy(t => t.CreatedAt)
+                .ToListAsync(ct);
+        }
+
+        return await _db.SessionPayments
+            .Where(p => p.SessionId == sessionId)
+            .OrderBy(p => p.CreatedAt)
+            .Select(p => new SessionTransaction
+            {
+                Id = p.Id,
+                SessionId = p.SessionId,
+                TransactionType = p.PaymentType,
+                Amount = p.Amount,
+                Currency = p.Currency,
+                PaymentStatus = p.PaymentStatus,
+                PaymentMethod = p.PaymentMethod,
+                ReferenceId = p.PaymentReference,
+                IdempotencyKey = p.IdempotencyKey,
+                ProcessedByUserId = p.RecordedByUserId,
+                CreatedAt = p.CreatedAt
+            })
+            .ToListAsync(ct);
+    }
+
+    public async Task<SessionTransaction?> GetTransactionByIdempotencyKeyAsync(string idempotencyKey, CancellationToken ct = default)
+        => await _db.SessionTransactions
+            .AsNoTracking()
+            .FirstOrDefaultAsync(t => t.IdempotencyKey == idempotencyKey, ct);
+
+    public async Task RecordSessionEventAsync(SessionEvent sessionEvent, CancellationToken ct = default)
+    {
+        await _db.SessionEvents.AddAsync(sessionEvent, ct);
+        await _db.SaveChangesAsync(ct);
+    }
+
+    public async Task<List<SessionEvent>> GetEventsForSessionAsync(Guid sessionId, CancellationToken ct = default)
+        => await _db.SessionEvents
+            .Where(e => e.SessionId == sessionId)
+            .OrderBy(e => e.OccurredAt)
+            .ToListAsync(ct);
+
+    public async Task<SessionInvoice> CreateInvoiceAsync(SessionInvoice invoice, CancellationToken ct = default)
+    {
+        await _db.SessionInvoices.AddAsync(invoice, ct);
+        await _db.SaveChangesAsync(ct);
+        return invoice;
+    }
+
+    public async Task<SessionInvoice?> GetInvoiceByIdAsync(Guid id, CancellationToken ct = default)
+        => await _db.SessionInvoices
+            .Include(i => i.Payments)
+            .FirstOrDefaultAsync(i => i.Id == id, ct);
+
+    public async Task<List<SessionInvoice>> GetInvoicesForSessionAsync(Guid sessionId, CancellationToken ct = default)
+        => await _db.SessionInvoices
+            .Include(i => i.Payments)
+            .Where(i => i.SessionId == sessionId)
+            .OrderBy(i => i.CreatedAtUtc)
+            .ToListAsync(ct);
+
+    public async Task UpdateInvoiceAsync(SessionInvoice invoice, CancellationToken ct = default)
+    {
+        _db.SessionInvoices.Update(invoice);
+        await _db.SaveChangesAsync(ct);
+    }
+
+    public async Task<SessionPayment> AddPaymentAsync(SessionPayment payment, CancellationToken ct = default)
+    {
+        await _db.SessionPayments.AddAsync(payment, ct);
+        await _db.SaveChangesAsync(ct);
+        return payment;
+    }
+
+    public async Task<List<SessionPayment>> GetPaymentsForInvoiceAsync(Guid invoiceId, CancellationToken ct = default)
+        => await _db.SessionPayments
+            .Where(p => p.InvoiceId == invoiceId)
+            .OrderBy(p => p.CreatedAt)
+            .ToListAsync(ct);
+
+    public async Task<List<SessionPayment>> GetPaymentsForSessionAsync(Guid sessionId, CancellationToken ct = default)
+        => await _db.SessionPayments
+            .Where(p => p.SessionId == sessionId)
+            .OrderBy(p => p.CreatedAt)
+            .ToListAsync(ct);
+
+    public async Task<SessionPayment?> GetPaymentByIdempotencyKeyAsync(string idempotencyKey, CancellationToken ct = default)
+        => await _db.SessionPayments
+            .FirstOrDefaultAsync(p => p.IdempotencyKey == idempotencyKey, ct);
+
+    public async Task<Customer?> GetCustomerByIdAsync(Guid id, CancellationToken ct = default)
+        => await _db.Customers
+            .FirstOrDefaultAsync(c => c.Id == id, ct);
+
+    public async Task<Customer?> GetCustomerByPhoneAsync(string phone, CancellationToken ct = default)
+        => await _db.Customers
+            .FirstOrDefaultAsync(c => c.Phone == phone, ct);
+
+    public async Task<Customer> CreateCustomerAsync(Customer customer, CancellationToken ct = default)
+    {
+        await _db.Customers.AddAsync(customer, ct);
+        await _db.SaveChangesAsync(ct);
+        return customer;
+    }
+}

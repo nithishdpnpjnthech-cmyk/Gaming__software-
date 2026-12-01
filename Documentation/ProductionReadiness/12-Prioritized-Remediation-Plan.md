@@ -8,12 +8,12 @@
 ## Phase A — P0 Blockers (Must Fix Before Any Live / Pilot Testing)
 
 ### A1. Fix Critical Security Vulnerabilities
-1. **Fix `SessionsController` Privilege Escalation**: Add `[Authorize(Roles = "SUPER_ADMIN,ADMIN,STAFF")]` (and `SUPER_ADMIN,ADMIN` on `cancel`/`discount`/`review`) to `src/GamingCafe.Api/Controllers/SessionsController.cs`.
+1. **Fix `SessionsController` Privilege Escalation**: Add `[Authorize(Roles = "SUPER_ADMIN,ADMIN,STAFF")]` (and `SUPER_ADMIN,ADMIN` on `cancel`/`discount`/`review`) to `backend/GamingCafeApi/Controllers/SessionsController.cs`.
 2. **Replace Broken Device Thumbprint HMAC with True Asymmetric X.509 Signatures**: Persist RSA private key in DPAPI / Windows CNG (`DeviceIdentityManager.cs`), store public key in `device_credentials`, sign challenge with `RSA.SignData`, verify with `RSA.VerifyData` in `AuthService.VerifyChallengeSignature`.
 3. **Remove Hardcoded Secrets & Default Credentials**:
    - Fail startup if `Jwt:SecretKey` is missing or matches dev placeholders.
    - Delete `Release/Server/appsettings.json` so `Install-Server.ps1` generates a fresh secret from `appsettings.template.json`.
-   - Remove pre-filled `admin / Admin@12345` from `frontend/gamingcafe-admin/src/pages/LoginPage.tsx`.
+   - Remove pre-filled `admin / Admin@12345` from `frontend/GamingCafeAdmin/src/pages/LoginPage.tsx`.
 4. **Enforce HTTPS/WSS & Restrict CORS + Add Rate Limiting**:
    - Configure Kestrel HTTPS endpoint (e.g., 8443) with internal LAN CA certificate; set `UseHttps = true` in Agent/Setup; restrict CORS `WithOrigins(...)`; add `AddRateLimiter` on `/api/auth/*` and `/api/devices/register`.
 5. **Validate Device Ownership in `AgentHub.RequestSessionExtension`**: Verify `session.DeviceId == authenticatedDeviceId`.

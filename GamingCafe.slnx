@@ -1,15 +1,17 @@
 <Solution>
-  <Folder Name="/src/">
-    <Project Path="src/GamingCafe.AgentSetup/GamingCafe.AgentSetup.csproj" />
-    <Project Path="src/GamingCafe.Api/GamingCafe.Api.csproj" />
-    <Project Path="src/GamingCafe.ClientAgent/GamingCafe.ClientAgent.csproj" />
-    <Project Path="src/GamingCafe.LockScreen/GamingCafe.LockScreen.csproj" />
-    <Project Path="src/GamingCafe.Shared/GamingCafe.Shared.csproj" />
+  <Folder Name="/backend/">
+    <Project Path="backend/GamingCafeApi/GamingCafe.Api.csproj" />
+  </Folder>
+  <Folder Name="/client/">
+    <Project Path="client/GamingCafeAgentSetup/GamingCafe.AgentSetup.csproj" />
+    <Project Path="client/GamingCafeClientAgent/GamingCafe.ClientAgent.csproj" />
+    <Project Path="client/GamingCafeLockScreen/GamingCafe.LockScreen.csproj" />
+    <Project Path="client/GamingCafeClientShared/GamingCafe.Shared.csproj" />
   </Folder>
   <Folder Name="/Tests/">
-    <Project Path="Tests/GamingCafe.Agent.Tests/GamingCafe.Agent.Tests.csproj" />
-    <Project Path="Tests/GamingCafe.Api.Tests/GamingCafe.Api.Tests.csproj" />
-    <Project Path="Tests/GamingCafe.IntegrationTests/GamingCafe.IntegrationTests.csproj" />
-    <Project Path="Tests/GamingCafe.SecurityTests/GamingCafe.SecurityTests.csproj" />
+    <Project Path="Tests/ClientTests/GamingCafe.Agent.Tests.csproj" />
+    <Project Path="Tests/BackendTests/GamingCafe.Api.Tests.csproj" />
+    <Project Path="Tests/IntegrationTests/GamingCafe.IntegrationTests.csproj" />
+    <Project Path="Tests/SecurityTests/GamingCafe.SecurityTests.csproj" />
   </Folder>
 </Solution>

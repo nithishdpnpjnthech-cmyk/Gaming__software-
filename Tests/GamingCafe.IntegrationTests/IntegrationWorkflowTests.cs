@@ -82,7 +82,8 @@ public class IntegrationWorkflowTests
             AgentVersion = "1.0.0",
             CertificateThumbprint = localId.CertificateThumbprint,
             CertificateSerialNumber = localId.CertificateSerialNumber,
-            CertificateSubject = localId.CertificateSubject
+            CertificateSubject = localId.CertificateSubject,
+            PublicKeyPem = localId.PublicKeyPem
         };
 
         var regResponse = await deviceService.RegisterDeviceAsync(regDto);

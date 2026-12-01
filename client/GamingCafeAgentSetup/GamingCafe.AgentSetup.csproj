@@ -1,0 +1,35 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UseWPF>true</UseWPF>
+    <AssemblyName>GamingCafeAgentSetup-x64</AssemblyName>
+    <PublishSingleFile Condition="'$(RuntimeIdentifier)' != ''">true</PublishSingleFile>
+    <SelfContained Condition="'$(RuntimeIdentifier)' != ''">true</SelfContained>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+    <AgentPayloadPath Condition="'$(AgentPayloadPath)' == ''">$(MSBuildProjectDirectory)\..\GamingCafeClientAgent\publish\GamingCafe.ClientAgent.exe</AgentPayloadPath>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="..\GamingCafeClientAgent\Security\DeviceIdentity.cs" Link="Security\DeviceIdentity.cs" />
+    <ProjectReference Include="..\GamingCafeClientShared\GamingCafe.Shared.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="$(AgentPayloadPath)" LogicalName="GamingCafe.AgentSetup.Payload.GamingCafe.ClientAgent.exe"
+                      Condition="Exists('$(AgentPayloadPath)')" />
+  </ItemGroup>
+
+  <Target Name="RequireAgentPayloadForPublish" BeforeTargets="ComputeFilesToPublish">
+    <Error Condition="'$(RuntimeIdentifier)' != 'win-x64'"
+           Text="Publish the x64 Setup Wizard with -r win-x64." />
+    <Error Condition="!Exists('$(AgentPayloadPath)')"
+           Text="The Client Agent payload is missing. Publish GamingCafe.ClientAgent as a self-contained single-file executable to client/GamingCafeClientAgent/publish before publishing the Setup Wizard." />
+  </Target>
+
+</Project>

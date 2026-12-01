@@ -7,7 +7,7 @@
 ---
 
 ## 1. Initial Project Condition
-- `src/GamingCafe.Api/Migrations/` was empty.
+- `backend/GamingCafeApi/Migrations/` was empty.
 - `GamingCafeDbContext.cs` mapped lowercase snake_case tables (`users`, `devices`, `gaming_sessions`, `session_invoices`, `session_payments`, `session_transactions`) and failed on Npgsql due to `string` properties mapped to PostgreSQL `inet`/`macaddr`/`cidr` columns.
 - `appsettings.json` contained placeholder JWT secret and `Password=postgres`.
 - `SessionsController` lacked role restrictions (allowing `Device` JWTs to call admin endpoints).
@@ -31,16 +31,16 @@
 ## 5. Files Modified / Added
 - `Database/Scripts/05_command_types_patch.sql` (Added)
 - `Database/Seeds/02_seeds.sql` (Fixed invalid admin BCrypt hash for `Admin@12345`)
-- `src/GamingCafe.Shared/DTOs/SharedDtos.cs` (Added `CustomerId` to `StartSessionRequestDto` & `GamingSessionDto`)
-- `src/GamingCafe.Api/Data/GamingCafeDbContext.cs` (Added `IPAddress`, `PhysicalAddress`, `IPNetwork` value converters; mapped `SessionTransaction` via `.ToView("session_transactions")` on Npgsql)
-- `src/GamingCafe.Api/Repositories/Repositories.cs` (Updated `SessionRepository` to read `session_transactions` view on relational DB and project from `SessionPayments` in InMemory tests)
-- `src/GamingCafe.Api/Services/Services.cs` (Injected `IHubContext<AgentHub>` into `DeviceCommandService` & `GamingSessionService`; removed duplicate `AddTransactionAsync` writes; fixed `AuditLog.Details` JSONB serialization; guarded `CancelSessionAsync` & `ApplyDiscountAsync`; removed 2s `ElapsedSeconds` DB write loop)
-- `src/GamingCafe.Api/Controllers/SessionsController.cs` (Added `[Authorize(Roles = "SUPER_ADMIN,ADMIN,STAFF")]` and `SUPER_ADMIN,ADMIN` on financial actions)
-- `src/GamingCafe.Api/Controllers/AuthControllers.cs` & `DeviceControllers.cs` (Added `[EnableRateLimiting("AuthPolicy")]`; added `IsOnline` to `DevicesController.GetAll`)
-- `src/GamingCafe.Api/Hubs/AgentHub.cs` (Added device ownership check on `RequestSessionExtension` & pending command recovery on `OnConnectedAsync`)
-- `src/GamingCafe.Api/Program.cs` & `appsettings.json` (Removed hardcoded secrets/passwords; restricted CORS origins; added `AddRateLimiter`; configured `dotnet user-secrets`)
-- `frontend/gamingcafe-admin/src/services/api.ts`, `vite-env.d.ts`, `pages/LoginPage.tsx`, `pages/SecurityPoliciesPage.tsx`, `layouts/DashboardLayout.tsx`
-- `Tests/GamingCafe.IntegrationTests/PostgreSqlIntegrationTests.cs` (Added real PostgreSQL + `WebApplicationFactory` integration tests)
+- `client/GamingCafeClientShared/DTOs/SharedDtos.cs` (Added `CustomerId` to `StartSessionRequestDto` & `GamingSessionDto`)
+- `backend/GamingCafeApi/Data/GamingCafeDbContext.cs` (Added `IPAddress`, `PhysicalAddress`, `IPNetwork` value converters; mapped `SessionTransaction` via `.ToView("session_transactions")` on Npgsql)
+- `backend/GamingCafeApi/Repositories/Repositories.cs` (Updated `SessionRepository` to read `session_transactions` view on relational DB and project from `SessionPayments` in InMemory tests)
+- `backend/GamingCafeApi/Services/Services.cs` (Injected `IHubContext<AgentHub>` into `DeviceCommandService` & `GamingSessionService`; removed duplicate `AddTransactionAsync` writes; fixed `AuditLog.Details` JSONB serialization; guarded `CancelSessionAsync` & `ApplyDiscountAsync`; removed 2s `ElapsedSeconds` DB write loop)
+- `backend/GamingCafeApi/Controllers/SessionsController.cs` (Added `[Authorize(Roles = "SUPER_ADMIN,ADMIN,STAFF")]` and `SUPER_ADMIN,ADMIN` on financial actions)
+- `backend/GamingCafeApi/Controllers/AuthControllers.cs` & `DeviceControllers.cs` (Added `[EnableRateLimiting("AuthPolicy")]`; added `IsOnline` to `DevicesController.GetAll`)
+- `backend/GamingCafeApi/Hubs/AgentHub.cs` (Added device ownership check on `RequestSessionExtension` & pending command recovery on `OnConnectedAsync`)
+- `backend/GamingCafeApi/Program.cs` & `appsettings.json` (Removed hardcoded secrets/passwords; restricted CORS origins; added `AddRateLimiter`; configured `dotnet user-secrets`)
+- `frontend/GamingCafeAdmin/src/services/api.ts`, `vite-env.d.ts`, `pages/LoginPage.tsx`, `pages/SecurityPoliciesPage.tsx`, `layouts/DashboardLayout.tsx`
+- `Tests/IntegrationTests/PostgreSqlIntegrationTests.cs` (Added real PostgreSQL + `WebApplicationFactory` integration tests)
 
 ## 6. Schema Modifications
 - Zero changes to `gamingcafe` (33 tables).
@@ -81,11 +81,11 @@
 - **`GamingCafe.IntegrationTests` (Includes Real PostgreSQL 18 `gamingcafe_gcms`)**: **PASS** (`5 / 5` passed — verifies `/api/health`, `inet`/`macaddr`/`cidr`, full session lifecycle, `session_transactions` view, `Device` JWT `403` block, and DB transaction rollback)
 
 ## 13. Backend Execution Result
-- **Command**: `dotnet run --project .\src\GamingCafe.Api\GamingCafe.Api.csproj --no-build`
+- **Command**: `dotnet run --project .\backend\GamingCafeApi\GamingCafe.Api.csproj --no-build`
 - **Status**: **PASS** — Listening on `http://0.0.0.0:5022`, `SessionTimerBackgroundService` & `DeviceTimeoutBackgroundService` querying `gamingcafe_gcms` without errors.
 
 ## 14. Frontend Execution Result
-- **Command**: `npm run dev` (in `frontend/gamingcafe-admin`)
+- **Command**: `npm run dev` (in `frontend/GamingCafeAdmin`)
 - **Status**: **PASS** — Serving at `http://localhost:5173/` (`HTTP 200 OK`).
 
 ## 15. API Health Check & Live Verification Results
@@ -104,9 +104,9 @@
 ## 17. Exact Commands Required to Start the Complete System
 ```powershell
 # 1. Start Backend API (from repo root)
-dotnet run --project .\src\GamingCafe.Api\GamingCafe.Api.csproj
+dotnet run --project .\backend\GamingCafeApi\GamingCafe.Api.csproj
 
 # 2. Start Frontend Admin Dashboard (in a second terminal)
-cd .\frontend\gamingcafe-admin
+cd .\frontend\GamingCafeAdmin
 npm run dev
 ```

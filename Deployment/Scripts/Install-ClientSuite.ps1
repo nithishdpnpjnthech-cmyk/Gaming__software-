@@ -12,13 +12,14 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$ServerHost,
     [int]$ServerPort = 5022,
-    [switch]$UseHttps,
+    [switch]$UseHttps = $true,
     [switch]$ForceOverwriteConfig,
     [switch]$ApplyHardening
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+if (-not $UseHttps) { throw "The Client Suite requires HTTPS." }
 
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) {

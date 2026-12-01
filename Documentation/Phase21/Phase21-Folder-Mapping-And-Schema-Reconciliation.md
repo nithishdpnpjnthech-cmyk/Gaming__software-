@@ -38,19 +38,19 @@ A complete inspection of `C:\Users\Roope\OneDrive\Desktop\Gaming_cafe` reveals t
   - `Directory.Build.props` (configured with single-node build safeguards and vulnerability audit policies)
   - `nuget.config`
 - **Source Projects (`src/`):**
-  1. `src/GamingCafe.Shared/GamingCafe.Shared.csproj`: Class library (`net10.0`) containing shared contracts (`IAgentHubClient`), DTOs (`GamingSessionDto`, `PriceCalculationResultDto`, `IpcDtos`), and models.
-  2. `src/GamingCafe.Api/GamingCafe.Api.csproj`: ASP.NET Core Web API (`net10.0`) hosting REST controllers, SignalR AgentHub (`/hubs/agent`), JWT/X.509 authentication middleware, background services (`DeviceTimeoutBackgroundService`, `SessionTimerBackgroundService`), and EF Core DbContext (`GamingCafeDbContext`).
-  3. `src/GamingCafe.ClientAgent/GamingCafe.ClientAgent.csproj`: Windows Worker Service (`net10.0-windows`) running in Session 0, hosting `AgentWorkerService`, `HardwareMonitor`, `CommandExecutor`, `DeviceIdentityManager` (DPAPI), and `LockScreenIpcServer` (Named Pipe IPC).
-  4. `src/GamingCafe.AgentSetup/GamingCafe.AgentSetup.csproj`: WPF desktop application (`net10.0-windows`, `win-x64`) serving as the installer wizard and interactive customer overlay (`CustomerOverlayWindow.xaml.cs`).
+  1. `client/GamingCafeClientShared/GamingCafe.Shared.csproj`: Class library (`net10.0`) containing shared contracts (`IAgentHubClient`), DTOs (`GamingSessionDto`, `PriceCalculationResultDto`, `IpcDtos`), and models.
+  2. `backend/GamingCafeApi/GamingCafe.Api.csproj`: ASP.NET Core Web API (`net10.0`) hosting REST controllers, SignalR AgentHub (`/hubs/agent`), JWT/X.509 authentication middleware, background services (`DeviceTimeoutBackgroundService`, `SessionTimerBackgroundService`), and EF Core DbContext (`GamingCafeDbContext`).
+  3. `client/GamingCafeClientAgent/GamingCafe.ClientAgent.csproj`: Windows Worker Service (`net10.0-windows`) running in Session 0, hosting `AgentWorkerService`, `HardwareMonitor`, `CommandExecutor`, `DeviceIdentityManager` (DPAPI), and `LockScreenIpcServer` (Named Pipe IPC).
+  4. `client/GamingCafeAgentSetup/GamingCafe.AgentSetup.csproj`: WPF desktop application (`net10.0-windows`, `win-x64`) serving as the installer wizard and interactive customer overlay (`CustomerOverlayWindow.xaml.cs`).
 
 ### 2.2 Test Projects (`Tests/`)
 - All projects target `net10.0` or `net10.0-windows` using xUnit, Moq, and FluentAssertions:
-  1. `Tests/GamingCafe.Api.Tests`: Tests API endpoints, JWT authentication, device registration, dynamic pricing engine, and session lifecycle.
-  2. `Tests/GamingCafe.Agent.Tests`: Tests agent heartbeat, hardware telemetry gathering, and command dispatching.
-  3. `Tests/GamingCafe.SecurityTests`: Tests Phase 20 security enforcement, anti-tamper, DPAPI, and token validation.
-  4. `Tests/GamingCafe.IntegrationTests`: Tests end-to-end device approval and communication workflows.
+  1. `Tests/BackendTests`: Tests API endpoints, JWT authentication, device registration, dynamic pricing engine, and session lifecycle.
+  2. `Tests/ClientTests`: Tests agent heartbeat, hardware telemetry gathering, and command dispatching.
+  3. `Tests/SecurityTests`: Tests Phase 20 security enforcement, anti-tamper, DPAPI, and token validation.
+  4. `Tests/IntegrationTests`: Tests end-to-end device approval and communication workflows.
 
-### 2.3 Frontend Application (`frontend/gamingcafe-admin/`)
+### 2.3 Frontend Application (`frontend/GamingCafeAdmin/`)
 - **Technology Stack:** React 19, TypeScript, Vite v6.4.6, Tailwind CSS.
 - **Key Modules:**
   - `src/pages/SessionsPage.tsx`: Live session monitoring grid, dynamic rate/package selection modal, extend session modal, countdown timers, and pause/resume controls.
@@ -78,16 +78,16 @@ To ensure strict compliance with Section 14 of the Master Document and prevent d
 | Master Document Architectural Layer | Existing Workspace Folder | Target Status & Rules |
 | :--- | :--- | :--- |
 | **Solution Root** | `C:\Users\Roope\OneDrive\Desktop\Gaming_cafe` | **Retain as sole root.** Do not create nested root or duplicate solutions. |
-| **API / Presentation Layer** | `src/GamingCafe.Api/Controllers/` | **Retain & Extend.** Add `SessionsController.cs`, `CustomersController.cs`, `PricingController.cs`. |
-| **SignalR Hubs & Realtime** | `src/GamingCafe.Api/Hubs/` | **Retain.** `AgentHub.cs` handling bidirectional WSS communication. |
-| **Application Services** | `src/GamingCafe.Api/Services/` | **Retain & Extend.** `GamingSessionService.cs`, `PricingEngine.cs`, `DeviceService.cs`. |
-| **Background Services** | `src/GamingCafe.Api/BackgroundServices/` | **Retain.** `SessionTimerBackgroundService.cs` (2s timer loop), `DeviceTimeoutBackgroundService.cs`. |
-| **Domain Entities & Models** | `src/GamingCafe.Api/Models/Entities.cs` | **Retain & Extend.** EF Core entity definitions mapped to PostgreSQL tables. |
-| **Shared Contracts & DTOs** | `src/GamingCafe.Shared/DTOs/`, `Contracts/` | **Retain & Extend.** Shared DTOs (`GamingSessionDto`, `IpcDtos`) and typed contracts (`IAgentHubClient`). |
-| **Data Access & EF Core** | `src/GamingCafe.Api/Data/`, `Repositories/` | **Retain & Extend.** `GamingCafeDbContext.cs`, `SessionRepository.cs`, `DeviceRepository.cs`. |
-| **Windows Client Agent (Service)** | `src/GamingCafe.ClientAgent/` | **Retain.** Runs in Session 0 (`AgentWorkerService.cs`, `LockScreenIpcServer.cs`). |
-| **Windows Kiosk UI Companion** | `src/GamingCafe.AgentSetup/Views/` | **Retain.** Interactive desktop companion (`CustomerOverlayWindow.xaml.cs`). |
-| **Admin Frontend (Web UI)** | `frontend/gamingcafe-admin/` | **Retain & Extend.** Vite + React + TypeScript web application (`SessionsPage.tsx`). |
+| **API / Presentation Layer** | `backend/GamingCafeApi/Controllers/` | **Retain & Extend.** Add `SessionsController.cs`, `CustomersController.cs`, `PricingController.cs`. |
+| **SignalR Hubs & Realtime** | `backend/GamingCafeApi/Hubs/` | **Retain.** `AgentHub.cs` handling bidirectional WSS communication. |
+| **Application Services** | `backend/GamingCafeApi/Services/` | **Retain & Extend.** `GamingSessionService.cs`, `PricingEngine.cs`, `DeviceService.cs`. |
+| **Background Services** | `backend/GamingCafeApi/BackgroundServices/` | **Retain.** `SessionTimerBackgroundService.cs` (2s timer loop), `DeviceTimeoutBackgroundService.cs`. |
+| **Domain Entities & Models** | `backend/GamingCafeApi/Models/Entities.cs` | **Retain & Extend.** EF Core entity definitions mapped to PostgreSQL tables. |
+| **Shared Contracts & DTOs** | `client/GamingCafeClientShared/DTOs/`, `Contracts/` | **Retain & Extend.** Shared DTOs (`GamingSessionDto`, `IpcDtos`) and typed contracts (`IAgentHubClient`). |
+| **Data Access & EF Core** | `backend/GamingCafeApi/Data/`, `Repositories/` | **Retain & Extend.** `GamingCafeDbContext.cs`, `SessionRepository.cs`, `DeviceRepository.cs`. |
+| **Windows Client Agent (Service)** | `client/GamingCafeClientAgent/` | **Retain.** Runs in Session 0 (`AgentWorkerService.cs`, `LockScreenIpcServer.cs`). |
+| **Windows Kiosk UI Companion** | `client/GamingCafeAgentSetup/Views/` | **Retain.** Interactive desktop companion (`CustomerOverlayWindow.xaml.cs`). |
+| **Admin Frontend (Web UI)** | `frontend/GamingCafeAdmin/` | **Retain & Extend.** Vite + React + TypeScript web application (`SessionsPage.tsx`). |
 | **Database Migrations & DDL** | `Database/Scripts/` | **Retain.** Versioned SQL migrations (`01_schema.sql` authoritative, `04_...` business schema). |
 | **Automated Tests** | `Tests/` | **Retain & Extend.** 4 dedicated test projects (`Api.Tests`, `Agent.Tests`, `SecurityTests`, `IntegrationTests`). |
 | **Release Deliverables** | `Release/` | **Retain & Update.** Server, Client, AdminDashboard, and Documentation release folders. |
@@ -334,7 +334,7 @@ CREATE INDEX ix_session_events_session_id ON session_events(session_id, occurred
 - Signed refunds (`amount < 0`) creating new immutable ledger records.
 
 ### 6.4 Admin Frontend (Step 8)
-- [SessionsPage.tsx](file:///c:/Users/Roope/OneDrive/Desktop/Gaming_cafe/frontend/gamingcafe-admin/src/pages/SessionsPage.tsx) integrates:
+- [SessionsPage.tsx](file:///c:/Users/Roope/OneDrive/Desktop/Gaming_cafe/frontend/GamingCafeAdmin/src/pages/SessionsPage.tsx) integrates:
   - Live PC grid with status indicators, customer names, allocated packages, and time progress bars.
   - New Session creation modal with customer picker / guest mode and dynamic package rates.
   - Pause, Resume, Extend Time, and End Session action triggers.

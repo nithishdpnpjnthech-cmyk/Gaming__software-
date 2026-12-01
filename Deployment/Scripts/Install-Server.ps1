@@ -3,9 +3,10 @@
 param(
     [string]$DbHost = "localhost",
     [int]$DbPort = 5432,
-    [string]$DbName = "gamingcafe",
+    [string]$DbName = "gamingcafe_gcms",
     [string]$DbUser = "gcms_app",
     [string]$DbPassword,
+    [string]$DbRootCertificate,
     [int]$ServerPort = 5022,
     [string]$RemoteAddress = "LocalSubnet",
     [switch]$ForceOverwriteConfig
@@ -35,7 +36,9 @@ if (-not (Test-Path $templatePath)) {
     exit 1
 }
 
-if ((Test-Path $configPath) -and -not $ForceOverwriteConfig) {
+$existingConfig = if (Test-Path $configPath) { Get-Content $configPath -Raw | ConvertFrom-Json }
+$hasDatabaseConfig = $existingConfig -and $existingConfig.PSObject.Properties['ConnectionStrings']
+if ($hasDatabaseConfig -and -not $ForceOverwriteConfig) {
     Write-Host "[SKIP] Existing $configPath preserved. Use -ForceOverwriteConfig to regenerate." -ForegroundColor Yellow
 } else {
     if ([string]::IsNullOrWhiteSpace($DbPassword)) {
@@ -49,12 +52,23 @@ if ((Test-Path $configPath) -and -not $ForceOverwriteConfig) {
     }
 
     $secretBytes = New-Object byte[] 48
-    [System.Security.Cryptography.RandomNumberGenerator]::Fill($secretBytes)
+    $random = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $random.GetBytes($secretBytes) } finally { $random.Dispose() }
     $jwtSecret = [Convert]::ToBase64String($secretBytes)
 
-    $content = (Get-Content $templatePath -Raw)
-    $content = $content.Replace("{{DB_HOST}}", $DbHost).Replace("{{DB_PORT}}", "$DbPort").Replace("{{DB_NAME}}", $DbName).Replace("{{DB_USER}}", $DbUser).Replace("{{DB_PASSWORD}}", $DbPassword).Replace("{{GENERATED_STRONG_RANDOM_SECRET_KEY_MIN_32_BYTES}}", $jwtSecret).Replace("{{SERVER_PORT}}", "$ServerPort")
-    Set-Content -Path $configPath -Value $content -Encoding UTF8
+    $database = [System.Data.Common.DbConnectionStringBuilder]::new()
+    $database['Host'] = $DbHost
+    $database['Port'] = $DbPort
+    $database['Database'] = $DbName
+    $database['Username'] = $DbUser
+    $database['Password'] = $DbPassword
+    $database['SSL Mode'] = 'VerifyFull'
+    if ($DbRootCertificate) { $database['Root Certificate'] = (Resolve-Path -LiteralPath $DbRootCertificate).Path }
+    $config = Get-Content $templatePath -Raw | ConvertFrom-Json
+    $config.ConnectionStrings.DefaultConnection = $database.ConnectionString
+    $config.Jwt.SecretKey = $jwtSecret
+    $config.Kestrel.Endpoints.Https.Url = "https://0.0.0.0:$ServerPort"
+    $config | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $configPath -Encoding UTF8
     Write-Host "[OK] Generated $configPath with cryptographic JWT secret." -ForegroundColor Green
 }
 

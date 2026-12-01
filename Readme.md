@@ -12,7 +12,7 @@ A complete, enterprise-grade Gaming Cafe Management System built with .NET 10, R
 - **Client Agent (`GamingCafe.ClientAgent`)**: Windows Worker Service running in Session 0 (`LocalSystem`) with Named Pipe IPC (`GamingCafe_IPC`) and a Session 0 -> interactive user session launcher.
 - **Lock Screen Companion (`GamingCafe.LockScreen`)**: Separate .NET 10 WPF desktop companion supporting `LOCKED`, `ACTIVE` (top-right HUD), `PAUSED`, and `EXPIRED` states.
 - **Setup Wizard (`GamingCafe.AgentSetup`)**: WPF MVVM single-file installer.
-- **Modern Admin Dashboard (`frontend/gamingcafe-admin`)**: React 18 + TypeScript + Vite + Tailwind CSS dashboard with real-time station metrics, session management, approval workflows, remote power management, and audit logging.
+- **Modern Admin Dashboard (`frontend/GamingCafeAdmin`)**: React 18 + TypeScript + Vite + Tailwind CSS dashboard with real-time station metrics, session management, approval workflows, remote power management, and audit logging.
 
 ---
 
@@ -20,49 +20,30 @@ A complete, enterprise-grade Gaming Cafe Management System built with .NET 10, R
 
 ```text
 Gaming__software-/
-│
-├── src/
-│   ├── GamingCafe.Api/             # ASP.NET Core Web API (.NET 10)
-│   ├── GamingCafe.ClientAgent/     # Windows Worker Background Service
-│   ├── GamingCafe.LockScreen/      # WPF Interactive Lock Screen Companion
-│   ├── GamingCafe.AgentSetup/      # WPF MVVM Installer
-│   └── GamingCafe.Shared/          # Contracts, DTOs, Enums, Constants
-│
-├── frontend/
-│   └── gamingcafe-admin/           # React 18 + Vite + Tailwind CSS Admin Dashboard
-│       ├── src/
-│       ├── public/
-│       ├── package.json
-│       ├── package-lock.json
-│       └── vite.config.ts
-│
-├── Database/
-│   ├── Scripts/                    # SQL schema & migration scripts
-│   └── Seeds/                      # Initial roles, permissions, admin & settings seeds
-│
-├── Deployment/
-│   ├── Firewall/                   # Windows Firewall configuration & connectivity scripts
-│   ├── Scripts/                    # Server, Client Suite, and kiosk hardening scripts
-│   └── Templates/                  # Safe appsettings & agent_config templates
-│
-├── Tests/
-│   ├── GamingCafe.Api.Tests/       # Controller/Service/Auth unit tests
-│   ├── GamingCafe.Agent.Tests/     # Agent, IPC, and LockScreen unit tests
-│   ├── GamingCafe.SecurityTests/   # Zero-Trust challenge & hardening tests
-│   └── GamingCafe.IntegrationTests/# End-to-end PostgreSQL integration tests
-│
-├── Documentation/                  # Architecture, Phase reports, API & deployment guides
-├── GamingCafe.slnx / GamingCafe.sln
-├── Directory.Build.props
-├── nuget.config
-├── .env.example
-├── .gitignore
-└── Readme.md
+  backend/GamingCafeApi/       ASP.NET Core Web API
+  client/
+    GamingCafeClientAgent/     Windows Service
+    GamingCafeLockScreen/      WPF Lock Screen
+    GamingCafeAgentSetup/      WPF Setup Wizard
+    GamingCafeClientShared/    Shared DTOs and contracts
+  frontend/GamingCafeAdmin/   React admin console
+  Database/                   SQL schema, patches, and seeds
+  Deployment/                 Publishing, installation, and firewall scripts
+  Documentation/              Architecture and operations guides
+  Tests/
+    BackendTests/
+    ClientTests/
+    IntegrationTests/
+    SecurityTests/
+  GamingCafe.sln
+  GamingCafe.slnx
 ```
 
 ---
 
 ## Quick Start
+
+Use the .NET 10 SDK, PostgreSQL, and Node.js with npm. The full solution includes WPF projects and builds on Windows with the Windows Desktop targeting pack supplied by the .NET SDK. If this workspace has a local SDK, use `\.\.dotnet\dotnet.exe` in place of `dotnet`.
 
 ### 1. Database Setup
 ```bash
@@ -79,12 +60,25 @@ dotnet build .\GamingCafe.slnx
 dotnet test .\GamingCafe.slnx --no-build
 ```
 
+The teammate dashboard opens at the site root. Backend Operations is available at `/operations.html`. See [Frontend integration](Documentation/Frontend-Integration.md) for routes, API coverage, and browser-only modules.
+
 ### 3. Frontend Build
 ```powershell
-cd frontend\gamingcafe-admin
-npm install
+cd frontend\GamingCafeAdmin
+npm ci
 npm run build
 ```
 
 ### 4. Configuration
-Copy `.env.example` (or configure `dotnet user-secrets`) for backend PostgreSQL and JWT settings, and `frontend/gamingcafe-admin/.env.example` for the dashboard API URL. See `Deployment/README.md` for server and client deployment scripts.
+Use `.env.example` as a reference for the backend PostgreSQL and JWT settings. Set those values in the API process environment or use `dotnet user-secrets`. For the dashboard API URL, copy `frontend/GamingCafeAdmin/.env.example` to `frontend/GamingCafeAdmin/.env.local`. See `Deployment/README.md` for server and client deployment scripts.
+
+Start the API with `dotnet run --project backend/GamingCafeApi` and the dashboard with `npm run dev` from `frontend/GamingCafeAdmin`. Use the dashboard URL printed by Vite and check `http://localhost:5022/api/health` when using the default API port.
+
+### Publish the Windows setup wizard
+
+Run these commands from the repository root. The wizard embeds the published client agent.
+
+```powershell
+dotnet publish client/GamingCafeClientAgent -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o client/GamingCafeClientAgent/publish
+dotnet publish client/GamingCafeAgentSetup -c Release -r win-x64
+```

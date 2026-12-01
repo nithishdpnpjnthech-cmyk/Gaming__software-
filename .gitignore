@@ -14,7 +14,10 @@ obj/
 *.suo
 *.userosscache
 *.sln.docstates
+.local/
 .dotnet/
+.nuget/packages/
+*.trx
 
 ## Visual Studio and IDE files
 .vs/
@@ -33,6 +36,8 @@ dist-ssr/
 **/build/
 **/coverage/
 **/.vite/
+.npm/
+**/.npm/
 *.local
 npm-debug.log*
 yarn-debug.log*
@@ -85,3 +90,5 @@ Release/
 *.msix
 *.appx
 *.nupkg
+
+src/

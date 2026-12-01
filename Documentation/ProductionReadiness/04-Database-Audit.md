@@ -1,7 +1,7 @@
 # 04 — Database & EF Core Audit
 
 **Audit Date**: 2026-11-30  
-**Scope**: `Database/Scripts/*.sql`, `Database/Seeds/02_seeds.sql`, `src/GamingCafe.Api/Data/GamingCafeDbContext.cs`, `Models/Entities.cs`, `Repositories/Repositories.cs`.  
+**Scope**: `Database/Scripts/*.sql`, `Database/Seeds/02_seeds.sql`, `backend/GamingCafeApi/Data/GamingCafeDbContext.cs`, `Models/Entities.cs`, `Repositories/Repositories.cs`.
 **Constraint Verified**: No migrations were executed and `01_schema.sql` was not modified.
 
 ---
@@ -45,7 +45,7 @@ Verified objects in `04_business_session_schema.sql`:
 | **`session_invoices.invoice_status` vs `REFUNDED`** | **ALIGNED** | Both `04_business_session_schema.sql` and `Services.cs` use `'PAID'` and `'REFUNDED'`. |
 | **Numeric Precision `(10, 2)`** | **ALIGNED** | All money columns use `NUMERIC(10, 2)` in SQL and `.HasPrecision(10, 2)` in `GamingCafeDbContext.cs`. |
 | **UTC Timestamps** | **ALIGNED** | SQL uses `TIMESTAMPTZ` and EF Core configures `HasColumnType("timestamptz")` when `isNpgsql` is true. |
-| **EF Core Migrations** | **MISSING** | `src/GamingCafe.Api/Migrations/` has **0 files**. Schema deployment relies solely on raw `.sql` scripts, which `Install-Server.ps1` only partially runs (`01_schema.sql` + `02_seeds.sql`, omitting `04_business_session_schema.sql`!). |
+| **EF Core Migrations** | **MISSING** | `backend/GamingCafeApi/Migrations/` has **0 files**. Schema deployment relies solely on raw `.sql` scripts, which `Install-Server.ps1` only partially runs (`01_schema.sql` + `02_seeds.sql`, omitting `04_business_session_schema.sql`!). |
 | **Legacy `03_session_schema.sql` Overlap** | **CONFLICT** | `03_session_schema.sql` creates `session_transactions` as a `TABLE`. Running `03` then `04` fails because `CREATE OR REPLACE VIEW` cannot replace an existing table. |
 | **Postgres `inet` / `macaddr` Mapping** | **RISK** | `01_schema.sql` uses `inet`, `cidr`, `macaddr`, and `jsonb` (`DeviceStatus.LastIpAddress`, `DeviceNetworkInterface.MacAddress`, `AuditLog.Details`). `GamingCafeDbContext.cs` maps `LastIpAddress` and `MacAddress` as `string` without Npgsql value converters (`IPAddress` / `PhysicalAddress`) or explicit `HasColumnType` in some places — verified `HasColumnType("inet")` / `macaddr` IS set in lines 230–270? **Requires real PostgreSQL integration test** (never executed!). |
 

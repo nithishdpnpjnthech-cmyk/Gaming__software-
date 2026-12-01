@@ -8,10 +8,10 @@
 
 ## 1. Executive Summary
 
-Phase 22 delivers the interactive Windows 10/11 desktop companion application (`src/GamingCafe.LockScreen/`) and integrates it with the existing Session 0 Windows Service (`src/GamingCafe.ClientAgent/`) over the `GamingCafe_IPC` Named Pipe.
+Phase 22 delivers the interactive Windows 10/11 desktop companion application (`client/GamingCafeLockScreen/`) and integrates it with the existing Session 0 Windows Service (`client/GamingCafeClientAgent/`) over the `GamingCafe_IPC` Named Pipe.
 
 Key engineering outcomes:
-1. **Separate WPF Companion Project (`src/GamingCafe.LockScreen/`)**: Built on `.NET 10` (`net10.0-windows`, `UseWPF=true`, `win-x64`) referencing `GamingCafe.Shared`, keeping all UI strictly out of Session 0 and `GamingCafe.AgentSetup`.
+1. **Separate WPF Companion Project (`client/GamingCafeLockScreen/`)**: Built on `.NET 10` (`net10.0-windows`, `UseWPF=true`, `win-x64`) referencing `GamingCafe.Shared`, keeping all UI strictly out of Session 0 and `GamingCafe.AgentSetup`.
 2. **State Machine & UI**: Supports `LOCKED`, `ACTIVE` (compact top-right HUD), `PAUSED`, and `EXPIRED` states with cafe branding, PC name, customer name, remaining time countdown, `+30m` extension requests, IPC connection indicator, and Windows-Administrator recovery (`Ctrl+Shift+Alt+F12`).
 3. **Session 0 -> Interactive User Session Launcher & Watchdog**: `InteractiveSessionLauncher` uses `WTSGetActiveConsoleSessionId`, `WTSQueryUserToken`, `DuplicateTokenEx`, `CreateEnvironmentBlock`, and `CreateProcessAsUser` to launch `GamingCafe.LockScreen.exe` in the active console user's session, guarded by a 5-second watchdog in `AgentWorkerService` and a per-session `Mutex("Local\\GamingCafe_LockScreen_SingleInstance")`.
 4. **Hardened Named Pipe IPC (`GamingCafe_IPC`)**: Preserves `LockScreenIpcMessage` and `LockScreenTimeSyncPayload` DTOs while adding 16 KB bounded line reads, extension-minute clamping (`[1, 480]`), last-state replay on reconnect, and safe stream disposal.
@@ -22,13 +22,13 @@ Key engineering outcomes:
 ## 2. Files Created & Modified
 
 ### New Files
-- `src/GamingCafe.LockScreen/GamingCafe.LockScreen.csproj`
-- `src/GamingCafe.LockScreen/App.xaml`, `App.xaml.cs`
-- `src/GamingCafe.LockScreen/MainWindow.xaml`, `MainWindow.xaml.cs`
-- `src/GamingCafe.LockScreen/Services/LockScreenStateMachine.cs`
-- `src/GamingCafe.LockScreen/Services/LockScreenIpcClient.cs`
-- `src/GamingCafe.ClientAgent/LockScreen/InteractiveSessionLauncher.cs`
-- `Tests/GamingCafe.Agent.Tests/LockScreenTests.cs`
+- `client/GamingCafeLockScreen/GamingCafe.LockScreen.csproj`
+- `client/GamingCafeLockScreen/App.xaml`, `App.xaml.cs`
+- `client/GamingCafeLockScreen/MainWindow.xaml`, `MainWindow.xaml.cs`
+- `client/GamingCafeLockScreen/Services/LockScreenStateMachine.cs`
+- `client/GamingCafeLockScreen/Services/LockScreenIpcClient.cs`
+- `client/GamingCafeClientAgent/LockScreen/InteractiveSessionLauncher.cs`
+- `Tests/ClientTests/LockScreenTests.cs`
 - `Release/Latest/Client/Scripts/Install-ClientSuite.ps1`
 - `Release/Latest/Client/Scripts/Uninstall-ClientSuite.ps1`
 - `Release/Latest/Client/Scripts/Apply-LockScreenHardening.ps1`
@@ -37,12 +37,12 @@ Key engineering outcomes:
 - `Documentation/Phase22/Phase22-Installation-and-Testing.md`
 
 ### Modified Files
-- `GamingCafe.slnx` (added `src/GamingCafe.LockScreen/GamingCafe.LockScreen.csproj`)
-- `src/GamingCafe.ClientAgent/LockScreen/LockScreenIpcServer.cs` (bounded reads, state replay on reconnect, safe stream disposal, `[1, 480]` minute clamp)
-- `src/GamingCafe.ClientAgent/Commands/CommandExecutor.cs` (forwards `LOCK`/`UNLOCK` commands to `ILockScreenIpcServer`)
-- `src/GamingCafe.ClientAgent/Agent/AgentWorkerService.cs` (added 5-second `RunCompanionWatchdogAsync`)
-- `src/GamingCafe.ClientAgent/Program.cs` (registered `IInteractiveSessionLauncher`)
-- `Tests/GamingCafe.Agent.Tests/GamingCafe.Agent.Tests.csproj` (enabled `UseWPF=true`, referenced `GamingCafe.LockScreen`)
+- `GamingCafe.slnx` (added `client/GamingCafeLockScreen/GamingCafe.LockScreen.csproj`)
+- `client/GamingCafeClientAgent/LockScreen/LockScreenIpcServer.cs` (bounded reads, state replay on reconnect, safe stream disposal, `[1, 480]` minute clamp)
+- `client/GamingCafeClientAgent/Commands/CommandExecutor.cs` (forwards `LOCK`/`UNLOCK` commands to `ILockScreenIpcServer`)
+- `client/GamingCafeClientAgent/Agent/AgentWorkerService.cs` (added 5-second `RunCompanionWatchdogAsync`)
+- `client/GamingCafeClientAgent/Program.cs` (registered `IInteractiveSessionLauncher`)
+- `Tests/ClientTests/GamingCafe.Agent.Tests.csproj` (enabled `UseWPF=true`, referenced `GamingCafe.LockScreen`)
 
 ---
 

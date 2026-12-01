@@ -37,19 +37,19 @@ Findings are classified under industry-standard severity ratings: **Critical**, 
 ### 2.1 Critical (P0)
 
 #### [SEC-CRIT-01] Query String Token Exposure in SignalR Handshake
-- **Affected File**: `src/GamingCafe.Api/Program.cs` (lines 104–116)
+- **Affected File**: `backend/GamingCafeApi/Program.cs` (lines 104–116)
 - **Vulnerability**: The device JWT is passed via the query string parameter `?access_token=<jwt>` for WebSocket upgrade. While standard for browser SignalR clients, unhardened web servers, reverse proxies, and logging middleware record query strings in plaintext access logs (`access.log`, Serilog, IIS/Kestrel logs).
 - **Risk**: Leaked JWTs allow unauthorized entities on the LAN to impersonate gaming PCs or access device endpoints until token expiration.
 - **Proposed Fix**: Enforce strict query string sanitization in Serilog/Kestrel logging middleware; configure SignalR connection logging to explicitly strip the `access_token` query parameter from diagnostic entries; enforce TLS 1.3 / strict HTTPS to prevent unencrypted transit capture.
 
 #### [SEC-CRIT-02] Insecure HMAC-Based Device Challenge Signature with Public Thumbprint
-- **Affected File**: `src/GamingCafe.ClientAgent/Security/DeviceIdentity.cs` (lines 117–123), `src/GamingCafe.Api/Services/Services.cs` (lines 200–215)
+- **Affected File**: `client/GamingCafeClientAgent/Security/DeviceIdentity.cs` (lines 117–123), `backend/GamingCafeApi/Services/Services.cs` (lines 200–215)
 - **Vulnerability**: In `DeviceIdentityManager.SignChallenge()`, the client signs challenges using `new HMACSHA256(Encoding.UTF8.GetBytes(_identity.CertificateThumbprint))`. An X.509 certificate thumbprint is **public metadata** (transmitted in registration payloads and stored in `device_credentials`). Anyone intercepting the thumbprint can compute valid HMAC challenge responses without possessing the private key.
 - **Risk**: Total bypass of X.509 zero-trust device authentication. An attacker knowing the device code and certificate thumbprint can authenticate any arbitrary PC as an approved workstation.
 - **Proposed Fix**: Store the RSA private key securely in the Windows Certificate Store (`CurrentUser\My` or `LocalMachine\My` with non-exportable flag); execute true asymmetric `RSA.SignData()` with `SHA256` and `RSASignaturePadding.Pkcs1`; verify on backend using the registered public certificate's public key.
 
 #### [SEC-CRIT-03] Unbounded SignalR Inbound Message & Connection Quotas
-- **Affected File**: `src/GamingCafe.Api/Program.cs` (`builder.Services.AddSignalR(...)`)
+- **Affected File**: `backend/GamingCafeApi/Program.cs` (`builder.Services.AddSignalR(...)`)
 - **Vulnerability**: SignalR configuration lacked explicit limits for `MaximumReceiveMessageSize`, `HandshakeTimeout`, and concurrent connections per IP.
 - **Risk**: Denial of Service (DoS). A compromised or rogue device on the LAN can flood the hub with oversized JSON payloads or open thousands of concurrent connections to exhaust Kestrel worker threads and server RAM.
 - **Proposed Fix**: Explicitly bind `MaximumReceiveMessageSize = 64 * 1024` (64 KB), `HandshakeTimeout = TimeSpan.FromSeconds(15)`, and introduce IP connection rate limiting.
@@ -59,19 +59,19 @@ Findings are classified under industry-standard severity ratings: **Critical**, 
 ### 2.2 High (P1)
 
 #### [SEC-HIGH-01] Windows Service Over-Privileged LocalSystem Execution
-- **Affected File**: `src/GamingCafe.AgentSetup/Services/InstallerService.cs` (line 36)
+- **Affected File**: `client/GamingCafeAgentSetup/Services/InstallerService.cs` (line 36)
 - **Vulnerability**: The Agent service is installed with default `LocalSystem` (`NT AUTHORITY\SYSTEM`).
 - **Risk**: If any vulnerability exists in the agent or third-party dependencies, a compromise results in ring-0 / OS-level takeover of the workstation.
 - **Proposed Fix**: Evaluate least-privilege virtual service accounts (`NT SERVICE\GamingCafeClientAgent`) with explicit NTFS DACLs granted only on `C:\ProgramData\GamingCafe` and `C:\Program Files\GamingCafe`.
 
 #### [SEC-HIGH-02] Permissive Wildcard CORS Policy
-- **Affected File**: `src/GamingCafe.Api/Program.cs` (lines 126–135)
+- **Affected File**: `backend/GamingCafeApi/Program.cs` (lines 126–135)
 - **Vulnerability**: CORS policy `AdminDashboardPolicy` uses `policy.SetIsOriginAllowed(_ => true).AllowCredentials()`.
 - **Risk**: Cross-Origin Request Forgery / Data Exfiltration. Any website opened in a browser on the LAN can issue authenticated credentialed cross-origin requests to the backend server.
 - **Proposed Fix**: Restrict CORS strictly to configured Admin PC IP addresses or localhost origin in production.
 
 #### [SEC-HIGH-03] Missing Rate Limiting on Authentication & Challenge Routes
-- **Affected File**: `src/GamingCafe.Api/Controllers/AuthControllers.cs`
+- **Affected File**: `backend/GamingCafeApi/Controllers/AuthControllers.cs`
 - **Vulnerability**: Endpoints `/api/auth/login`, `/api/auth/device/challenge`, and `/api/auth/device/login` do not enforce sliding-window rate limiting.
 - **Risk**: Brute-force attacks against operator credentials and challenge cache exhaustion (flooding the in-memory challenge dictionary).
 - **Proposed Fix**: Implement ASP.NET Core RateLimiter middleware (`AddRateLimiter`) with token-bucket or fixed-window policies per client IP.
@@ -99,13 +99,13 @@ Findings are classified under industry-standard severity ratings: **Critical**, 
 - **Proposed Fix**: Implement a native Windows USB Device Control policy that sets `USBSTOR\Start = 4` (disables mass storage) while explicitly permitting Human Interface Devices (HIDs: keyboards, mice, Xbox/PlayStation controllers) and USB Audio headsets.
 
 #### [SEC-MED-03] Service Lacks Crash Recovery Actions in SC Registration
-- **Affected File**: `src/GamingCafe.AgentSetup/Services/InstallerService.cs`
+- **Affected File**: `client/GamingCafeAgentSetup/Services/InstallerService.cs`
 - **Vulnerability**: The service is registered with `sc create ... start= auto`, but lacks failure recovery directives.
 - **Risk**: If the agent process encounters an unhandled exception or is terminated unexpectedly, Windows will not automatically restart it.
 - **Proposed Fix**: Execute `sc.exe failure "GamingCafeClientAgent" reset= 86400 actions= restart/5000/restart/10000/restart/30000` to guarantee automatic recovery.
 
 #### [SEC-MED-04] Lack of Anti-Cheat / Game Process Isolation Policy
-- **Affected File**: `src/GamingCafe.ClientAgent/Hardware/HardwareMonitor.cs`
+- **Affected File**: `client/GamingCafeClientAgent/Hardware/HardwareMonitor.cs`
 - **Vulnerability**: While the agent currently uses documented Win32 APIs, it lacks explicit runtime checks ensuring it never interacts with protected game processes.
 - **Risk**: If third-party anti-cheat engines (Riot Vanguard, BattlEye, Easy Anti-Cheat) detect memory querying or hooks, customer gaming accounts could face false-positive bans.
 - **Proposed Fix**: Formalize and verify the Zero-Intrusion Game Compatibility design: zero DLL injection, zero memory reading, zero graphics API hooking, and pure external Win32 telemetry.
@@ -115,19 +115,19 @@ Findings are classified under industry-standard severity ratings: **Critical**, 
 ### 2.4 Low (P3)
 
 #### [SEC-LOW-01] Micro-Thundering-Herd on Telemetry Heartbeats
-- **Affected File**: `src/GamingCafe.ClientAgent/Agent/AgentWorkerService.cs`
+- **Affected File**: `client/GamingCafeClientAgent/Agent/AgentWorkerService.cs`
 - **Vulnerability**: All clients poll and push telemetry at exact 5000ms intervals. If 50 PCs boot together, their heartbeats synchronize, creating periodic packet spikes on the backend.
 - **Risk**: Network and CPU micro-bursts on the server.
 - **Proposed Fix**: Introduce a randomized jitter (±500ms) on each client heartbeat delay.
 
 #### [SEC-LOW-02] Log File Size Boundary and Retention
-- **Affected File**: `src/GamingCafe.ClientAgent/Program.cs`
+- **Affected File**: `client/GamingCafeClientAgent/Program.cs`
 - **Vulnerability**: Daily rolling logs without strict byte-size boundaries per file.
 - **Risk**: Extreme error loops could saturate client disk storage.
 - **Proposed Fix**: Enforce `fileSizeLimitBytes: 10 * 1024 * 1024` (10 MB) with a maximum of 7 retained archive files.
 
 #### [SEC-LOW-03] DHCP IP Changes & Reconnection Handling
-- **Affected File**: `src/GamingCafe.ClientAgent/Agent/AgentWorkerService.cs`
+- **Affected File**: `client/GamingCafeClientAgent/Agent/AgentWorkerService.cs`
 - **Vulnerability**: Network interface changes during a DHCP lease renewal might stall the active WebSocket connection until timeout.
 - **Risk**: Temporary 15-second status blackout in the Admin Dashboard.
 - **Proposed Fix**: Subscribe to `NetworkChange.NetworkAddressChanged` in the agent and trigger an immediate connection health check upon IP renewal.
@@ -213,14 +213,14 @@ flowchart TD
 ```
 
 ### Affected Files Summary:
-1. `src/GamingCafe.Api/Program.cs` – WSS payload limits, rate limiting, and query token handling.
-2. `src/GamingCafe.Api/Services/Services.cs` – True asymmetric RSA challenge verification.
-3. `src/GamingCafe.ClientAgent/Security/DeviceIdentity.cs` – Asymmetric RSA-2048 signing.
-4. `src/GamingCafe.ClientAgent/Agent/AgentWorkerService.cs` – Heartbeat jitter and network change listener.
-5. `src/GamingCafe.AgentSetup/Services/InstallerService.cs` – Service failure recovery configuration.
+1. `backend/GamingCafeApi/Program.cs` – WSS payload limits, rate limiting, and query token handling.
+2. `backend/GamingCafeApi/Services/Services.cs` – True asymmetric RSA challenge verification.
+3. `client/GamingCafeClientAgent/Security/DeviceIdentity.cs` – Asymmetric RSA-2048 signing.
+4. `client/GamingCafeClientAgent/Agent/AgentWorkerService.cs` – Heartbeat jitter and network change listener.
+5. `client/GamingCafeAgentSetup/Services/InstallerService.cs` – Service failure recovery configuration.
 6. `Deployment/Firewall/Configure-Firewall.ps1` – Scoped binary-pinned firewall rule.
 7. `Deployment/Firewall/Test-Connectivity.ps1` – 8-point diagnostic tool.
 8. `Deployment/Scripts/Apply-GamingPCPolicy.ps1` – Workstation anti-tamper policy.
 9. `Deployment/Scripts/Restore-GamingPCPolicy.ps1` – Administrative maintenance mode rollback.
 10. `Deployment/Scripts/Set-UsbPeripheralPolicy.ps1` – USB HID allow / Storage block policy.
-11. `frontend/gamingcafe-admin/src/pages/SecurityPoliciesPage.tsx` – Admin security posture console.
+11. `frontend/GamingCafeAdmin/src/pages/SecurityPoliciesPage.tsx` – Admin security posture console.

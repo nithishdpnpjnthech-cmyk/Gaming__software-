@@ -69,7 +69,7 @@ The Phase 21 business module is encapsulated in canonical migration script [04_b
 
 ### 3.2 EF Core Entities & DbContext Configuration
 
-All entities in [src/GamingCafe.Api/Models/Entities.cs](file:///C:/Users/Roope/OneDrive/Desktop/Gaming_cafe/src/GamingCafe.Api/Models/Entities.cs) and fluent mappings in [src/GamingCafe.Api/Data/GamingCafeDbContext.cs](file:///C:/Users/Roope/OneDrive/Desktop/Gaming_cafe/src/GamingCafe.Api/Data/GamingCafeDbContext.cs) reflect the approved design:
+All entities in [backend/GamingCafeApi/Models/Entities.cs](file:///C:/Users/Roope/OneDrive/Desktop/Gaming_cafe/backend/GamingCafeApi/Models/Entities.cs) and fluent mappings in [backend/GamingCafeApi/Data/GamingCafeDbContext.cs](file:///C:/Users/Roope/OneDrive/Desktop/Gaming_cafe/backend/GamingCafeApi/Data/GamingCafeDbContext.cs) reflect the approved design:
 
 ```csharp
 // Exact monetary precision across all financial entities

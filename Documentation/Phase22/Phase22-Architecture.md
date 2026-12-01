@@ -23,7 +23,7 @@ Windows Vista+ enforces **Session 0 Isolation**: services running in Session 0 c
 
 ## 3. Named Pipe IPC Contract (`GamingCafe_IPC`)
 
-Uses existing DTOs from `src/GamingCafe.Shared/DTOs/IpcDtos.cs`:
+Uses existing DTOs from `client/GamingCafeClientShared/DTOs/IpcDtos.cs`:
 - `LockScreenIpcMessage` (`MessageType`, `PayloadJson`, `TimestampUtc`)
 - `LockScreenTimeSyncPayload` (`SessionId`, `CustomerName`, `RemainingSeconds`, `AllocatedDurationMinutes`, `SessionStatus`)
 

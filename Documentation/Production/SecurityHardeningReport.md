@@ -1,0 +1,22 @@
+# Security hardening report
+
+## Implemented changes
+
+- Production Kestrel requires explicitly configured HTTPS endpoints. The listener enables TLS 1.2 and 1.3, and production rejects insecure requests, in-memory storage, a short JWT secret, and HTTP CORS origins. PostgreSQL must use VerifyFull. HSTS applies to production HTTPS. OpenAPI is registered only in Development.
+- The packaged admin frontend is served by Kestrel from the same origin. Separate hosting still uses the existing Vite variable and requires an HTTPS API origin. HTTP development uses Vite's proxy on the local development listener.
+- Agent and Setup read the existing configuration and require HTTPS. Windows and .NET perform normal certificate validation. The installer defaults to HTTPS. The diagnostics script removed the certificate bypass and plaintext fallback.
+- Approved devices must sign an unpredictable challenge with their RSA private key. The server hashes the presented public certificate with SHA-256 and matches the approved credential fingerprint already stored in PostgreSQL before verifying the signature. The cache binds the challenge to device ID and credential and consumes the exact challenge once. An expired, consumed, mismatched or revoked credential cannot produce a fresh JWT. Existing challenge and login routes remain. Device login gains one additive certificate field and requires the coordinated client update.
+- Pending enrollment binds one fingerprint to each device code. A second key or a revoked enrollment is rejected, and approval activates only the one pending credential. HTTP command acknowledgements made by a device token are bound to its device ID.
+- The private key is stored inside the existing machine DPAPI identity file. The default ProgramData directory ACL is restricted to SYSTEM and administrators. Existing valid identities persist across process restarts. Malformed or pre-upgrade identity material fails with an error instead of being silently replaced.
+- The existing hub checks device role, approved device and active credential on connect and when processing device messages. It closes expired authentication sessions. Rate limiting applies to login and enrollment per remote IP. Default hosting request-start logs that could include a WebSocket bearer query are suppressed. Server file logs retain up to 30 rolls.
+- In Session 0, the Agent restricts the pipe to the active console user plus trusted local principals and validates that the peer is the installed Lock Screen process in the active console session. Network logons are denied. Same-account IPC tests passed. Service-context access checks and client-side pipe-server identity still require dedicated Windows acceptance and review.
+
+## Existing device cutover and later key rotation
+
+Older records contain only the old thumbprint and public certificate. Their corresponding private keys never existed in persisted identity files. The new code cannot convert them into signing credentials. Coordinate backend, Agent and Setup upgrades. Back up and rehearse on a disposable database copy, complete active sessions, rotate the backend JWT secret during downtime and restart the hub so old tokens cannot be used. The deployment team must supervise re-enrollment.
+
+For each legacy or rotated device, record its old backend ID and display name, stop the test or maintenance service, archive its existing identity file using restricted ACLs on that same machine, and set BackendDeviceId to null in its existing configuration. Follow the supported revocation workflow for the old backend device and install the upgraded Client Suite. The Agent then generates a distinct replacement identity and requests approval. Verify the displayed station code and fingerprint out of band before approval. Historical sessions and payments remain tied to the previous ID. This process does not automatically transfer that history to the replacement ID. Never approve a fingerprint discrepancy or restore the thumbprint authentication implementation. Repeat the same supervised revoke-and-re-enroll procedure for a compromised or retiring key.
+
+## Remaining security acceptance
+
+The deployment database's CA and SCRAM policy, certificate distribution and renewal, installed service isolation and process ACLs, multiple live device connections, endpoint-by-endpoint role verification and server recovery need deployment acceptance. The backend does not automatically evict all existing duplicate device sockets, and installed Agent reconnection under interruptions has not been accepted.

@@ -84,14 +84,14 @@ EXECUTE FUNCTION fn_protect_session_transactions_immutability();
 ## 3. Stage 2: Backend Entities, Pricing Engine & Service Layer
 
 ### 1. EF Core Models & DbContext
-- Updated [src/GamingCafe.Api/Models/Entities.cs](file:///c:/Users/Roope/OneDrive/Desktop/Gaming_cafe/src/GamingCafe.Api/Models/Entities.cs) with entities: `SessionRate`, `SessionPackage`, `GamingSession`, `SessionExtensionRequest`, `SessionTransaction`, and `SessionEvent`.
-- Configured [src/GamingCafe.Api/Data/GamingCafeDbContext.cs](file:///c:/Users/Roope/OneDrive/Desktop/Gaming_cafe/src/GamingCafe.Api/Data/GamingCafeDbContext.cs):
+- Updated [backend/GamingCafeApi/Models/Entities.cs](file:///c:/Users/Roope/OneDrive/Desktop/Gaming_cafe/backend/GamingCafeApi/Models/Entities.cs) with entities: `SessionRate`, `SessionPackage`, `GamingSession`, `SessionExtensionRequest`, `SessionTransaction`, and `SessionEvent`.
+- Configured [backend/GamingCafeApi/Data/GamingCafeDbContext.cs](file:///c:/Users/Roope/OneDrive/Desktop/Gaming_cafe/backend/GamingCafeApi/Data/GamingCafeDbContext.cs):
   - Configured table mappings, column types (`timestamp with time zone`), precision (`decimal(10,2)`).
   - Configured composite key index `uq_gaming_session_device_composite`.
   - Configured restrictive deletion (`OnDelete(DeleteBehavior.Restrict)`) to preserve audit and financial records.
 
 ### 2. Pricing Engine (`IPricingEngine`, `PricingEngine`)
-- Configured in [src/GamingCafe.Api/Services/Services.cs](file:///c:/Users/Roope/OneDrive/Desktop/Gaming_cafe/src/GamingCafe.Api/Services/Services.cs):
+- Configured in [backend/GamingCafeApi/Services/Services.cs](file:///c:/Users/Roope/OneDrive/Desktop/Gaming_cafe/backend/GamingCafeApi/Services/Services.cs):
   - Converts all session timestamps to **Indian Standard Time (IST / Asia/Kolkata)** for billing checks.
   - Detects Saturday and Sunday for weekend rate rules.
   - Detects peak hours (18:00 to 22:00) for peak pricing rules.
@@ -107,7 +107,7 @@ EXECUTE FUNCTION fn_protect_session_transactions_immutability();
   - `TerminateSessionAsync`: Finalizes billing, releases PC to `AVAILABLE`, logs terminal state.
   - `SyncSessionTimersAsync`: Background service reconciliation loop that automatically expires sessions when time runs out.
 
-### 4. API Endpoints ([src/GamingCafe.Api/Controllers/SessionsController.cs](file:///c:/Users/Roope/OneDrive/Desktop/Gaming_cafe/src/GamingCafe.Api/Controllers/SessionsController.cs))
+### 4. API Endpoints ([backend/GamingCafeApi/Controllers/SessionsController.cs](file:///c:/Users/Roope/OneDrive/Desktop/Gaming_cafe/backend/GamingCafeApi/Controllers/SessionsController.cs))
 - `GET /api/v1/sessions/active`: Retrieves all live active sessions.
 - `GET /api/v1/sessions/rates`: Retrieves active rates and packages.
 - `GET /api/v1/sessions/{id}`: Retrieves detailed session record.
@@ -126,12 +126,12 @@ EXECUTE FUNCTION fn_protect_session_transactions_immutability();
 ## 4. Stage 3 & 4: Background Timers & Real-Time SignalR
 
 ### 1. Timer Reconciliation Background Service
-- [src/GamingCafe.Api/BackgroundServices/SessionTimerBackgroundService.cs](file:///c:/Users/Roope/OneDrive/Desktop/Gaming_cafe/src/GamingCafe.Api/BackgroundServices/SessionTimerBackgroundService.cs) executes every 2 seconds.
+- [backend/GamingCafeApi/BackgroundServices/SessionTimerBackgroundService.cs](file:///c:/Users/Roope/OneDrive/Desktop/Gaming_cafe/backend/GamingCafeApi/BackgroundServices/SessionTimerBackgroundService.cs) executes every 2 seconds.
 - Calculates UTC elapsed time against `planned_end_time` accounting for accumulated pause durations.
 - Automatically marks sessions as `EXPIRED` upon reaching zero remaining seconds.
 - Broadcasts real-time ticks to both Admin Dashboard (`ActiveSessionsUpdated`) and Client Agents (`SessionUpdated`).
 
-### 2. SignalR Contracts ([src/GamingCafe.Shared/Contracts/SignalRContracts.cs](file:///c:/Users/Roope/OneDrive/Desktop/Gaming_cafe/src/GamingCafe.Shared/Contracts/SignalRContracts.cs))
+### 2. SignalR Contracts ([client/GamingCafeClientShared/Contracts/SignalRContracts.cs](file:///c:/Users/Roope/OneDrive/Desktop/Gaming_cafe/client/GamingCafeClientShared/Contracts/SignalRContracts.cs))
 - Typed SignalR Hub interface `IAgentHubClient`:
   - `SessionCreated(GamingSessionDto session)`
   - `SessionStarted(GamingSessionDto session)`
@@ -141,7 +141,7 @@ EXECUTE FUNCTION fn_protect_session_transactions_immutability();
   - `SessionExpired(GamingSessionDto session)`
   - `SessionEnded(GamingSessionDto session)`
 
-### 3. Client Agent Listener ([src/GamingCafe.ClientAgent/Agent/AgentWorkerService.cs](file:///c:/Users/Roope/OneDrive/Desktop/Gaming_cafe/src/GamingCafe.ClientAgent/Agent/AgentWorkerService.cs))
+### 3. Client Agent Listener ([client/GamingCafeClientAgent/Agent/AgentWorkerService.cs](file:///c:/Users/Roope/OneDrive/Desktop/Gaming_cafe/client/GamingCafeClientAgent/Agent/AgentWorkerService.cs))
 - Listens to typed SignalR session events over encrypted WSS connection.
 - Relays session start, pause, resume, and unlock instructions to the local kiosk companion.
 
@@ -149,7 +149,7 @@ EXECUTE FUNCTION fn_protect_session_transactions_immutability();
 
 ## 5. Stage 5: Admin Dashboard UI
 
-- Inspected and verified [frontend/gamingcafe-admin/src/pages/SessionsPage.tsx](file:///c:/Users/Roope/OneDrive/Desktop/Gaming_cafe/frontend/gamingcafe-admin/src/pages/SessionsPage.tsx).
+- Inspected and verified [frontend/GamingCafeAdmin/src/pages/SessionsPage.tsx](file:///c:/Users/Roope/OneDrive/Desktop/Gaming_cafe/frontend/GamingCafeAdmin/src/pages/SessionsPage.tsx).
 - Features:
   - Live session grid displaying PC name, customer name, allocated rate/package, time remaining, and status badge.
   - Visual time progress bar with amber warning (< 15 mins) and red alert (< 5 mins).
@@ -172,7 +172,7 @@ Authored comprehensive architecture specification: [Documentation/Phase21/Phase2
    - **Windows Service Watchdog:** Service in Session 0 monitors process health of the UI kiosk; immediately respawns it if killed or crashed.
    - **Anti-Cheat Compatibility:** Zero kernel-mode hooks, zero DLL injection into game processes; 100% compliant with Vanguard, BattlEye, and Easy Anti-Cheat.
 3. **Named Pipe IPC (`\\.\pipe\GamingCafe_IPC`):**
-   - Implemented in [src/GamingCafe.ClientAgent/LockScreen/LockScreenIpcServer.cs](file:///c:/Users/Roope/OneDrive/Desktop/Gaming_cafe/src/GamingCafe.ClientAgent/LockScreen/LockScreenIpcServer.cs).
+   - Implemented in [client/GamingCafeClientAgent/LockScreen/LockScreenIpcServer.cs](file:///c:/Users/Roope/OneDrive/Desktop/Gaming_cafe/client/GamingCafeClientAgent/LockScreen/LockScreenIpcServer.cs).
    - Configured with `NamedPipeServerStreamAcl` and explicit Security Identifiers:
      - `LocalSystemSid` (`NT AUTHORITY\SYSTEM`) — Full Control.
      - `BuiltinAdministratorsSid` (`BUILTIN\Administrators`) — Full Control.
@@ -191,10 +191,10 @@ Authored comprehensive architecture specification: [Documentation/Phase21/Phase2
 
 | Test Suite | Project Path | Tests Run | Passed | Failed |
 | :--- | :--- | :---: | :---: | :---: |
-| **API Pricing & Lifecycle** | `Tests/GamingCafe.Api.Tests/GamingCafe.Api.Tests.csproj` | 18 | 18 | 0 |
-| **Agent Heartbeat & Commands** | `Tests/GamingCafe.Agent.Tests/GamingCafe.Agent.Tests.csproj` | 6 | 6 | 0 |
-| **Security & Authentication** | `Tests/GamingCafe.SecurityTests/GamingCafe.SecurityTests.csproj` | 12 | 12 | 0 |
-| **Integration Suite** | `Tests/GamingCafe.IntegrationTests/GamingCafe.IntegrationTests.csproj` | 2 | 2 | 0 |
+| **API Pricing & Lifecycle** | `Tests/BackendTests/GamingCafe.Api.Tests.csproj` | 18 | 18 | 0 |
+| **Agent Heartbeat & Commands** | `Tests/ClientTests/GamingCafe.Agent.Tests.csproj` | 6 | 6 | 0 |
+| **Security & Authentication** | `Tests/SecurityTests/GamingCafe.SecurityTests.csproj` | 12 | 12 | 0 |
+| **Integration Suite** | `Tests/IntegrationTests/GamingCafe.IntegrationTests.csproj` | 2 | 2 | 0 |
 | **TOTAL** | | **38** | **38** | **0** |
 
 #### New Phase 21 Test Cases Verified:
@@ -231,21 +231,21 @@ All 8 solution projects (`GamingCafe.Shared`, `GamingCafe.AgentSetup`, `GamingCa
 | :--- | :--- | :--- |
 | **Database** | `Database/Scripts/04_business_session_schema.sql` | Created |
 | **Database** | `Release/Server/Database/Scripts/04_business_session_schema.sql` | Created (Synced) |
-| **Models** | `src/GamingCafe.Api/Models/Entities.cs` | Updated |
-| **DbContext** | `src/GamingCafe.Api/Data/GamingCafeDbContext.cs` | Updated |
-| **DTOs** | `src/GamingCafe.Shared/DTOs/SharedDtos.cs` | Updated |
-| **DTOs** | `src/GamingCafe.Shared/DTOs/IpcDtos.cs` | Created |
-| **Contracts** | `src/GamingCafe.Shared/Contracts/SignalRContracts.cs` | Updated |
-| **Repositories** | `src/GamingCafe.Api/Interfaces/IRepositories.cs` | Updated |
-| **Repositories** | `src/GamingCafe.Api/Repositories/Repositories.cs` | Updated |
-| **Services** | `src/GamingCafe.Api/Services/Services.cs` | Updated |
-| **Background** | `src/GamingCafe.Api/BackgroundServices/SessionTimerBackgroundService.cs` | Verified / Updated |
-| **Controller** | `src/GamingCafe.Api/Controllers/SessionsController.cs` | Updated |
-| **IPC** | `src/GamingCafe.ClientAgent/LockScreen/LockScreenIpcServer.cs` | Created |
-| **Agent Worker** | `src/GamingCafe.ClientAgent/Agent/AgentWorkerService.cs` | Updated |
-| **Agent Program** | `src/GamingCafe.ClientAgent/Program.cs` | Updated |
+| **Models** | `backend/GamingCafeApi/Models/Entities.cs` | Updated |
+| **DbContext** | `backend/GamingCafeApi/Data/GamingCafeDbContext.cs` | Updated |
+| **DTOs** | `client/GamingCafeClientShared/DTOs/SharedDtos.cs` | Updated |
+| **DTOs** | `client/GamingCafeClientShared/DTOs/IpcDtos.cs` | Created |
+| **Contracts** | `client/GamingCafeClientShared/Contracts/SignalRContracts.cs` | Updated |
+| **Repositories** | `backend/GamingCafeApi/Interfaces/IRepositories.cs` | Updated |
+| **Repositories** | `backend/GamingCafeApi/Repositories/Repositories.cs` | Updated |
+| **Services** | `backend/GamingCafeApi/Services/Services.cs` | Updated |
+| **Background** | `backend/GamingCafeApi/BackgroundServices/SessionTimerBackgroundService.cs` | Verified / Updated |
+| **Controller** | `backend/GamingCafeApi/Controllers/SessionsController.cs` | Updated |
+| **IPC** | `client/GamingCafeClientAgent/LockScreen/LockScreenIpcServer.cs` | Created |
+| **Agent Worker** | `client/GamingCafeClientAgent/Agent/AgentWorkerService.cs` | Updated |
+| **Agent Program** | `client/GamingCafeClientAgent/Program.cs` | Updated |
 | **Build Props** | `Directory.Build.props` | Hardened |
-| **Tests** | `Tests/GamingCafe.Api.Tests/SessionPricingAndLifecycleTests.cs` | Enhanced |
+| **Tests** | `Tests/BackendTests/SessionPricingAndLifecycleTests.cs` | Enhanced |
 | **Architecture** | `Documentation/Phase21/Phase21-Database-ERD.md` | Created |
 | **Architecture** | `Documentation/Phase21/Phase21-Session-Lifecycle.md` | Created |
 | **Architecture** | `Documentation/Phase21/Phase21-Billing-Rules.md` | Created |

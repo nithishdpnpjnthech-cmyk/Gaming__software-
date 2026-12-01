@@ -26,15 +26,8 @@
 .PARAMETER TimeoutSeconds
     Network connection timeout in seconds. Defaults to 5 seconds.
 
-.PARAMETER SkipCertificateCheck
-    Allows testing when self-signed certificates are in use during staging.
-    In production, omit this parameter to enforce strict certificate trust verification.
-
 .EXAMPLE
-    .\Test-Connectivity.ps1 -ServerHost "192.168.1.100" -Port 5022
-
-.EXAMPLE
-    .\Test-Connectivity.ps1 -ServerHost "gcms-server.lan" -Port 5022 -SkipCertificateCheck
+    .\Test-Connectivity.ps1 -ServerHost "gcms-server.example.org" -Port 5022
 #>
 [CmdletBinding()]
 param(
@@ -44,9 +37,7 @@ param(
     [int]$Port = 5022,
 
     [ValidateRange(1, 60)]
-    [int]$TimeoutSeconds = 5,
-
-    [switch]$SkipCertificateCheck
+    [int]$TimeoutSeconds = 5
 )
 
 Set-StrictMode -Version Latest
@@ -140,99 +131,40 @@ try {
 # [3/8] TLS Protocol & Cipher Negotiation
 # ---------------------------------------------------------------------------
 Write-Host "`n[3/8] Testing TLS 1.2 / TLS 1.3 Handshake..." -ForegroundColor Cyan
-$tlsSuccess = $false
-$certErrorDetail = ""
-
+$client = $null
 try {
-    [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12 -bor [System.Net.SecurityProtocolType]::Tls13
-    
-    $handler = New-Object System.Net.Http.HttpClientHandler
-    if ($SkipCertificateCheck) {
-        Write-Host "  [NOTICE] Strict certificate validation disabled via -SkipCertificateCheck parameter." -ForegroundColor Yellow
-        $handler.ServerCertificateCustomValidationCallback = { $true }
-    } else {
-        # Strict callback that captures exact failure details
-        $handler.ServerCertificateCustomValidationCallback = {
-            param($req, $cert, $chain, $sslPolicyErrors)
-            if ($sslPolicyErrors -eq [System.Net.Security.SslPolicyErrors]::None) {
-                return $true
-            }
-            $script:certErrorDetail = "SSL Policy Errors: $sslPolicyErrors"
-            return $false
-        }
-    }
-
-    $httpClient = New-Object System.Net.Http.HttpClient($handler)
-    $httpClient.Timeout = [TimeSpan]::FromSeconds($TimeoutSeconds)
-
-    $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    $resp = $httpClient.GetAsync("https://$ServerHost`:$Port/api/health").GetAwaiter().GetResult()
-    $sw.Stop()
-
-    $tlsSuccess = $true
-    if ($SkipCertificateCheck) {
-        Record-Result -TestId "3_TLS" -Name "TLS Handshake" -Status "WARN" -Detail "TLS connected in $($sw.ElapsedMilliseconds)ms (Certificate check BYPASSED)"
-    } else {
-        Record-Result -TestId "3_TLS" -Name "TLS Handshake" -Status "PASS" -Detail "TLS 1.2/1.3 negotiated successfully in $($sw.ElapsedMilliseconds)ms"
-    }
-} catch {
-    $innerMsg = if ($_.Exception.InnerException) { $_.Exception.InnerException.Message } else { $_.Exception.Message }
-    if ($certErrorDetail) {
-        Record-Result -TestId "3_TLS" -Name "TLS Handshake" -Status "WARN" -Detail "TLS failed certificate check: $certErrorDetail (Use -SkipCertificateCheck if testing self-signed certs)"
-    } else {
-        Record-Result -TestId "3_TLS" -Name "TLS Handshake" -Status "FAIL" -Detail "TLS negotiation failed: $innerMsg"
-    }
-}
-
-# ---------------------------------------------------------------------------
-# [4/8] REST API Health Probe
-# ---------------------------------------------------------------------------
-Write-Host "`n[4/8] Testing REST API Health Endpoint..." -ForegroundColor Cyan
-try {
-    $scheme = if ($tlsSuccess) { "https" } else { "http" }
-    $handler = New-Object System.Net.Http.HttpClientHandler
-    $handler.ServerCertificateCustomValidationCallback = { $true } # Diagnostic probe
-    $client = New-Object System.Net.Http.HttpClient($handler)
+    $client = [System.Net.Http.HttpClient]::new()
     $client.Timeout = [TimeSpan]::FromSeconds($TimeoutSeconds)
-
-    $healthUrl = "$scheme`://$ServerHost`:$Port/api/health"
-    $resp = $client.GetAsync($healthUrl).GetAwaiter().GetResult()
-
-    if ($resp.IsSuccessStatusCode) {
-        $body = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
-        $truncatedBody = if ($body.Length -gt 80) { $body.Substring(0, 80) + "..." } else { $body }
-        Record-Result -TestId "4_API_Health" -Name "API Health Probe" -Status "PASS" -Detail "HTTP $($resp.StatusCode) from $healthUrl ($truncatedBody)"
-    } else {
-        # Check fallback to root "/"
-        $rootResp = $client.GetAsync("$scheme`://$ServerHost`:$Port/").GetAwaiter().GetResult()
-        if ($rootResp.IsSuccessStatusCode) {
-            Record-Result -TestId "4_API_Health" -Name "API Health Probe" -Status "PASS" -Detail "Root endpoint responded with HTTP $($rootResp.StatusCode)"
+    $healthUrl = [UriBuilder]::new("https", $ServerHost, $Port, "/api/health").Uri
+    $response = $client.GetAsync($healthUrl).GetAwaiter().GetResult()
+    try {
+        $body = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult() | ConvertFrom-Json
+        Record-Result -TestId "3_TLS" -Name "TLS Certificate Validation" -Status "PASS" -Detail "Windows accepted the certificate for the configured endpoint."
+        if ($response.IsSuccessStatusCode -and $body.databaseConnected) {
+            Record-Result -TestId "4_API_Health" -Name "API Health Probe" -Status "PASS" -Detail "API and PostgreSQL reported healthy."
         } else {
-            Record-Result -TestId "4_API_Health" -Name "API Health Probe" -Status "FAIL" -Detail "Health endpoint returned HTTP $($resp.StatusCode)"
+            Record-Result -TestId "4_API_Health" -Name "API Health Probe" -Status "FAIL" -Detail "API or PostgreSQL reported unhealthy."
         }
-    }
+    } finally { $response.Dispose() }
 } catch {
-    Record-Result -TestId "4_API_Health" -Name "API Health Probe" -Status "FAIL" -Detail "API probe failed: $($_.Exception.Message)"
-}
+    Record-Result -TestId "3_TLS" -Name "TLS Certificate Validation" -Status "FAIL" -Detail $_.Exception.Message
+    Record-Result -TestId "4_API_Health" -Name "API Health Probe" -Status "SKIP" -Detail "Trusted HTTPS health response unavailable."
+} finally { if ($client) { $client.Dispose() } }
 
 # ---------------------------------------------------------------------------
 # [5/8] WebSocket Upgrade Capability on SignalR Hub
 # ---------------------------------------------------------------------------
 Write-Host "`n[5/8] Testing WebSocket Handshake on /hubs/agent..." -ForegroundColor Cyan
 try {
-    $wsScheme = if ($tlsSuccess) { "wss" } else { "ws" }
-    $wsUri = New-Object System.Uri("$wsScheme`://$ServerHost`:$Port/hubs/agent")
+    $wsUri = [UriBuilder]::new("wss", $ServerHost, $Port, "/hubs/agent").Uri
     $ws = New-Object System.Net.WebSockets.ClientWebSocket
 
-    if ($SkipCertificateCheck) {
-        $ws.Options.RemoteCertificateValidationCallback = { $true }
-    }
 
     $cts = New-Object System.Threading.CancellationTokenSource([TimeSpan]::FromSeconds($TimeoutSeconds))
 
     try {
         $ws.ConnectAsync($wsUri, $cts.Token).GetAwaiter().GetResult()
-        Record-Result -TestId "5_WSS" -Name "SignalR WSS Endpoint" -Status "PASS" -Detail "WebSocket connection established directly"
+        Record-Result -TestId "5_WSS" -Name "SignalR WSS Endpoint" -Status "FAIL" -Detail "Anonymous WebSocket unexpectedly connected"
         $ws.CloseAsync([System.Net.WebSockets.WebSocketCloseStatus]::NormalClosure, "Diagnostic test complete", [System.Threading.CancellationToken]::None).GetAwaiter().GetResult()
     } catch {
         # An HTTP 401 Unauthorized is EXPECTED and confirms the hub is active and enforcing security!

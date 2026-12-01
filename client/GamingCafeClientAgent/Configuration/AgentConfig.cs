@@ -1,0 +1,79 @@
+using System;
+using System.IO;
+using System.Text.Json;
+using System.Threading.Tasks;
+
+namespace GamingCafe.ClientAgent.Configuration;
+
+public class AgentConfig
+{
+    public string ServerHost { get; set; } = "127.0.0.1";
+    public int ServerPort { get; set; } = 5022;
+    public bool UseHttps { get; set; } = true;
+    public string? DisplayName { get; set; }
+    public int HeartbeatIntervalSeconds { get; set; } = 5;
+    public int TokenRefreshMarginSeconds { get; set; } = 180;
+    public Guid? BackendDeviceId { get; set; }
+
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string ServerBaseUrl
+    {
+        get
+        {
+            if (!UseHttps)
+                throw new InvalidOperationException("Set UseHttps to true in ProgramData GamingCafe agent_config.json.");
+            if (Uri.CheckHostName(ServerHost) == UriHostNameType.Unknown || ServerPort is < 1 or > 65535)
+                throw new InvalidOperationException("Set a valid ServerHost and ServerPort in ProgramData GamingCafe agent_config.json.");
+
+            return new UriBuilder(Uri.UriSchemeHttps, ServerHost, ServerPort).Uri.GetLeftPart(UriPartial.Authority);
+        }
+    }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string HubUrl => $"{ServerBaseUrl}/hubs/agent";
+}
+
+public interface IAgentConfigurationStore
+{
+    AgentConfig Config { get; }
+    Task LoadAsync();
+    Task SaveAsync(AgentConfig newConfig);
+    bool IsConfigured { get; }
+}
+
+public class AgentConfigurationStore : IAgentConfigurationStore
+{
+    private static readonly string ConfigDir = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "GamingCafe");
+    private static readonly string ConfigPath = Path.Combine(ConfigDir, "agent_config.json");
+
+    private AgentConfig _config = new();
+    public AgentConfig Config => _config;
+
+    public bool IsConfigured => File.Exists(ConfigPath);
+
+    public async Task LoadAsync()
+    {
+        if (!File.Exists(ConfigPath))
+            return;
+
+        try
+        {
+            var json = await File.ReadAllTextAsync(ConfigPath);
+            _config = JsonSerializer.Deserialize<AgentConfig>(json)
+                ?? throw new JsonException();
+            _ = _config.ServerBaseUrl;
+        }
+        catch (JsonException)
+        {
+            throw new InvalidOperationException("ProgramData GamingCafe agent_config.json must contain valid Agent settings.");
+        }
+    }
+
+    public async Task SaveAsync(AgentConfig newConfig)
+    {
+        Directory.CreateDirectory(ConfigDir);
+        _config = newConfig;
+        var json = JsonSerializer.Serialize(_config, new JsonSerializerOptions { WriteIndented = true });
+        await File.WriteAllTextAsync(ConfigPath, json);
+    }
+}

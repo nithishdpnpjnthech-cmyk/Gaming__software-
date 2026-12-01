@@ -33,7 +33,7 @@ if ($Foreground) {
     Push-Location $serverDir
     try { & $serverExe } finally { Pop-Location }
 } else {
-    $proc = Start-Process -FilePath $serverExe -WorkingDirectory $serverDir -PassThru
+    $proc = Start-Process -FilePath $serverExe -WorkingDirectory $serverDir -WindowStyle Hidden -PassThru
     Write-Host "[OK] GamingCafe.Api started (PID: $($proc.Id))." -ForegroundColor Green
-    Write-Host "     Check health: Invoke-RestMethod http://localhost:5022/api/health" -ForegroundColor Cyan
+    Write-Host "Check /api/health over HTTPS using the DNS name on the configured server certificate."
 }

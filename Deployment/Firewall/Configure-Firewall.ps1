@@ -83,8 +83,8 @@ if (-not [string]::IsNullOrWhiteSpace($ServerBinaryPath)) {
         (Join-Path $PSScriptRoot "GamingCafe.Api.exe"),
         (Join-Path $PSScriptRoot "..\..\Release\Server\GamingCafe.Server.exe"),
         (Join-Path $PSScriptRoot "..\..\Release\Server\GamingCafe.Api.exe"),
-        (Join-Path $PSScriptRoot "..\..\src\GamingCafe.Api\bin\Release\net10.0\GamingCafe.Api.exe"),
-        (Join-Path $PSScriptRoot "..\..\src\GamingCafe.Api\bin\Debug\net10.0\GamingCafe.Api.exe")
+        (Join-Path $PSScriptRoot "..\..\backend\GamingCafeApi\bin\Release\net10.0\GamingCafe.Api.exe"),
+        (Join-Path $PSScriptRoot "..\..\backend\GamingCafeApi\bin\Debug\net10.0\GamingCafe.Api.exe")
     )
 
     foreach ($cand in $candidatePaths) {

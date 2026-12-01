@@ -11,10 +11,10 @@ All 4 .NET test projects were built and executed without skipping or relaxing as
 
 | Project | Total | Passed | Failed | Skipped | Test Environment |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| `Tests/GamingCafe.Api.Tests` | 21 | **21** | 0 | 0 | EF Core InMemoryDatabase (12 real tests + 1 empty `UnitTest1.Test1()` + 8 session/device/JWT tests = 21) |
-| `Tests/GamingCafe.Agent.Tests` | 6 | **6** | 0 | 0 | In-process unit tests (5 `AgentTests` + 1 empty `UnitTest1.Test1()`) |
-| `Tests/GamingCafe.SecurityTests` | 12 | **12** | 0 | 0 | In-process unit tests (7 `SecurityEnforcementTests` + 4 `HardeningAndAntiTamperSecurityTests` + 1 empty `UnitTest1.Test1()`) |
-| `Tests/GamingCafe.IntegrationTests` | 2 | **2** | 0 | 0 | EF Core InMemoryDatabase (1 `IntegrationWorkflowTests` + 1 empty `UnitTest1.Test1()`) |
+| `Tests/BackendTests` | 21 | **21** | 0 | 0 | EF Core InMemoryDatabase (12 real tests + 1 empty `UnitTest1.Test1()` + 8 session/device/JWT tests = 21) |
+| `Tests/ClientTests` | 6 | **6** | 0 | 0 | In-process unit tests (5 `AgentTests` + 1 empty `UnitTest1.Test1()`) |
+| `Tests/SecurityTests` | 12 | **12** | 0 | 0 | In-process unit tests (7 `SecurityEnforcementTests` + 4 `HardeningAndAntiTamperSecurityTests` + 1 empty `UnitTest1.Test1()`) |
+| `Tests/IntegrationTests` | 2 | **2** | 0 | 0 | EF Core InMemoryDatabase (1 `IntegrationWorkflowTests` + 1 empty `UnitTest1.Test1()`) |
 | **Total** | **41** | **41** | **0** | **0** | **100% In-Memory / Simulated** |
 
 ---

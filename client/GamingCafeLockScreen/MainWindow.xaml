@@ -1,0 +1,106 @@
+<Window x:Class="GamingCafe.LockScreen.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="GamingCafe Lock Screen Companion"
+        WindowStyle="None"
+        AllowsTransparency="False"
+        ResizeMode="NoResize"
+        Topmost="True"
+        WindowState="Maximized"
+        ShowInTaskbar="False"
+        Background="#090D16"
+        Closing="Window_Closing"
+        KeyDown="Window_KeyDown">
+
+    <Grid>
+        <!-- Fullscreen Lock / Paused / Expired Presentation -->
+        <Grid x:Name="LockOverlayPanel" Visibility="Visible">
+            <Grid.Background>
+                <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                    <GradientStop Color="#090D16" Offset="0" />
+                    <GradientStop Color="#111827" Offset="0.55" />
+                    <GradientStop Color="#0A192F" Offset="1" />
+                </LinearGradientBrush>
+            </Grid.Background>
+
+            <!-- Top Bar: Branding & Connection Status -->
+            <Border VerticalAlignment="Top" Background="#0F172A" BorderBrush="#1E293B" BorderThickness="0,0,0,1" Padding="32,18">
+                <Grid>
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <Border Width="42" Height="42" CornerRadius="10" Background="#10B98122" BorderBrush="#10B981" BorderThickness="1.5" Margin="0,0,14,0">
+                            <TextBlock Text="GC" FontSize="16" FontWeight="Black" Foreground="#10B981" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                        <StackPanel VerticalAlignment="Center">
+                            <TextBlock Text="GAMING CAFE LOUNGE" FontSize="17" FontWeight="Bold" Foreground="White" />
+                            <TextBlock x:Name="TxtPcName" Text="STATION: PC-01" FontSize="12" FontFamily="Consolas" Foreground="#94A3B8" />
+                        </StackPanel>
+                    </StackPanel>
+
+                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                        <Border x:Name="ConnectionBadge" Background="#1E293B" CornerRadius="14" Padding="14,6" Margin="0,0,12,0">
+                            <StackPanel Orientation="Horizontal">
+                                <Ellipse x:Name="ConnectionDot" Width="9" Height="9" Fill="#F59E0B" Margin="0,0,8,0" VerticalAlignment="Center" />
+                                <TextBlock x:Name="TxtConnectionStatus" Text="Agent IPC: Connecting..." FontSize="12" FontWeight="SemiBold" Foreground="#E2E8F0" />
+                            </StackPanel>
+                        </Border>
+                        <Button Content="Admin Recovery" Click="BtnAdminRecovery_Click" Background="#1E293B" Foreground="#94A3B8" BorderBrush="#334155" BorderThickness="1" Padding="12,6" FontSize="11" Cursor="Hand" />
+                    </StackPanel>
+                </Grid>
+            </Border>
+
+            <!-- Center Status Card -->
+            <Border MaxWidth="640" HorizontalAlignment="Center" VerticalAlignment="Center"
+                    Background="#111827" BorderBrush="#1E293B" BorderThickness="1.5" CornerRadius="20" Padding="44,38">
+                <StackPanel HorizontalAlignment="Center">
+                    <Border x:Name="StatusPill" Background="#EF444422" BorderBrush="#EF4444" BorderThickness="1" CornerRadius="16" Padding="18,6" HorizontalAlignment="Center" Margin="0,0,0,18">
+                        <TextBlock x:Name="TxtSessionStatus" Text="LOCKED" FontSize="14" FontWeight="Black" Foreground="#F87171" />
+                    </Border>
+
+                    <TextBlock x:Name="TxtCustomerName" Text="No Active Session" FontSize="24" FontWeight="Bold" Foreground="White" HorizontalAlignment="Center" Margin="0,0,0,8" />
+
+                    <TextBlock x:Name="TxtNotificationBanner"
+                               Text="Station Locked. Please contact the counter to start a session."
+                               FontSize="14" Foreground="#CBD5E1" TextWrapping="Wrap" TextAlignment="Center" MaxWidth="500" Margin="0,0,0,26" />
+
+                    <Border Background="#090D16" BorderBrush="#1E293B" BorderThickness="1" CornerRadius="14" Padding="36,18" Margin="0,0,0,26">
+                        <StackPanel HorizontalAlignment="Center">
+                            <TextBlock Text="REMAINING TIME" FontSize="11" FontWeight="Bold" Foreground="#64748B" HorizontalAlignment="Center" Margin="0,0,0,4" />
+                            <TextBlock x:Name="TxtRemainingTime" Text="00:00:00" FontSize="48" FontFamily="Consolas" FontWeight="Black" Foreground="#10B981" HorizontalAlignment="Center" />
+                        </StackPanel>
+                    </Border>
+
+                    <Button x:Name="BtnRequestExtension" Content="+ Request 30 Min Extension"
+                            Click="BtnExtend_Click"
+                            Background="#4F46E5" Foreground="White" BorderThickness="0"
+                            Padding="24,12" FontSize="14" FontWeight="Bold" Cursor="Hand" HorizontalAlignment="Center" />
+                </StackPanel>
+            </Border>
+
+            <!-- Footer -->
+            <TextBlock VerticalAlignment="Bottom" HorizontalAlignment="Center" Margin="0,0,0,20"
+                       Text="Protected by GamingCafe Client Agent  |  Authorized Admin Recovery: Ctrl+Shift+Alt+F12"
+                       FontSize="11" Foreground="#475569" />
+        </Grid>
+
+        <!-- Compact Active Session HUD (Visible when Unlocked/Active) -->
+        <Border x:Name="ActiveHudPanel" Visibility="Collapsed"
+                Background="#0F172A" BorderBrush="#10B981" BorderThickness="1.5" CornerRadius="10" Padding="14,10">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                    <StackPanel Orientation="Horizontal" Margin="0,0,0,2">
+                        <Ellipse x:Name="HudConnDot" Width="8" Height="8" Fill="#10B981" Margin="0,0,6,0" VerticalAlignment="Center" />
+                        <TextBlock x:Name="TxtHudCustomer" Text="Player" FontSize="12" FontWeight="Bold" Foreground="White" />
+                    </StackPanel>
+                    <TextBlock x:Name="TxtHudTimer" Text="00:00:00" FontSize="22" FontFamily="Consolas" FontWeight="Black" Foreground="#10B981" />
+                </StackPanel>
+                <Button Grid.Column="1" Content="+30m" Click="BtnExtend_Click"
+                        Background="#4F46E5" Foreground="White" BorderThickness="0" Padding="10,6"
+                        FontSize="11" FontWeight="Bold" VerticalAlignment="Center" Margin="12,0,0,0" Cursor="Hand" />
+            </Grid>
+        </Border>
+    </Grid>
+</Window>
