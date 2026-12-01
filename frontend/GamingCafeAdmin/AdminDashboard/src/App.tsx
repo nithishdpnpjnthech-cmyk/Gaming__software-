@@ -1,0 +1,486 @@
+import {
+  Navigate,
+  Route,
+  Routes,
+  useLocation,
+  useNavigate,
+} from "react-router-dom";
+import {
+  Component,
+  CircleHelp,
+  ClipboardList,
+  Megaphone,
+  Wallet,
+  LayoutDashboard,
+  Monitor,
+  Timer,
+  Receipt,
+  Utensils,
+  Users,
+  CalendarDays,
+  Gamepad2,
+  Trophy,
+  UserRoundCog,
+  ChartNoAxesCombined,
+  Settings,
+  Bell,
+} from "lucide-react";
+import { z } from "zod";
+import { apiClient } from "../../src/services/api";
+import { useLiveUpdates } from "./services/live";
+import { BrandLogo } from "../../shared-ui/src/BrandLogo";
+import { useQueryClient } from "@tanstack/react-query";
+import { useForm } from "react-hook-form";
+import { zodResolver } from "@hookform/resolvers/zod";
+import { AppShell, FormField, PageHeading } from "../../shared-ui/src/ui";
+import { useAuth } from "../../shared-ui/src/store";
+import { roles, type Role } from "../../shared-ui/src/types";
+import { Overview } from "./features/overview/pages/Overview";
+import { Floor } from "./features/floor/pages/Floor";
+import { Sessions } from "./features/sessions/pages/Sessions";
+import { Billing } from "./features/billing/pages/Billing";
+import { useCafe } from "./services/cafe";
+import { QueryState } from "../../shared-ui/src/ui";
+import { Food } from "./features/food/pages/Food";
+import { Members } from "./features/members/pages/Members";
+import { Bookings } from "./features/bookings/pages/Bookings";
+import { Games } from "./features/games/pages/Games";
+import { Tournaments } from "./features/tournaments/pages/Tournaments";
+import { StaffPage } from "./features/staff/pages/StaffPage";
+import { Reports } from "./features/reports/pages/Reports";
+import { SettingsPage } from "./features/settings/pages/SettingsPage";
+import { Notifications } from "./features/notifications/pages/Notifications";
+import type { ComponentType, ReactNode } from "react";
+import type { Cafe } from "./types";
+import { useEffect, useRef, useState } from "react";
+import {
+  SessionCheckout,
+  useSessionCheckout,
+} from "./features/sessions/components/EndSession";
+import { ExtendForm } from "./features/sessions/pages/Sessions";
+import { useToasts } from "../../shared-ui/src/store";
+import { minute } from "./services/sessions";
+import { EmptyState, useClock } from "../../shared-ui/src/ui";
+import "./admin.css";
+import "./shell.css";
+import { StartForm } from "./features/sessions/components/StartForm";
+import { DesignSystem } from "./features/design-system/pages/DesignSystem";
+import { Expenses } from "./features/operations/Expenses";
+import { CashDrawer } from "./features/operations/CashDrawer";
+import { AuditBackup } from "./features/operations/AuditBackup";
+import { Help } from "./features/operations/Help";
+import { branches, useBranch, type Branch } from "./services/branches";
+import { Display } from "./features/operations/Display";
+const schema = z.object({
+  username: z.string().trim().min(1, "Enter your username."),
+  password: z.string().min(1, "Enter your password."),
+});
+function Login() {
+  const navigate = useNavigate();
+  const cache = useQueryClient();
+  const notify = useToasts((state) => state.notify);
+  const signIn = useAuth((s) => s.signIn);
+  const { register, handleSubmit, formState: { errors, isSubmitting } } =
+    useForm<z.infer<typeof schema>>({ resolver: zodResolver(schema) });
+  return (
+    <main className="split-login">
+      <aside className="login-art"><h2>Make room for a great game.</h2></aside>
+      <div className="centered">
+        <section className="panel stack">
+          <div className="login-brand"><span className="brand-logo-glow"><BrandLogo size="xl" showText /></span></div>
+          <form className="stack" onSubmit={handleSubmit(async (values) => {
+            try {
+              const { data } = await apiClient.post<{
+                token: string;
+                user: { username: string; roles: string[] };
+              }>("/auth/login", values);
+              localStorage.setItem("gcms_token", data.token);
+              localStorage.setItem("gcms_user", JSON.stringify(data.user));
+              cache.clear();
+              signIn(data.user.username, data.user.roles.includes("SUPER_ADMIN") ? "Owner"
+                : data.user.roles.includes("ADMIN") ? "Manager" : "Cashier");
+              navigate("/", { replace: true });
+            } catch { notify("Sign-in failed. Check your credentials and server connection."); }
+          })}>
+            <PageHeading title="Staff sign in" description="Sign in with your Gaming Cafe account." />
+            <FormField label="Username" error={errors.username?.message}>
+              <input autoComplete="username" {...register("username")} />
+            </FormField>
+            <FormField label="Password" error={errors.password?.message}>
+              <input type="password" autoComplete="current-password" {...register("password")} />
+            </FormField>
+            <button className="primary" disabled={isSubmitting}>Sign in</button>
+          </form>
+        </section>
+      </div>
+    </main>
+  );
+}
+interface Module {
+  label: string;
+  path: string;
+  icon: ReactNode;
+  Screen: ComponentType<{ data: Cafe }>;
+  allowed?: Role[];
+}
+const modules: Module[] = [
+  {
+    label: "Cash drawer",
+    path: "/cash-drawer",
+    icon: <Wallet size={17} />,
+    Screen: CashDrawer,
+  },
+  {
+    label: "Expenses",
+    path: "/expenses",
+    icon: <Receipt size={17} />,
+    Screen: Expenses,
+  },
+  {
+    label: "Audit & backup",
+    path: "/audit",
+    icon: <ClipboardList size={17} />,
+    Screen: AuditBackup,
+    allowed: ["Owner", "Manager"],
+  },
+  {
+    label: "Help",
+    path: "/help",
+    icon: <CircleHelp size={17} />,
+    Screen: Help,
+  },
+  {
+    label: "Offers",
+    path: "/settings/offers",
+    icon: <Megaphone size={17} />,
+    Screen: ({ data }) => <SettingsPage data={data} offersOnly />,
+    allowed: ["Owner"],
+  },
+  {
+    label: "Overview",
+    path: "/",
+    icon: <LayoutDashboard size={17} />,
+    Screen: Overview,
+  },
+  {
+    label: "Live floor map",
+    path: "/floor",
+    icon: <Monitor size={17} />,
+    Screen: Floor,
+  },
+  {
+    label: "Sessions",
+    path: "/sessions",
+    icon: <Timer size={17} />,
+    Screen: Sessions,
+  },
+  {
+    label: "Billing & POS",
+    path: "/billing",
+    icon: <Receipt size={17} />,
+    Screen: Billing,
+  },
+  {
+    label: "Food & beverage",
+    path: "/food",
+    icon: <Utensils size={17} />,
+    Screen: Food,
+  },
+  {
+    label: "Members",
+    path: "/members",
+    icon: <Users size={17} />,
+    Screen: Members,
+  },
+  {
+    label: "Bookings",
+    path: "/bookings",
+    icon: <CalendarDays size={17} />,
+    Screen: Bookings,
+  },
+  {
+    label: "Games library",
+    path: "/games",
+    icon: <Gamepad2 size={17} />,
+    Screen: Games,
+    allowed: ["Owner", "Manager"],
+  },
+  {
+    label: "Tournaments",
+    path: "/tournaments",
+    icon: <Trophy size={17} />,
+    Screen: Tournaments,
+    allowed: ["Owner", "Manager"],
+  },
+  {
+    label: "Staff",
+    path: "/staff",
+    icon: <UserRoundCog size={17} />,
+    Screen: StaffPage,
+    allowed: ["Owner", "Manager"],
+  },
+  {
+    label: "Reports",
+    path: "/reports",
+    icon: <ChartNoAxesCombined size={17} />,
+    Screen: Reports,
+    allowed: ["Owner", "Manager"],
+  },
+  {
+    label: "Settings",
+    path: "/settings",
+    icon: <Settings size={17} />,
+    Screen: SettingsPage,
+    allowed: ["Owner"],
+  },
+  {
+    label: "Notifications",
+    path: "/notifications",
+    icon: <Bell size={17} />,
+    Screen: Notifications,
+  },
+];
+
+const navigation = [
+  {
+    label: "Operations",
+    paths: ["/", "/floor", "/sessions", "/bookings", "/cash-drawer"],
+  },
+  { label: "Sales", paths: ["/billing", "/food"] },
+  { label: "People", paths: ["/members", "/staff"] },
+  { label: "Content", paths: ["/games", "/tournaments", "/settings/offers"] },
+  { label: "Business", paths: ["/reports", "/expenses"] },
+  {
+    label: "System",
+    paths: ["/settings", "/notifications", "/audit", "/help"],
+  },
+];
+const designModule = {
+  label: "Design system",
+  path: "/design-system",
+  icon: <Component size={17} />,
+  Screen: DesignSystem,
+};
+const quickActions = [
+  { label: "New booking", path: "/bookings?new=1" },
+  { label: "Add member", path: "/members?new=1" },
+  { label: "Take order", path: "/food?new=1" },
+  { label: "Add expense", path: "/expenses?new=1" },
+];
+
+function Expiration({
+  data,
+  showWarning,
+}: {
+  data: Cafe;
+  showWarning: boolean;
+}) {
+  const now = useClock();
+  const notify = useToasts((s) => s.notify);
+  const open = useSessionCheckout((s) => s.open);
+  const seen = useRef(new Set<string>());
+  const [extend, setExtend] = useState("");
+  const prepaid = data.sessions.filter(
+    (s) => s.mode === "Prepaid" && s.state === "Active",
+  );
+  const warnings = prepaid.filter((s) => s.ends <= now + 5 * minute);
+  useEffect(() => {
+    for (const session of warnings) {
+      if (session.ends <= now) continue;
+      const key = session.id + ":" + session.ends;
+      if (seen.current.has(key)) continue;
+      seen.current.add(key);
+      const station =
+        data.stations.find((s) => s.id === session.station)?.name ??
+        session.station;
+      notify(station + " has five minutes or less remaining.");
+    }
+  }, [data.stations, notify, now, warnings]);
+  const selected = prepaid.find((s) => s.id === extend);
+  return (
+    <>
+      {showWarning && warnings.length > 0 && (
+        <section
+          className="panel stack session-warning"
+          aria-label="Sessions ending soon"
+        >
+          {warnings.map((s) => (
+            <div className="row spread" key={s.id}>
+              <span>
+                {data.stations.find((station) => station.id === s.station)
+                  ?.name ?? s.station}{" "}
+                ·{" "}
+                {s.ends <= now ? "Time expired" : "Less than five minutes left"}
+              </span>
+              <div className="row">
+                <button className="secondary" onClick={() => setExtend(s.id)}>
+                  Extend
+                </button>
+                <button
+                  className="secondary danger"
+                  onClick={() => open([s.id])}
+                >
+                  End session
+                </button>
+              </div>
+            </div>
+          ))}
+        </section>
+      )}
+      {selected && (
+        <ExtendForm session={selected} close={() => setExtend("")} />
+      )}
+    </>
+  );
+}
+function Dashboard() {
+  const connection = useLiveUpdates();
+  const { pathname, search } = useLocation();
+  const navigate = useNavigate();
+  const { user, signOut } = useAuth();
+  const [starting, setStarting] = useState(false);
+  const { branch, selectBranch } = useBranch();
+  const closeCheckout = useSessionCheckout((s) => s.close);
+  const query = useCafe();
+  const data = query.data;
+  const shift = data?.shifts?.[0];
+  const permitted = (module: Module) =>
+    !module.allowed || (!!user && module.allowed.includes(user.role));
+  const groups = navigation.map(({ label, paths }) => ({
+    label,
+    links: paths.flatMap((path) =>
+      modules.filter((module) => module.path === path && permitted(module)),
+    ),
+  }));
+  groups.push({ label: "Developer", links: [designModule] });
+  const searchItems = data
+    ? [
+        ...data.members.map((m) => ({
+          label: m.name + " · " + m.id,
+          path: "/members/" + m.id,
+        })),
+        ...data.stations.map((s) => ({
+          label: s.name + " · " + s.status,
+          path: "/floor/" + s.id,
+        })),
+        ...data.notices.map((n) => ({
+          label: n.title,
+          path: "/notifications",
+        })),
+      ]
+    : [];
+  return (
+    <AppShell
+      key={branch}
+      groups={groups}
+      branchPicker={
+        <select
+          aria-label="Branch"
+          className="branch-picker"
+          value={branch}
+          onChange={(event) => {
+            closeCheckout();
+            setStarting(false);
+            const params = new URLSearchParams(search);
+            if (params.has("new")) {
+              params.delete("new");
+              navigate(
+                { pathname, search: params.toString() },
+                { replace: true },
+              );
+            }
+            selectBranch(event.target.value as Branch);
+          }}
+        >
+          {Object.entries(branches).map(([id, name]) => (
+            <option key={id} value={id}>
+              {name}
+            </option>
+          ))}
+        </select>
+      }
+      unread={data?.notices.filter((notice) => !notice.read).length ?? 0}
+      shiftLabel={
+        shift && !shift.closed
+          ? "Shift open - Cashier: " + shift.cashier
+          : "Shift closed"
+      }
+      onQuickStart={data ? () => setStarting(true) : undefined}
+      quickActions={quickActions}
+      searchItems={searchItems}
+      user={user ?? undefined}
+      onLogout={() => {
+        closeCheckout();
+        localStorage.removeItem("gcms_token");
+        localStorage.removeItem("gcms_user");
+        signOut();
+      }}
+    >
+      <div className="muted" role="status">Live updates: {connection} · <a href="/operations.html">Backend operations</a> · Unconnected modules use local demo data.</div>
+      {data && starting && (
+        <StartForm data={data} close={() => setStarting(false)} />
+      )}
+      {data && <Expiration data={data} showWarning={pathname !== "/"} />}
+      {data && <SessionCheckout data={data} />}
+      <Routes>
+        {(
+          <Route path="/design-system" element={<DesignSystem />} />
+        )}
+        {data ? (
+          <>
+            {modules.map(({ Screen, ...module }) => (
+              <Route
+                key={module.path}
+                path={module.path}
+                element={
+                  permitted({ ...module, Screen }) ? (
+                    <Screen data={data} />
+                  ) : (
+                    <EmptyState
+                      title="Access restricted"
+                      detail="This page is unavailable for your role."
+                    />
+                  )
+                }
+              />
+            ))}
+            <Route path="/dashboard" element={<Overview data={data} />} />
+            <Route path="/members/:id" element={<Members data={data} />} />
+            <Route path="/floor/:stationId" element={<Floor data={data} />} />
+            <Route path="*" element={<EmptyState title="Page not found" detail="Choose a page from the navigation." />} />
+          </>
+        ) : (
+          <Route
+            path="*"
+            element={
+              <QueryState
+                error={query.isError}
+                retry={() => void query.refetch()}
+              />
+            }
+          />
+        )}
+      </Routes>
+    </AppShell>
+  );
+}
+function StaffApp() {
+  const user = useAuth((s) => s.user);
+  if (!user || !localStorage.getItem("gcms_token"))
+    return (
+      <Routes>
+        <Route path="/login" element={<Login />} />
+        <Route path="*" element={<Navigate to="/login" replace />} />
+      </Routes>
+    );
+  return <Dashboard />;
+}
+
+export function App() {
+  return (
+    <Routes>
+      <Route path="/display" element={<Display />} />
+      <Route path="*" element={<StaffApp />} />
+    </Routes>
+  );
+}

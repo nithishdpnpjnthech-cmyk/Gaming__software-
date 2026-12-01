@@ -1,0 +1,186 @@
+.shell .sidebar {
+  z-index: 3;
+  gap: 1rem;
+}
+.sidebar .brand-logo {
+  margin-inline: 4px;
+}
+.sidebar nav {
+  min-height: 0;
+  overflow: auto;
+}
+.nav-group + .nav-group {
+  margin-top: 0.85rem;
+}
+.nav-group > p {
+  color: var(--muted);
+  font-size: 0.64rem;
+  font-weight: 700;
+  letter-spacing: 0.13em;
+  margin: 0 8px 0.25rem;
+  text-transform: uppercase;
+}
+.collapsed .nav-group > p,
+.collapsed .staff-details {
+  display: none;
+}
+.staff-card,
+.profile-control {
+  position: relative;
+}
+.staff-trigger {
+  width: 100%;
+  justify-content: flex-start;
+  padding: 6px;
+}
+.staff-avatar {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--raised);
+}
+.staff-details {
+  display: grid;
+  text-align: left;
+  min-width: 0;
+}
+.staff-details strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.staff-menu {
+  position: absolute;
+  z-index: 4;
+  min-width: max-content;
+}
+.staff-card .staff-menu {
+  bottom: calc(100% + 6px);
+  left: 0;
+}
+.profile-control .staff-menu {
+  top: calc(100% + 6px);
+  right: 0;
+}
+.shell-breadcrumb {
+  color: var(--muted);
+  font-size: 0.82rem;
+}
+.shell-breadcrumb [aria-current] {
+  color: var(--ink);
+}
+.shell-clock,
+.shift-indicator {
+  font-size: 0.75rem;
+  white-space: nowrap;
+}
+.shift-indicator {
+  color: var(--muted);
+}
+.notification-link {
+  position: relative;
+}
+.notification-link span {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  border-radius: 20px;
+  min-width: 17px;
+  padding-inline: 3px;
+  background: var(--primary-pressed);
+  color: white;
+  font-size: 0.7rem;
+  text-align: center;
+}
+.mobile-nav-toggle,
+.nav-backdrop {
+  display: none;
+}
+.floating-actions {
+  position: fixed;
+  bottom: 20px;
+  right: 20px;
+  z-index: 5;
+  display: grid;
+  gap: 8px;
+  justify-items: end;
+}
+.floating-actions > button {
+  width: 48px;
+  height: 48px;
+  padding: 0;
+}
+
+@media (max-width: 1160px) {
+  .shell-clock,
+  .shift-indicator,
+  .topbar .search-trigger kbd {
+    display: none;
+  }
+}
+@media (max-width: 940px) {
+  .shell,
+  .shell.collapsed {
+    display: block;
+  }
+  .shell .sidebar {
+    position: fixed;
+    inset: 0 auto 0 0;
+    width: min(245px, 85vw);
+    height: 100dvh;
+    z-index: 8;
+    background: var(--surface);
+    padding: 18px;
+  }
+  .shell .sidebar[data-open="false"],
+  .desktop-nav-toggle {
+    display: none;
+  }
+  .shell
+    .sidebar[data-open="true"]
+    :is(.brand-logo strong, .nav-group > p, .staff-details, nav a span) {
+    display: revert;
+  }
+  .topbar .mobile-nav-toggle {
+    display: inline-grid;
+  }
+  .nav-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 7;
+    background: #0009;
+    border: 0;
+  }
+}
+@media (max-width: 610px) {
+  .shell-breadcrumb,
+  .topbar .search-trigger span,
+  .quick-start span {
+    display: none;
+  }
+}
+@media print {
+  .floating-actions {
+    display: none;
+  }
+}
+
+.branch-picker {
+  font-size: 0.8rem;
+}
+@media (max-width: 610px) {
+  .topbar {
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .topbar .top-actions {
+    gap: 6px;
+  }
+  .branch-picker {
+    max-width: 108px;
+  }
+}

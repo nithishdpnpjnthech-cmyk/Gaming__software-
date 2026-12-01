@@ -91,4 +91,4 @@ Release/
 *.appx
 *.nupkg
 
-src/
+/src/

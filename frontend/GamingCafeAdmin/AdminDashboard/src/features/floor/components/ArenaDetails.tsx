@@ -1,0 +1,505 @@
+import { hourly, usage, minute } from "../../../services/session-billing";
+import { useState } from "react";
+import { motion } from "framer-motion";
+import { Activity, CalendarDays, X } from "lucide-react";
+import {
+  EmptyState,
+  FormField,
+  SessionTimer,
+  StatusBadge,
+  money,
+} from "../../../../../shared-ui/src/ui";
+import { StationIcon } from "./ArenaPlan";
+import {
+  bookingTime,
+  durations,
+  initials,
+  specs,
+  stationLabel,
+  type ArenaStation,
+} from "./arena";
+import type { Cafe } from "../../../types";
+import type { FloorSelection } from "../../../../../shared-ui/src/floor";
+interface Props {
+  data: Cafe;
+  stations: ArenaStation[];
+  selected: ArenaStation[];
+  selection: FloorSelection;
+  hours: number;
+  setHours: (hours: number) => void;
+  now: number;
+  busy: boolean;
+  onClose: () => void;
+  onRemove: (id: string) => void;
+  onBook: () => void;
+  onStart: (member: string, mode: "Prepaid" | "Postpaid") => void;
+  onAction: (action: "extend" | "transfer" | "message" | "end") => void;
+  onChange: (op: "pause" | "lock") => void;
+  onStatus: () => void;
+  onReservation: (operation: "check-in" | "cancel") => void;
+}
+function Summary({
+  data,
+  stations,
+  now,
+}: {
+  data: Cafe;
+  stations: ArenaStation[];
+  now: number;
+}) {
+  const live = stations.filter((s) => s.session);
+  const percent = stations.length
+    ? Math.round((live.length * 100) / stations.length)
+    : 0;
+  const revenue = data.invoices
+    .filter((i) => i.time <= now && i.time >= now - 3600000)
+    .reduce((sum, i) => sum + i.total, 0);
+  const longest = live.reduce<ArenaStation | undefined>(
+    (best, s) =>
+      !best || s.session!.started < best.session!.started ? s : best,
+    undefined,
+  );
+  const upcoming = data.bookings
+    .filter((b) => b.state === "Confirmed" && bookingTime(b) >= now)
+    .sort((a, b) => bookingTime(a) - bookingTime(b))
+    .slice(0, 4);
+  return (
+    <>
+      <h2>Floor summary</h2>
+      <div className="arena-utilization">
+        <svg viewBox="0 0 100 100" aria-hidden="true">
+          <circle cx="50" cy="50" r="41" />
+          <circle
+            cx="50"
+            cy="50"
+            r="41"
+            pathLength="100"
+            strokeDasharray={percent + " 100"}
+          />
+        </svg>
+        <strong>{percent}%</strong>
+      </div>
+      <p>
+        {live.length
+          ? live.length + " active of " + stations.length + " stations"
+          : "Quiet floor right now. Great time for maintenance!"}
+      </p>
+      <dl className="arena-facts">
+        <div>
+          <dt>Revenue this hour</dt>
+          <dd>{money(revenue)}</dd>
+        </div>
+        <div>
+          <dt>Longest live session</dt>
+          <dd>
+            {longest
+              ? stationLabel(longest) +
+                " · " +
+                Math.max(
+                  0,
+                  Math.floor((now - longest.session!.started) / 60000),
+                ) +
+                "m"
+              : "—"}
+          </dd>
+        </div>
+      </dl>
+      <h3 className="row">
+        <CalendarDays size={17} /> Next reservations
+      </h3>
+      {upcoming.length ? (
+        <ul className="arena-reservations">
+          {upcoming.map((b) => (
+            <li key={b.id}>
+              <strong>
+                {data.stations.find((s) => s.id === b.station)?.name ??
+                  b.station}
+              </strong>
+              <small>
+                {new Date(bookingTime(b)).toLocaleString("en-IN", {
+                  month: "short",
+                  day: "numeric",
+                  hour: "numeric",
+                  minute: "2-digit",
+                })}
+              </small>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p>No reservations coming up.</p>
+      )}
+    </>
+  );
+}
+function Duration({
+  value,
+  onChange,
+}: {
+  value: number;
+  onChange: (n: number) => void;
+}) {
+  return (
+    <div className="row arena-chips" aria-label="Session duration">
+      {durations.map((d) => (
+        <button
+          type="button"
+          className="secondary"
+          key={d.value}
+          aria-pressed={d.value === value}
+          onClick={() => onChange(d.value)}
+        >
+          {d.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+function Available({
+  item,
+  data,
+  props,
+}: {
+  item: ArenaStation;
+  data: Cafe;
+  props: Props;
+}) {
+  const [query, setQuery] = useState("");
+  const [member, setMember] = useState("Guest");
+  const [mode, setMode] = useState<"Prepaid" | "Postpaid">("Prepaid");
+  const matches = data.members
+    .filter(
+      (m) =>
+        !m.banned &&
+        (m.name + " " + m.id + " " + m.phone)
+          .toLowerCase()
+          .includes(query.trim().toLowerCase()),
+    )
+    .slice(0, 5);
+  return (
+    <>
+      <dl className="arena-facts">
+        <div>
+          <dt>Equipment</dt>
+          <dd>{specs(item)}</dd>
+        </div>
+        <div>
+          <dt>Hourly rate</dt>
+          <dd>{money(item.zone?.rate ?? 120)}</dd>
+        </div>
+      </dl>
+      <h3>Duration</h3>
+      <Duration value={props.hours} onChange={props.setHours} />
+      {props.selection.slot ? (
+        <button
+          className="primary"
+          disabled={!props.selection.ids.length}
+          onClick={props.onBook}
+        >
+          Book station
+        </button>
+      ) : (
+        <>
+          <FormField label="Find a member">
+            <input
+              value={query}
+              placeholder="Name, ID or phone"
+              onChange={(e) => setQuery(e.target.value)}
+            />
+          </FormField>
+          <div className="stack arena-member-options">
+            <button
+              className="secondary"
+              aria-pressed={member === "Guest"}
+              onClick={() => setMember("Guest")}
+            >
+              Guest
+            </button>
+            {query &&
+              matches.map((m) => (
+                <button
+                  className="secondary"
+                  key={m.id}
+                  aria-pressed={member === m.id}
+                  onClick={() => {
+                    setMember(m.id);
+                    setQuery("");
+                  }}
+                >
+                  {m.name} · {m.id}
+                </button>
+              ))}
+            {query && !matches.length && <small>No matching members.</small>}
+            {member !== "Guest" && (
+              <small>
+                Selected: {data.members.find((m) => m.id === member)?.name}
+              </small>
+            )}
+          </div>
+          <div className="row arena-chips" aria-label="Billing mode">
+            {(["Prepaid", "Postpaid"] as const).map((value) => (
+              <button
+                className="secondary"
+                key={value}
+                aria-pressed={mode === value}
+                onClick={() => setMode(value)}
+              >
+                {value}
+              </button>
+            ))}
+          </div>
+          <strong>
+            {money(props.selection.total)} <small>including tax</small>
+          </strong>
+          <button
+            className="primary"
+            disabled={props.busy || !props.selection.ids.length}
+            onClick={() => props.onStart(member, mode)}
+          >
+            Start session
+          </button>
+        </>
+      )}
+    </>
+  );
+}
+function Live({ item, props }: { item: ArenaStation; props: Props }) {
+  const session = item.session;
+  if (!session) return <EmptyState title="Session information unavailable" />;
+  const name = item.member?.name ?? session.member;
+  return (
+    <>
+      <div className="row">
+        <span className="avatar">{initials(name)}</span>
+        <div>
+          <strong>{name}</strong>
+          <div>
+            {item.member && (
+              <span className="tier-badge" data-tier={item.member.tier}>
+                {item.member.tier}
+              </span>
+            )}
+          </div>
+        </div>
+      </div>
+      <div className="arena-session-time">
+        <SessionTimer
+          ends={session.ends}
+          paused={session.state === "Paused" ? session.remaining : undefined}
+        />
+        <small>
+          {session.awaitingCheckout
+            ? "Time expired. Extend or end this session."
+            : session.state === "Paused"
+              ? "Paused"
+              : "Time remaining"}
+        </small>
+      </div>
+      <progress
+        aria-label="Session time remaining"
+        max={1}
+        value={item.progress}
+      />
+      <dl className="arena-facts">
+        <div>
+          <dt>Playing</dt>
+          <dd>{item.game ?? "Game not logged"}</dd>
+        </div>
+        <div>
+          <dt>Amount so far</dt>
+          <dd>{money(((usage(session) / minute) * hourly(session)) / 60)}</dd>
+        </div>
+      </dl>
+      <div className="arena-action-grid">
+        <button className="secondary" onClick={() => props.onAction("extend")}>
+          Extend
+        </button>
+        <button
+          className="secondary"
+          disabled={props.busy || session.awaitingCheckout}
+          onClick={() => props.onChange("pause")}
+        >
+          {session.state === "Paused" ? "Resume" : "Pause"}
+        </button>
+        <button
+          className="secondary"
+          onClick={() => props.onAction("transfer")}
+        >
+          Transfer
+        </button>
+        <button className="secondary" onClick={() => props.onAction("message")}>
+          Message
+        </button>
+        <button
+          className="secondary"
+          disabled={props.busy || session.awaitingCheckout}
+          onClick={() => props.onChange("lock")}
+        >
+          {item.locked ? "Unlock" : "Lock"}
+        </button>
+        <button className="primary" onClick={() => props.onAction("end")}>
+          End session
+        </button>
+      </div>
+    </>
+  );
+}
+export function ArenaDetails(props: Props) {
+  const { selected, data, stations, now } = props;
+  const item = selected[0];
+  return (
+    <aside
+      className="arena-inspector"
+      data-selected={!!item}
+      aria-label="Station details"
+    >
+      <motion.div
+        key={selected.map((s) => s.id).join() || "summary"}
+        className="panel stack arena-inspector-inner"
+        initial={{ opacity: 0, x: 8 }}
+        animate={{ opacity: 1, x: 0 }}
+        transition={{ duration: 0.15 }}
+      >
+        <div className="row spread">
+          <span className="arena-section-label">
+            <Activity size={16} /> Station details
+          </span>
+          {item && (
+            <button
+              className="icon"
+              aria-label="Clear station selection"
+              onClick={props.onClose}
+            >
+              <X size={17} />
+            </button>
+          )}
+        </div>
+        {!item ? (
+          <Summary data={data} stations={stations} now={now} />
+        ) : selected.length > 1 ? (
+          <>
+            <h2>Group checkout</h2>
+            <div className="row arena-chips">
+              {selected.map((s) => (
+                <button
+                  className="secondary"
+                  key={s.id}
+                  onClick={() => props.onRemove(s.id)}
+                  aria-label={"Remove " + stationLabel(s)}
+                >
+                  {stationLabel(s)} ×
+                </button>
+              ))}
+            </div>
+            <Duration value={props.hours} onChange={props.setHours} />
+            {props.selection.ids.length < selected.length && (
+              <small role="status">
+                Some selected stations are unavailable for this slot.
+              </small>
+            )}
+            <strong>
+              {money(props.selection.total)} <small>including tax</small>
+            </strong>
+            <button
+              className="primary"
+              disabled={props.selection.ids.length !== selected.length}
+              onClick={props.onBook}
+            >
+              Book {selected.length} stations
+            </button>
+          </>
+        ) : (
+          <>
+            <div className="row">
+              <span className="arena-hero-icon">
+                <StationIcon station={item} size={28} />
+              </span>
+              <div>
+                <h2>{stationLabel(item)}</h2>
+                <span className="muted">{item.type}</span>
+              </div>
+            </div>
+            <div>
+              <StatusBadge status={item.status} />
+            </div>
+            {item.status === "Available" ? (
+              <Available key={item.id} item={item} data={data} props={props} />
+            ) : item.status === "In Use" ? (
+              <Live item={item} props={props} />
+            ) : item.status === "Reserved" ? (
+              item.reservation ? (
+                <>
+                  <dl className="arena-facts">
+                    <div>
+                      <dt>Reserved for</dt>
+                      <dd>
+                        {data.members.find(
+                          (m) => m.id === item.reservation?.member,
+                        )?.name ?? item.reservation.member}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt>Booking</dt>
+                      <dd>{item.reservation.id}</dd>
+                    </div>
+                    <div>
+                      <dt>Starts</dt>
+                      <dd>
+                        {new Date(bookingTime(item.reservation)).toLocaleString(
+                          "en-IN",
+                        )}
+                      </dd>
+                    </div>
+                  </dl>
+                  <div className="row">
+                    <button
+                      className="primary"
+                      disabled={props.busy}
+                      onClick={() => props.onReservation("check-in")}
+                    >
+                      Check-in
+                    </button>
+                    <button
+                      className="secondary danger"
+                      disabled={props.busy}
+                      onClick={() => props.onReservation("cancel")}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <p>No linked booking for this reservation.</p>
+                  <button
+                    className="secondary"
+                    disabled={props.busy}
+                    onClick={props.onStatus}
+                  >
+                    Clear reservation
+                  </button>
+                </>
+              )
+            ) : (
+              <>
+                <p>
+                  {item.status === "Maintenance"
+                    ? "This station is undergoing maintenance."
+                    : "This station is currently offline."}
+                </p>
+                <small>{item.notes ?? "No staff notes recorded."}</small>
+                <button
+                  className="primary"
+                  disabled={props.busy}
+                  onClick={props.onStatus}
+                >
+                  Mark as available
+                </button>
+              </>
+            )}
+          </>
+        )}
+      </motion.div>
+    </aside>
+  );
+}

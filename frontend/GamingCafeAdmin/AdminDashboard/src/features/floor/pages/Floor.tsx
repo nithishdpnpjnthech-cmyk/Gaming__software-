@@ -1,0 +1,509 @@
+import { useSessionAction } from "../../../services/live";
+import { useState, type MouseEvent } from "react";
+import { useNavigate, useParams } from "react-router-dom";
+import {
+  FormField,
+  PageHeading,
+  EmptyState,
+} from "../../../../../shared-ui/src/ui";
+import { RecordForm } from "../../../components/ui/RecordForm";
+import { useSessionCheckout } from "../../sessions/components/EndSession";
+import { ExtendForm } from "../../sessions/pages/Sessions";
+import { useCafeUpdate } from "../../../services/cafe";
+import {
+  activeFor,
+  cleanExpired,
+  pauseSession,
+  resumeSession,
+  start,
+} from "../../../services/sessions";
+import type { Cafe, StationType, Status } from "../../../types";
+
+import { useAuth } from "../../../../../shared-ui/src/store";
+import { useClock } from "../../../../../shared-ui/src/ui";
+import {
+  floorLayout,
+  overlaps,
+  type FloorSelection,
+} from "../../../../../shared-ui/src/floor";
+import { LayoutEditor } from "../components/LayoutEditor";
+import { GroupBooking, floorStatus } from "../components/GroupBooking";
+
+import { useToasts } from "../../../../../shared-ui/src/store";
+import { ArenaPlan } from "../components/ArenaPlan";
+import { ArenaSlot } from "../components/ArenaSlot";
+import { ArenaDetails } from "../components/ArenaDetails";
+import { ArenaViews } from "../components/ArenaViews";
+import {
+  bookingTime,
+  stationLabel,
+  statuses,
+  type ArenaStation,
+} from "../components/arena";
+import "../arena.css";
+const viewNames = ["Floor Plan", "Cards", "List"] as const;
+const stationTypes: ("All" | StationType)[] = [
+  "All",
+  "PC",
+  "PS5",
+  "Xbox",
+  "VIP room",
+];
+export function Floor({ data }: { data: Cafe }) {
+  const navigate = useNavigate();
+  const { stationId: id = "" } = useParams();
+  const setId = (value: string) =>
+    navigate(value ? "/floor/" + value : "/floor");
+  const [group, setGroup] = useState<FloorSelection | null>(null);
+  const [editing, setEditing] = useState(false);
+  const [view, setView] = useState<(typeof viewNames)[number]>(() =>
+    window.matchMedia("(max-width: 680px)").matches ? "Cards" : "Floor Plan",
+  );
+  const [type, setType] = useState<StationType | "All">("All");
+  const [status, setStatus] = useState<Status | "All">("All");
+  const [slot, setSlot] = useState("");
+  const [hours, setHours] = useState(1);
+  const [extra, setExtra] = useState<string[]>([]);
+  const [groupMode, setGroupMode] = useState(false);
+  const notify = useToasts((s) => s.notify);
+  const role = useAuth((s) => s.user?.role);
+  const now = useClock();
+  const [action, setAction] = useState("");
+  const openCheckout = useSessionCheckout((s) => s.open);
+  const stop = (sessionId: string) => openCheckout([sessionId]);
+  const { save, busy: localBusy } = useCafeUpdate();
+  const { act, busy: liveBusy } = useSessionAction();
+  const busy = localBusy || liveBusy;
+  const station = data.stations.find((s) => s.id === id);
+  const session = activeFor(data, id);
+  const close = () => setAction("");
+  function change(operation: "pause" | "lock") {
+    if (!station || !session) return;
+    if (operation === "lock") {
+      void act("/devices/commands/dispatch", {
+        deviceId: station.id, commandType: station.locked ? "UNLOCK" : "LOCK",
+        reason: "Floor operator action", expirySeconds: 300,
+      }, () => { notify("Command queued."); close(); });
+      return;
+    }
+    void act("/sessions/" + session.id + (session.state === "Paused" ? "/resume" : "/pause"), undefined, close);
+  }
+
+  const zones = data.floorLayout ?? floorLayout(data.stations);
+  const zoneByStation = new Map(
+    zones.flatMap((zone) =>
+      zone.rows.flatMap((row) => row.seats.map((id) => [id, zone] as const)),
+    ),
+  );
+  const relevantBookings = data.bookings
+    .filter((b) => b.state === "Confirmed")
+    .sort((a, b) => bookingTime(a) - bookingTime(b));
+  const slotStart = slot ? Date.parse(slot) : now;
+  const items: ArenaStation[] = data.stations.map((station) => {
+    const session = activeFor(data, station.id);
+    const remaining = session
+      ? session.state === "Paused"
+        ? (session.remaining ?? 0)
+        : Math.max(0, session.ends - now)
+      : 0;
+    const progress = session
+      ? Math.min(
+          1,
+          remaining /
+            Math.max(1, session.plannedMs ?? session.ends - session.started),
+        )
+      : 0;
+    const state = floorStatus(data, station.id, slot, hours);
+    const bookings = relevantBookings.filter((b) => b.station === station.id);
+    const reservation =
+      bookings.find((b) =>
+        overlaps(slotStart, hours, bookingTime(b), b.hours ?? 1),
+      ) ?? bookings.find((b) => bookingTime(b) >= now);
+    const games = data.games.filter(
+      (g) => g.platform === station.type && g.status === "Installed",
+    );
+    return {
+      ...station,
+      status: state,
+      zone: zoneByStation.get(station.id),
+      session,
+      member: data.members.find((m) => m.id === session?.member),
+      reservation,
+      remaining,
+      progress,
+      game:
+        session && games.length
+          ? games[Math.abs(session.started) % games.length]?.name
+          : undefined,
+    };
+  });
+  const selectedIds = id ? [id, ...extra.filter((value) => value !== id)] : [];
+  const selected = selectedIds.flatMap((value) =>
+    items.filter((s) => s.id === value),
+  );
+  const selectionItems = selected.filter((s) => s.status === "Available");
+  const seatPrices = Object.fromEntries(
+    selectionItems.map((s) => [s.id, (s.zone?.rate ?? 120) * hours]),
+  );
+  const subtotal = Object.values(seatPrices).reduce((a, b) => a + b, 0);
+  const selection: FloorSelection = {
+    ids: selectionItems.map((s) => s.id),
+    labels: selectionItems.map(stationLabel),
+    seatPrices,
+    subtotal,
+    hours,
+    slot,
+    total: Math.round(subtotal * (100 + data.settings.tax)) / 100,
+  };
+  const typed = items.filter((s) => type === "All" || s.type === type);
+  const visible = typed.filter((s) => status === "All" || s.status === status);
+  function clear() {
+    setExtra([]);
+    setId("");
+  }
+  function pick(value: string, event?: MouseEvent) {
+    if (
+      !(
+        event &&
+        (groupMode || event.shiftKey || event.ctrlKey || event.metaKey)
+      ) ||
+      !id
+    ) {
+      setExtra([]);
+      setId(value);
+      return;
+    }
+    if (selectedIds.includes(value)) {
+      remove(value);
+      return;
+    }
+    if (selectedIds.length >= 10) {
+      notify("Choose up to 10 stations for a group.");
+      return;
+    }
+    if (
+      selected.some((s) => s.status !== "Available") ||
+      items.find((s) => s.id === value)?.status !== "Available"
+    ) {
+      notify("Group bookings require available stations.");
+      return;
+    }
+    setExtra([...extra, value]);
+  }
+  function remove(value: string) {
+    const rest = selectedIds.filter((s) => s !== value);
+    setExtra(rest.slice(1));
+    if (value === id) setId(rest[0] ?? "");
+  }
+  function startSelected(member: string, mode: "Prepaid" | "Postpaid") {
+    save((d) => {
+      cleanExpired(d);
+      if (floorStatus(d, id, "", hours) !== "Available")
+        throw new Error("That station is no longer available.");
+      start(d, id, member, hours * 60, mode, seatPrices[id]);
+    }, "Your session is ready.");
+  }
+  function markAvailable() {
+    save((d) => {
+      const target = d.stations.find((s) => s.id === id);
+      if (!target || activeFor(d, id))
+        throw new Error("That station has an active session.");
+      target.status = "Available";
+      target.notes = undefined;
+    }, "Station is available.");
+  }
+  function reservationAction(operation: "check-in" | "cancel") {
+    const bookingId = selected[0]?.reservation?.id;
+    save(
+      (d) => {
+        const booking = d.bookings.find(
+          (b) => b.id === bookingId && b.state === "Confirmed",
+        );
+        const target = d.stations.find((s) => s.id === id);
+        if (!booking || !target)
+          throw new Error("This reservation has changed.");
+        if (operation === "cancel") {
+          booking.state = "Cancelled";
+          if (target.status === "Reserved") target.status = "Available";
+          return;
+        }
+        const duration = booking.hours ?? 1;
+        if (
+          bookingTime(booking) > Date.now() + 30 * 60000 ||
+          bookingTime(booking) + duration * 3600000 <= Date.now()
+        )
+          throw new Error(
+            "Check-in opens 30 minutes before the reservation and closes when it ends.",
+          );
+        if (
+          d.bookings.some(
+            (b) =>
+              b.id !== booking.id &&
+              b.station === id &&
+              b.state === "Confirmed" &&
+              overlaps(Date.now(), duration, bookingTime(b), b.hours ?? 1),
+          )
+        )
+          throw new Error("Another reservation overlaps this session.");
+        start(
+          d,
+          id,
+          booking.member,
+          duration * 60,
+          "Prepaid",
+          (zoneByStation.get(id)?.rate ?? 120) * duration,
+        );
+        booking.state = "Checked in";
+      },
+      operation === "cancel" ? "Reservation cancelled." : "Player checked in.",
+      () => {
+        if (operation === "check-in") setSlot("");
+      },
+    );
+  }
+  return (
+    <div className="arena-page stack">
+      <PageHeading
+        title="Live floor map"
+        description="Arena layout, live sessions and reservations."
+        actions={
+          (role === "Owner" || role === "Manager") &&
+          !editing && (
+            <button className="secondary" onClick={() => setEditing(true)}>
+              Floor layout editor
+            </button>
+          )
+        }
+      />
+      {editing ? (
+        <LayoutEditor data={data} close={() => setEditing(false)} />
+      ) : (
+        <>
+          <section
+            className="panel arena-toolbar stack"
+            aria-label="Floor controls"
+          >
+            <div className="row spread">
+              <div
+                className="row arena-live-stats"
+                aria-label="Live station counts"
+              >
+                {statuses.map((state) => (
+                  <span key={state} data-state={state}>
+                    <i /> {state}{" "}
+                    <strong>
+                      {
+                        data.stations.filter(
+                          (s) => floorStatus(data, s.id, "", 1) === state,
+                        ).length
+                      }
+                    </strong>
+                  </span>
+                ))}
+              </div>
+              <div className="row arena-chips" aria-label="View mode">
+                {viewNames.map((value) => (
+                  <button
+                    key={value}
+                    className="secondary"
+                    aria-pressed={view === value}
+                    onClick={() => setView(value)}
+                  >
+                    {value}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="row spread">
+              <div className="row arena-chips" aria-label="Station type">
+                {stationTypes.map((value) => (
+                  <button
+                    key={value}
+                    className="secondary"
+                    aria-pressed={type === value}
+                    onClick={() => setType(value)}
+                  >
+                    {value === "VIP room" ? "VIP" : value}
+                  </button>
+                ))}
+              </div>
+              <div className="row">
+                <button
+                  className="secondary"
+                  aria-pressed={groupMode}
+                  onClick={() => setGroupMode(!groupMode)}
+                >
+                  Group select
+                </button>
+                <ArenaSlot value={slot} onChange={setSlot} />
+              </div>
+            </div>
+            <div className="row arena-chips" aria-label="Station status filter">
+              {(["All", ...statuses] as const).map((value) => (
+                <button
+                  key={value}
+                  className="secondary"
+                  aria-pressed={status === value}
+                  onClick={() => setStatus(value)}
+                >
+                  {value === "All" ? "All statuses" : value}{" "}
+                  <span>
+                    {value === "All"
+                      ? typed.length
+                      : typed.filter((s) => s.status === value).length}
+                  </span>
+                </button>
+              ))}
+            </div>
+          </section>
+          <div className="arena-main">
+            <div className="arena-primary stack">
+              {view === "Floor Plan" ? (
+                visible.length ? (
+                  <ArenaPlan
+                    zones={zones}
+                    stations={visible}
+                    selected={selectedIds}
+                    onPick={pick}
+                    onStop={stop}
+                  />
+                ) : (
+                  <section className="panel">
+                    <EmptyState
+                      title="No stations match these filters"
+                      detail="Clear a filter to see the arena."
+                    />
+                  </section>
+                )
+              ) : (
+                <ArenaViews
+                  view={view}
+                  items={visible}
+                  selected={selectedIds}
+                  onPick={pick}
+                  onOpen={pick}
+                  onStop={stop}
+                />
+              )}
+              <small>
+                Use Group select or Shift- or Ctrl-click available stations to
+                create a group.
+              </small>
+            </div>
+            <ArenaDetails
+              data={data}
+              stations={items}
+              selected={selected}
+              selection={selection}
+              hours={hours}
+              setHours={setHours}
+              now={now}
+              busy={busy}
+              onClose={clear}
+              onRemove={remove}
+              onBook={() => {
+                if (slot && Date.parse(slot) <= Date.now()) {
+                  notify("Choose a future booking slot.");
+                  return;
+                }
+                setGroup(selection);
+              }}
+              onStart={startSelected}
+              onAction={(next) => {
+                if (next === "end" && session) {
+                  stop(session.id);
+                  return;
+                }
+                setAction(next);
+              }}
+              onChange={change}
+              onStatus={markAvailable}
+              onReservation={reservationAction}
+            />
+          </div>
+        </>
+      )}
+      {group && (
+        <GroupBooking
+          data={data}
+          selection={group}
+          close={() => setGroup(null)}
+          done={() => {
+            setGroup(null);
+            clear();
+          }}
+        />
+      )}
+      {action === "extend" && session && (
+        <ExtendForm session={session} close={close} />
+      )}{" "}
+      {action === "transfer" && (
+        <RecordForm
+          title="Transfer session"
+          close={close}
+          busy={busy}
+          submit={(v) =>
+            save(
+              (d) => {
+                const from = d.stations.find((s) => s.id === id);
+                const to = d.stations.find((s) => s.id === v.station);
+                const current = activeFor(d, id);
+                if (!from || !to || !current || to.status !== "Available")
+                  throw new Error("Select an available destination.");
+                current.station = to.id;
+                from.status = "Available";
+                to.status = "In Use";
+                to.locked = from.locked;
+                from.locked = false;
+              },
+              "Session transferred",
+              () => {
+                close();
+                setId(String(v.station));
+              },
+            )
+          }
+        >
+          <FormField label="New station">
+            <select name="station" required>
+              <option value="">Choose a station</option>
+              {data.stations
+                .filter((s) => s.status === "Available")
+                .map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.name}
+                  </option>
+                ))}
+            </select>
+          </FormField>
+        </RecordForm>
+      )}
+      {action === "message" && (
+        <RecordForm
+          title="Message player"
+          label="Send message"
+          close={close}
+          busy={busy}
+          submit={(v) =>
+            save(
+              (d) => {
+                d.notices.unshift({
+                  id: crypto.randomUUID(),
+                  title: "Message to " + station?.name,
+                  detail: String(v.message),
+                  read: false,
+                });
+              },
+              "Station message sent",
+              close,
+            )
+          }
+        >
+          <FormField label="Message">
+            <textarea name="message" maxLength={240} required />
+          </FormField>
+        </RecordForm>
+      )}
+    </div>
+  );
+}

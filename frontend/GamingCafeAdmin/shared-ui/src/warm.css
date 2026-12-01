@@ -1,0 +1,280 @@
+h1,
+h2,
+h3,
+.timer,
+.stat strong,
+.touch-card strong,
+.game-cover {
+  font-family: Rajdhani, Inter, sans-serif;
+  line-height: 1.23;
+}
+h1 {
+  font-size: clamp(1.9rem, 3.6vw, 2.75rem);
+  letter-spacing: -0.04em;
+}
+h2 {
+  font-size: 1.25rem;
+}
+h3 {
+  font-size: 1.08rem;
+}
+.panel {
+  background: color-mix(in srgb, var(--surface) 72%, transparent);
+  box-shadow: 0 6px 25px #0002;
+  transition:
+    border-color 0.2s,
+    box-shadow 0.2s,
+    translate 0.2s;
+}
+.panel:is(.stat, .station, .game-card, .touch-card):hover {
+  translate: 0 -2px;
+  box-shadow: 0 10px 24px #0006;
+}
+.primary,
+.secondary,
+.icon,
+.tabs button,
+.search-trigger {
+  border-radius: 100px;
+}
+.primary {
+  background: linear-gradient(
+    110deg,
+    var(--primary-pressed),
+    color-mix(in srgb, var(--primary) 88%, black)
+  );
+  border-color: var(--primary);
+}
+input,
+select,
+textarea {
+  border-radius: 13px;
+}
+.sidebar nav a {
+  border-radius: 14px;
+}
+.sidebar nav a.active {
+  background: linear-gradient(
+    100deg,
+    color-mix(in srgb, var(--primary) 35%, var(--surface)),
+    var(--raised)
+  );
+  box-shadow: inset 3px 0 var(--primary);
+}
+.centered {
+  background:
+    radial-gradient(ellipse at 74% 20%, var(--glow), transparent 59%),
+    radial-gradient(ellipse at 8% 90%, var(--canvas-glow), transparent 52%),
+    linear-gradient(140deg, var(--canvas), var(--surface));
+}
+.heading p {
+  max-width: 70ch;
+  margin-top: 8px;
+}
+.empty-art {
+  width: 76px;
+  height: 62px;
+  color: var(--accent);
+}
+.split-login {
+  display: grid;
+  min-height: 100dvh;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+}
+.split-login .centered {
+  padding: clamp(16px, 4vw, 60px);
+}
+.login-art {
+  min-height: 100%;
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  gap: 30px;
+  text-align: center;
+  padding: 48px;
+  background:
+    radial-gradient(ellipse at 25% 85%, var(--canvas-glow), transparent 64%),
+    radial-gradient(ellipse at 65% 25%, var(--glow), transparent 64%),
+    var(--canvas);
+  color: var(--ink);
+}
+.login-art h2 {
+  font-size: clamp(1.5rem, 4vw, 3rem);
+  max-width: 16ch;
+}
+.avatar {
+  display: inline-grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  flex: none;
+  border-radius: 50%;
+  color: #fff;
+  background: linear-gradient(135deg, var(--primary-pressed), var(--raised));
+  font-weight: 700;
+  font-size: 0.72rem;
+}
+tr:nth-child(even) .avatar {
+  background: linear-gradient(135deg, var(--raised), var(--primary-pressed));
+}
+.tier-badge {
+  border: 1px solid currentColor;
+  border-radius: 99px;
+  padding: 3px 9px;
+  font-size: 0.78rem;
+  color: var(--accent);
+}
+.tier-badge[data-tier="Gold"] {
+  color: var(--gold);
+}
+.tier-badge[data-tier="Bronze"] {
+  color: var(--muted);
+}
+.dashboard-actions {
+  margin-top: 4px;
+}
+.member-highlights {
+  margin-bottom: 16px;
+}
+.shell .overview-banner {
+  background:
+    radial-gradient(ellipse at 92% 0%, var(--glow), transparent 68%),
+    radial-gradient(ellipse at 4% 110%, var(--canvas-glow), transparent 62%),
+    var(--surface);
+}
+.activity time {
+  margin-left: auto;
+  white-space: nowrap;
+  color: var(--muted);
+  font-size: 0.75rem;
+}
+.lock-welcome {
+  padding: 16px;
+  border-radius: 18px;
+  background: linear-gradient(
+    130deg,
+    color-mix(in srgb, var(--primary) 22%, var(--surface)),
+    var(--surface)
+  );
+}
+.client-lock .panel {
+  padding: 24px;
+}
+.client-lock button,
+.client-lock input {
+  min-height: 48px;
+}
+.kiosk .attract {
+  background:
+    radial-gradient(ellipse at 89% 12%, var(--glow), transparent 66%),
+    radial-gradient(ellipse at 10% 100%, var(--canvas-glow), transparent 62%),
+    var(--surface);
+}
+.kiosk .promo {
+  color: var(--gold);
+  border-color: var(--gold);
+}
+@media (max-width: 700px) {
+  .split-login {
+    grid-template-columns: 1fr;
+  }
+  .login-art {
+    display: none;
+  }
+  .split-login .centered {
+    min-height: 100dvh;
+  }
+}
+/* Shared arena treatments */
+.shell .sidebar,
+.shell .topbar {
+  background: var(--canvas);
+}
+.shell .topbar {
+  border-bottom: 1px solid color-mix(in srgb, var(--primary) 65%, var(--border));
+}
+.shell .sidebar nav a.active {
+  box-shadow:
+    inset 3px 0 var(--primary),
+    0 0 12px var(--glow);
+}
+.panel {
+  background-color: var(--surface);
+  box-shadow:
+    inset 0 1px rgb(255 255 255 / 5%),
+    0 8px 28px #0004;
+}
+.panel:is(.stat, .seat-board, .seat-checkout),
+.overview-banner,
+.kiosk .attract {
+  border-top-color: color-mix(in srgb, var(--primary) 78%, var(--border));
+  position: relative;
+}
+.panel.seat-checkout {
+  position: sticky;
+}
+.stat::after,
+.overview-banner::after,
+.kiosk .attract::after {
+  content: "";
+  position: absolute;
+  top: -1px;
+  right: -1px;
+  width: 23px;
+  height: 23px;
+  background: var(--primary);
+  clip-path: polygon(0 0, 100% 0, 100% 100%, 87% 100%, 87% 13%, 0 13%);
+  pointer-events: none;
+}
+.primary {
+  border-radius: 4px 13px 4px 13px;
+}
+.primary:hover {
+  border-color: var(--primary-hover);
+  box-shadow: 0 0 19px var(--glow);
+}
+.primary:active {
+  background: var(--primary-pressed);
+}
+.dashboard-actions a {
+  border-radius: 99px;
+}
+.tabs button {
+  position: relative;
+  overflow: hidden;
+}
+.tabs button::after {
+  content: "";
+  position: absolute;
+  inset: auto 16% 0;
+  height: 2px;
+  background: var(--primary-hover);
+  transform: scaleX(0);
+  transition: transform 180ms ease;
+}
+.tabs button[data-state="active"]::after {
+  transform: scaleX(1);
+}
+.chart h2,
+.panel h2,
+.seat-zone h3 {
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+.badge[data-status="In Use"],
+.badge[data-status="Active"] {
+  color: var(--accent);
+}
+.badge[data-status="Maintenance"],
+.badge[data-status="Preparing"],
+.badge[data-status="Offline"] {
+  color: var(--muted);
+}
+.client-lock .lock-icon,
+.hud .timer {
+  color: var(--accent);
+}
+.kiosk .promo {
+  color: var(--accent);
+  border-color: var(--primary);
+}

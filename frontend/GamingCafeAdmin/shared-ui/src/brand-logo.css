@@ -1,0 +1,39 @@
+.brand-logo {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font:
+    700 1.65rem/1.05 Rajdhani,
+    Inter,
+    sans-serif;
+  letter-spacing: 0.08em;
+  white-space: nowrap;
+}
+
+.brand-logo > svg {
+  flex: none;
+}
+
+.brand-logo small {
+  display: block;
+  color: var(--muted);
+  font:
+    600 0.65rem/1.2 Inter,
+    sans-serif;
+  letter-spacing: 0.04em;
+}
+
+.brand-logo-glow {
+  display: inline-flex;
+  background: radial-gradient(
+    ellipse 60px 60px at 60px center,
+    #e11d2e30,
+    transparent
+  );
+}
+
+@media print {
+  .brand-logo svg path {
+    stroke: #0a0a0c;
+  }
+}

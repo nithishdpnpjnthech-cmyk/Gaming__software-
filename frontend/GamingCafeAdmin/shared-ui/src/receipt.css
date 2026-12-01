@@ -1,0 +1,37 @@
+@media print {
+  body:has(.session-receipt-dialog) * {
+    visibility: hidden;
+  }
+  body:has(.session-receipt-dialog) .session-receipt-print,
+  body:has(.session-receipt-dialog) .session-receipt-print * {
+    visibility: visible;
+    color: #000 !important;
+  }
+  body:has(.session-receipt-dialog) .session-receipt-dialog {
+    position: absolute !important;
+    inset: 0 auto auto 0 !important;
+    transform: none !important;
+    border: 0;
+    overflow: visible;
+    max-height: none;
+    width: 100%;
+  }
+  body:has(.session-receipt-dialog) .session-receipt-print {
+    background: #fff;
+    padding: 20px;
+  }
+}
+
+@media print {
+  body:has(.thermal-receipt) .thermal-receipt {
+    width: 80mm;
+    max-width: 100%;
+    padding: 4mm;
+    font-size: 9pt;
+    gap: 2mm;
+  }
+  .thermal-receipt .row {
+    flex-wrap: nowrap;
+    align-items: baseline;
+  }
+}

@@ -1,0 +1,114 @@
+export const roles = ["Owner", "Manager", "Cashier"] as const;
+export type Role = (typeof roles)[number];
+export const stationTypes = ["PC", "PS5", "Xbox", "VIP room"] as const;
+export type StationType = (typeof stationTypes)[number];
+export type Status =
+  "Available" | "In Use" | "Reserved" | "Maintenance" | "Offline";
+export interface Station {
+  id: string;
+  name: string;
+  type: StationType;
+  status: Status;
+  locked?: boolean;
+  notes?: string;
+}
+export type PaymentMode = "Cash" | "UPI" | "Card" | "Wallet";
+export interface Session {
+  usedMs?: number;
+  billingStarted?: number;
+  plannedMs?: number;
+  rate?: number;
+  payment?: PaymentMode;
+  invoiceId?: string;
+  awaitingCheckout?: boolean;
+  id: string;
+  station: string;
+  member: string;
+  started: number;
+  ends: number;
+  mode: "Prepaid" | "Postpaid";
+  state: "Active" | "Paused" | "Ended";
+  remaining?: number;
+  amount: number;
+}
+export interface Member {
+  birthday?: string;
+  id: string;
+  name: string;
+  phone: string;
+  wallet: number;
+  points: number;
+  tier: "Bronze" | "Silver" | "Gold";
+  banned: boolean;
+  joined: number;
+}
+export interface MenuItem {
+  id: string;
+  name: string;
+  category: string;
+  price: number;
+  stock: number;
+}
+export interface Booking {
+  hours?: number;
+  id: string;
+  station: string;
+  member: string;
+  date: string;
+  time: string;
+  state: "Confirmed" | "Cancelled" | "Checked in";
+}
+export interface Staff {
+  id: string;
+  name: string;
+  role: Role;
+  shift: string;
+  present: boolean;
+}
+export interface Tournament {
+  id: string;
+  name: string;
+  game: string;
+  date: string;
+  prize: number;
+  players: string[];
+  results?: string[];
+}
+export interface Order {
+  sessionId?: string;
+  invoiceId?: string;
+  price?: number;
+  id: string;
+  item: string;
+  station: string;
+  state: "Pending" | "Preparing" | "Delivered";
+}
+export interface Game {
+  id: string;
+  name: string;
+  category: string;
+  platform: StationType;
+  status: string;
+  color: string;
+}
+export interface Notice {
+  id: string;
+  title: string;
+  detail: string;
+  read: boolean;
+}
+export interface Plan {
+  id: string;
+  name: string;
+  minutes: number;
+  price: number;
+}
+export interface Settings {
+  business: string;
+  hours: string;
+  tax: number;
+  coupon: string;
+  discount: number;
+  stationGroups: string;
+  alerts: boolean;
+}
