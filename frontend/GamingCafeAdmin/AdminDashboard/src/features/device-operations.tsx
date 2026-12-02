@@ -1,0 +1,408 @@
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { Link, useSearchParams } from "react-router-dom";
+import { Activity, Lock, Unlock, Power, RotateCw, Moon, Timer, Radio } from "lucide-react";
+import { DataTable, Drawer, EmptyState, FormField, Modal, PageHeading, QueryState, StatusBadge } from "../../../shared-ui/src/ui";
+import { useAuth, useToasts } from "../../../shared-ui/src/store";
+import { devices, type PendingDevice } from "../../../src/services/devices";
+import { deviceOperations } from "../services/device-operations";
+import { commands } from "../../../src/services/commands";
+import { readApiError } from "../../../src/services/api-error";
+import type { AuditLog, Device, DeviceCommand } from "../../../src/types";
+
+const keys = {
+  pending: ["device-operations", "pending"],
+  devices: ["device-operations", "devices"],
+  audit: ["device-operations", "audit"],
+  history: ["device-operations", "history"],
+};
+const unsupported = "Not supported by the server yet";
+const time = (value?: string | null) => value ? new Date(value).toLocaleString() : "Unavailable";
+const presence = (device: Device) => device.isOnline ? "Online" : "Offline";
+const searchDevice = (device: Device | PendingDevice, term: string) =>
+  [device.displayName, device.deviceCode, device.hostname].some(value => value?.toLowerCase().includes(term.trim().toLowerCase()));
+
+export function usePendingDevices({ enabled = true, announce = false } = {}) {
+  const query = useQuery({ queryKey: keys.pending, enabled, queryFn: ({ signal }) => deviceOperations.pending(signal), refetchInterval: 15000, retry: false });
+  const notify = useToasts(s => s.notify);
+  const seen = useRef<Set<string>>();
+  useEffect(() => {
+    if (!announce || !query.data) return;
+    if (seen.current && query.data.some(device => !seen.current?.has(device.id))) {
+      notify("New device waiting for approval");
+    }
+    seen.current = new Set(query.data.map(device => device.id));
+  }, [announce, notify, query.data]);
+  return query;
+}
+
+function useDevices() {
+  return useQuery({ queryKey: keys.devices, queryFn: () => devices.list(), refetchInterval: 15000, retry: false });
+}
+
+function useCanManage() {
+  const role = useAuth(s => s.user?.role);
+  return role === "Owner" || role === "Manager";
+}
+
+export function ApiFailure({ error, retry, announce = true }: { error: unknown; retry?: () => void; announce?: boolean }) {
+  const info = readApiError(error);
+  const notify = useToasts(s => s.notify);
+  useEffect(() => {
+    if (announce) notify(info.message);
+  }, [announce, error, info.message, notify]);
+  async function copy(id: string) {
+    try {
+      await navigator.clipboard.writeText(id);
+      notify("Correlation ID copied.");
+    } catch {
+      notify("Could not copy the correlation ID.");
+    }
+  }
+  return <div className="panel device-error" role="alert">
+    <strong>{info.message}</strong>
+    {info.correlationId && <small className="row">Correlation ID {info.correlationId}
+      <button className="secondary" onClick={() => void copy(info.correlationId!)}>Copy</button>
+    </small>}
+    {retry && <button className="secondary" onClick={retry}>Retry</button>}
+  </div>;
+}
+
+function LoadState({ query }: { query: { isError: boolean; isPending: boolean; error: unknown; refetch: () => unknown } }) {
+  if (query.isError) return <ApiFailure error={query.error} retry={() => void query.refetch()} />;
+  if (query.isPending) return <QueryState />;
+  return null;
+}
+
+function Unavailable({ children, title = unsupported }: { children: ReactNode; title?: string }) {
+  return <span className="device-unavailable" tabIndex={0} title={title} aria-disabled="true"
+    aria-label={typeof children === "string" ? children + ". " + title : title}>{children}</span>;
+}
+
+function AuditTable({ entries }: { entries: AuditLog[] }) {
+  if (!entries.length) return <EmptyState title="No audit entries" detail="No matching entries in the latest records." />;
+  return <DataTable rows={entries.map(entry => ({ ...entry, id: String(entry.id) }))} columns={[
+    { label: "Time", value: entry => time(entry.occurredAt) },
+    { label: "Action", value: entry => entry.action },
+    { label: "Requested by", value: entry => entry.username ?? "Unavailable" },
+    { label: "Target", value: entry => entry.targetId ?? "Unavailable" },
+    { label: "Details", value: entry => entry.details ?? "" },
+  ]} />;
+}
+
+function HistoryTable({ history }: { history: DeviceCommand[] }) {
+  if (!history.length) return <EmptyState title="No command history" detail="Command results will appear here." />;
+  return <DataTable rows={history} columns={[
+    { label: "Command", value: command => command.commandType },
+    { label: "Status", value: command => command.commandStatus, render: command => <StatusBadge status={command.commandStatus} /> },
+    { label: "Time", value: command => time(command.requestedAt) },
+    { label: "Requested by", value: command => command.requestedByUsername ?? "Unavailable" },
+    { label: "Result", value: command => command.errorMessage ?? (command.completedAt ? time(command.completedAt) : "Awaiting acknowledgement") },
+  ]} />;
+}
+
+function useHistory(id: string, refresh = false) {
+  return useQuery({
+    queryKey: [...keys.history, id],
+    enabled: !!id,
+    queryFn: () => commands.history(id),
+    retry: false,
+    refetchInterval: query => refresh || query.state.data?.some(command =>
+      ["PENDING", "DISPATCHED"].includes(command.commandStatus) && Date.parse(command.expiresAt) > Date.now()) ? 3000 : false,
+  });
+}
+
+function DeviceDetails({ id, close }: { id: string; close: () => void }) {
+  const canManage = useCanManage();
+  const detail = useQuery({ queryKey: [...keys.devices, id], queryFn: () => devices.get(id), retry: false });
+  const history = useHistory(id);
+  const audit = useQuery({ queryKey: keys.audit, queryFn: () => devices.auditLog(100), enabled: canManage, retry: false });
+  const visibleAudit = audit.data?.filter(entry => entry.targetId === id || history.data?.some(command => command.id === entry.targetId)) ?? [];
+  return <Drawer title={detail.data?.displayName ?? "Device details"} open onOpen={open => !open && close()}>
+    <div className="stack device-operations">
+      <LoadState query={detail} />
+      {detail.data && <dl className="device-details">{Object.entries(detail.data).map(([field, value]) =>
+        <div key={field}><dt>{field.replace(/([a-z])([A-Z])/g, "$1 $2")}</dt><dd>{value == null ? "Unavailable" :
+          typeof value === "object" ? <pre>{JSON.stringify(value, null, 2)}</pre> : String(value)}</dd></div>)}</dl>}
+      <h3>Recent commands</h3>
+      <LoadState query={history} />
+      {history.data && <HistoryTable history={history.data} />}
+      {canManage && <><h3>Recent audit entries</h3><LoadState query={audit} />
+        {audit.data && <AuditTable entries={visibleAudit} />}</>}
+    </div>
+  </Drawer>;
+}
+
+type Review = { kind: "approve" | "reject" | "rename" | "revoke"; id: string; name: string };
+
+export function DeviceApproval() {
+  const pending = usePendingDevices();
+  const inventory = useDevices();
+  const cache = useQueryClient();
+  const notify = useToasts(s => s.notify);
+  const canManage = useCanManage();
+  const [tab, setTab] = useState("Pending");
+  const [filter, setFilter] = useState("All");
+  const [search, setSearch] = useState("");
+  const [details, setDetails] = useState("");
+  const [review, setReview] = useState<Review>();
+  const [name, setName] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [reviewError, setReviewError] = useState<unknown>();
+  const all = inventory.data ?? [];
+  const pendingRows = pending.data ?? [];
+  const approved = all.filter(device => device.registrationStatus === "APPROVED");
+  const archived = all.filter(device => ["REJECTED", "REVOKED"].includes(device.registrationStatus));
+  const counts = [pendingRows.length, approved.length, archived.length, all.length];
+  const displayed = (tab === "Approved" ? approved : tab === "All" ? all : archived).filter(device =>
+    searchDevice(device, search) && (filter === "All" || presence(device) === filter));
+  const cards = pendingRows.filter(device => searchDevice(device, search) && filter !== "Online");
+  const startReview = (kind: Review["kind"], device: Device | PendingDevice) => {
+    setReview({ kind, id: device.id, name: device.displayName });
+    setName(kind === "rename" ? device.displayName : "");
+    setReviewError(undefined);
+  };
+  async function submit() {
+    if (!review || !canManage || busy) return;
+    setBusy(true);
+    setReviewError(undefined);
+    try {
+      if (review.kind === "rename") {
+        await devices.rename(review.id, name.trim());
+      } else if (review.kind === "revoke") {
+        await devices.revoke(review.id);
+      } else {
+        await deviceOperations.review(review.id, review.kind);
+        if (review.kind === "approve" && name.trim() && name.trim() !== review.name) {
+          setReview({ ...review, kind: "rename" });
+          notify("Device approved.");
+          await devices.rename(review.id, name.trim());
+        }
+      }
+      notify(review.kind === "approve" && name.trim() && name.trim() !== review.name ? "Device display name saved." : {
+        approve: "Device approved.", reject: "Device rejected.", rename: "Device renamed.", revoke: "Device revoked.",
+      }[review.kind]);
+      setReview(undefined);
+    } catch (error) {
+      setReviewError(error);
+    } finally {
+      setBusy(false);
+      void cache.invalidateQueries({ queryKey: ["device-operations"] });
+    }
+  }
+  const tabs = ["Pending", "Approved", "Rejected and Revoked", "All"];
+  return <section className="stack device-operations">
+    <PageHeading title="Device approval" />
+    <div className="row device-filters" aria-label="Device views">{tabs.map((item, index) =>
+      <button className={tab === item ? "primary" : "secondary"} key={item} aria-pressed={tab === item} onClick={() => setTab(item)}>
+        {item} <span>{counts[index]}</span>
+      </button>)}</div>
+    <div className="row device-filters">
+      <input aria-label="Search devices" placeholder="Search name, code, or hostname" value={search} onChange={event => setSearch(event.target.value)} />
+      {["All", "Online", "Offline"].map(value => <button key={value} className={filter === value ? "primary" : "secondary"}
+        aria-pressed={filter === value} onClick={() => setFilter(value)}>{value === "All" ? "Any presence" : value}</button>)}
+    </div>
+    <LoadState query={tab === "Pending" ? pending : inventory} />
+    {tab === "Pending" && pending.data && (cards.length ? <div className="device-card-grid">{cards.map(device => {
+      const nic = device.networkInterfaces.find(item => item.isPrimary) ?? device.networkInterfaces[0];
+      const minutes = Math.max(0, Math.floor((Date.now() - Date.parse(device.createdAt)) / 60000));
+      return <article className="panel stack device-pending-card" key={device.id}>
+        <div className="row spread"><h3>{device.displayName}</h3><StatusBadge status="Pending" /></div>
+        <dl className="device-details">
+          <div><dt>Hostname</dt><dd>{device.hostname ?? "Unavailable"}</dd></div>
+          <div><dt>OS</dt><dd>Unavailable</dd></div>
+          <div><dt>IP</dt><dd>{nic?.ipAddress ?? "Unavailable"}</dd></div>
+          <div><dt>MAC</dt><dd>{nic?.macAddress ?? "Unavailable"}</dd></div>
+          <div><dt>Agent version</dt><dd>{device.agentVersion ?? "Unavailable"}</dd></div>
+          <div><dt>First seen</dt><dd>{minutes < 1 ? "Just now" : minutes + " min ago"}</dd></div>
+        </dl>
+        <div className="row">
+          {canManage && <><button className="primary" onClick={() => startReview("approve", device)}>Approve</button>
+            <button className="secondary" onClick={() => startReview("reject", device)}>Reject</button></>}
+          <button className="secondary" onClick={() => setDetails(device.id)}>View details</button>
+        </div>
+      </article>;
+    })}</div> : <EmptyState title="No pending devices" detail="Devices matching these filters will appear here." />)}
+    {tab !== "Pending" && inventory.data && <DataTable rows={displayed} columns={[
+      { label: "Display name", value: device => device.displayName },
+      { label: "Presence", value: presence, render: device => <span><i className={device.isOnline ? "device-dot online" : "device-dot"} />{presence(device)}</span> },
+      { label: "Registration", value: device => device.registrationStatus, render: device => <StatusBadge status={device.registrationStatus} /> },
+      { label: "Last seen", value: device => time(device.status?.lastSeenAt) },
+      { label: "Agent", value: device => device.agentVersion ?? "Unavailable" },
+    ]} actions={device => <details className="device-row-actions">
+      <summary>Actions</summary>
+      <button className="secondary" onClick={() => setDetails(device.id)}>View details</button>
+      {canManage && <button className="secondary" onClick={() => startReview("rename", device)}>Rename</button>}
+      {canManage && device.registrationStatus === "APPROVED" && <>
+        <Link className="secondary" to={"/remote-commands?device=" + encodeURIComponent(device.id)}>Send command</Link>
+        <button className="secondary" onClick={() => startReview("revoke", device)}>Revoke</button>
+      </>}
+      <Unavailable>Assign to station</Unavailable><Unavailable>Delete device</Unavailable>
+    </details>} />}
+    <p className="device-muted">Station assignment and device deletion — Not available on the server yet.</p>
+    {details && <DeviceDetails id={details} close={() => setDetails("")} />}
+    {review && <Modal open title={review.kind[0].toUpperCase() + review.kind.slice(1) + " device"} onOpen={open => !open && !busy && setReview(undefined)}>
+      <form className="stack" onSubmit={event => { event.preventDefault(); void submit(); }}>
+        <p>{review.kind === "revoke" ? "Revoke access for " : review.kind === "reject" ? "Reject enrollment for " : "Device: "}{review.name}</p>
+        {(review.kind === "approve" || review.kind === "rename") && <FormField label={review.kind === "approve" ? "Display name (optional)" : "Display name"}>
+          <input value={name} onChange={event => setName(event.target.value)} />
+        </FormField>}
+        {reviewError != null && <ApiFailure error={reviewError} />}
+        <button className="primary" disabled={busy || (review.kind === "rename" && !name.trim())}>{busy ? "Saving…" : "Confirm"}</button>
+      </form>
+    </Modal>}
+  </section>;
+}
+
+const catalog = [
+  { type: "GET_STATUS", label: "Refresh status", description: "Request a fresh heartbeat.", icon: Activity },
+  { type: "LOCK", label: "Lock", description: "Show the workstation lock screen.", icon: Lock, confirm: true },
+  { type: "UNLOCK", label: "Unlock", description: "Dismiss the workstation lock screen.", icon: Unlock, confirm: true },
+  { type: "RESTART", label: "Restart", description: "Restart Windows.", icon: RotateCw, confirm: true },
+  { type: "SHUTDOWN", label: "Shut down", description: "Power off Windows.", icon: Power, confirm: true },
+  { type: "SLEEP", label: "Sleep", description: "Suspend Windows.", icon: Moon, confirm: true },
+  { type: "HIBERNATE", label: "Hibernate", description: "Hibernate Windows.", icon: Moon, confirm: true },
+  { type: "WAKE", label: "Wake", description: "Send a Wake-on-LAN packet to the device.", icon: Radio, unavailable: false },
+  ...[
+    ["START_SESSION", "Start session"],
+    ["PAUSE_SESSION", "Pause session"],
+    ["RESUME_SESSION", "Resume session"],
+    ["END_SESSION", "End session"],
+    ["UPDATE_SESSION_TIMER", "Update session timer"],
+  ].map(([type, label]) => ({ type, label, description: "Use Sessions to update the server's session state.", icon: Timer, unavailable: true })),
+];
+type CatalogCommand = (typeof catalog)[number];
+type DispatchRow = Awaited<ReturnType<typeof commands.dispatchBulk>>[number] & { name: string; online: boolean };
+
+function DispatchTargetStatus({ row }: { row: DispatchRow }) {
+  const history = useHistory(row.commandId ? row.deviceId : "");
+  const result = history.data?.find(command => command.id === row.commandId);
+  return <div className="device-result">
+    <strong>{row.name}</strong>
+    <span>{row.online ? "Online at dispatch" : "Offline at dispatch"}</span>
+    <StatusBadge status={result?.commandStatus ?? row.commandStatus ?? "Failed"} />
+    {(result?.errorMessage || row.message) && <small>{result?.errorMessage ?? row.message}</small>}
+    {history.isError && <button className="secondary" onClick={() => void history.refetch()}>Retry status</button>}
+  </div>;
+}
+
+export function RemoteCommands() {
+  const inventory = useDevices();
+  const [params] = useSearchParams();
+  const preselect = params.get("device") ?? "";
+  const [selected, setSelected] = useState<string[]>(preselect ? [preselect] : []);
+  const [search, setSearch] = useState("");
+  const [online, setOnline] = useState(false);
+  const [approved, setApproved] = useState(true);
+  const [reason, setReason] = useState("");
+  const [tab, setTab] = useState("Commands");
+  const [confirmation, setConfirmation] = useState<{ command: CatalogCommand; targets: Device[] }>();
+  const [result, setResult] = useState<DispatchRow[]>([]);
+  const [resultOpen, setResultOpen] = useState(false);
+  const [dispatchError, setDispatchError] = useState<unknown>();
+  const [busy, setBusy] = useState(false);
+  const canManage = useCanManage();
+  const notify = useToasts(s => s.notify);
+  const cache = useQueryClient();
+  const history = useHistory(selected.length === 1 ? selected[0] : "");
+  const audit = useQuery({ queryKey: keys.audit, queryFn: () => devices.auditLog(100), enabled: canManage && tab === "Activity", retry: false });
+  const all = inventory.data ?? [];
+  const targets = all.filter(device => selected.includes(device.id) && device.registrationStatus === "APPROVED");
+  const visible = all.filter(device => searchDevice(device, search) && (!online || device.isOnline) &&
+    (!approved || device.registrationStatus === "APPROVED"));
+
+  function toggle(id: string) {
+    setSelected(ids => ids.includes(id) ? ids.filter(other => other !== id) : [...ids, id].slice(0, 50));
+  }
+
+  async function dispatch(command: CatalogCommand, chosen: Device[]) {
+    if (!canManage || !chosen.length || chosen.length > 50 || busy || command.unavailable) return;
+    setBusy(true);
+    setDispatchError(undefined);
+    try {
+      const details = await deviceOperations.dispatch(chosen.map(device => device.id), command.type, reason.trim() || undefined);
+      setResult(details.map(row => {
+        const device = chosen.find(target => target.id === row.deviceId);
+        return { ...row, name: device?.displayName ?? row.deviceId, online: !!device?.isOnline };
+      }));
+      setResultOpen(chosen.length > 1);
+      if (chosen.length > 1) {
+        notify("Bulk dispatch results received.");
+      } else if (details[0]?.commandStatus === "FAILED") {
+        notify(details[0].message ?? "Command dispatch failed.");
+      } else if (details[0]?.commandStatus === "SUCCEEDED") {
+        notify("Wake-on-LAN packet sent.");
+      } else {
+        notify("Command dispatched. Waiting for the agent.");
+      }
+    } catch (error) {
+      setDispatchError(error);
+    } finally {
+      setConfirmation(undefined);
+      setBusy(false);
+      void cache.invalidateQueries({ queryKey: keys.history });
+      void cache.invalidateQueries({ queryKey: keys.audit });
+    }
+  }
+
+  return <section className="stack device-operations">
+    <PageHeading title="Remote commands" />
+    {canManage && <div className="row device-filters" aria-label="Command views">{["Commands", "Activity"].map(value =>
+      <button className={tab === value ? "primary" : "secondary"} key={value} aria-pressed={tab === value} onClick={() => setTab(value)}>{value}</button>)}</div>}
+    {tab === "Activity" && canManage ? <><LoadState query={audit} />{audit.data && <AuditTable entries={audit.data} />}</> : <>
+      {dispatchError != null && <ApiFailure error={dispatchError} retry={() => {
+        void inventory.refetch();
+        void cache.invalidateQueries({ queryKey: keys.history });
+      }} />}
+      <div className="device-command-layout">
+        <aside className="panel stack">
+          <h3>Target devices</h3>
+          <input placeholder="Search devices" aria-label="Search devices" value={search} onChange={event => setSearch(event.target.value)} />
+          <label><input type="checkbox" checked={online} onChange={event => setOnline(event.target.checked)} /> Online only</label>
+          <label><input type="checkbox" checked={approved} onChange={event => setApproved(event.target.checked)} /> Approved only</label>
+          {canManage && <div className="row device-filters">
+            <button className="secondary" onClick={() => setSelected(visible.filter(device => device.isOnline && device.registrationStatus === "APPROVED").slice(0, 50).map(device => device.id))}>Select all online</button>
+            <button className="secondary" onClick={() => setSelected([])}>Clear</button>
+          </div>}
+          <LoadState query={inventory} />
+          {inventory.data && !visible.length && <p>No devices match these filters.</p>}
+          <div className="stack device-targets">
+            {visible.map(device => <label key={device.id} className="device-target">
+              <input type={canManage ? "checkbox" : "radio"} name={canManage ? undefined : "history-device"}
+                disabled={busy || (canManage && (device.registrationStatus !== "APPROVED" || (selected.length >= 50 && !selected.includes(device.id))))}
+                checked={selected.includes(device.id)} onChange={() => canManage ? toggle(device.id) : setSelected([device.id])} />
+              <span>{device.displayName}<small>{device.deviceCode} / {presence(device)} / {device.registrationStatus}</small></span>
+            </label>)}
+          </div>
+          {canManage && <small>{targets.length} selected / 50 maximum</small>}
+        </aside>
+        <div className="panel stack">
+          <h3>Commands</h3>
+          {canManage ? <>
+            <FormField label="Reason (optional)"><input value={reason} disabled={busy} onChange={event => setReason(event.target.value)} /></FormField>
+            <div className="device-card-grid">{catalog.map(command => <button key={command.type} type="button" className="secondary device-command"
+              title={command.unavailable ? command.description : undefined} disabled={busy || !targets.length || command.unavailable}
+              onClick={() => command.confirm || targets.length > 1 ? setConfirmation({ command, targets }) : void dispatch(command, targets)}>
+              <command.icon size={18} /><span>{command.label}<small>{command.description}</small></span>
+            </button>)}</div>
+          </> : <p>You don't have permission to dispatch commands. Select a device to view its history.</p>}
+        </div>
+      </div>
+      <div className="panel stack">
+        <div className="row spread"><h3>Command history</h3>
+          <Unavailable title="Cancellation is not supported by the agent">Cancellation unavailable</Unavailable></div>
+        {selected.length === 1 ? <><LoadState query={history} />{history.data && <HistoryTable history={history.data} />}</>
+          : result.length ? result.map(row => <DispatchTargetStatus key={row.deviceId} row={row} />)
+            : <EmptyState title="No dispatch results" detail="Select a device to see its history, or send a batch to see results here." />}
+      </div>
+    </>}
+    {confirmation && <Modal open title={confirmation.command.label} onOpen={open => !open && !busy && setConfirmation(undefined)}>
+      <div className="stack"><p>Send {confirmation.command.label.toLowerCase()} to {confirmation.targets.length} {confirmation.targets.length === 1 ? "device" : "devices"}?</p>
+        <div className="row"><button className="secondary" disabled={busy} onClick={() => setConfirmation(undefined)}>Go back</button>
+          <button className="primary" disabled={busy} onClick={() => void dispatch(confirmation.command, confirmation.targets)}>{busy ? "Dispatching…" : "Confirm dispatch"}</button></div></div>
+    </Modal>}
+    {resultOpen && <Modal open title="Bulk dispatch results" onOpen={setResultOpen}>
+      <div className="stack">{result.map(row => <DispatchTargetStatus key={row.deviceId} row={row} />)}</div>
+    </Modal>}
+  </section>;
+}

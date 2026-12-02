@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { apiClient } from '../services/api';
+import { devices as deviceService } from '../services/devices';
 import { AuditLog } from '../types';
 import { FileText, RefreshCw, User } from 'lucide-react';
 
@@ -10,8 +10,8 @@ export const AuditLogsPage: React.FC = () => {
   const fetchLogs = async () => {
     setIsLoading(true);
     try {
-      const res = await apiClient.get<AuditLog[]>('/devices/logs/audit?limit=100');
-      setLogs(res.data);
+      const res = await deviceService.auditLog(100);
+      setLogs(res);
     } catch (err) {
       console.error(err);
     } finally {

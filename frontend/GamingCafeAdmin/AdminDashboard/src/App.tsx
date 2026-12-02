@@ -13,6 +13,8 @@ import {
   Wallet,
   LayoutDashboard,
   Monitor,
+  ShieldCheck,
+  Terminal,
   Timer,
   Receipt,
   Utensils,
@@ -63,6 +65,8 @@ import { minute } from "./services/sessions";
 import { EmptyState, useClock } from "../../shared-ui/src/ui";
 import "./admin.css";
 import "./shell.css";
+import { DeviceApproval, RemoteCommands, usePendingDevices } from "./features/device-operations";
+import "./features/device-operations.css";
 import { StartForm } from "./features/sessions/components/StartForm";
 import { DesignSystem } from "./features/design-system/pages/DesignSystem";
 import { Expenses } from "./features/operations/Expenses";
@@ -94,11 +98,17 @@ function Login() {
                 token: string;
                 user: { username: string; roles: string[] };
               }>("/auth/login", values);
+              const role: Role | undefined = data.user.roles.includes("SUPER_ADMIN") ? "Owner"
+                : data.user.roles.includes("ADMIN") ? "Manager"
+                : data.user.roles.includes("STAFF") ? "Cashier" : undefined;
+              if (!role) {
+                notify("You don't have permission to sign in to this dashboard.");
+                return;
+              }
               localStorage.setItem("gcms_token", data.token);
               localStorage.setItem("gcms_user", JSON.stringify(data.user));
               cache.clear();
-              signIn(data.user.username, data.user.roles.includes("SUPER_ADMIN") ? "Owner"
-                : data.user.roles.includes("ADMIN") ? "Manager" : "Cashier");
+              signIn(data.user.username, role);
               navigate("/", { replace: true });
             } catch { notify("Sign-in failed. Check your credentials and server connection."); }
           })}>
@@ -241,10 +251,17 @@ const modules: Module[] = [
   },
 ];
 
+// These pages use the device API and can load independently of the cafe snapshot.
+const deviceModules = [
+  { label: "Device approval", path: "/devices", icon: <ShieldCheck size={17} />, Screen: DeviceApproval },
+  { label: "Remote commands", path: "/remote-commands", icon: <Terminal size={17} />, Screen: RemoteCommands },
+];
+const deviceReadRoles: Role[] = ["Owner", "Manager", "Cashier"];
+
 const navigation = [
   {
     label: "Operations",
-    paths: ["/", "/floor", "/sessions", "/bookings", "/cash-drawer"],
+    paths: ["/", "/floor", "/sessions", "/bookings", "/cash-drawer", ...deviceModules.map(module => module.path)],
   },
   { label: "Sales", paths: ["/billing", "/food"] },
   { label: "People", paths: ["/members", "/staff"] },
@@ -338,6 +355,8 @@ function Dashboard() {
   const { pathname, search } = useLocation();
   const navigate = useNavigate();
   const { user, signOut } = useAuth();
+  const canReadDevices = !!user && deviceReadRoles.includes(user.role);
+  const pending = usePendingDevices({ enabled: canReadDevices, announce: true });
   const [starting, setStarting] = useState(false);
   const { branch, selectBranch } = useBranch();
   const closeCheckout = useSessionCheckout((s) => s.close);
@@ -349,7 +368,18 @@ function Dashboard() {
   const groups = navigation.map(({ label, paths }) => ({
     label,
     links: paths.flatMap((path) =>
-      modules.filter((module) => module.path === path && permitted(module)),
+      [
+        ...modules.filter(module => module.path === path && permitted(module)),
+        ...deviceModules.filter(module => module.path === path && canReadDevices).map(module => ({
+          ...module,
+          icon: module.path === "/devices" ? (
+            <span className="device-nav-icon">
+              {module.icon}
+              {pending.data !== undefined && <b title={pending.data.length + " pending devices"}>{pending.data.length}</b>}
+            </span>
+          ) : module.icon,
+        })),
+      ],
     ),
   }));
   groups.push({ label: "Developer", links: [designModule] });
@@ -423,6 +453,12 @@ function Dashboard() {
       {data && <Expiration data={data} showWarning={pathname !== "/"} />}
       {data && <SessionCheckout data={data} />}
       <Routes>
+        {deviceModules.map(({ path, Screen }) => (
+          <Route key={path} path={path} element={canReadDevices
+            ? <Screen />
+            : <EmptyState title="Access restricted" detail="This page is unavailable for your role." />}
+          />
+        ))}
         {(
           <Route path="/design-system" element={<DesignSystem />} />
         )}

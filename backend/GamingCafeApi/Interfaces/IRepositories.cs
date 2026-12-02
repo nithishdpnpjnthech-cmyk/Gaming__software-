@@ -19,6 +19,7 @@ public interface IUserRepository
 
 public interface IDeviceRepository
 {
+    Task<bool> HasActiveCredentialAsync(Guid id, string thumbprint, CancellationToken ct = default);
     Task<Device?> GetByIdAsync(Guid id, CancellationToken ct = default);
     Task<Device?> GetByCodeAsync(string deviceCode, CancellationToken ct = default);
     Task<List<Device>> GetAllAsync(string? status = null, CancellationToken ct = default);
@@ -40,7 +41,8 @@ public interface ICommandRepository
     Task<List<DeviceCommand>> GetByDeviceIdAsync(Guid deviceId, int limit = 50, CancellationToken ct = default);
     Task<List<DeviceCommand>> GetPendingCommandsForDeviceAsync(Guid deviceId, CancellationToken ct = default);
     Task AddCommandAsync(DeviceCommand command, CancellationToken ct = default);
-    Task UpdateCommandAsync(DeviceCommand command, CancellationToken ct = default);
+    Task<bool> MarkDispatchedAsync(DeviceCommand command, CancellationToken ct = default);
+    Task<bool> CompleteCommandAsync(DeviceCommand command, DeviceCommandLog log, CancellationToken ct = default);
     Task AddCommandLogAsync(DeviceCommandLog log, CancellationToken ct = default);
 }
 
@@ -67,6 +69,7 @@ public interface ISessionRepository
     Task<GamingSession?> GetActiveSessionForDeviceAsync(Guid deviceId, CancellationToken ct = default);
     Task<List<GamingSession>> GetAllSessionsAsync(string? status = null, int limit = 100, CancellationToken ct = default);
     Task<List<GamingSession>> GetActiveSessionsAsync(CancellationToken ct = default);
+    Task<Guid?> GetAssignedDeviceForStationAsync(Guid stationId, CancellationToken ct = default);
     Task CreateSessionAsync(GamingSession session, AuditLog auditLog, CancellationToken ct = default);
     Task UpdateSessionAsync(GamingSession session, CancellationToken ct = default);
 

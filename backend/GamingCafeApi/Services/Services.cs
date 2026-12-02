@@ -3,6 +3,9 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -277,13 +280,15 @@ public interface IDeviceService
 
 public class DeviceService : IDeviceService
 {
+    private readonly AgentConnections? _connections;
     private readonly IDeviceRepository _deviceRepo;
     private readonly ILogRepository _logRepo;
 
-    public DeviceService(IDeviceRepository deviceRepo, ILogRepository logRepo)
+    public DeviceService(IDeviceRepository deviceRepo, ILogRepository logRepo, AgentConnections? connections = null)
     {
         _deviceRepo = deviceRepo;
         _logRepo = logRepo;
+        _connections = connections;
     }
 
     public async Task<DeviceRegistrationResponseDto> RegisterDeviceAsync(DeviceRegistrationRequestDto request, CancellationToken ct = default)
@@ -481,6 +486,7 @@ public class DeviceService : IDeviceService
         device.RegistrationStatus = RegistrationStatuses.Rejected;
         device.UpdatedAt = DateTime.UtcNow;
         await _deviceRepo.UpdateAsync(device, ct);
+        _connections?.Disconnect(deviceId);
 
         foreach (var cred in device.Credentials)
         {
@@ -510,6 +516,7 @@ public class DeviceService : IDeviceService
         device.RegistrationStatus = RegistrationStatuses.Revoked;
         device.UpdatedAt = DateTime.UtcNow;
         await _deviceRepo.UpdateAsync(device, ct);
+        _connections?.Disconnect(deviceId);
 
         foreach (var cred in device.Credentials)
         {
@@ -570,17 +577,19 @@ public class DeviceCommandService : IDeviceCommandService
     private readonly IDeviceRepository _deviceRepo;
     private readonly ILogRepository _logRepo;
     private readonly IHubContext<AgentHub>? _hubContext;
+    private readonly AgentConnections? _connections;
 
     public DeviceCommandService(
         ICommandRepository commandRepo,
         IDeviceRepository deviceRepo,
         ILogRepository logRepo,
-        IHubContext<AgentHub>? hubContext = null)
+        IHubContext<AgentHub>? hubContext = null, AgentConnections? connections = null)
     {
         _commandRepo = commandRepo;
         _deviceRepo = deviceRepo;
         _logRepo = logRepo;
         _hubContext = hubContext;
+        _connections = connections;
     }
 
     public async Task<DeviceCommand?> DispatchCommandAsync(
@@ -593,17 +602,26 @@ public class DeviceCommandService : IDeviceCommandService
         if (device == null || device.RegistrationStatus != RegistrationStatuses.Approved)
             throw new InvalidOperationException("Commands can only be dispatched to approved devices.");
 
+        var wake = string.Equals(commandType, CommandTypes.Wake, StringComparison.OrdinalIgnoreCase);
+        var connectionId = _connections?.Find(deviceId);
+        var offline = !wake && (connectionId is null || _hubContext is null);
+        var error = wake ? await SendWakeAsync(device, ct) : offline ? "Device offline" : null;
+        var dispatched = !offline && (!wake || error is null);
+        var completed = offline || wake;
+        var now = DateTime.UtcNow;
         var command = new DeviceCommand
         {
             Id = Guid.NewGuid(),
             DeviceId = deviceId,
             RequestedBy = requestedBy,
             CommandType = commandType.ToUpper(),
-            CommandStatus = "DISPATCHED",
+            CommandStatus = error is not null ? "FAILED" : wake ? "SUCCEEDED" : "DISPATCHED",
             Reason = reason,
-            RequestedAt = DateTime.UtcNow,
-            ExpiresAt = DateTime.UtcNow.AddSeconds(expirySeconds),
-            DispatchedAt = DateTime.UtcNow
+            RequestedAt = now,
+            ExpiresAt = now.AddSeconds(expirySeconds),
+            DispatchedAt = dispatched ? now : null,
+            CompletedAt = completed ? now : null,
+            ErrorMessage = error
         };
 
         await _commandRepo.AddCommandAsync(command, ct);
@@ -611,24 +629,24 @@ public class DeviceCommandService : IDeviceCommandService
         await _commandRepo.AddCommandLogAsync(new DeviceCommandLog
         {
             CommandId = command.Id,
-            EventType = "DISPATCHED",
-            Details = $"Dispatched command {command.CommandType} to device {device.DeviceCode}",
+            EventType = command.CommandStatus,
+            Details = command.ErrorMessage ?? $"Dispatched command {command.CommandType} to device {device.DeviceCode}",
             EventTime = DateTime.UtcNow
         }, ct);
 
         await _logRepo.AddAuditLogAsync(new AuditLog
         {
             UserId = requestedBy,
-            Action = "COMMAND_DISPATCHED",
+            Action = error is null ? "COMMAND_DISPATCHED" : "COMMAND_DISPATCH_FAILED",
             TargetType = "DeviceCommand",
             TargetId = command.Id,
             Details = JsonSerializer.Serialize(new { deviceId, commandType, reason }),
             OccurredAt = DateTime.UtcNow
         }, ct);
 
-        if (_hubContext != null)
+        if (!wake && connectionId != null && _hubContext != null)
         {
-            await _hubContext.Clients.Group($"device_{deviceId}").SendAsync("ReceiveCommand", new DeviceCommandDto
+            await _hubContext.Clients.Client(connectionId).SendAsync("ReceiveCommand", new DeviceCommandDto
             {
                 CommandId = command.Id,
                 DeviceId = command.DeviceId,
@@ -641,25 +659,62 @@ public class DeviceCommandService : IDeviceCommandService
         return command;
     }
 
+    private static async Task<string?> SendWakeAsync(Device device, CancellationToken ct)
+    {
+        var nic = device.NetworkInterfaces.Where(nic => nic.WolEnabled && nic.WolSupported != false)
+            .OrderByDescending(nic => nic.IsPrimary)
+            .FirstOrDefault(nic => PhysicalAddress.TryParse(nic.MacAddress, out var mac) &&
+                mac.GetAddressBytes().Length == 6);
+        if (nic is null)
+            return "No Wake-on-LAN-enabled network interface is configured.";
+
+        var address = PhysicalAddress.Parse(nic.MacAddress).GetAddressBytes();
+        var packet = new byte[6 + (16 * address.Length)];
+        Array.Fill(packet, (byte)0xff, 0, 6);
+        for (var offset = 6; offset < packet.Length; offset += address.Length)
+            address.CopyTo(packet, offset);
+
+        try
+        {
+            using var udp = new UdpClient { EnableBroadcast = true };
+            await udp.SendAsync(packet, new IPEndPoint(IPAddress.Broadcast, 9), ct);
+            return null;
+        }
+        catch (SocketException)
+        {
+            return "Wake-on-LAN packet could not be sent.";
+        }
+    }
+
     public async Task<bool> AcknowledgeCommandAsync(CommandAckDto ack, CancellationToken ct = default)
     {
         var command = await _commandRepo.GetByIdAsync(ack.CommandId, ct);
         if (command == null || command.DeviceId != ack.DeviceId) return false;
 
-        command.CommandStatus = ack.Status.ToUpper();
+        var status = ack.Status.ToUpperInvariant();
+        // Older agents report EXPIRED when execution never starts.
+        if (status == "EXPIRED") status = "FAILED";
+        if (status is not ("SUCCEEDED" or "FAILED")) return false;
+        if (command.CommandStatus == status && command.DispatchedAt.HasValue) return true;
+        if (command.CommandStatus != "DISPATCHED") return false;
+
+        command.CommandStatus = status;
         command.CompletedAt = ack.ExecutedAtUtc;
         command.ErrorMessage = ack.ErrorMessage;
 
-        await _commandRepo.UpdateCommandAsync(command, ct);
-
-        await _commandRepo.AddCommandLogAsync(new DeviceCommandLog
+        var applied = await _commandRepo.CompleteCommandAsync(command, new DeviceCommandLog
         {
             CommandId = command.Id,
-            EventType = ack.Status.ToUpper(),
+            EventType = status,
             Details = ack.ErrorMessage ?? "Command acknowledged by agent",
             EventTime = DateTime.UtcNow
         }, ct);
+        if (!applied)
+            return command.CommandStatus == status && command.DispatchedAt.HasValue;
 
+        if (_hubContext is not null)
+            await _hubContext.Clients.Group("AdminDashboard")
+                .SendAsync("CommandAcknowledged", new { ack.CommandId, ack.DeviceId });
         return true;
     }
 
@@ -965,12 +1020,22 @@ public class GamingSessionService : IGamingSessionService
 
     public async Task<GamingSessionDto> StartSessionAsync(StartSessionRequestDto request, Guid adminUserId, CancellationToken ct = default)
     {
-        var device = await _deviceRepo.GetByIdAsync(request.DeviceId, ct);
+        var deviceId = request.DeviceId;
+        if (request.StationId is Guid stationId)
+        {
+            var assignedDevice = await _sessionRepo.GetAssignedDeviceForStationAsync(stationId, ct);
+            if (!assignedDevice.HasValue ||
+                (deviceId != Guid.Empty && deviceId != assignedDevice.Value))
+                throw new InvalidOperationException("Select an active station with the approved device assigned.");
+            deviceId = assignedDevice.Value;
+        }
+
+        var device = await _deviceRepo.GetByIdAsync(deviceId, ct);
         if (device == null || device.RegistrationStatus != RegistrationStatuses.Approved)
             throw new InvalidOperationException("Session can only be started on an approved PC.");
 
         // Check if there is already an active session on this PC
-        var existingActive = await _sessionRepo.GetActiveSessionForDeviceAsync(request.DeviceId, ct);
+        var existingActive = await _sessionRepo.GetActiveSessionForDeviceAsync(deviceId, ct);
         if (existingActive != null)
             throw new InvalidOperationException($"PC {device.DeviceCode} already has an active or paused session ({existingActive.Id}).");
 
@@ -990,7 +1055,8 @@ public class GamingSessionService : IGamingSessionService
         var session = new GamingSession
         {
             Id = Guid.NewGuid(),
-            DeviceId = request.DeviceId,
+            DeviceId = deviceId,
+            StationId = request.StationId,
             CustomerId = request.CustomerId,
             CustomerName = customer?.Name ?? request.CustomerName,
             CustomerPhone = customer is null ? request.CustomerPhone : customer.Phone,

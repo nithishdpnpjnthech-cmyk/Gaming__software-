@@ -1,3 +1,4 @@
+import { commands } from "../../../../../src/services/commands";
 import { useSessionAction } from "../../../services/live";
 import { useState, type MouseEvent } from "react";
 import { useNavigate, useParams } from "react-router-dom";
@@ -72,7 +73,7 @@ export function Floor({ data }: { data: Cafe }) {
   const openCheckout = useSessionCheckout((s) => s.open);
   const stop = (sessionId: string) => openCheckout([sessionId]);
   const { save, busy: localBusy } = useCafeUpdate();
-  const { act, busy: liveBusy } = useSessionAction();
+  const { act, run, busy: liveBusy } = useSessionAction();
   const busy = localBusy || liveBusy;
   const station = data.stations.find((s) => s.id === id);
   const session = activeFor(data, id);
@@ -80,10 +81,10 @@ export function Floor({ data }: { data: Cafe }) {
   function change(operation: "pause" | "lock") {
     if (!station || !session) return;
     if (operation === "lock") {
-      void act("/devices/commands/dispatch", {
+      void run(() => commands.dispatch({
         deviceId: station.id, commandType: station.locked ? "UNLOCK" : "LOCK",
         reason: "Floor operator action", expirySeconds: 300,
-      }, () => { notify("Command queued."); close(); });
+      }), () => { notify("Command dispatched."); close(); });
       return;
     }
     void act("/sessions/" + session.id + (session.state === "Paused" ? "/resume" : "/pause"), undefined, close);

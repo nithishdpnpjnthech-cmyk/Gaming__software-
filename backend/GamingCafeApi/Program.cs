@@ -4,7 +4,9 @@ using System.Linq;
 using System.Security.Authentication;
 using System.Threading.RateLimiting;
 using System.Threading.Tasks;
+using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.SignalR;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
@@ -112,8 +114,10 @@ builder.Services.AddHostedService<DeviceTimeoutBackgroundService>();
 builder.Services.AddHostedService<GamingCafe.Api.BackgroundServices.SessionTimerBackgroundService>();
 
 // SignalR Hardened for Production WSS
+builder.Services.AddSingleton<AgentConnections>();
 builder.Services.AddSignalR(options =>
 {
+    options.AddFilter<DeviceEnrollmentHubFilter>();
     options.EnableDetailedErrors = builder.Environment.IsDevelopment();
     options.KeepAliveInterval = TimeSpan.FromSeconds(5);
     options.ClientTimeoutInterval = TimeSpan.FromSeconds(15);
@@ -159,6 +163,17 @@ builder.Services.AddAuthentication(options =>
     // Extract JWT from SignalR query string
     options.Events = new JwtBearerEvents
     {
+        OnTokenValidated = async context =>
+        {
+            if (DeviceEnrollment.IsDevice(context.Principal) &&
+                !await DeviceEnrollment.IsCurrentAsync(context.Principal,
+                    context.HttpContext.RequestServices.GetRequiredService<IDeviceRepository>(),
+                    context.HttpContext.RequestAborted))
+            {
+                context.HttpContext.Items[typeof(DeviceEnrollment)] = true;
+                context.Fail("Device enrollment or credential is inactive.");
+            }
+        },
         OnMessageReceived = context =>
         {
             var accessToken = context.Request.Query["access_token"];
@@ -258,6 +273,15 @@ app.UseCors("AdminDashboardPolicy");
 app.UseRateLimiter();
 
 app.UseAuthentication();
+app.Use(async (context, next) =>
+{
+    if (context.Items.ContainsKey(typeof(DeviceEnrollment)))
+    {
+        await context.ChallengeAsync();
+        return;
+    }
+    await next(context);
+});
 app.UseAuthorization();
 
 app.MapControllers();

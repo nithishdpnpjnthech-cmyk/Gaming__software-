@@ -196,7 +196,7 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
     }
 
     [Fact]
-    public async Task DeviceJwt_IsBlockedFromAdminSessionsController_With403Forbidden()
+    public async Task UnknownDeviceJwt_IsRejectedFromAdminSessionsController()
     {
         var client = _factory.CreateClient();
         using var scope = _factory.Services.CreateScope();
@@ -217,6 +217,6 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
             PricingType = "HOURLY"
         });
 
-        resp.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        resp.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
     }
 }

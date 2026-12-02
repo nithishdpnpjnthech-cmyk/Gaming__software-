@@ -1,25 +1,8 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { isAxiosError } from 'axios';
 import { useAuth } from '../contexts/AuthContext';
-import { apiClient } from '../services/api';
+import { devices as deviceService, type PendingDevice } from '../services/devices';
 import { CheckCircle, XCircle, ShieldCheck, AlertCircle, RefreshCw } from 'lucide-react';
-
-interface PendingDevice {
-  id: string;
-  deviceCode: string;
-  displayName: string;
-  hostname?: string;
-  hardwareFingerprintHash?: string;
-  agentVersion?: string;
-  createdAt: string;
-  thumbprint?: string;
-  networkInterfaces?: Array<{
-    interfaceName?: string;
-    macAddress: string;
-    ipAddress?: string;
-    isPrimary: boolean;
-  }>;
-}
 
 export const PendingApprovalsPage: React.FC = () => {
   const { user } = useAuth();
@@ -38,12 +21,9 @@ export const PendingApprovalsPage: React.FC = () => {
     request.current = controller;
     if (showLoading) setIsLoading(true);
     try {
-      const res = await apiClient.get<PendingDevice[]>('/devices/approvals/pending', {
-        signal: controller.signal,
-        timeout: 10000,
-      });
+      const pending = await deviceService.pending(controller.signal);
       if (controller.signal.aborted) return;
-      setDevices(res.data);
+      setDevices(pending);
       setLoadError('');
     } catch (err) {
       if (!controller.signal.aborted) {
@@ -79,7 +59,7 @@ export const PendingApprovalsPage: React.FC = () => {
     request.current?.abort();
     request.current = undefined;
     try {
-      await apiClient.post(`/devices/approvals/${device.id}/${decision}`, undefined, { timeout: 10000 });
+      await deviceService.review(device.id, decision);
       setDevices(current => current.filter(item => item.id !== device.id));
       setNotice({ text: `${device.displayName} was ${decision === 'approve' ? 'approved' : 'rejected'}.` });
     } catch (err) {
@@ -154,7 +134,7 @@ export const PendingApprovalsPage: React.FC = () => {
                 </div>
                 <div className="flex justify-between">
                   <span className="text-slate-500">X.509 Certificate Thumbprint:</span>
-                  <span className="text-purple-400 font-mono truncate max-w-[200px]" title={device.thumbprint}>
+                  <span className="text-purple-400 font-mono truncate max-w-[200px]" title={device.thumbprint ?? undefined}>
                     {device.thumbprint || '—'}
                   </span>
                 </div>

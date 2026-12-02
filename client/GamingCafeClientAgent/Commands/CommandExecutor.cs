@@ -36,8 +36,7 @@ public class CommandExecutor : ICommandExecutor
         var ack = new CommandAckDto
         {
             CommandId = command.CommandId,
-            DeviceId = command.DeviceId,
-            ExecutedAtUtc = DateTime.UtcNow
+            DeviceId = command.DeviceId
         };
 
         if (command.ExpiresAtUtc < DateTime.UtcNow)
@@ -45,6 +44,7 @@ public class CommandExecutor : ICommandExecutor
             ack.Status = "EXPIRED";
             ack.ErrorMessage = "Command expired before execution.";
             _logger.LogWarning("Command {CommandId} ({Type}) expired.", command.CommandId, command.CommandType);
+            ack.ExecutedAtUtc = DateTime.UtcNow;
             return ack;
         }
 
@@ -139,6 +139,7 @@ public class CommandExecutor : ICommandExecutor
             ack.ErrorMessage = ex.Message;
         }
 
-        return await Task.FromResult(ack);
+        ack.ExecutedAtUtc = DateTime.UtcNow;
+        return ack;
     }
 }

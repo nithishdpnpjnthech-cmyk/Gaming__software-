@@ -9,6 +9,7 @@ using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
 using GamingCafe.Api.Data;
 using GamingCafe.Api.Interfaces;
+using GamingCafe.Api.Authentication;
 using GamingCafe.Api.Models;
 using GamingCafe.Api.Services;
 using GamingCafe.Shared.Constants;
@@ -318,7 +319,8 @@ public class DeviceCommandsController : ControllerBase
                 cmd.CommandType,
                 cmd.CommandStatus,
                 cmd.RequestedAt,
-                cmd.ExpiresAt
+                cmd.ExpiresAt,
+                cmd.ErrorMessage
             });
         }
         catch (ArgumentException ex)
@@ -356,7 +358,7 @@ public class DeviceCommandsController : ControllerBase
     [HttpPost("ack")]
     public async Task<IActionResult> Acknowledge([FromBody] CommandAckDto ack)
     {
-        if (User.IsInRole("Device") &&
+        if (DeviceEnrollment.IsDevice(User) &&
             (!Guid.TryParse(User.FindFirstValue("device_id"), out var deviceId) || deviceId != ack.DeviceId))
             return Forbid();
 
@@ -521,5 +523,49 @@ public class HealthController : ControllerBase
             DatabaseConnected = dbOk,
             ActiveConnections = 1
         });
+    }
+}
+
+[ApiController]
+[Route("api/devices/commands")]
+[Authorize(Roles = "SUPER_ADMIN,ADMIN")]
+public class BulkDeviceCommandsController(IDeviceCommandService commandService) : ControllerBase
+{
+    public record BulkDispatchRequest(Guid[] DeviceIds, string CommandType, string? Reason, int ExpirySeconds = 300);
+    public record BulkDispatchResult(Guid DeviceId, Guid? CommandId, string? CommandStatus, string? Message);
+
+    [HttpPost("dispatch-bulk")]
+    public async Task<IActionResult> DispatchBulk([FromBody] BulkDispatchRequest request)
+    {
+        if (request.DeviceIds is not { Length: >= 1 and <= 50 } || request.DeviceIds.Contains(Guid.Empty))
+            return BadRequest(new { message = "Provide between 1 and 50 valid device IDs." });
+
+        if (string.IsNullOrWhiteSpace(request.CommandType) ||
+            !CommandTypes.AllowedCommands.Contains(request.CommandType.ToUpper()) ||
+            request.ExpirySeconds is < 1 or > 3600)
+            return BadRequest(new { message = "Provide an allowed command and an expiry between 1 and 3600 seconds." });
+
+        var adminIdStr = User.FindFirstValue(ClaimTypes.NameIdentifier) ?? User.FindFirstValue("sub");
+        if (!Guid.TryParse(adminIdStr, out var adminId))
+            return Forbid();
+
+        var results = new List<BulkDispatchResult>();
+        foreach (var deviceId in request.DeviceIds.Distinct())
+        {
+            try
+            {
+                var command = await commandService.DispatchCommandAsync(
+                    deviceId, adminId, request.CommandType, request.Reason, request.ExpirySeconds);
+                results.Add(command is null
+                    ? new(deviceId, null, null, "Dispatch could not be confirmed.")
+                    : new(deviceId, command.Id, command.CommandStatus, command.ErrorMessage));
+            }
+            catch (InvalidOperationException ex)
+            {
+                results.Add(new(deviceId, null, null, ex.Message));
+            }
+        }
+
+        return Ok(results);
     }
 }

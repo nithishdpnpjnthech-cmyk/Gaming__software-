@@ -28,4 +28,20 @@
     <ProjectReference Include="..\..\client\GamingCafeClientShared\GamingCafe.Shared.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <None Include="..\..\Database\Scripts\maintenance\fail_expired_dispatched_commands.sql"
+          Link="fail_expired_dispatched_commands.sql" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="..\..\Database\Scripts\01_schema.sql;..\..\Database\Scripts\04_business_session_schema.sql;..\..\Database\Scripts\05_command_types_patch.sql;..\..\Database\Scripts\06_branch_foundation.sql;..\..\Database\Scripts\06_branch_foundation_rollback.sql"
+          Link="BranchFoundation/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="Fixtures\branch_foundation.sql"
+          Link="BranchFoundation/branch_foundation.sql" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="..\..\Database\Scripts\07_stations.sql;..\..\Database\Scripts\07_stations_rollback.sql"
+          Link="BranchFoundation/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="Fixtures\stations.sql"
+          Link="BranchFoundation/stations.sql" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
 </Project>

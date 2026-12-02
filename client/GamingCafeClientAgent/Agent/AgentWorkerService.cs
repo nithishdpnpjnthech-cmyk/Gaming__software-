@@ -31,7 +31,7 @@ public class AgentWorkerService : BackgroundService
     private DateTime _tokenExpiresAtUtc = DateTime.MinValue;
     private Guid _activeSessionId = Guid.Empty;
 
-    public const string AgentVersion = "1.0.0";
+    public const string AgentVersion = "1.0.1";
 
     public AgentWorkerService(
         IAgentConfigurationStore configStore,
@@ -284,10 +284,45 @@ public class AgentWorkerService : BackgroundService
         {
             _logger.LogInformation("Received server command: {CommandType} (ID: {CommandId})", cmd.CommandType, cmd.CommandId);
             var ack = await _commandExecutor.ExecuteCommandAsync(cmd);
-            if (_hubConnection.State == HubConnectionState.Connected)
+            if (cmd.CommandType.Equals(CommandTypes.GetStatus, StringComparison.OrdinalIgnoreCase) &&
+                ack.Status == "SUCCEEDED")
             {
-                await _hubConnection.InvokeAsync("AcknowledgeCommand", ack);
+                try
+                {
+                    if (!await SendRequestedHeartbeatAsync())
+                        throw new InvalidOperationException("Agent heartbeat could not be sent.");
+                }
+                catch (Exception ex)
+                {
+                    ack.Status = "FAILED";
+                    ack.ErrorMessage = ex.Message;
+                }
+                ack.ExecutedAtUtc = DateTime.UtcNow;
             }
+            try
+            {
+                if (_hubConnection.State == HubConnectionState.Connected)
+                {
+                    await _hubConnection.InvokeAsync("AcknowledgeCommand", ack);
+                    return;
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "SignalR acknowledgement failed for {CommandId}", cmd.CommandId);
+            }
+
+            try
+            {
+                if (_currentJwtToken is { } token && await _apiClient.AcknowledgeCommandAsync(ack, token, ct))
+                    return;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "HTTP acknowledgement failed for {CommandId}", cmd.CommandId);
+            }
+
+            _logger.LogWarning("Acknowledgement could not be delivered for {CommandId}", cmd.CommandId);
         });
 
         // Gaming Session lifecycle notifications
@@ -374,17 +409,18 @@ public class AgentWorkerService : BackgroundService
             await _ipcServer.BroadcastMessageAsync("LOCK", new { reason = session.Reason });
         });
 
-        _hubConnection.On("RequestHeartbeat", async () =>
+        async Task<bool> SendRequestedHeartbeatAsync()
         {
-            if (_configStore.Config.BackendDeviceId.HasValue)
-            {
-                var heartbeat = _hardwareMonitor.CollectTelemetry(_configStore.Config.BackendDeviceId.Value, AgentVersion);
-                if (_hubConnection.State == HubConnectionState.Connected)
-                {
-                    await _hubConnection.InvokeAsync("SendHeartbeat", heartbeat);
-                }
-            }
-        });
+            if (_configStore.Config.BackendDeviceId is not Guid deviceId ||
+                _hubConnection.State != HubConnectionState.Connected)
+                return false;
+
+            var heartbeat = _hardwareMonitor.CollectTelemetry(deviceId, AgentVersion);
+            await _hubConnection.InvokeAsync("SendHeartbeat", heartbeat);
+            return true;
+        }
+
+        _hubConnection.On("RequestHeartbeat", async () => { await SendRequestedHeartbeatAsync(); });
 
         _hubConnection.Closed += async error =>
         {

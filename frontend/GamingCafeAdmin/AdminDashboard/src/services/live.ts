@@ -1,9 +1,11 @@
+import { devices } from "../../../src/services/devices";
+import { routes } from "../../../src/services/routes";
 import { useToasts } from "../../../shared-ui/src/store";
 import { useEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { HubConnectionBuilder, HubConnectionState } from "@microsoft/signalr";
 import { API_BASE, apiClient } from "../../../src/services/api";
-import type { DashboardSummary, Device, GamingSession } from "../../../src/types";
+import type { DashboardSummary, GamingSession } from "../../../src/types";
 import type { Cafe, Session } from "../types";
 
 const events = [
@@ -22,7 +24,7 @@ export function useLiveUpdates() {
     let disposed = false;
     let refresh: number | undefined;
     const hub = new HubConnectionBuilder()
-      .withUrl(`${API_BASE}/hubs/agent`, { accessTokenFactory: () => localStorage.getItem("gcms_token") ?? "" })
+      .withUrl(`${API_BASE}${routes.deviceHub}`, { accessTokenFactory: () => localStorage.getItem("gcms_token") ?? "" })
       .withAutomaticReconnect()
       .build();
     const invalidate = () => {
@@ -58,8 +60,8 @@ export function useLiveUpdates() {
 type Customer = { id: string; name: string; phone: string | null; isActive: boolean; createdAtUtc: string };
 
 export async function loadLiveCafe(data: Cafe): Promise<Cafe> {
-  const [devices, sessions, active, customers, summary, payments] = await Promise.all([
-    apiClient.get<Device[]>("/devices"),
+  const [stations, sessions, active, customers, summary, payments] = await Promise.all([
+    devices.list(),
     apiClient.get<GamingSession[]>("/sessions", { params: { limit: 100 } }),
     apiClient.get<GamingSession[]>("/sessions/active"),
     apiClient.get<Customer[]>("/customers", { params: { limit: 100 } }),
@@ -82,7 +84,7 @@ export async function loadLiveCafe(data: Cafe): Promise<Cafe> {
     ...data,
     liveSummary: summary.data,
     sessionPayments: payments.data.map(payment => ({ time: Date.parse(payment.time), amount: payment.amount })),
-    stations: devices.data.filter(device => device.registrationStatus === "APPROVED").map(device => ({
+    stations: stations.filter(device => device.registrationStatus === "APPROVED").map(device => ({
       id: device.id,
       name: device.displayName || device.deviceCode,
       type: "PC",
@@ -107,9 +109,12 @@ export function useSessionAction() {
   const notify = useToasts(s => s.notify);
   const [busy, setBusy] = useState(false);
   async function act(path: string, payload?: object, onSuccess?: () => void) {
+    return run(() => apiClient.post(path, payload), onSuccess);
+  }
+  async function run(request: () => Promise<unknown>, onSuccess?: () => void) {
     setBusy(true);
     try {
-      await apiClient.post(path, payload);
+      await request();
       void cache.invalidateQueries({ queryKey: ["cafe"] });
       onSuccess?.();
     } catch {
@@ -118,5 +123,5 @@ export function useSessionAction() {
       setBusy(false);
     }
   }
-  return { busy, act };
+  return { busy, act, run };
 }
