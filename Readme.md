@@ -35,7 +35,6 @@ Gaming__software-/
     ClientTests/
     IntegrationTests/
     SecurityTests/
-  GamingCafe.sln
   GamingCafe.slnx
 ```
 

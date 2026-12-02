@@ -5,6 +5,7 @@ import {
   useLocation,
   useNavigate,
 } from "react-router-dom";
+import axios from "axios";
 import {
   Component,
   CircleHelp,
@@ -100,7 +101,17 @@ function Login() {
               signIn(data.user.username, data.user.roles.includes("SUPER_ADMIN") ? "Owner"
                 : data.user.roles.includes("ADMIN") ? "Manager" : "Cashier");
               navigate("/", { replace: true });
-            } catch { notify("Sign-in failed. Check your credentials and server connection."); }
+            } catch (error) {
+              const message = axios.isAxiosError<{ message?: string }>(error)
+                ? error.response?.data?.message ??
+                  (error.response
+                    ? `Sign-in failed (HTTP ${error.response.status}).`
+                    : "Cannot reach the server. Check that the API is running.")
+                : error instanceof Error
+                  ? error.message
+                  : "Sign-in failed.";
+              notify(message);
+            }
           })}>
             <PageHeading title="Staff sign in" description="Sign in with your Gaming Cafe account." />
             <FormField label="Username" error={errors.username?.message}>

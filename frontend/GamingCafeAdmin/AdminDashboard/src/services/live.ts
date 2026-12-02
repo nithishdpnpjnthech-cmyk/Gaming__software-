@@ -20,6 +20,7 @@ export function useLiveUpdates() {
   const [state, setState] = useState("Connecting");
   useEffect(() => {
     let disposed = false;
+    let startTimer: number | undefined;
     let refresh: number | undefined;
     const hub = new HubConnectionBuilder()
       .withUrl(`${API_BASE}/hubs/agent`, { accessTokenFactory: () => localStorage.getItem("gcms_token") ?? "" })
@@ -42,10 +43,14 @@ export function useLiveUpdates() {
       try { await hub.start(); change("Connected"); }
       catch { change("Offline"); }
     };
-    void start();
+    startTimer = window.setTimeout(() => {
+      startTimer = undefined;
+      void start();
+    }, 0);
     const retry = window.setInterval(() => void start(), 15000);
     return () => {
       disposed = true;
+      if (startTimer !== undefined) window.clearTimeout(startTimer);
       window.clearInterval(retry);
       window.clearTimeout(refresh);
       events.forEach(event => hub.off(event, invalidate));
