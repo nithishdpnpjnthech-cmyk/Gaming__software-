@@ -29,6 +29,11 @@ export interface Device {
   approvedBy?: string;
   approvedByUsername?: string;
   approvedAt?: string;
+  isMaintenance?: boolean;
+  maintenanceReason?: string;
+  desiredKioskState?: string;
+  observedKioskState?: string;
+  kioskStateUpdatedAtUtc?: string;
   createdAt: string;
   updatedAt: string;
   isOnline?: boolean;

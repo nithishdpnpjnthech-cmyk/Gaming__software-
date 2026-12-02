@@ -9,6 +9,7 @@ using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Collections.Concurrent;
 using Microsoft.Extensions.Logging;
 using GamingCafe.Shared.DTOs;
 
@@ -19,7 +20,8 @@ public interface ILockScreenIpcServer
     void Start();
     void Stop();
     Task BroadcastMessageAsync(string messageType, object? payload = null);
-    event Action<int>? OnExtensionRequested;
+    Task<bool> RequestCommandAsync(string messageType, object? payload, TimeSpan timeout, CancellationToken ct = default);
+    event Func<int, Task>? OnExtensionRequested;
 }
 
 public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
@@ -32,8 +34,10 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
     private readonly object _lockObj = new();
     private StreamWriter? _writer;
     private LockScreenIpcMessage? _lastStateMessage;
+    private readonly SemaphoreSlim _writeGate = new(1, 1);
+    private readonly ConcurrentDictionary<Guid, TaskCompletionSource<bool>> _pending = new();
 
-    public event Action<int>? OnExtensionRequested;
+    public event Func<int, Task>? OnExtensionRequested;
 
     public LockScreenIpcServer(ILogger<LockScreenIpcServer> logger, string pipeName = "GamingCafe_IPC")
     {
@@ -55,6 +59,7 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
 
     public void Stop()
     {
+        FailPending();
         lock (_lockObj)
         {
             _cts?.Cancel();
@@ -81,15 +86,14 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
             StreamWriter? writer;
             lock (_lockObj)
             {
-                _lastStateMessage = msg;
+                if (messageType != "EXTENSION_RESULT") _lastStateMessage = msg;
                 writer = _writer;
             }
 
             if (writer != null)
             {
                 string json = JsonSerializer.Serialize(msg);
-                await writer.WriteLineAsync(json);
-                await writer.FlushAsync();
+                await WriteAsync(writer, json, CancellationToken.None);
                 _logger.LogDebug("Dispatched IPC message '{Type}' to LockScreen Companion.", messageType);
             }
         }
@@ -97,6 +101,49 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
         {
             _logger.LogWarning(ex, "Failed to broadcast IPC message '{Type}' to LockScreen Companion.", messageType);
         }
+    }
+
+    public async Task<bool> RequestCommandAsync(string messageType, object? payload, TimeSpan timeout, CancellationToken ct = default)
+    {
+        StreamWriter? writer;
+        lock (_lockObj)
+        {
+            writer = _writer;
+            // A previous session notification must not undo a later command on reconnect.
+            _lastStateMessage = null;
+        }
+        if (writer == null) return false;
+        var id = Guid.NewGuid();
+        var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!_pending.TryAdd(id, completion)) return false;
+        try
+        {
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            deadline.CancelAfter(timeout);
+            var message = new LockScreenIpcMessage { MessageType = messageType, CorrelationId = id,
+                PayloadJson = payload == null ? null : JsonSerializer.Serialize(payload) };
+            await WriteAsync(writer, JsonSerializer.Serialize(message), deadline.Token);
+            return await completion.Task.WaitAsync(deadline.Token);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return false; }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException)
+        {
+            _logger.LogWarning(ex, "Lock screen command delivery failed.");
+            return false;
+        }
+        finally { _pending.TryRemove(id, out _); }
+    }
+
+    private async Task WriteAsync(StreamWriter writer, string json, CancellationToken ct)
+    {
+        await _writeGate.WaitAsync(ct);
+        try { await writer.WriteLineAsync(json.AsMemory(), ct); await writer.FlushAsync(ct); }
+        finally { _writeGate.Release(); }
+    }
+
+    private void FailPending()
+    {
+        foreach (var entry in _pending) entry.Value.TrySetResult(false);
     }
 
     private async Task ServerLoopAsync(CancellationToken ct)
@@ -177,8 +224,7 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
                 // Replay latest state immediately on connect/reconnect
                 if (replayMsg != null)
                 {
-                    await connectedWriter.WriteLineAsync(JsonSerializer.Serialize(replayMsg));
-                    await connectedWriter.FlushAsync();
+                    await WriteAsync(connectedWriter, JsonSerializer.Serialize(replayMsg), ct);
                 }
 
                 using var reader = new StreamReader(pipeServer, Encoding.UTF8, false, 4096, leaveOpen: true);
@@ -194,7 +240,7 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
                         var incoming = JsonSerializer.Deserialize<LockScreenIpcMessage>(line);
                         if (incoming != null)
                         {
-                            HandleIncomingMessage(incoming);
+                            await HandleIncomingMessageAsync(incoming);
                         }
                     }
                     catch (Exception ex)
@@ -214,6 +260,7 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
             }
             finally
             {
+                FailPending();
                 lock (_lockObj)
                 {
                     try { _writer?.Dispose(); } catch { }
@@ -271,8 +318,13 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
     [DllImport("kernel32.dll")]
     private static extern bool CloseHandle(IntPtr token);
 
-    private void HandleIncomingMessage(LockScreenIpcMessage msg)
+    private async Task HandleIncomingMessageAsync(LockScreenIpcMessage msg)
     {
+        if (msg.MessageType == "COMMAND_RESULT" && msg.CorrelationId is Guid id && msg.Succeeded.HasValue)
+        {
+            if (_pending.TryGetValue(id, out var completion)) completion.TrySetResult(msg.Succeeded.Value);
+            return;
+        }
         _logger.LogInformation("Received IPC message from LockScreen Companion: '{Type}'", msg.MessageType);
 
         if (msg.MessageType.Equals("EXTENSION_REQUEST", StringComparison.OrdinalIgnoreCase))
@@ -290,7 +342,9 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
                 }
                 catch { }
             }
-            OnExtensionRequested?.Invoke(minutes);
+            if (OnExtensionRequested is { } handlers)
+                foreach (Func<int, Task> handler in handlers.GetInvocationList())
+                    await handler(minutes);
         }
     }
 

@@ -34,6 +34,12 @@ export const SecurityPoliciesPage: React.FC = () => {
 
   const handleApplyPolicy = async (deviceId: string, action: string) => {
     try {
+      if (action === 'MAINTENANCE_MODE') {
+        await apiClient.patch(`/devices/${deviceId}/maintenance`, { isMaintenance: true, reason: 'Maintenance enabled by administrator' });
+        setActionSuccess('Maintenance enabled.');
+        await fetchSecurityData();
+        return;
+      }
       const commandType = action === 'REFRESH_TELEMETRY' ? 'GET_STATUS' : 'LOCK';
       await apiClient.post('/devices/commands/dispatch', {
         deviceId,
@@ -97,8 +103,8 @@ export const SecurityPoliciesPage: React.FC = () => {
         </div>
         <div className="bg-slate-900 border border-slate-800 p-5 rounded-2xl shadow">
           <div className="text-xs uppercase font-bold text-slate-400 mb-1">Anti-Cheat Compatibility</div>
-          <div className="text-2xl font-black text-emerald-400">100% Verified</div>
-          <p className="text-xs text-slate-400 mt-1">Zero Memory Injection</p>
+          <div className="text-2xl font-black text-amber-400">Not verified</div>
+          <p className="text-xs text-slate-400 mt-1">Requires physical game compatibility testing</p>
         </div>
       </div>
 

@@ -47,6 +47,20 @@ public class LockScreenTests
     }
 
     [Fact]
+    public void ExtensionResult_OnlyUpdatesMatchingSession()
+    {
+        var state = new LockScreenStateMachine();
+        var sessionId = Guid.NewGuid();
+        state.ApplyIpcMessage(new LockScreenIpcMessage { MessageType = "UNLOCK", PayloadJson = JsonSerializer.Serialize(new LockScreenTimeSyncPayload { SessionId = sessionId, RemainingSeconds = 60 }) });
+        var other = new ExtensionReviewNotificationDto { SessionId = Guid.NewGuid(), Status = "APPROVED" };
+        state.ApplyIpcMessage(new LockScreenIpcMessage { MessageType = "EXTENSION_RESULT", PayloadJson = JsonSerializer.Serialize(other) }).Should().BeFalse();
+        other.SessionId = sessionId;
+        other.Status = "REJECTED";
+        state.ApplyIpcMessage(new LockScreenIpcMessage { MessageType = "EXTENSION_RESULT", PayloadJson = JsonSerializer.Serialize(other) }).Should().BeTrue();
+        state.NotificationMessage.Should().Contain("rejected");
+    }
+
+    [Fact]
     public void StateMachine_HandlesAllSessionLifecycleTransitions_AndCountdown()
     {
         var sm = new LockScreenStateMachine("PC-01");
@@ -113,6 +127,7 @@ public class LockScreenTests
         {
             receivedMinutes = mins;
             extTcs.TrySetResult(mins);
+            return Task.CompletedTask;
         };
 
         var msgTcs = new TaskCompletionSource<LockScreenIpcMessage>();
@@ -171,6 +186,7 @@ public class LockScreenTests
     public async Task CommandExecutor_ForwardsLockAndUnlockToIpcServer()
     {
         var mockIpc = new Mock<ILockScreenIpcServer>();
+        mockIpc.Setup(s => s.RequestCommandAsync(It.IsAny<string>(), It.IsAny<object>(), It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
         var executor = new CommandExecutor(NullLogger<CommandExecutor>.Instance, mockIpc.Object);
 
         var lockAck = await executor.ExecuteCommandAsync(new DeviceCommandDto
@@ -181,7 +197,7 @@ public class LockScreenTests
             ExpiresAtUtc = DateTime.UtcNow.AddMinutes(5)
         });
         lockAck.Status.Should().Be("SUCCEEDED");
-        mockIpc.Verify(s => s.BroadcastMessageAsync("LOCK", It.IsAny<object>()), Times.Once);
+        mockIpc.Verify(s => s.RequestCommandAsync("LOCK", It.IsAny<object>(), It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()), Times.Once);
 
         var unlockAck = await executor.ExecuteCommandAsync(new DeviceCommandDto
         {
@@ -191,6 +207,24 @@ public class LockScreenTests
             ExpiresAtUtc = DateTime.UtcNow.AddMinutes(5)
         });
         unlockAck.Status.Should().Be("SUCCEEDED");
-        mockIpc.Verify(s => s.BroadcastMessageAsync("UNLOCK", It.IsAny<object>()), Times.Once);
+        mockIpc.Verify(s => s.RequestCommandAsync("UNLOCK", It.IsAny<object>(), It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task CommandRequest_RequiresCorrelatedLockScreenResult()
+    {
+        var pipeName = $"GamingCafe_IPC_Test_{Guid.NewGuid():N}";
+        using var server = new LockScreenIpcServer(NullLogger<LockScreenIpcServer>.Instance, pipeName);
+        using var client = new LockScreenIpcClient(pipeName);
+        var connected = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.OnConnectionChanged += value => { if (value) connected.TrySetResult(true); };
+        client.OnCommandReceived += msg => Task.FromResult(msg.MessageType == "LOCK");
+        server.Start();
+        client.Start();
+        await connected.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        // Client connection notification can precede server acceptance.
+        await Task.Delay(100);
+        (await server.RequestCommandAsync("LOCK", null, TimeSpan.FromSeconds(2))).Should().BeTrue();
+        (await server.RequestCommandAsync("UNLOCK", null, TimeSpan.FromSeconds(2))).Should().BeFalse();
     }
 }

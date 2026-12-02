@@ -15,7 +15,7 @@ export function mount(app: ReactNode) {
   createRoot(target).render(
     <StrictMode>
       <QueryClientProvider client={client}>
-        <BrowserRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
+        <BrowserRouter>
           <Providers>{app}</Providers>
         </BrowserRouter>
       </QueryClientProvider>

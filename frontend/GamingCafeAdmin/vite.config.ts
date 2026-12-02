@@ -1,22 +1,25 @@
-import { defineConfig } from 'vite';
+import { defineConfig, loadEnv } from 'vite';
 import react from '@vitejs/plugin-react';
 import { brandLogoPlugin } from './shared-ui/brandLogoPlugin';
 
-export default defineConfig({
+export default defineConfig(({ mode }) => {
+  const target = loadEnv(mode, '.', '').VITE_DEV_PROXY_TARGET || 'http://localhost:5268';
+  return {
   plugins: [brandLogoPlugin(), react()],
   build: { rollupOptions: { input: ['index.html', 'operations.html'] } },
   server: {
     port: 5173,
     proxy: {
       '/api': {
-        target: 'http://localhost:5268',
+        target,
         changeOrigin: true,
       },
       '/hubs': {
-        target: 'http://localhost:5268',
+        target,
         ws: true,
         changeOrigin: true,
       }
     }
   }
+  };
 });

@@ -20,7 +20,10 @@ public interface IAgentHubClient
 
 public interface IAgentHubServer
 {
-    Task SendHeartbeat(HeartbeatDto heartbeat);
+    Task<HeartbeatAckDto> SendHeartbeat(HeartbeatDto heartbeat);
+    Task ReportKioskState(string observedState);
+    Task<ClientSessionNotificationDto?> GetCurrentSession();
+    Task ReplayOutstandingCommands();
     Task AcknowledgeCommand(CommandAckDto ack);
     Task ForwardLogs(List<AgentLogDto> logs);
     Task RequestSessionExtension(ClientExtensionRequestDto request);

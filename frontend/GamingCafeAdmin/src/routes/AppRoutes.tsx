@@ -13,8 +13,11 @@ import { AuditLogsPage } from '../pages/AuditLogsPage';
 import { SecurityEventsPage } from '../pages/SecurityEventsPage';
 import { SettingsPage } from '../pages/SettingsPage';
 import { SessionsPage } from '../pages/SessionsPage';
+import { BillingPage } from '../pages/BillingPage';
 import { CustomerPage } from '../pages/customerPage';
 import { SecurityPoliciesPage } from '../pages/SecurityPoliciesPage';
+import { ReportsPage } from '../pages/ReportsPage';
+import { NotificationsPage } from '../pages/NotificationsPage';
 
 const ProtectedRoute: React.FC<{ children: React.ReactElement }> = ({ children }) => {
   const { token, isLoading } = useAuth();
@@ -49,6 +52,7 @@ export const AppRoutes: React.FC = () => {
       >
         <Route index element={<DashboardPage />} />
         <Route path="sessions" element={<SessionsPage />} />
+        <Route path="billing" element={<BillingPage />} />
         <Route path="customers" element={<CustomerPage />} />
         <Route path="devices" element={<DevicesPage />} />
         <Route path="approvals" element={<PendingApprovalsPage />} />
@@ -58,6 +62,8 @@ export const AppRoutes: React.FC = () => {
         <Route path="audit-logs" element={<AuditLogsPage />} />
         <Route path="security-policies" element={<SecurityPoliciesPage />} />
         <Route path="security-events" element={<SecurityEventsPage />} />
+        <Route path="reports" element={<ReportsPage />} />
+        <Route path="notifications" element={<NotificationsPage />} />
         <Route path="settings" element={<SettingsPage />} />
       </Route>
 
