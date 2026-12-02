@@ -1,8 +1,12 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.Concurrent;
 using System.Linq;
 using System.Security.Claims;
 using System.Threading.Tasks;
+using System.Text.Json;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.Extensions.Logging;
@@ -12,6 +16,7 @@ using GamingCafe.Api.Services;
 using GamingCafe.Shared.Contracts;
 using GamingCafe.Shared.Constants;
 using GamingCafe.Shared.DTOs;
+using GamingCafe.Api.Data;
 
 namespace GamingCafe.Api.Hubs;
 
@@ -23,6 +28,7 @@ public class AgentHub : Hub, IAgentHubServer
     private readonly ILogRepository _logRepo;
     private readonly IDeviceCommandService _commandService;
     private readonly ILogger<AgentHub> _logger;
+    private static readonly ConcurrentDictionary<string, byte> AdminConnections = new();
 
     public AgentHub(
         IDeviceRepository deviceRepo,
@@ -124,6 +130,7 @@ public class AgentHub : Hub, IAgentHubServer
         {
             // Admin connection
             await Groups.AddToGroupAsync(Context.ConnectionId, "AdminDashboard");
+            AdminConnections.TryAdd(Context.ConnectionId, 0);
             _logger.LogInformation("Admin user {User} joined AdminDashboard group.", Context.User?.Identity?.Name);
         }
         else
@@ -137,6 +144,7 @@ public class AgentHub : Hub, IAgentHubServer
 
     public override async Task OnDisconnectedAsync(Exception? exception)
     {
+        AdminConnections.TryRemove(Context.ConnectionId, out _);
         var user = Context.User;
         var tokenType = user?.FindFirstValue("token_type");
 
@@ -180,6 +188,39 @@ public class AgentHub : Hub, IAgentHubServer
     }
 
     [Authorize(Roles = "Device")]
+    public async Task<bool> SyncMaintenanceAudit(MaintenanceAuditEvent[] entries,
+        [FromServices] GamingCafeDbContext db)
+    {
+        if (!Guid.TryParse(Context.User?.FindFirstValue("device_id"), out var deviceId) ||
+            await GetAuthorizedDeviceAsync(deviceId) is not { } device)
+            throw new HubException("Device authorization required.");
+        if (entries is null || entries.Length > 12)
+            throw new HubException("Invalid maintenance audit batch.");
+
+        foreach (var entry in entries)
+        {
+            if (entry is null || entry.EventId == Guid.Empty || entry.LocalDeviceId == Guid.Empty ||
+                entry.TimestampUtc == default || entry.DeviceCode is not { Length: > 0 and <= 128 } ||
+                entry.DurationSeconds < 0 ||
+                entry.EventType is not ("AUTH_SUCCESS" or "AUTH_FAILURE" or "AUTH_THROTTLED" or
+                    "ADMIN_RELOCK" or "MANUAL_RELOCK" or "TIMEOUT_RELOCK" or "COMPANION_DISCONNECTED" or "INTERRUPTED"))
+                throw new HubException("Invalid maintenance audit record.");
+        }
+
+        foreach (var entry in entries)
+        {
+            var payload = JsonSerializer.Serialize(entry with { DeviceId = deviceId, DeviceCode = device.DeviceCode });
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                INSERT INTO maintenance_audit_events (device_id, event_id, event_type, occurred_at, payload)
+                VALUES ({deviceId}, {entry.EventId}, {entry.EventType}, {entry.TimestampUtc.UtcDateTime}, CAST({payload} AS jsonb))
+                ON CONFLICT (device_id, event_id) DO NOTHING
+                """, Context.ConnectionAborted);
+        }
+
+        return !AdminConnections.IsEmpty;
+    }
+
+    [Authorize(Roles = "Device")]
     public async Task SendHeartbeat(HeartbeatDto heartbeat)
     {
         var user = Context.User;
@@ -209,6 +250,11 @@ public class AgentHub : Hub, IAgentHubServer
             SourceIp = remoteIp
         });
 
+        var now = DateTimeOffset.UtcNow;
+        var maintenanceExpiry = heartbeat.MaintenanceExpiresAtUtc;
+        if (maintenanceExpiry <= now || maintenanceExpiry > now.AddHours(4).AddMinutes(5))
+            maintenanceExpiry = null;
+
         // 2. Update device_status
         await _deviceRepo.UpdateDeviceStatusAsync(new DeviceStatus
         {
@@ -216,6 +262,7 @@ public class AgentHub : Hub, IAgentHubServer
             LastSeenAt = DateTime.UtcNow,
             LastIpAddress = remoteIp,
             ReportedPowerState = heartbeat.PowerState,
+            MaintenanceExpiresAtUtc = maintenanceExpiry,
             LastStatusChangeAt = DateTime.UtcNow
         });
 
@@ -243,6 +290,7 @@ public class AgentHub : Hub, IAgentHubServer
             deviceId,
             timestamp = DateTime.UtcNow,
             heartbeat.PowerState,
+            MaintenanceExpiresAtUtc = maintenanceExpiry,
             heartbeat.CpuUsagePercent,
             heartbeat.RamUsagePercent,
             heartbeat.DiskUsagePercent,

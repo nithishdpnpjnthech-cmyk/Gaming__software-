@@ -8,6 +8,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="GamingCafe.Api.Tests" />
     <ProjectReference Include="..\..\client\GamingCafeClientShared\GamingCafe.Shared.csproj" />
   </ItemGroup>
 

@@ -120,6 +120,7 @@ public class DeviceCredential
 
 public class DeviceStatus
 {
+    public DateTimeOffset? MaintenanceExpiresAtUtc { get; set; }
     public Guid DeviceId { get; set; }
     public Device? Device { get; set; }
     public DateTime? LastSeenAt { get; set; }

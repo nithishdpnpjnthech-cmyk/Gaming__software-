@@ -159,6 +159,7 @@ public class DeviceRepository : IDeviceRepository
             existing.LastSeenAt = status.LastSeenAt;
             existing.LastIpAddress = status.LastIpAddress;
             existing.ReportedPowerState = status.ReportedPowerState;
+            existing.MaintenanceExpiresAtUtc = status.MaintenanceExpiresAtUtc;
             existing.LastStatusChangeAt = status.LastStatusChangeAt;
             existing.UpdatedAt = DateTime.UtcNow;
             _db.DeviceStatuses.Update(existing);

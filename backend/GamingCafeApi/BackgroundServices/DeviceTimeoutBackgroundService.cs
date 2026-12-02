@@ -16,19 +16,23 @@ namespace GamingCafe.Api.BackgroundServices;
 
 public class DeviceTimeoutBackgroundService : BackgroundService
 {
-    private readonly IServiceProvider _serviceProvider;
+    private readonly IServiceScopeFactory _scopeFactory;
+    private readonly IHostApplicationLifetime _lifetime;
     private readonly ILogger<DeviceTimeoutBackgroundService> _logger;
 
     public DeviceTimeoutBackgroundService(
-        IServiceProvider serviceProvider,
+        IServiceScopeFactory scopeFactory,
+        IHostApplicationLifetime lifetime,
         ILogger<DeviceTimeoutBackgroundService> logger)
     {
-        _serviceProvider = serviceProvider;
+        _scopeFactory = scopeFactory;
+        _lifetime = lifetime;
         _logger = logger;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        if (!await ServerStartup.WaitAsync(_lifetime, stoppingToken)) return;
         _logger.LogInformation("DeviceTimeoutBackgroundService started.");
 
         while (!stoppingToken.IsCancellationRequested)
@@ -37,7 +41,7 @@ public class DeviceTimeoutBackgroundService : BackgroundService
             {
                 await Task.Delay(5000, stoppingToken);
 
-                using var scope = _serviceProvider.CreateScope();
+                await using var scope = _scopeFactory.CreateAsyncScope();
                 var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
                 var hubContext = scope.ServiceProvider.GetRequiredService<IHubContext<AgentHub>>();
 

@@ -680,6 +680,7 @@ public class DashboardSummaryDto
 
 public class DeviceTelemetrySummaryDto
 {
+    public bool IsInMaintenance { get; set; }
     public Guid Id { get; set; }
     public string DeviceCode { get; set; } = string.Empty;
     public string DisplayName { get; set; } = string.Empty;
@@ -752,6 +753,7 @@ public class DashboardService : IDashboardService
                 DisplayName = d.DisplayName,
                 RegistrationStatus = d.RegistrationStatus,
                 IsOnline = isOnline,
+                IsInMaintenance = isOnline && d.Status?.MaintenanceExpiresAtUtc > DateTimeOffset.UtcNow,
                 LastSeenAt = d.Status?.LastSeenAt,
                 LastIpAddress = d.Status?.LastIpAddress,
                 ReportedPowerState = d.Status?.ReportedPowerState,

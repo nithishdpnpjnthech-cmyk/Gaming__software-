@@ -263,6 +263,7 @@ public class GamingCafeDbContext : DbContext
         modelBuilder.Entity<DeviceStatus>(entity =>
         {
             entity.ToTable("device_status");
+            entity.Property(e => e.MaintenanceExpiresAtUtc).HasColumnName("maintenance_expires_at_utc");
             entity.HasKey(e => e.DeviceId);
             entity.Property(e => e.DeviceId).HasColumnName("device_id");
             entity.Property(e => e.LastSeenAt).HasColumnName("last_seen_at");
