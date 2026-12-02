@@ -1,10 +1,12 @@
 import { useToasts } from "../../../shared-ui/src/store";
 import { useEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { HubConnectionBuilder, HubConnectionState } from "@microsoft/signalr";
-import { API_BASE, apiClient } from "../../../src/services/api";
+import { getSignalRConnection, startSignalR, subscribeSignalRState } from "../../../src/services/signalr";
+import { apiClient } from "../../../src/services/api";
 import type { DashboardSummary, Device, GamingSession } from "../../../src/types";
 import type { Cafe, Session } from "../types";
+import { floorLayout } from "../../../shared-ui/src/floor";
+import axios from "axios";
 
 const events = [
   "DeviceConnected",
@@ -13,6 +15,9 @@ const events = [
   "HeartbeatReceived",
   "CommandAcknowledged",
   "ExtensionRequestReceived",
+  "ExtensionReviewed",
+  "ActiveSessionsUpdated",
+  "KioskStateUpdated",
 ];
 
 export function useLiveUpdates() {
@@ -21,10 +26,7 @@ export function useLiveUpdates() {
   useEffect(() => {
     let disposed = false;
     let refresh: number | undefined;
-    const hub = new HubConnectionBuilder()
-      .withUrl(`${API_BASE}/hubs/agent`, { accessTokenFactory: () => localStorage.getItem("gcms_token") ?? "" })
-      .withAutomaticReconnect()
-      .build();
+    const hub = getSignalRConnection();
     const invalidate = () => {
       if (disposed || refresh !== undefined) return;
       refresh = window.setTimeout(() => {
@@ -34,13 +36,10 @@ export function useLiveUpdates() {
     };
     const change = (value: string) => { if (!disposed) setState(value); };
     events.forEach(event => hub.on(event, invalidate));
-    hub.onreconnecting(() => change("Reconnecting"));
-    hub.onreconnected(() => { change("Connected"); invalidate(); });
-    hub.onclose(() => change("Offline"));
+    const unsubscribe = subscribeSignalRState(value => { change(value); if (value === "Connected") invalidate(); });
     const start = async () => {
-      if (hub.state !== HubConnectionState.Disconnected || disposed) return;
-      try { await hub.start(); change("Connected"); }
-      catch { change("Offline"); }
+      if (disposed) return;
+      await startSignalR(() => change("Connected"));
     };
     void start();
     const retry = window.setInterval(() => void start(), 15000);
@@ -49,7 +48,7 @@ export function useLiveUpdates() {
       window.clearInterval(retry);
       window.clearTimeout(refresh);
       events.forEach(event => hub.off(event, invalidate));
-      void hub.stop().catch(() => undefined);
+      unsubscribe();
     };
   }, [cache]);
   return state;
@@ -78,16 +77,23 @@ export async function loadLiveCafe(data: Cafe): Promise<Cafe> {
     remaining: session.remainingSeconds * 1000,
     amount: session.totalAmount,
   }));
+  const stations: Cafe["stations"] = devices.data.filter(device => device.registrationStatus === "APPROVED").map(device => ({
+    id: device.id,
+    name: device.displayName || device.deviceCode,
+    type: "PC",
+    status: device.isMaintenance ? "Maintenance" : !device.isOnline ? "Offline" : records.some(s => s.station === device.id && s.state !== "Ended") ? "In Use" : "Available",
+  }));
+  const stationIds = new Set(stations.map(station => station.id));
+  const saved = data.floorLayout ?? [];
+  const assigned = new Set(saved.flatMap(zone => zone.rows.flatMap(row => row.seats.filter((id): id is string => id !== null && stationIds.has(id)))));
+  const layout = saved.map(zone => ({ ...zone, rows: zone.rows.map(row => ({ ...row, seats: row.seats.map(id => id && stationIds.has(id) ? id : null) })) }));
+  const unassigned = stations.filter(station => !assigned.has(station.id));
   return {
     ...data,
     liveSummary: summary.data,
     sessionPayments: payments.data.map(payment => ({ time: Date.parse(payment.time), amount: payment.amount })),
-    stations: devices.data.filter(device => device.registrationStatus === "APPROVED").map(device => ({
-      id: device.id,
-      name: device.displayName || device.deviceCode,
-      type: "PC",
-      status: !device.isOnline ? "Offline" : records.some(s => s.station === device.id && s.state !== "Ended") ? "In Use" : "Available",
-    })),
+    stations,
+    floorLayout: [...layout, ...floorLayout(unassigned).filter(zone => zone.rows.length > 0).map(zone => ({ ...zone, id: `live-${zone.id}` }))],
     sessions: records,
     members: customers.data.map(customer => ({
       id: customer.id,
@@ -112,8 +118,11 @@ export function useSessionAction() {
       await apiClient.post(path, payload);
       void cache.invalidateQueries({ queryKey: ["cafe"] });
       onSuccess?.();
-    } catch {
-      notify("The session action could not be completed. Check your permissions and station state.");
+    } catch (error) {
+      const body = axios.isAxiosError(error) ? error.response?.data : undefined;
+      const validation = body?.errors && typeof body.errors === "object" ? Object.values(body.errors).flat().filter((item): item is string => typeof item === "string").join(" ") : "";
+      const message = typeof body?.message === "string" ? body.message : validation || (typeof body?.title === "string" ? body.title : "The action could not be completed. Check your permissions and station state.");
+      notify(message);
     } finally {
       setBusy(false);
     }

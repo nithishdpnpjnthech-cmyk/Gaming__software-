@@ -91,6 +91,11 @@ public class Device
     public Guid? ApprovedBy { get; set; }
     public User? ApprovedByUser { get; set; }
     public DateTime? ApprovedAt { get; set; }
+    public bool IsMaintenance { get; set; } = false;
+    public string? MaintenanceReason { get; set; }
+    public string DesiredKioskState { get; set; } = "LOCKED";
+    public string ObservedKioskState { get; set; } = "UNKNOWN";
+    public DateTime? KioskStateUpdatedAtUtc { get; set; }
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
     public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
 
@@ -305,7 +310,7 @@ public class GamingSession
     
     public decimal BaseAmount { get; set; }
     public decimal DiscountAmount { get; set; }
-    public decimal GstPercentageSnapshot { get; set; } = 18.00m;
+    public decimal GstPercentageSnapshot { get; set; }
     public decimal TaxAmount { get; set; }
     public decimal TotalAmount { get; set; }
     
@@ -334,6 +339,7 @@ public class SessionInvoice
     public decimal Subtotal { get; set; }
     public decimal DiscountAmount { get; set; }
     public decimal TaxAmount { get; set; }
+    public decimal? TaxPercentageSnapshot { get; set; }
     public decimal TotalAmount { get; set; }
     public string Currency { get; set; } = "INR";
     public string InvoiceStatus { get; set; } = "ISSUED"; // DRAFT, ISSUED, PAID, PARTIALLY_PAID, CANCELLED, REFUNDED
@@ -413,4 +419,20 @@ public class SessionEvent
     public string ActorType { get; set; } = "SYSTEM"; // ADMIN, CUSTOMER, AGENT, SYSTEM
     public string? EventData { get; set; }
     public DateTime OccurredAt { get; set; } = DateTime.UtcNow;
+}
+
+public class NotificationOutbox
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public string EventType { get; set; } = string.Empty;
+    public string TargetGroup { get; set; } = string.Empty;
+    public string MethodName { get; set; } = string.Empty;
+    public string PayloadJson { get; set; } = "{}";
+    public string Status { get; set; } = "PENDING"; // PENDING, DELIVERED, FAILED
+    public int AttemptCount { get; set; }
+    public int MaxAttempts { get; set; } = 5;
+    public DateTime NextAttemptAtUtc { get; set; } = DateTime.UtcNow;
+    public string? LastError { get; set; }
+    public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
+    public DateTime? DeliveredAtUtc { get; set; }
 }

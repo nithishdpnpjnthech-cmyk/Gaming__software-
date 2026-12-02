@@ -12,7 +12,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\..\src\GamingCafe.Shared\GamingCafe.Shared.csproj" />
+    <ProjectReference Include="..\..\client\GamingCafeClientShared\GamingCafe.Shared.csproj" />
   </ItemGroup>
 
 </Project>

@@ -5,6 +5,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using GamingCafe.ClientAgent.Configuration;
 using GamingCafe.Shared.DTOs;
+using Microsoft.Extensions.Logging;
 
 namespace GamingCafe.ClientAgent.Communication;
 
@@ -21,11 +22,13 @@ public class ApiClient : IApiClient
 {
     private readonly HttpClient _http;
     private readonly IAgentConfigurationStore _configStore;
+    private readonly ILogger<ApiClient> _logger;
 
-    public ApiClient(HttpClient http, IAgentConfigurationStore configStore)
+    public ApiClient(HttpClient http, IAgentConfigurationStore configStore, ILogger<ApiClient> logger)
     {
         _http = http;
         _configStore = configStore;
+        _logger = logger;
     }
 
     private string BaseUrl => _configStore.Config.ServerBaseUrl;
@@ -37,8 +40,10 @@ public class ApiClient : IApiClient
             var url = $"{baseUrl.TrimEnd('/')}/api/health";
             return await _http.GetFromJsonAsync<ServerHealthResponseDto>(url, ct);
         }
-        catch
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex)
         {
+            _logger.LogWarning("Health check failed ({ErrorType}).", ex.GetType().Name);
             return null;
         }
     }
@@ -52,10 +57,13 @@ public class ApiClient : IApiClient
             {
                 return await response.Content.ReadFromJsonAsync<DeviceRegistrationResponseDto>(cancellationToken: ct);
             }
+            _logger.LogWarning("Device registration failed with HTTP {StatusCode}.", (int)response.StatusCode);
             return null;
         }
-        catch
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex)
         {
+            _logger.LogWarning("Device registration failed ({ErrorType}).", ex.GetType().Name);
             return null;
         }
     }
@@ -67,8 +75,10 @@ public class ApiClient : IApiClient
             var url = $"{BaseUrl}/api/devices/status/poll?deviceId={deviceId}&deviceCode={Uri.EscapeDataString(deviceCode)}";
             return await _http.GetFromJsonAsync<DeviceApprovalStatusDto>(url, ct);
         }
-        catch
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex)
         {
+            _logger.LogWarning("Approval status request failed ({ErrorType}).", ex.GetType().Name);
             return null;
         }
     }
@@ -89,10 +99,13 @@ public class ApiClient : IApiClient
             {
                 return await response.Content.ReadFromJsonAsync<DeviceAuthChallengeResponseDto>(cancellationToken: ct);
             }
+            _logger.LogWarning("Device challenge failed with HTTP {StatusCode}.", (int)response.StatusCode);
             return null;
         }
-        catch
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex)
         {
+            _logger.LogWarning("Device challenge failed ({ErrorType}).", ex.GetType().Name);
             return null;
         }
     }
@@ -106,10 +119,13 @@ public class ApiClient : IApiClient
             {
                 return await response.Content.ReadFromJsonAsync<DeviceAuthResponseDto>(cancellationToken: ct);
             }
+            _logger.LogWarning("Device authentication failed with HTTP {StatusCode}.", (int)response.StatusCode);
             return null;
         }
-        catch
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex)
         {
+            _logger.LogWarning("Device authentication failed ({ErrorType}).", ex.GetType().Name);
             return null;
         }
     }

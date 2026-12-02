@@ -6,8 +6,10 @@ using System.Threading.Tasks;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
+using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
 using GamingCafe.Api.Data;
+using GamingCafe.Api.Hubs;
 using GamingCafe.Api.Interfaces;
 using GamingCafe.Api.Models;
 using GamingCafe.Api.Services;
@@ -21,10 +23,15 @@ namespace GamingCafe.Api.Controllers;
 public class DevicesController : ControllerBase
 {
     private readonly IDeviceService _deviceService;
+    private readonly IHubContext<AgentHub>? _hubContext;
+    private readonly GamingCafeDbContext? _db;
 
-    public DevicesController(IDeviceService deviceService)
+    public DevicesController(IDeviceService deviceService, IHubContext<AgentHub>? hubContext = null,
+        GamingCafeDbContext? db = null)
     {
         _deviceService = deviceService;
+        _hubContext = hubContext;
+        _db = db;
     }
 
     [EnableRateLimiting("AuthPolicy")]
@@ -52,6 +59,7 @@ public class DevicesController : ControllerBase
     public async Task<IActionResult> GetAll([FromQuery] string? status)
     {
         var devices = await _deviceService.GetAllDevicesAsync(status);
+        var heartbeatTimeoutSeconds = await GetHeartbeatTimeoutSecondsAsync();
         var dtos = devices.Select(d => new
         {
             d.Id,
@@ -64,12 +72,17 @@ public class DevicesController : ControllerBase
             d.ApprovedBy,
             ApprovedByUsername = d.ApprovedByUser?.Username,
             d.ApprovedAt,
+            d.IsMaintenance,
+            d.MaintenanceReason,
+            d.DesiredKioskState,
+            d.ObservedKioskState,
+            d.KioskStateUpdatedAtUtc,
             d.CreatedAt,
             d.UpdatedAt,
             IsOnline = d.RegistrationStatus == RegistrationStatuses.Approved &&
                        d.Status != null &&
                        d.Status.LastSeenAt != null &&
-                       (DateTime.UtcNow - d.Status.LastSeenAt.Value).TotalSeconds <= 15,
+                       (DateTime.UtcNow - d.Status.LastSeenAt.Value).TotalSeconds <= heartbeatTimeoutSeconds,
             Status = d.Status == null ? null : new
             {
                 d.Status.LastSeenAt,
@@ -92,6 +105,21 @@ public class DevicesController : ControllerBase
         return Ok(dtos);
     }
 
+    private async Task<int> GetHeartbeatTimeoutSecondsAsync()
+    {
+        const int defaultTimeoutSeconds = 15;
+        if (_db == null)
+            return defaultTimeoutSeconds;
+
+        var setting = await _db.SystemSettings.AsNoTracking()
+            .Where(x => x.SettingKey == "heartbeat_timeout_seconds")
+            .Select(x => x.SettingValue)
+            .SingleOrDefaultAsync();
+        return int.TryParse(setting?.Trim('"', ' '), out var configured) && configured is >= 10 and <= 3600
+            ? configured
+            : defaultTimeoutSeconds;
+    }
+
     [Authorize(Roles = "SUPER_ADMIN,ADMIN,STAFF")]
     [HttpGet("{id:guid}")]
     public async Task<IActionResult> GetById(Guid id)
@@ -111,6 +139,11 @@ public class DevicesController : ControllerBase
             device.ApprovedBy,
             ApprovedByUsername = device.ApprovedByUser?.Username,
             device.ApprovedAt,
+            device.IsMaintenance,
+            device.MaintenanceReason,
+            device.DesiredKioskState,
+            device.ObservedKioskState,
+            device.KioskStateUpdatedAtUtc,
             device.CreatedAt,
             device.UpdatedAt,
             Status = device.Status == null ? null : new
@@ -155,6 +188,27 @@ public class DevicesController : ControllerBase
 
         return Ok(new { id, displayName });
     }
+
+    public record MaintenanceModeRequest(bool IsMaintenance, string? Reason);
+
+    [Authorize(Roles = "SUPER_ADMIN,ADMIN")]
+    [HttpPatch("{id:guid}/maintenance")]
+    public async Task<IActionResult> SetMaintenance(Guid id, [FromBody] MaintenanceModeRequest request)
+    {
+        var idClaim = User.FindFirstValue(ClaimTypes.NameIdentifier);
+        var adminId = Guid.TryParse(idClaim, out var parsed) ? parsed : Guid.Empty;
+        var success = await _deviceService.SetMaintenanceModeAsync(id, request.IsMaintenance, request.Reason, adminId);
+        if (!success) return NotFound();
+
+        if (_hubContext != null)
+        {
+            var payload = new { deviceId = id, isMaintenance = request.IsMaintenance, reason = request.Reason, timestamp = DateTime.UtcNow };
+            await _hubContext.Clients.Group($"device_{id}").SendAsync("DeviceMaintenanceChanged", payload);
+            await _hubContext.Clients.Group("AdminDashboard").SendAsync("DeviceMaintenanceChanged", payload);
+        }
+
+        return Ok(new { id, request.IsMaintenance, request.Reason });
+    }
 }
 
 [ApiController]
@@ -162,10 +216,15 @@ public class DevicesController : ControllerBase
 public class DeviceApprovalController : ControllerBase
 {
     private readonly IDeviceService _deviceService;
+    private readonly IHubContext<AgentHub>? _hubContext;
+    private readonly DeviceConnectionTracker? _connections;
 
-    public DeviceApprovalController(IDeviceService deviceService)
+    public DeviceApprovalController(IDeviceService deviceService, IHubContext<AgentHub>? hubContext = null,
+        DeviceConnectionTracker? connections = null)
     {
         _deviceService = deviceService;
+        _hubContext = hubContext;
+        _connections = connections;
     }
 
     [Authorize(Roles = "SUPER_ADMIN,ADMIN,STAFF")]
@@ -228,6 +287,16 @@ public class DeviceApprovalController : ControllerBase
 
         var success = await _deviceService.RevokeDeviceAsync(id, adminId);
         if (!success) return NotFound(new { message = "Device not found." });
+
+        // A current agent closes immediately; older agents are still denied and aborted on
+        // their next authenticated hub call. The tracker is process-local by design.
+        var connectionIds = _connections?.GetConnectionIds(id) ?? [];
+        if (_hubContext != null && connectionIds.Count > 0)
+            await _hubContext.Clients.Clients(connectionIds).SendAsync("DeviceRevoked", new
+            {
+                deviceId = id,
+                timestamp = DateTime.UtcNow
+            });
 
         return Ok(new { message = "Device credentials revoked.", deviceId = id });
     }
@@ -293,10 +362,12 @@ public class DeviceCredentialsController : ControllerBase
 public class DeviceCommandsController : ControllerBase
 {
     private readonly IDeviceCommandService _commandService;
+    private readonly IDeviceRepository _deviceRepository;
 
-    public DeviceCommandsController(IDeviceCommandService commandService)
+    public DeviceCommandsController(IDeviceCommandService commandService, IDeviceRepository deviceRepository)
     {
         _commandService = commandService;
+        _deviceRepository = deviceRepository;
     }
 
     public record DispatchCommandRequest(Guid DeviceId, string CommandType, string? Reason, int ExpirySeconds = 300);
@@ -352,12 +423,19 @@ public class DeviceCommandsController : ControllerBase
         }));
     }
 
-    [Authorize(Roles = "Device,SUPER_ADMIN,ADMIN")]
+    [Authorize(Roles = "Device")]
     [HttpPost("ack")]
     public async Task<IActionResult> Acknowledge([FromBody] CommandAckDto ack)
     {
         if (User.IsInRole("Device") &&
             (!Guid.TryParse(User.FindFirstValue("device_id"), out var deviceId) || deviceId != ack.DeviceId))
+            return Forbid();
+
+        var device = await _deviceRepository.GetByIdAsync(ack.DeviceId);
+        var thumbprint = User.FindFirstValue("thumbprint");
+        if (device?.RegistrationStatus != RegistrationStatuses.Approved || string.IsNullOrEmpty(thumbprint) ||
+            !device.Credentials.Any(c => c.CertificateThumbprint == thumbprint && c.CredentialStatus == CredentialStatuses.Active &&
+                (!c.ExpiresAt.HasValue || c.ExpiresAt.Value > DateTime.UtcNow)))
             return Forbid();
 
         var success = await _commandService.AcknowledgeCommandAsync(ack);
@@ -448,6 +526,20 @@ public class SystemSettingsController : ControllerBase
     [HttpPut("{key}")]
     public async Task<IActionResult> SetSetting(string key, [FromBody] string jsonValue)
     {
+        if (key == "billing.tax_percent")
+        {
+            try
+            {
+                var rate = System.Text.Json.JsonSerializer.Deserialize<decimal>(jsonValue);
+                if (rate < 0 || rate > 100 || decimal.Round(rate, 2) != rate) return BadRequest(new { message = "Tax percentage must be between 0 and 100 with at most two decimal places." });
+            }
+            catch (System.Text.Json.JsonException) { return BadRequest(new { message = "Tax percentage must be a JSON number." }); }
+        }
+        if (key == "heartbeat_timeout_seconds")
+        {
+            if (!int.TryParse(jsonValue.Trim('"', ' '), out var timeout) || timeout is < 10 or > 3600)
+                return BadRequest(new { message = "Heartbeat timeout must be an integer between 10 and 3600 seconds." });
+        }
         var adminIdStr = User.FindFirstValue(ClaimTypes.NameIdentifier) ?? User.FindFirstValue("sub");
         Guid.TryParse(adminIdStr, out var adminId);
 
@@ -498,7 +590,9 @@ public class DashboardController : ControllerBase
 public class HealthController : ControllerBase
 {
     private readonly GamingCafeDbContext _db;
-    public HealthController(GamingCafeDbContext db) => _db = db;
+    private readonly GamingCafe.Api.Hubs.DeviceConnectionTracker _connections;
+    public HealthController(GamingCafeDbContext db, GamingCafe.Api.Hubs.DeviceConnectionTracker connections)
+    { _db = db; _connections = connections; }
 
     [HttpGet]
     public async Task<IActionResult> GetHealth()
@@ -519,7 +613,34 @@ public class HealthController : ControllerBase
             ServerTimeUtc = DateTime.UtcNow.ToString("o"),
             Version = "1.0.0",
             DatabaseConnected = dbOk,
-            ActiveConnections = 1
+            ActiveConnections = _connections.Count
         });
+    }
+
+    [HttpGet("ready")]
+    public async Task<IActionResult> GetReadiness()
+    {
+        try
+        {
+            if (!await _db.Database.CanConnectAsync())
+                return StatusCode(503, new { status = "NotReady" });
+
+            // A reachable database may be empty, out of date, or missing essential
+            // objects even when its migration history claims success.
+            if (!_db.Database.IsNpgsql() || (await _db.Database.GetPendingMigrationsAsync()).Any())
+                return StatusCode(503, new { status = "NotReady" });
+            var connection = _db.Database.GetDbConnection();
+            await _db.Database.OpenConnectionAsync();
+            try
+            {
+                await using var command = connection.CreateCommand();
+                command.CommandText = "SELECT d.is_maintenance, d.maintenance_reason, d.desired_kiosk_state, d.observed_kiosk_state, d.kiosk_state_updated_at_utc, o.status, o.next_attempt_at_utc FROM devices d CROSS JOIN notification_outbox o LIMIT 0";
+                await using var reader = await command.ExecuteReaderAsync();
+            }
+            finally { await _db.Database.CloseConnectionAsync(); }
+            return Ok(new { status = "Ready" });
+        }
+        catch { /* The readiness response must not expose connection details. */ }
+        return StatusCode(503, new { status = "NotReady" });
     }
 }

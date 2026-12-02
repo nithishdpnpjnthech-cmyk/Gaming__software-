@@ -156,10 +156,16 @@ public class DeviceRepository : IDeviceRepository
         }
         else
         {
+            var powerStateChanged = !string.Equals(existing.ReportedPowerState, status.ReportedPowerState,
+                StringComparison.Ordinal);
             existing.LastSeenAt = status.LastSeenAt;
             existing.LastIpAddress = status.LastIpAddress;
             existing.ReportedPowerState = status.ReportedPowerState;
-            existing.LastStatusChangeAt = status.LastStatusChangeAt;
+            // A heartbeat refreshes liveness, not the time at which the device's power
+            // state changed. Rewriting this on every heartbeat makes the dashboard imply
+            // that a device changed state every few seconds.
+            if (powerStateChanged)
+                existing.LastStatusChangeAt = status.LastStatusChangeAt ?? DateTime.UtcNow;
             existing.UpdatedAt = DateTime.UtcNow;
             _db.DeviceStatuses.Update(existing);
         }
@@ -180,10 +186,25 @@ public class DeviceRepository : IDeviceRepository
 
     public async Task AddNetworkInterfacesAsync(IEnumerable<DeviceNetworkInterface> nics, CancellationToken ct = default)
     {
-        foreach (var nic in nics)
+        var reported = nics
+            .Where(n => n.DeviceId != Guid.Empty && !string.IsNullOrWhiteSpace(n.MacAddress))
+            .GroupBy(n => (n.DeviceId, MacAddress: n.MacAddress.Trim()), new DeviceNicKeyComparer())
+            .Select(group => group.Last())
+            .ToList();
+        if (reported.Count == 0)
+            return;
+
+        var deviceIds = reported.Select(n => n.DeviceId).Distinct().ToArray();
+        var macAddresses = reported.Select(n => n.MacAddress.Trim()).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        var existingByKey = (await _db.DeviceNetworkInterfaces
+                .Where(n => deviceIds.Contains(n.DeviceId) && macAddresses.Contains(n.MacAddress))
+                .ToListAsync(ct))
+            .ToDictionary(n => (n.DeviceId, n.MacAddress), new DeviceNicKeyComparer());
+
+        foreach (var nic in reported)
         {
-            var existing = await _db.DeviceNetworkInterfaces
-                .FirstOrDefaultAsync(n => n.DeviceId == nic.DeviceId && n.MacAddress == nic.MacAddress, ct);
+            nic.MacAddress = nic.MacAddress.Trim();
+            existingByKey.TryGetValue((nic.DeviceId, nic.MacAddress), out var existing);
 
             if (existing != null)
             {
@@ -201,6 +222,15 @@ public class DeviceRepository : IDeviceRepository
             }
         }
         await _db.SaveChangesAsync(ct);
+    }
+
+    private sealed class DeviceNicKeyComparer : IEqualityComparer<(Guid DeviceId, string MacAddress)>
+    {
+        public bool Equals((Guid DeviceId, string MacAddress) x, (Guid DeviceId, string MacAddress) y) =>
+            x.DeviceId == y.DeviceId && string.Equals(x.MacAddress, y.MacAddress, StringComparison.OrdinalIgnoreCase);
+
+        public int GetHashCode((Guid DeviceId, string MacAddress) key) =>
+            HashCode.Combine(key.DeviceId, StringComparer.OrdinalIgnoreCase.GetHashCode(key.MacAddress));
     }
 }
 
@@ -226,6 +256,12 @@ public class CommandRepository : ICommandRepository
     public async Task<List<DeviceCommand>> GetPendingCommandsForDeviceAsync(Guid deviceId, CancellationToken ct = default)
         => await _db.DeviceCommands
             .Where(c => c.DeviceId == deviceId && c.CommandStatus == "PENDING" && c.ExpiresAt > DateTime.UtcNow)
+            .OrderBy(c => c.RequestedAt)
+            .ToListAsync(ct);
+
+    public async Task<List<DeviceCommand>> GetUnresolvedCommandsForDeviceAsync(Guid deviceId, CancellationToken ct = default)
+        => await _db.DeviceCommands
+            .Where(c => c.DeviceId == deviceId && (c.CommandStatus == "PENDING" || c.CommandStatus == "DISPATCHED"))
             .OrderBy(c => c.RequestedAt)
             .ToListAsync(ct);
 
@@ -336,6 +372,7 @@ public class SessionRepository : ISessionRepository
 {
     private readonly GamingCafeDbContext _db;
     public SessionRepository(GamingCafeDbContext db) => _db = db;
+    public bool HasActiveTransaction => _db.Database.CurrentTransaction != null;
 
     public async Task<GamingSession?> GetByIdAsync(Guid id, CancellationToken ct = default)
         => await _db.GamingSessions
@@ -404,6 +441,28 @@ public class SessionRepository : ISessionRepository
         await _db.SaveChangesAsync(ct);
     }
 
+    public async Task SaveExtensionAsync(GamingSession session, SessionExtensionRequest? request, SessionInvoice invoice, SessionEvent sessionEvent, AuditLog audit, CancellationToken ct = default)
+    {
+        _db.Entry(session).State = EntityState.Modified;
+        if (request != null) _db.Entry(request).State = EntityState.Modified;
+        _db.SessionInvoices.Add(invoice);
+        _db.SessionEvents.Add(sessionEvent);
+        _db.AuditLogs.Add(audit);
+        // EF Core wraps one SaveChanges in a transaction on relational providers.
+        try { await _db.SaveChangesAsync(ct); }
+        catch (DbUpdateConcurrencyException ex) { throw new InvalidOperationException("The session or extension request changed; refresh and retry.", ex); }
+    }
+
+    public async Task SaveCancellationAsync(GamingSession session, IReadOnlyCollection<SessionInvoice> invoices, SessionEvent sessionEvent, AuditLog audit, CancellationToken ct = default)
+    {
+        _db.Entry(session).State = EntityState.Modified;
+        foreach (var invoice in invoices) _db.Entry(invoice).State = EntityState.Modified;
+        _db.SessionEvents.Add(sessionEvent);
+        _db.AuditLogs.Add(audit);
+        try { await _db.SaveChangesAsync(ct); }
+        catch (DbUpdateConcurrencyException ex) { throw new InvalidOperationException("Session or billing changed; refresh and retry cancellation.", ex); }
+    }
+
     public async Task<List<SessionPackage>> GetActivePackagesAsync(CancellationToken ct = default)
         => await _db.SessionPackages.Where(p => p.IsActive).OrderBy(p => p.DurationMinutes).ToListAsync(ct);
 
@@ -444,6 +503,14 @@ public class SessionRepository : ISessionRepository
     {
         _db.SessionExtensionRequests.Update(request);
         await _db.SaveChangesAsync(ct);
+    }
+
+    public async Task RejectExtensionRequestAsync(SessionExtensionRequest request, AuditLog audit, CancellationToken ct = default)
+    {
+        _db.Entry(request).State = EntityState.Modified;
+        _db.AuditLogs.Add(audit);
+        try { await _db.SaveChangesAsync(ct); }
+        catch (DbUpdateConcurrencyException ex) { throw new InvalidOperationException("The extension request was already reviewed.", ex); }
     }
 
     public async Task AddTransactionAsync(SessionTransaction transaction, CancellationToken ct = default)

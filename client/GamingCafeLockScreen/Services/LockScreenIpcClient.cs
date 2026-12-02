@@ -19,11 +19,13 @@ public class LockScreenIpcClient : IDisposable
     public const int MaxMessageBytes = 16 * 1024;
     private readonly string _pipeName;
     private readonly object _writeLock = new();
+    private readonly SemaphoreSlim _sendGate = new(1, 1);
     private CancellationTokenSource? _cts;
     private NamedPipeClientStream? _pipe;
     private StreamWriter? _writer;
 
     public event Action<LockScreenIpcMessage>? OnMessageReceived;
+    public event Func<LockScreenIpcMessage, Task<bool>>? OnCommandReceived;
     public event Action<bool>? OnConnectionChanged;
 
     public LockScreenIpcClient(string pipeName = "GamingCafe_IPC")
@@ -70,8 +72,9 @@ public class LockScreenIpcClient : IDisposable
 
             if (writer == null) return false;
             string json = JsonSerializer.Serialize(message);
-            await writer.WriteLineAsync(json);
-            await writer.FlushAsync();
+            await _sendGate.WaitAsync();
+            try { await writer.WriteLineAsync(json); await writer.FlushAsync(); }
+            finally { _sendGate.Release(); }
             return true;
         }
         catch
@@ -114,7 +117,22 @@ public class LockScreenIpcClient : IDisposable
                         var msg = JsonSerializer.Deserialize<LockScreenIpcMessage>(line);
                         if (msg != null && !string.IsNullOrWhiteSpace(msg.MessageType))
                         {
-                            OnMessageReceived?.Invoke(msg);
+                            if (msg.CorrelationId.HasValue)
+                            {
+                                bool succeeded = false;
+                                try
+                                {
+                                    if (OnCommandReceived is { } handler)
+                                        succeeded = await handler(msg);
+                                }
+                                catch { succeeded = false; }
+                                await SendMessageAsync(new LockScreenIpcMessage
+                                {
+                                    MessageType = "COMMAND_RESULT", CorrelationId = msg.CorrelationId,
+                                    Succeeded = succeeded
+                                });
+                            }
+                            else OnMessageReceived?.Invoke(msg);
                         }
                     }
                     catch

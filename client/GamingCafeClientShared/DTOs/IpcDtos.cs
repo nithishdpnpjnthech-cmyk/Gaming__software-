@@ -6,6 +6,8 @@ public class LockScreenIpcMessage
 {
     public string MessageType { get; set; } = string.Empty; // LOCK, UNLOCK, PAUSE, RESUME, TIMESYNC, EXTENSION_REQUEST, ADMIN_OVERRIDE
     public string? PayloadJson { get; set; }
+    public Guid? CorrelationId { get; set; }
+    public bool? Succeeded { get; set; }
     public DateTime TimestampUtc { get; set; } = DateTime.UtcNow;
 }
 

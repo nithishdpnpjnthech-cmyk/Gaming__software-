@@ -8,6 +8,7 @@ param(
     [string]$DbPassword,
     [string]$DbRootCertificate,
     [int]$ServerPort = 5022,
+    [string]$CertificateThumbprint,
     [string]$RemoteAddress = "LocalSubnet",
     [switch]$ForceOverwriteConfig
 )
@@ -20,11 +21,12 @@ if (-not $isAdmin) {
     Write-Error "Administrator privileges are required to configure firewall rules and server directories."
     exit 1
 }
+if ($ServerPort -lt 1 -or $ServerPort -gt 65535) { throw "ServerPort must be between 1 and 65535." }
+if ($DbPort -lt 1 -or $DbPort -gt 65535) { throw "DbPort must be between 1 and 65535." }
 
-$rc1Root = Split-Path -Parent $PSScriptRoot
-$serverDir = Join-Path $rc1Root "Server"
+$serverDir = Split-Path -Parent $PSScriptRoot
 $serverExe = Join-Path $serverDir "GamingCafe.Api.exe"
-$templatePath = Join-Path $serverDir "appsettings.template.json"
+$templatePath = Join-Path $serverDir "Templates\appsettings.template.json"
 $configPath = Join-Path $serverDir "appsettings.json"
 
 if (-not (Test-Path $serverExe)) {
@@ -41,6 +43,19 @@ $hasDatabaseConfig = $existingConfig -and $existingConfig.PSObject.Properties['C
 if ($hasDatabaseConfig -and -not $ForceOverwriteConfig) {
     Write-Host "[SKIP] Existing $configPath preserved. Use -ForceOverwriteConfig to regenerate." -ForegroundColor Yellow
 } else {
+    if ([string]::IsNullOrWhiteSpace($CertificateThumbprint)) { throw "Specify -CertificateThumbprint for the server certificate in LocalMachine\My." }
+    $certificate = Get-Item -LiteralPath ("Cert:\LocalMachine\My\" + $CertificateThumbprint) -ErrorAction Stop
+    if (-not $certificate.HasPrivateKey) { throw "The server certificate must have a private key." }
+    if ($certificate.NotBefore -gt (Get-Date) -or $certificate.NotAfter -le (Get-Date)) { throw "The server certificate is not currently valid." }
+    $eku = @($certificate.Extensions | Where-Object { $_.Oid.Value -eq '2.5.29.37' })
+    if ($eku.Count -ne 1) { throw "The server certificate must include the Server Authentication EKU." }
+    $ekuValue = New-Object System.Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension($eku[0], $eku[0].Critical)
+    if (-not @($ekuValue.EnhancedKeyUsages | Where-Object { $_.Value -eq '1.3.6.1.5.5.7.3.1' }).Count) { throw "The server certificate must include the Server Authentication EKU." }
+    $subjectName = $certificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
+    if ([string]::IsNullOrWhiteSpace($subjectName)) { throw "Certificate subject name is empty." }
+    $matches = @(Get-ChildItem Cert:\LocalMachine\My | Where-Object { $_.Subject -like "*$subjectName*" })
+    if ($matches.Count -ne 1 -or $matches[0].Thumbprint -ne $certificate.Thumbprint) { throw "Certificate subject is ambiguous in LocalMachine\My. Resolve the duplicate before configuring Kestrel." }
+    if (-not $certificate.Verify()) { throw "Server certificate is not trusted by the local machine. Establish certificate trust before installation." }
     if ([string]::IsNullOrWhiteSpace($DbPassword)) {
         $securePwd = Read-Host "Enter PostgreSQL password for user '$DbUser'" -AsSecureString
         $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($securePwd)
@@ -68,6 +83,7 @@ if ($hasDatabaseConfig -and -not $ForceOverwriteConfig) {
     $config.ConnectionStrings.DefaultConnection = $database.ConnectionString
     $config.Jwt.SecretKey = $jwtSecret
     $config.Kestrel.Endpoints.Https.Url = "https://0.0.0.0:$ServerPort"
+    $config.Kestrel.Endpoints.Https | Add-Member -NotePropertyName Certificate -NotePropertyValue ([pscustomobject]@{ Subject = $subjectName; Store = 'My'; Location = 'LocalMachine'; AllowInvalid = $false })
     $config | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $configPath -Encoding UTF8
     Write-Host "[OK] Generated $configPath with cryptographic JWT secret." -ForegroundColor Green
 }

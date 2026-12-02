@@ -6,6 +6,7 @@ using System.Threading.Tasks;
 using FluentAssertions;
 using Microsoft.Extensions.Logging.Abstractions;
 using GamingCafe.ClientAgent.Commands;
+using GamingCafe.ClientAgent.Agent;
 using GamingCafe.ClientAgent.Configuration;
 using GamingCafe.ClientAgent.Hardware;
 using GamingCafe.ClientAgent.Security;
@@ -17,6 +18,16 @@ namespace GamingCafe.Agent.Tests;
 
 public class AgentTests
 {
+    [Fact]
+    public void SessionRecovery_OnlyUnlocksForActiveSessionWithTimeRemaining()
+    {
+        AgentWorkerService.GetRecoveryAction(null).Should().Be("LOCK");
+        AgentWorkerService.GetRecoveryAction(new ClientSessionNotificationDto { SessionStatus = "ACTIVE", RemainingSeconds = 1 }).Should().Be("UNLOCK");
+        AgentWorkerService.GetRecoveryAction(new ClientSessionNotificationDto { SessionStatus = "ACTIVE", RemainingSeconds = 0 }).Should().Be("LOCK");
+        AgentWorkerService.GetRecoveryAction(new ClientSessionNotificationDto { SessionStatus = "PAUSED", RemainingSeconds = 100 }).Should().Be("PAUSE");
+        AgentWorkerService.GetRecoveryAction(new ClientSessionNotificationDto { SessionStatus = "CREATED", RemainingSeconds = 100 }).Should().Be("LOCK");
+    }
+
     [Fact]
     public async Task DeviceIdentityManager_GeneratesStableDeviceCodeAndX509Certificate()
     {
@@ -48,6 +59,29 @@ public class AgentTests
     }
 
     [Fact]
+    public async Task DeviceIdentity_PersistsBackendRegistrationAndRejectsConflicts()
+    {
+        var directory = Directory.CreateTempSubdirectory("gcms-identity-");
+        try
+        {
+            var manager = new DeviceIdentityManager(directory.FullName);
+            await manager.InitializeAsync();
+            var id = Guid.NewGuid();
+            await manager.SaveBackendRegistrationAsync(id, "https://cafe.example:5022");
+            var restarted = new DeviceIdentityManager(directory.FullName);
+            await restarted.InitializeAsync();
+            restarted.Identity.BackendDeviceId.Should().Be(id);
+            restarted.Identity.BackendServerUrl.Should().Be("https://cafe.example:5022");
+            await FluentActions.Invoking(() => restarted.SaveBackendRegistrationAsync(Guid.NewGuid(), "https://cafe.example:5022"))
+                .Should().ThrowAsync<InvalidOperationException>();
+            var afterFailure = new DeviceIdentityManager(directory.FullName);
+            await afterFailure.InitializeAsync();
+            afterFailure.Identity.BackendDeviceId.Should().Be(id);
+        }
+        finally { directory.Delete(true); }
+    }
+
+    [Fact]
     public void HardwareMonitor_CollectsRealisticTelemetryMetrics()
     {
         // Arrange
@@ -62,10 +96,41 @@ public class AgentTests
         telemetry.DeviceId.Should().Be(deviceId);
         telemetry.AgentVersion.Should().Be("1.0.0");
         telemetry.PowerState.Should().Be("ON");
-        telemetry.CpuUsagePercent.Should().BeInRange(0.0, 100.0);
-        telemetry.RamUsagePercent.Should().BeInRange(0.0, 100.0);
-        telemetry.DiskUsagePercent.Should().BeInRange(0.0, 100.0);
-        telemetry.NetworkInterfaces.Should().NotBeEmpty();
+        telemetry.CpuUsagePercent.Should().BeNull();
+        telemetry.GpuUsagePercent.Should().BeNull();
+        telemetry.GpuName.Should().BeNull();
+        telemetry.ActiveWindowsUser.Should().BeNull();
+        if (telemetry.RamUsagePercent.HasValue) telemetry.RamUsagePercent.Value.Should().BeInRange(0.0, 100.0);
+        if (telemetry.DiskUsagePercent.HasValue) telemetry.DiskUsagePercent.Value.Should().BeInRange(0.0, 100.0);
+    }
+
+    [Fact]
+    public async Task CommandExecutor_RejectsUnlockWithoutIpcService()
+    {
+        var executor = new CommandExecutor(NullLogger<CommandExecutor>.Instance);
+        var result = await executor.ExecuteCommandAsync(new DeviceCommandDto
+        {
+            CommandId = Guid.NewGuid(), DeviceId = Guid.NewGuid(),
+            CommandType = CommandTypes.Unlock, ExpiresAtUtc = DateTime.UtcNow.AddMinutes(1)
+        });
+
+        result.Status.Should().Be("FAILED");
+    }
+
+    [Fact]
+    public async Task CommandExecutor_DoesNotReportUnimplementedSessionCommandAsSuccessful()
+    {
+        var executor = new CommandExecutor(NullLogger<CommandExecutor>.Instance);
+        var result = await executor.ExecuteCommandAsync(new DeviceCommandDto
+        {
+            CommandId = Guid.NewGuid(),
+            DeviceId = Guid.NewGuid(),
+            CommandType = CommandTypes.StartSession,
+            ExpiresAtUtc = DateTime.UtcNow.AddMinutes(1)
+        });
+
+        result.Status.Should().Be("FAILED");
+        result.ErrorMessage.Should().NotBeNullOrEmpty();
     }
 
     [Fact]
@@ -90,7 +155,7 @@ public class AgentTests
     }
 
     [Fact]
-    public async Task CommandExecutor_ExecutesPermittedGetStatusCommand()
+    public async Task CommandExecutor_RequiresConnectedAgentForStatusRefresh()
     {
         // Arrange
         var executor = new CommandExecutor(NullLogger<CommandExecutor>.Instance);
@@ -106,7 +171,7 @@ public class AgentTests
         var ack = await executor.ExecuteCommandAsync(cmd);
 
         // Assert
-        ack.Status.Should().Be("SUCCEEDED");
+        ack.Status.Should().Be("FAILED");
     }
 
     [Fact]

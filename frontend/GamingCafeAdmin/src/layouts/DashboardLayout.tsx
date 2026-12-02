@@ -29,6 +29,7 @@ export const DashboardLayout: React.FC = () => {
   const navItems = [
     { to: '/', label: 'Dashboard', icon: LayoutDashboard },
     { to: '/sessions', label: 'Session Manager', icon: Clock },
+    { to: '/billing', label: 'Billing', icon: FileText },
     { to: '/customers', label: 'Customers', icon: Users },
     { to: '/devices', label: 'Device Management', icon: Monitor },
     { to: '/approvals', label: 'Pending Approvals', icon: CheckCircle },
@@ -38,6 +39,8 @@ export const DashboardLayout: React.FC = () => {
     { to: '/audit-logs', label: 'Audit Logs', icon: FileText },
     { to: '/security-policies', label: 'Security & Policies', icon: ShieldCheck },
     { to: '/security-events', label: 'Security Events', icon: ShieldAlert },
+    { to: '/reports', label: 'Reports', icon: FileText },
+    { to: '/notifications', label: 'Notifications', icon: ShieldCheck },
     { to: '/settings', label: 'System Settings', icon: Settings },
   ];
 
