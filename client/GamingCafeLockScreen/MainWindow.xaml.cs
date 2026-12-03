@@ -87,6 +87,7 @@ public partial class MainWindow : Window
         TxtPcName.Text = $"STATION: {_stateMachine.PcName}";
         TxtCustomerName.Text = _stateMachine.CustomerName;
         TxtSessionStatus.Text = _stateMachine.SessionStatusText;
+        TxtEnrollmentStatus.Text = $"Enrollment: {_stateMachine.EnrollmentStatusText}";
         TxtNotificationBanner.Text = _stateMachine.NotificationMessage;
 
         string timeText = _stateMachine.FormatRemainingTime();
@@ -95,7 +96,14 @@ public partial class MainWindow : Window
         TxtHudCustomer.Text = $"{_stateMachine.PcName} • {_stateMachine.CustomerName}";
 
         bool connected = _stateMachine.IsIpcConnected;
-        TxtConnectionStatus.Text = connected ? "Agent IPC: Connected" : "Agent IPC: Reconnecting...";
+        string ipcStatus = connected ? "Agent IPC: Connected" : "Agent IPC: Reconnecting";
+        string backendStatus = $"Backend: {_stateMachine.BackendConnectionState}";
+        TxtConnectionStatus.Text = TxtHudIpcStatus.Text = ipcStatus;
+        TxtBackendConnectionStatus.Text = TxtHudBackendStatus.Text = backendStatus;
+        var guidance = _stateMachine.ConnectionGuidance;
+        TxtConnectionGuidance.Text = TxtHudConnectionGuidance.Text = guidance ?? string.Empty;
+        TxtConnectionGuidance.Visibility = TxtHudConnectionGuidance.Visibility =
+            guidance == null ? Visibility.Collapsed : Visibility.Visible;
         var connBrush = connected
             ? new SolidColorBrush(Color.FromRgb(16, 185, 129))
             : new SolidColorBrush(Color.FromRgb(245, 158, 11));
@@ -111,7 +119,7 @@ public partial class MainWindow : Window
             ActiveHudPanel.Visibility = maintenance ? Visibility.Collapsed : Visibility.Visible;
             WindowState = WindowState.Normal;
             Width = 260;
-            Height = 76;
+            Height = guidance == null ? 108 : 152;
             Left = SystemParameters.WorkArea.Right - Width - 16;
             Top = SystemParameters.WorkArea.Top + 16;
             Topmost = true;

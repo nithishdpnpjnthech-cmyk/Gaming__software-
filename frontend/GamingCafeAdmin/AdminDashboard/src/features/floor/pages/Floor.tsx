@@ -1,3 +1,4 @@
+import { commands } from "../../../../../src/services/commands";
 import { useSessionAction } from "../../../services/live";
 import { useState, type MouseEvent } from "react";
 import { useNavigate, useParams } from "react-router-dom";
@@ -35,8 +36,10 @@ import { ArenaSlot } from "../components/ArenaSlot";
 import { ArenaDetails } from "../components/ArenaDetails";
 import { ArenaViews } from "../components/ArenaViews";
 import { StartForm } from "../../sessions/components/StartForm";
+import { PendingPcReviewPanel } from "../../device-operations";
 import {
   bookingTime,
+  heartbeatLate,
   stationLabel,
   statuses,
   type ArenaStation,
@@ -74,7 +77,7 @@ export function Floor({ data }: { data: Cafe }) {
   const openCheckout = useSessionCheckout((s) => s.open);
   const stop = (sessionId: string) => openCheckout([sessionId]);
   const { save, busy: localBusy } = useCafeUpdate();
-  const { act, busy: liveBusy } = useSessionAction();
+  const { act, run, busy: liveBusy } = useSessionAction();
   const busy = localBusy || liveBusy;
   const station = data.stations.find((s) => s.id === id);
   const session = activeFor(data, id);
@@ -82,10 +85,10 @@ export function Floor({ data }: { data: Cafe }) {
   function change(operation: "pause" | "lock") {
     if (!station || !session) return;
     if (operation === "lock") {
-      void act("/devices/commands/dispatch", {
+      void run(() => commands.dispatch({
         deviceId: station.id, commandType: station.locked ? "UNLOCK" : "LOCK",
         reason: "Floor operator action", expirySeconds: 300,
-      }, () => { notify("Command queued."); close(); });
+      }), () => { notify("Command dispatched."); close(); });
       return;
     }
     void act("/sessions/" + session.id + (session.state === "Paused" ? "/resume" : "/pause"), undefined, close);
@@ -133,6 +136,7 @@ export function Floor({ data }: { data: Cafe }) {
       reservation,
       remaining,
       progress,
+      late: heartbeatLate({ ...station, status: state }, now),
       game:
         session && games.length
           ? games[Math.abs(session.started) % games.length]?.name
@@ -278,6 +282,7 @@ export function Floor({ data }: { data: Cafe }) {
         <LayoutEditor data={data} close={() => setEditing(false)} />
       ) : (
         <>
+          <PendingPcReviewPanel />
           <section
             className="panel arena-toolbar stack"
             aria-label="Floor controls"

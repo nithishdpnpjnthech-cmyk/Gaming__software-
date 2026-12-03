@@ -29,7 +29,20 @@ export interface ArenaStation extends Station {
   game?: string;
   remaining: number;
   progress: number;
+  /** Online, but the agent has missed at least two heartbeats. */
+  late?: boolean;
 }
+/**
+ * Agents send a heartbeat every 5 s and the server marks a PC offline after 15 s
+ * without one. Two missed heartbeats (10 s) is the earliest sign that a PC is
+ * dropping, so the floor shows it before the server's offline timeout.
+ */
+export const HEARTBEAT_LATE_MS = 10_000;
+export const heartbeatLate = (station: Station, now: number) =>
+  station.status !== "Offline" &&
+  station.connection?.online === true &&
+  station.connection.lastHeartbeat !== undefined &&
+  now - station.connection.lastHeartbeat > HEARTBEAT_LATE_MS;
 export const stationLabel = (station: Station) =>
   station.name.replace(/\s+(\d+)$/, "-$1");
 export const initials = (name: string) =>

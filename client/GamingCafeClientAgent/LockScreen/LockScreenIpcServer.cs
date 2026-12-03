@@ -40,9 +40,12 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
     private NamedPipeServerStream? _currentPipe;
     private readonly object _lockObj = new();
     private StreamWriter? _writer;
-    private LockScreenIpcMessage? _lastStateMessage;
-    private readonly SemaphoreSlim _writeGate = new(1, 1);
+    private readonly SemaphoreSlim _sendGate = new(1);
     private readonly ConcurrentDictionary<Guid, TaskCompletionSource<bool>> _pending = new();
+    private LockScreenIpcMessage? _lastStateMessage;
+    private LockScreenIpcMessage? _lastEnrollmentMessage;
+    private LockScreenIpcMessage? _lastBackendConnectionMessage;
+    private bool _enrollmentDenied;
 
     public event Func<int, Task>? OnExtensionRequested;
 
@@ -98,6 +101,21 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
         await _transitions.WaitAsync();
         try
         {
+            if (messageType == DeviceEnrollmentSnapshot.MessageType && payload is DeviceEnrollmentSnapshot enrollment)
+            {
+                _lastEnrollmentMessage = CreateMessage(messageType, payload);
+                _enrollmentDenied = enrollment.IsAuthorizationDenied;
+                if (_enrollmentDenied) { _lastStateMessage = null; _customerAuthorized = false; _customerDeadline = null; }
+                await SendAsync(_lastEnrollmentMessage);
+                return true;
+            }
+            if (messageType == AgentBackendConnectionSnapshot.MessageType)
+            {
+                _lastBackendConnectionMessage = CreateMessage(messageType, payload);
+                await SendAsync(_lastBackendConnectionMessage);
+                return true;
+            }
+            if (_enrollmentDenied && messageType is "UNLOCK" or "RESUME" or "TIMESYNC") return false;
             if (_maintenance?.ExpiresAtUtc != null)
             {
                 if (messageType != "LOCK") return false;
@@ -143,6 +161,7 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
 
     private async Task SendAsync(LockScreenIpcMessage message)
     {
+        await _sendGate.WaitAsync();
         try
         {
             StreamWriter? writer;
@@ -163,18 +182,14 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
             lock (_lockObj)
                 _currentPipe?.Dispose();
         }
+        finally
+        {
+            _sendGate.Release();
+        }
     }
 
     public async Task<bool> RequestCommandAsync(string messageType, object? payload, TimeSpan timeout, CancellationToken ct = default)
     {
-        StreamWriter? writer;
-        lock (_lockObj)
-        {
-            writer = _writer;
-            // A previous session notification must not undo a later command on reconnect.
-            _lastStateMessage = null;
-        }
-        if (writer == null) return false;
         var id = Guid.NewGuid();
         var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         if (!_pending.TryAdd(id, completion)) return false;
@@ -192,8 +207,17 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
                     if (messageType != "LOCK") return false;
                     _maintenance.End("ADMIN_RELOCK");
                 }
+                if (_enrollmentDenied && messageType == "UNLOCK") return false;
                 if (messageType == "LOCK") _customerAuthorized = false;
-                await WriteAsync(writer, JsonSerializer.Serialize(message), deadline.Token);
+                await _sendGate.WaitAsync(deadline.Token);
+                try
+                {
+                    StreamWriter? writer;
+                    lock (_lockObj) { writer = _writer; _lastStateMessage = null; }
+                    if (writer == null) return false;
+                    await WriteAsync(writer, JsonSerializer.Serialize(message), deadline.Token);
+                }
+                finally { _sendGate.Release(); }
             }
             finally { _transitions.Release(); }
             return await completion.Task.WaitAsync(deadline.Token);
@@ -207,11 +231,10 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
         finally { _pending.TryRemove(id, out _); }
     }
 
-    private async Task WriteAsync(StreamWriter writer, string json, CancellationToken ct)
+    private static async Task WriteAsync(StreamWriter writer, string json, CancellationToken ct)
     {
-        await _writeGate.WaitAsync(ct);
-        try { await writer.WriteLineAsync(json.AsMemory(), ct); await writer.FlushAsync(ct); }
-        finally { _writeGate.Release(); }
+        await writer.WriteLineAsync(json.AsMemory(), ct);
+        await writer.FlushAsync(ct);
     }
 
     private void FailPending()
@@ -339,7 +362,11 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
                         _writer = new StreamWriter(pipeServer, new UTF8Encoding(false), 4096, leaveOpen: true) { AutoFlush = true };
                         companionConnected = true;
                     }
-                    if (_lastStateMessage is { } replayMessage)
+                    if (_lastEnrollmentMessage is { } enrollmentMessage)
+                        await SendAsync(enrollmentMessage);
+                    if (_lastBackendConnectionMessage is { } connectionMessage)
+                        await SendAsync(connectionMessage);
+                    if (!_enrollmentDenied && _lastStateMessage is { } replayMessage)
                         await SendAsync(replayMessage);
                     if (_maintenance is { } maintenance)
                         await SendAsync(CreateMessage("ADMIN_LINK", maintenance.AdminLinkConnected));

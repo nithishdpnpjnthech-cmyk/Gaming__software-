@@ -72,6 +72,9 @@ public class SessionTimerBackgroundService : BackgroundService
                     await hubContext.Clients.Group("AdminDashboard").SendAsync("ActiveSessionsUpdated", activeSessions, stoppingToken);
                     sentEmptySnapshot = activeSessions.Count == 0;
                 }
+
+                // High-precision server evaluation every 2 seconds
+                await Task.Delay(2000, stoppingToken);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
@@ -80,11 +83,15 @@ public class SessionTimerBackgroundService : BackgroundService
             catch (Exception ex)
             {
                 _logger.LogError(ex, "Error in SessionTimerBackgroundService loop.");
+                try
+                {
+                    await Task.Delay(2000, stoppingToken);
+                }
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+                {
+                    break;
+                }
             }
-
-            // High-precision server evaluation every 2 seconds
-            try { await Task.Delay(2000, stoppingToken); }
-            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
         }
 
         _logger.LogInformation("SessionTimerBackgroundService stopped.");

@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { useLocation } from 'react-router-dom';
 import { apiClient } from '../services/api';
+import { devices as deviceService } from '../services/devices';
 import { getSignalRConnection, startSignalR } from '../services/signalr';
 import { Device, GamingSession, SessionPackage, SessionExtensionRequest } from '../types';
 import { 
@@ -43,13 +44,13 @@ export const SessionsPage: React.FC = () => {
     try {
       setLoading(true);
       const [devRes, sessRes, pkgRes, extRes] = await Promise.all([
-        apiClient.get<Device[]>('/devices'),
+        deviceService.list(),
         apiClient.get<GamingSession[]>('/sessions/active'),
         apiClient.get<SessionPackage[]>('/sessions/packages'),
         apiClient.get<SessionExtensionRequest[]>('/sessions/extension-requests/pending')
       ]);
 
-      setDevices(devRes.data.filter(d => d.registrationStatus === 'APPROVED'));
+      setDevices(devRes.filter(d => d.registrationStatus === 'APPROVED'));
       setActiveSessions(sessRes.data);
       setPackages(pkgRes.data);
       setExtensionRequests(extRes.data);

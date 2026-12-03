@@ -37,6 +37,7 @@ public class GamingCafeDbContext : DbContext
     public DbSet<Customer> Customers => Set<Customer>();
     public DbSet<SessionRate> SessionRates => Set<SessionRate>();
     public DbSet<SessionPackage> SessionPackages => Set<SessionPackage>();
+    public DbSet<Station> Stations => Set<Station>();
     public DbSet<GamingSession> GamingSessions => Set<GamingSession>();
     public DbSet<SessionExtensionRequest> SessionExtensionRequests => Set<SessionExtensionRequest>();
     public DbSet<SessionInvoice> SessionInvoices => Set<SessionInvoice>();
@@ -212,7 +213,9 @@ public class GamingCafeDbContext : DbContext
             entity.Property(e => e.Hostname).HasColumnName("hostname").HasMaxLength(255);
             entity.Property(e => e.HardwareFingerprintHash).HasColumnName("hardware_fingerprint_hash").HasMaxLength(128);
             entity.Property(e => e.AgentVersion).HasColumnName("agent_version").HasMaxLength(30);
-            entity.Property(e => e.RegistrationStatus).HasColumnName("registration_status").HasMaxLength(20).HasDefaultValue("PENDING").IsRequired();
+            // A competing enrollment change must roll back the device and credential writes together.
+            entity.Property(e => e.RegistrationStatus).HasColumnName("registration_status").HasMaxLength(20).HasDefaultValue("PENDING").IsRequired().IsConcurrencyToken();
+            entity.Property(e => e.EnrollmentRevision).HasColumnName("enrollment_revision").HasDefaultValue(1).IsConcurrencyToken();
             entity.Property(e => e.ApprovedBy).HasColumnName("approved_by");
             entity.Property(e => e.ApprovedAt).HasColumnName("approved_at");
             entity.Property(e => e.IsMaintenance).HasColumnName("is_maintenance").HasDefaultValue(false);
@@ -532,6 +535,22 @@ public class GamingCafeDbContext : DbContext
             }
         });
 
+        modelBuilder.Entity<Station>(entity =>
+        {
+            entity.ToTable("stations");
+            entity.HasKey(e => e.Id);
+            entity.Property(e => e.Id).HasColumnName("id");
+            entity.Property(e => e.BranchId).HasColumnName("branch_id");
+            entity.Property(e => e.Code).HasColumnName("code").HasMaxLength(83);
+            entity.Property(e => e.DisplayName).HasColumnName("display_name").HasMaxLength(100);
+            entity.Property(e => e.StationType).HasColumnName("station_type").HasMaxLength(32).IsConcurrencyToken();
+            entity.Property(e => e.NeedsTypeReview).HasColumnName("needs_type_review").IsConcurrencyToken();
+            entity.Property(e => e.IsActive).HasColumnName("is_active");
+            entity.Property(e => e.DeviceId).HasColumnName("device_id").IsConcurrencyToken();
+            entity.Property(e => e.CreatedAt).HasColumnName("created_at");
+            entity.Property(e => e.UpdatedAt).HasColumnName("updated_at");
+        });
+
         // 20. Gaming Sessions
         modelBuilder.Entity<GamingSession>(entity =>
         {
@@ -539,6 +558,7 @@ public class GamingCafeDbContext : DbContext
             entity.HasKey(e => e.Id);
             entity.Property(e => e.Id).HasColumnName("id");
             entity.Property(e => e.DeviceId).HasColumnName("device_id");
+            entity.Property(e => e.StationId).HasColumnName("station_id").ValueGeneratedOnAdd();
             entity.Property(e => e.CustomerId).HasColumnName("customer_id");
             entity.Property(e => e.CustomerName).HasColumnName("customer_name").HasMaxLength(100).IsRequired();
             entity.Property(e => e.CustomerPhone).HasColumnName("customer_phone").HasMaxLength(20);

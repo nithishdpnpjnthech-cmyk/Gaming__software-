@@ -10,6 +10,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.Extensions.Logging;
+using GamingCafe.Api.Authentication;
 using GamingCafe.Api.Interfaces;
 using GamingCafe.Api.Models;
 using GamingCafe.Api.Services;
@@ -34,6 +35,7 @@ public class AgentHub : Hub, IAgentHubServer
     private readonly ICommandRepository _commandRepo;
     private readonly ILogRepository _logRepo;
     private readonly IDeviceCommandService _commandService;
+    private readonly AgentConnections _agentConnections;
     private readonly ILogger<AgentHub> _logger;
     private readonly DeviceConnectionTracker _connections;
     private readonly GamingCafeDbContext? _db;
@@ -45,6 +47,7 @@ public class AgentHub : Hub, IAgentHubServer
         IDeviceCommandService commandService,
         ILogger<AgentHub> logger,
         DeviceConnectionTracker? connections = null,
+        AgentConnections? agentConnections = null,
         GamingCafeDbContext? db = null)
     {
         _deviceRepo = deviceRepo;
@@ -53,6 +56,7 @@ public class AgentHub : Hub, IAgentHubServer
         _commandService = commandService;
         _logger = logger;
         _connections = connections ?? new DeviceConnectionTracker();
+        _agentConnections = agentConnections ?? new AgentConnections();
         _db = db;
     }
 
@@ -60,9 +64,7 @@ public class AgentHub : Hub, IAgentHubServer
     {
         Context.Items[HeartbeatStateKey] = new HeartbeatState();
         var user = Context.User;
-        var tokenType = user?.FindFirstValue("token_type");
-
-        if (tokenType == "device" || user?.IsInRole("Device") == true)
+        if (DeviceEnrollment.IsDevice(user))
         {
             var deviceIdClaim = user?.FindFirstValue("device_id") ?? user?.FindFirstValue(ClaimTypes.NameIdentifier);
             if (!Guid.TryParse(deviceIdClaim, out var deviceId))
@@ -74,9 +76,13 @@ public class AgentHub : Hub, IAgentHubServer
 
             await using var transaction = await DeviceWriteTransaction.BeginAsync(
                 _db, deviceId.ToString(), Context.ConnectionAborted);
-            var device = await GetAuthorizedDeviceAsync(deviceId);
-            if (device == null)
+            _agentConnections.Add(deviceId, Context);
+            var device = await DeviceEnrollment.IsCurrentAsync(user, _deviceRepo, Context.ConnectionAborted)
+                ? await _deviceRepo.GetByIdAsync(deviceId)
+                : null;
+            if (device == null || !_agentConnections.Authorize(Context.ConnectionId))
             {
+                _agentConnections.Remove(Context.ConnectionId);
                 _logger.LogWarning("Unapproved device {DeviceId} attempted SignalR connection. Aborting.", deviceId);
                 Context.Abort();
                 return;
@@ -133,6 +139,7 @@ public class AgentHub : Hub, IAgentHubServer
             var pendingCommands = await _commandRepo.GetPendingCommandsForDeviceAsync(deviceId);
             foreach (var cmd in pendingCommands)
             {
+                if (!await _commandRepo.MarkDispatchedAsync(cmd)) continue;
                 await Clients.Caller.SendAsync("ReceiveCommand", new DeviceCommandDto
                 {
                     CommandId = cmd.Id,
@@ -163,6 +170,7 @@ public class AgentHub : Hub, IAgentHubServer
     public override async Task OnDisconnectedAsync(Exception? exception)
     {
         AdminConnections.TryRemove(Context.ConnectionId, out _);
+        _agentConnections.Remove(Context.ConnectionId);
         var registered = _connections.Remove(Context.ConnectionId, out var trackedDeviceId);
         var user = Context.User;
         var tokenType = user?.FindFirstValue("token_type");
@@ -446,7 +454,7 @@ public class AgentHub : Hub, IAgentHubServer
         {
             _logger.LogWarning("Command ack rejected: Authenticated ID {AuthId} does not match payload {PayloadId}",
                 deviceIdClaim, ack.DeviceId);
-            return;
+            throw new HubException("Command acknowledgement was not accepted.");
         }
 
         if (await GetAuthorizedDeviceAsync(deviceId) is null)
@@ -460,8 +468,6 @@ public class AgentHub : Hub, IAgentHubServer
             return;
         }
 
-        // Notify Admin Dashboard
-        await Clients.Group("AdminDashboard").SendAsync("CommandAcknowledged", ack);
     }
 
     [Authorize(Roles = "Device")]
@@ -473,11 +479,6 @@ public class AgentHub : Hub, IAgentHubServer
         if (!Guid.TryParse(deviceIdClaim, out var deviceId) || logs == null || logs.Count == 0)
             return;
 
-        if (await GetAuthorizedDeviceAsync(deviceId) is null)
-        {
-            Context.Abort();
-            return;
-        }
         var entities = logs.Select(l => new AgentLog
         {
             EventId = l.EventId == Guid.Empty ? Guid.NewGuid() : l.EventId,
@@ -502,12 +503,6 @@ public class AgentHub : Hub, IAgentHubServer
 
         if (!Guid.TryParse(deviceIdClaim, out var deviceId))
             return;
-
-        if (await GetAuthorizedDeviceAsync(deviceId) is null)
-        {
-            Context.Abort();
-            return;
-        }
 
         // Resolve IGamingSessionService from IServiceProvider
         var sessionService = Context.GetHttpContext()?.RequestServices.GetService<IGamingSessionService>();

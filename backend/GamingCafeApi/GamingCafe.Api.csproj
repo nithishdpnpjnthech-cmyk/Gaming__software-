@@ -20,8 +20,11 @@
     <EmbeddedResource Include="..\..\Database\Scripts\05_command_types_patch.sql" Link="Database\Migrations\05_command_types_patch.sql" />
     <EmbeddedResource Include="..\..\Database\Scripts\06_remove_tax_default.sql" Link="Database\Migrations\06_remove_tax_default.sql" />
     <EmbeddedResource Include="..\..\Database\Scripts\06_maintenance_access.sql" Link="Database\Migrations\06_maintenance_access.sql" />
+    <EmbeddedResource Include="..\..\Database\Scripts\06_branch_foundation.sql" Link="Database\Migrations\06_branch_foundation.sql" />
     <EmbeddedResource Include="..\..\Database\Scripts\07_invoice_tax_snapshot.sql" Link="Database\Migrations\07_invoice_tax_snapshot.sql" />
+    <EmbeddedResource Include="..\..\Database\Scripts\07_stations.sql" Link="Database\Migrations\07_stations.sql" />
     <EmbeddedResource Include="..\..\Database\Scripts\08_notification_outbox_and_maintenance.sql" Link="Database\Migrations\08_notification_outbox_and_maintenance.sql" />
+    <EmbeddedResource Include="..\..\Database\Scripts\09_enrollment_revision.sql" Link="Database\Migrations\09_enrollment_revision.sql" />
   </ItemGroup>
 
   <ItemGroup>

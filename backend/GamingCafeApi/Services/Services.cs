@@ -3,6 +3,9 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -271,8 +274,8 @@ public interface IDeviceService
 {
     Task<DeviceRegistrationResponseDto> RegisterDeviceAsync(DeviceRegistrationRequestDto request, CancellationToken ct = default);
     Task<DeviceApprovalStatusDto> GetApprovalStatusAsync(Guid deviceId, string deviceCode, CancellationToken ct = default);
-    Task<bool> ApproveDeviceAsync(Guid deviceId, Guid adminUserId, CancellationToken ct = default);
-    Task<bool> RejectDeviceAsync(Guid deviceId, Guid adminUserId, CancellationToken ct = default);
+    Task<bool> ApproveDeviceAsync(Guid deviceId, Guid adminUserId, CancellationToken ct = default, int? enrollmentRevision = null);
+    Task<bool> RejectDeviceAsync(Guid deviceId, Guid adminUserId, CancellationToken ct = default, int? enrollmentRevision = null);
     Task<bool> RevokeDeviceAsync(Guid deviceId, Guid adminUserId, CancellationToken ct = default);
     Task<List<Device>> GetAllDevicesAsync(string? status = null, CancellationToken ct = default);
     Task<Device?> GetDeviceByIdAsync(Guid deviceId, CancellationToken ct = default);
@@ -280,18 +283,27 @@ public interface IDeviceService
     Task<bool> SetMaintenanceModeAsync(Guid deviceId, bool isMaintenance, string? reason, Guid adminUserId, CancellationToken ct = default, int? durationMinutes = null);
 }
 
+public sealed class DeviceReviewConflictException() : InvalidOperationException("This device is no longer pending review or its enrollment changed. Refresh the queue.");
+
 public class DeviceService : IDeviceService
 {
+    private readonly AgentConnections? _connections;
+    private readonly IHubContext<AgentHub>? _hub;
+    private readonly ILogger<DeviceService>? _logger;
     private readonly IDeviceRepository _deviceRepo;
     private readonly ILogRepository _logRepo;
 
     private readonly GamingCafeDbContext? _db;
 
-    public DeviceService(IDeviceRepository deviceRepo, ILogRepository logRepo, GamingCafeDbContext? db = null)
+    public DeviceService(IDeviceRepository deviceRepo, ILogRepository logRepo, GamingCafeDbContext? db = null,
+        AgentConnections? connections = null, IHubContext<AgentHub>? hub = null, ILogger<DeviceService>? logger = null)
     {
         _deviceRepo = deviceRepo;
         _logRepo = logRepo;
         _db = db;
+        _connections = connections;
+        _hub = hub;
+        _logger = logger;
     }
 
     public async Task<DeviceRegistrationResponseDto> RegisterDeviceAsync(DeviceRegistrationRequestDto request, CancellationToken ct = default)
@@ -332,8 +344,10 @@ public class DeviceService : IDeviceService
             existing.Hostname = request.Hostname;
             existing.HardwareFingerprintHash = request.HardwareFingerprintHash;
             existing.AgentVersion = request.AgentVersion;
-            if (existing.RegistrationStatus == RegistrationStatuses.Rejected)
+            var resubmitted = existing.RegistrationStatus == RegistrationStatuses.Rejected;
+            if (resubmitted)
             {
+                existing.EnrollmentRevision = checked(existing.EnrollmentRevision + 1);
                 var rejectedCredential = existing.Credentials.First();
                 rejectedCredential.CredentialStatus = CredentialStatuses.Pending;
                 rejectedCredential.RevokedAt = null;
@@ -344,6 +358,7 @@ public class DeviceService : IDeviceService
 
             await _deviceRepo.UpdateAsync(existing, ct);
             if (transaction != null) await transaction.CommitAsync(ct);
+            if (resubmitted) await NotifyEnrollmentChangedAsync(existing.Id);
 
             return new DeviceRegistrationResponseDto
             {
@@ -415,7 +430,7 @@ public class DeviceService : IDeviceService
         }, ct);
 
         if (transaction != null) await transaction.CommitAsync(ct);
-
+        await NotifyEnrollmentChangedAsync(newDevice.Id);
         return new DeviceRegistrationResponseDto
         {
             BackendDeviceId = newDevice.Id,
@@ -453,18 +468,17 @@ public class DeviceService : IDeviceService
         };
     }
 
-    public async Task<bool> ApproveDeviceAsync(Guid deviceId, Guid adminUserId, CancellationToken ct = default)
+    public async Task<bool> ApproveDeviceAsync(Guid deviceId, Guid adminUserId, CancellationToken ct = default, int? enrollmentRevision = null)
     {
         await using var transaction = await DeviceWriteTransaction.BeginAsync(_db, deviceId.ToString(), ct);
         var device = await _deviceRepo.GetByIdAsync(deviceId, ct);
         if (device == null) return false;
-        if (device.RegistrationStatus == RegistrationStatuses.Approved)
-            return true;
-        if (device.RegistrationStatus != RegistrationStatuses.Pending || device.Credentials.Count != 1)
-            return false;
+        EnsurePendingReview(device, enrollmentRevision);
+        if (device.Credentials.Count != 1)
+            throw new DeviceReviewConflictException();
         var credential = device.Credentials.First();
         if (credential.CredentialStatus != CredentialStatuses.Pending)
-            return false;
+            throw new DeviceReviewConflictException();
 
         device.RegistrationStatus = RegistrationStatuses.Approved;
         device.ApprovedBy = adminUserId;
@@ -475,9 +489,8 @@ public class DeviceService : IDeviceService
         credential.IssuedAt = DateTime.UtcNow;
         credential.ExpiresAt = DateTime.UtcNow.AddYears(1);
         DeviceNotifications.EnqueueStatus(_db, device, false, device.Status?.LastSeenAt);
-        await _deviceRepo.UpdateAsync(device, ct);
 
-        await _logRepo.AddAuditLogAsync(new AuditLog
+        await _deviceRepo.SaveEnrollmentReviewAsync(new AuditLog
         {
             UserId = adminUserId,
             Action = "DEVICE_APPROVED",
@@ -485,9 +498,7 @@ public class DeviceService : IDeviceService
             TargetId = device.Id,
             Details = JsonSerializer.Serialize(new { device.DeviceCode, device.DisplayName }),
             OccurredAt = DateTime.UtcNow
-        }, ct);
-
-        await _logRepo.AddSecurityEventAsync(new SecurityEvent
+        }, new SecurityEvent
         {
             DeviceId = device.Id,
             EventType = "DEVICE_CREDENTIAL_PROVISIONED",
@@ -496,30 +507,27 @@ public class DeviceService : IDeviceService
         }, ct);
 
         if (transaction != null) await transaction.CommitAsync(ct);
+        await NotifyEnrollmentChangedAsync(deviceId);
         return true;
     }
 
-    public async Task<bool> RejectDeviceAsync(Guid deviceId, Guid adminUserId, CancellationToken ct = default)
+    public async Task<bool> RejectDeviceAsync(Guid deviceId, Guid adminUserId, CancellationToken ct = default, int? enrollmentRevision = null)
     {
         await using var transaction = await DeviceWriteTransaction.BeginAsync(_db, deviceId.ToString(), ct);
         var device = await _deviceRepo.GetByIdAsync(deviceId, ct);
         if (device == null) return false;
-        if (device.RegistrationStatus == RegistrationStatuses.Rejected) return true;
-        if (device.RegistrationStatus != RegistrationStatuses.Pending) return false;
+        EnsurePendingReview(device, enrollmentRevision);
 
         device.RegistrationStatus = RegistrationStatuses.Rejected;
         device.UpdatedAt = DateTime.UtcNow;
         DeviceNotifications.EnqueueStatus(_db, device, false, device.Status?.LastSeenAt);
-        await _deviceRepo.UpdateAsync(device, ct);
-
         foreach (var cred in device.Credentials)
         {
             cred.CredentialStatus = CredentialStatuses.Revoked;
-            cred.RevokedAt = DateTime.UtcNow;
-            await _deviceRepo.UpdateCredentialAsync(cred, ct);
+            cred.RevokedAt = device.UpdatedAt;
         }
 
-        await _logRepo.AddAuditLogAsync(new AuditLog
+        await _deviceRepo.SaveEnrollmentReviewAsync(new AuditLog
         {
             UserId = adminUserId,
             Action = "DEVICE_REJECTED",
@@ -527,10 +535,21 @@ public class DeviceService : IDeviceService
             TargetId = device.Id,
             Details = JsonSerializer.Serialize(new { device.DeviceCode }),
             OccurredAt = DateTime.UtcNow
-        }, ct);
+        }, securityEvent: null, ct);
 
         if (transaction != null) await transaction.CommitAsync(ct);
+        _connections?.Disconnect(deviceId);
+        await NotifyEnrollmentChangedAsync(deviceId);
         return true;
+    }
+
+    private static void EnsurePendingReview(Device device, int? enrollmentRevision)
+    {
+        // Legacy bodyless callers can review the first attempt. A resubmission always
+        // requires an explicit revision because the device ID itself has not changed.
+        if (device.RegistrationStatus != RegistrationStatuses.Pending ||
+            device.EnrollmentRevision != (enrollmentRevision ?? 1))
+            throw new DeviceReviewConflictException();
     }
 
     public async Task<bool> RevokeDeviceAsync(Guid deviceId, Guid adminUserId, CancellationToken ct = default)
@@ -543,14 +562,15 @@ public class DeviceService : IDeviceService
         device.RegistrationStatus = RegistrationStatuses.Revoked;
         device.UpdatedAt = DateTime.UtcNow;
         DeviceNotifications.EnqueueStatus(_db, device, false, device.Status?.LastSeenAt);
-        await _deviceRepo.UpdateAsync(device, ct);
-
         foreach (var cred in device.Credentials)
         {
             cred.CredentialStatus = CredentialStatuses.Revoked;
-            cred.RevokedAt = DateTime.UtcNow;
-            await _deviceRepo.UpdateCredentialAsync(cred, ct);
+            cred.RevokedAt = device.UpdatedAt;
         }
+
+        // Save the loaded device and credentials in a single EF transaction.
+        await _deviceRepo.UpdateAsync(device, ct);
+        _connections?.Disconnect(deviceId);
 
         await _logRepo.AddAuditLogAsync(new AuditLog
         {
@@ -571,7 +591,22 @@ public class DeviceService : IDeviceService
         }, ct);
 
         if (transaction != null) await transaction.CommitAsync(ct);
+        await NotifyEnrollmentChangedAsync(deviceId);
         return true;
+    }
+
+    private async Task NotifyEnrollmentChangedAsync(Guid deviceId)
+    {
+        if (_hub is null) return;
+
+        try
+        {
+            await _hub.Clients.Group("AdminDashboard").SendAsync("DeviceEnrollmentChanged", new { deviceId });
+        }
+        catch (Exception ex)
+        {
+            _logger?.LogWarning(ex, "Enrollment notification failed for device {DeviceId}", deviceId);
+        }
     }
 
     public async Task<List<Device>> GetAllDevicesAsync(string? status = null, CancellationToken ct = default)
@@ -642,17 +677,19 @@ public class DeviceCommandService : IDeviceCommandService
     private readonly IDeviceRepository _deviceRepo;
     private readonly ILogRepository _logRepo;
     private readonly IHubContext<AgentHub>? _hubContext;
+    private readonly AgentConnections? _connections;
 
     public DeviceCommandService(
         ICommandRepository commandRepo,
         IDeviceRepository deviceRepo,
         ILogRepository logRepo,
-        IHubContext<AgentHub>? hubContext = null)
+        IHubContext<AgentHub>? hubContext = null, AgentConnections? connections = null)
     {
         _commandRepo = commandRepo;
         _deviceRepo = deviceRepo;
         _logRepo = logRepo;
         _hubContext = hubContext;
+        _connections = connections;
     }
 
     public async Task<DeviceCommand?> DispatchCommandAsync(
@@ -665,17 +702,26 @@ public class DeviceCommandService : IDeviceCommandService
         if (device == null || device.RegistrationStatus != RegistrationStatuses.Approved)
             throw new InvalidOperationException("Commands can only be dispatched to approved devices.");
 
+        var wake = string.Equals(commandType, CommandTypes.Wake, StringComparison.OrdinalIgnoreCase);
+        var connectionId = _connections?.Find(deviceId);
+        var offline = !wake && (connectionId is null || _hubContext is null);
+        var error = wake ? await SendWakeAsync(device, ct) : offline ? "Device offline" : null;
+        var dispatched = !offline && (!wake || error is null);
+        var completed = offline || wake;
+        var now = DateTime.UtcNow;
         var command = new DeviceCommand
         {
             Id = Guid.NewGuid(),
             DeviceId = deviceId,
             RequestedBy = requestedBy,
             CommandType = commandType.ToUpper(),
-            CommandStatus = "DISPATCHED",
+            CommandStatus = error is not null ? "FAILED" : wake ? "SUCCEEDED" : "DISPATCHED",
             Reason = reason,
-            RequestedAt = DateTime.UtcNow,
-            ExpiresAt = DateTime.UtcNow.AddSeconds(expirySeconds),
-            DispatchedAt = DateTime.UtcNow
+            RequestedAt = now,
+            ExpiresAt = now.AddSeconds(expirySeconds),
+            DispatchedAt = dispatched ? now : null,
+            CompletedAt = completed ? now : null,
+            ErrorMessage = error
         };
 
         await _commandRepo.AddCommandAsync(command, ct);
@@ -683,24 +729,24 @@ public class DeviceCommandService : IDeviceCommandService
         await _commandRepo.AddCommandLogAsync(new DeviceCommandLog
         {
             CommandId = command.Id,
-            EventType = "DISPATCHED",
-            Details = $"Dispatched command {command.CommandType} to device {device.DeviceCode}",
+            EventType = command.CommandStatus,
+            Details = command.ErrorMessage ?? $"Dispatched command {command.CommandType} to device {device.DeviceCode}",
             EventTime = DateTime.UtcNow
         }, ct);
 
         await _logRepo.AddAuditLogAsync(new AuditLog
         {
             UserId = requestedBy,
-            Action = "COMMAND_DISPATCHED",
+            Action = error is null ? "COMMAND_DISPATCHED" : "COMMAND_DISPATCH_FAILED",
             TargetType = "DeviceCommand",
             TargetId = command.Id,
             Details = JsonSerializer.Serialize(new { deviceId, commandType, reason }),
             OccurredAt = DateTime.UtcNow
         }, ct);
 
-        if (_hubContext != null)
+        if (!wake && connectionId != null && _hubContext != null)
         {
-            await _hubContext.Clients.Group($"device_{deviceId}").SendAsync("ReceiveCommand", new DeviceCommandDto
+            await _hubContext.Clients.Client(connectionId).SendAsync("ReceiveCommand", new DeviceCommandDto
             {
                 CommandId = command.Id,
                 DeviceId = command.DeviceId,
@@ -713,31 +759,61 @@ public class DeviceCommandService : IDeviceCommandService
         return command;
     }
 
+    private static async Task<string?> SendWakeAsync(Device device, CancellationToken ct)
+    {
+        var nic = device.NetworkInterfaces.Where(nic => nic.WolEnabled && nic.WolSupported != false)
+            .OrderByDescending(nic => nic.IsPrimary)
+            .FirstOrDefault(nic => PhysicalAddress.TryParse(nic.MacAddress, out var mac) &&
+                mac.GetAddressBytes().Length == 6);
+        if (nic is null)
+            return "No Wake-on-LAN-enabled network interface is configured.";
+
+        var address = PhysicalAddress.Parse(nic.MacAddress).GetAddressBytes();
+        var packet = new byte[6 + (16 * address.Length)];
+        Array.Fill(packet, (byte)0xff, 0, 6);
+        for (var offset = 6; offset < packet.Length; offset += address.Length)
+            address.CopyTo(packet, offset);
+
+        try
+        {
+            using var udp = new UdpClient { EnableBroadcast = true };
+            await udp.SendAsync(packet, new IPEndPoint(IPAddress.Broadcast, 9), ct);
+            return null;
+        }
+        catch (SocketException)
+        {
+            return "Wake-on-LAN packet could not be sent.";
+        }
+    }
+
     public async Task<bool> AcknowledgeCommandAsync(CommandAckDto ack, CancellationToken ct = default)
     {
         var status = ack.Status?.ToUpperInvariant();
-        if (status is not ("SUCCEEDED" or "FAILED" or "EXPIRED")) return false;
+        // Older agents report EXPIRED when execution never starts.
+        if (status == "EXPIRED") status = "FAILED";
+        if (status is not ("SUCCEEDED" or "FAILED")) return false;
         var command = await _commandRepo.GetByIdAsync(ack.CommandId, ct);
         if (command == null || command.DeviceId != ack.DeviceId) return false;
-        if (command.CommandStatus is "SUCCEEDED" or "FAILED" or "EXPIRED" or "CANCELLED")
-            return command.CommandStatus == status;
-        if (command.CommandStatus is not ("PENDING" or "DISPATCHED" or "ACKNOWLEDGED")) return false;
+        if (command.CommandStatus == status && command.DispatchedAt.HasValue) return true;
+        if (command.CommandStatus != "DISPATCHED") return false;
 
         command.CommandStatus = status;
         command.CompletedAt = DateTime.UtcNow;
         command.ErrorMessage = ack.ErrorMessage;
 
-        try { await _commandRepo.UpdateCommandAsync(command, ct); }
-        catch (DbUpdateConcurrencyException) { return false; }
-
-        await _commandRepo.AddCommandLogAsync(new DeviceCommandLog
+        var applied = await _commandRepo.CompleteCommandAsync(command, new DeviceCommandLog
         {
             CommandId = command.Id,
             EventType = status,
             Details = ack.ErrorMessage ?? "Command acknowledged by agent",
             EventTime = DateTime.UtcNow
         }, ct);
+        if (!applied)
+            return command.CommandStatus == status && command.DispatchedAt.HasValue;
 
+        if (_hubContext is not null)
+            await _hubContext.Clients.Group("AdminDashboard")
+                .SendAsync("CommandAcknowledged", new { ack.CommandId, ack.DeviceId });
         return true;
     }
 
@@ -783,6 +859,19 @@ public class SecurityEventDto
 public interface IDashboardService
 {
     Task<DashboardSummaryDto> GetDashboardSummaryAsync(CancellationToken ct = default);
+}
+
+internal static class DevicePresence
+{
+    public static async Task<DateTime> GetCutoffAsync(ISystemSettingsRepository settings, CancellationToken ct)
+    {
+        var value = await settings.GetSettingValueAsync("heartbeat_timeout_seconds", ct);
+        var timeout = int.TryParse(value?.Trim('"', ' '), out var seconds) ? seconds : 15;
+        return DateTime.UtcNow.AddSeconds(-(double)timeout);
+    }
+
+    public static bool IsOnline(Device device, DateTime cutoff) =>
+        device.RegistrationStatus == RegistrationStatuses.Approved && device.Status?.LastSeenAt >= cutoff;
 }
 
 public class DashboardService : IDashboardService
@@ -893,13 +982,15 @@ public class PricingEngine : IPricingEngine
         if (discountAmount < 0) throw new ArgumentException("Discount cannot be negative.", nameof(discountAmount));
 
         var taxJson = await _settingsRepo.GetSettingValueAsync("billing.tax_percent", ct);
+        // There is deliberately no default rate (06_remove_tax_default.sql): the owner must set it.
+        // These messages reach staff in the start-session form, so say where to fix it.
         if (string.IsNullOrWhiteSpace(taxJson))
-            throw new InvalidOperationException("Set billing.tax_percent before calculating prices.");
+            throw new InvalidOperationException("The GST rate is not set. An owner must set the tax rate in Settings before sessions can be priced (billing.tax_percent).");
         decimal taxRate;
         try { taxRate = JsonSerializer.Deserialize<decimal>(taxJson); }
-        catch (JsonException ex) { throw new InvalidOperationException("billing.tax_percent must be a JSON number between 0 and 100.", ex); }
+        catch (JsonException ex) { throw new InvalidOperationException("The GST rate in Settings must be a number between 0 and 100 (billing.tax_percent).", ex); }
         if (taxRate < 0 || taxRate > 100 || decimal.Round(taxRate, 2) != taxRate)
-            throw new InvalidOperationException("billing.tax_percent must be between 0 and 100 with at most two decimal places.");
+            throw new InvalidOperationException("The GST rate in Settings must be between 0 and 100 with at most two decimal places (billing.tax_percent).");
 
         var calcTime = calculationTimeUtc ?? DateTime.UtcNow;
 
@@ -1056,14 +1147,24 @@ public class GamingSessionService : IGamingSessionService
 
     public async Task<GamingSessionDto> StartSessionAsync(StartSessionRequestDto request, Guid adminUserId, CancellationToken ct = default)
     {
-        var device = await _deviceRepo.GetByIdAsync(request.DeviceId, ct);
+        var deviceId = request.DeviceId;
+        if (request.StationId is Guid stationId)
+        {
+            var assignedDevice = await _sessionRepo.GetAssignedDeviceForStationAsync(stationId, ct);
+            if (!assignedDevice.HasValue ||
+                (deviceId != Guid.Empty && deviceId != assignedDevice.Value))
+                throw new InvalidOperationException("Select an active station with the approved device assigned.");
+            deviceId = assignedDevice.Value;
+        }
+
+        var device = await _deviceRepo.GetByIdAsync(deviceId, ct);
         if (device == null || device.RegistrationStatus != RegistrationStatuses.Approved)
             throw new InvalidOperationException("Session can only be started on an approved PC.");
         if (DeviceState.IsInMaintenance(device, DateTime.UtcNow))
             throw new InvalidOperationException($"PC {device.DeviceCode} is under maintenance and cannot start a new session.");
 
         // Check if there is already an active session on this PC
-        var existingActive = await _sessionRepo.GetActiveSessionForDeviceAsync(request.DeviceId, ct);
+        var existingActive = await _sessionRepo.GetActiveSessionForDeviceAsync(deviceId, ct);
         if (existingActive != null)
             throw new InvalidOperationException($"PC {device.DeviceCode} already has an active or paused session ({existingActive.Id}).");
 
@@ -1083,7 +1184,8 @@ public class GamingSessionService : IGamingSessionService
         var session = new GamingSession
         {
             Id = Guid.NewGuid(),
-            DeviceId = request.DeviceId,
+            DeviceId = deviceId,
+            StationId = request.StationId,
             CustomerId = request.CustomerId,
             CustomerName = customer?.Name ?? request.CustomerName,
             CustomerPhone = customer is null ? request.CustomerPhone : customer.Phone,

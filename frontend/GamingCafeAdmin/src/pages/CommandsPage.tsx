@@ -1,9 +1,17 @@
+import { useAuth } from '../contexts/AuthContext';
+import { NotImplementedError, routes } from '../services/routes';
 import React, { useEffect, useState } from 'react';
-import { apiClient } from '../services/api';
+import { devices as deviceService } from '../services/devices';
+import { commands as commandService } from '../services/commands';
 import { Device, DeviceCommand } from '../types';
 import { Terminal, Send, RefreshCw, CheckCircle, Clock, AlertTriangle } from 'lucide-react';
 
 export const CommandsPage: React.FC = () => {
+  const { user } = useAuth();
+  const canDispatch = user?.roles.some(role => role === 'ADMIN' || role === 'SUPER_ADMIN');
+  const [bulk, setBulk] = useState(false);
+  const [bulkIds, setBulkIds] = useState<string[]>([]);
+  const [bulkResults, setBulkResults] = useState<Awaited<ReturnType<typeof commandService.dispatchBulk>>>([]);
   const [devices, setDevices] = useState<Device[]>([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string>('');
   const [commandType, setCommandType] = useState<string>('GET_STATUS');
@@ -24,10 +32,10 @@ export const CommandsPage: React.FC = () => {
 
   const fetchDevices = async () => {
     try {
-      const res = await apiClient.get<Device[]>('/devices?status=APPROVED');
-      setDevices(res.data);
-      if (res.data.length > 0 && !selectedDeviceId) {
-        setSelectedDeviceId(res.data[0].id);
+      const available = await deviceService.list('APPROVED');
+      setDevices(available);
+      if (available.length > 0 && !selectedDeviceId) {
+        setSelectedDeviceId(available[0].id);
       }
     } catch (err) {
       console.error(err);
@@ -37,8 +45,7 @@ export const CommandsPage: React.FC = () => {
   const fetchHistory = async () => {
     if (!selectedDeviceId) return;
     try {
-      const res = await apiClient.get<DeviceCommand[]>(`/devices/commands/${selectedDeviceId}`);
-      setCommands(res.data);
+      setCommands(await commandService.history(selectedDeviceId));
     } catch (err) {
       console.error(err);
     }
@@ -58,13 +65,19 @@ export const CommandsPage: React.FC = () => {
 
   const handleDispatch = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedDeviceId) return;
+    if (!canDispatch || (bulk ? bulkIds.length < 1 || bulkIds.length > 50 : !selectedDeviceId)) return;
 
     setIsSubmitting(true);
     setStatusMessage('');
+    setBulkResults([]);
 
     try {
-      await apiClient.post('/devices/commands/dispatch', {
+      if (bulk) {
+        setBulkResults(await commandService.dispatchBulk({ deviceIds: bulkIds, commandType, reason, expirySeconds: 300 }));
+        void fetchHistory();
+        return;
+      }
+      await commandService.dispatch({
         deviceId: selectedDeviceId,
         commandType,
         reason,
@@ -73,7 +86,9 @@ export const CommandsPage: React.FC = () => {
       setStatusMessage(`Command ${commandType} dispatched successfully!`);
       fetchHistory();
     } catch (err: any) {
-      setStatusMessage(`Dispatch failed: ${err.response?.data?.message || err.message}`);
+      setStatusMessage(err.response?.data?.message || (bulk
+        ? 'The batch result could not be confirmed. Check command history before retrying.'
+        : 'Dispatch could not be confirmed. Check command history before retrying.'));
     } finally {
       setIsSubmitting(false);
     }
@@ -88,6 +103,9 @@ export const CommandsPage: React.FC = () => {
         </p>
       </div>
 
+      {canDispatch && routes.cancelCommand === null && (
+        <p className="text-xs text-slate-400">Cancel command: {new NotImplementedError('cancelCommand').message}</p>
+      )}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         {/* Command Form */}
         <div className="bg-slate-900 border border-slate-800 rounded-xl p-6 space-y-5">
@@ -102,9 +120,36 @@ export const CommandsPage: React.FC = () => {
             </div>
           )}
 
+          {bulkResults.length > 0 && (
+            <ul aria-label="Bulk dispatch results" className="space-y-1 text-xs text-slate-300">
+              {bulkResults.map(result => (
+                <li key={result.deviceId}>
+                  {devices.find(device => device.id === result.deviceId)?.displayName ?? result.deviceId}
+                  {' / '}{result.message ?? result.commandStatus}
+                </li>
+              ))}
+            </ul>
+          )}
           <form onSubmit={handleDispatch} className="space-y-4 text-xs">
+            {canDispatch && (
+              <label className="flex gap-2 text-slate-300">
+                <input type="checkbox" checked={bulk} disabled={isSubmitting}
+                  onChange={event => setBulk(event.target.checked)} />
+                Dispatch to multiple stations
+              </label>
+            )}
+            {bulk && (
+              <label className="block text-slate-300">
+                Target stations (up to 50)
+                <select multiple value={bulkIds} disabled={isSubmitting}
+                  onChange={event => setBulkIds(Array.from(event.currentTarget.selectedOptions, option => option.value))}
+                  className="mt-2 w-full rounded bg-slate-950 p-2 text-white">
+                  {devices.map(device => <option key={device.id} value={device.id}>{device.displayName}</option>)}
+                </select>
+              </label>
+            )}
             <div>
-              <label className="block text-slate-400 font-semibold uppercase mb-1.5">Target Gaming Station</label>
+              <label className="block text-slate-400 font-semibold uppercase mb-1.5">{bulk ? 'Station for command history' : 'Target gaming station'}</label>
               <select
                 value={selectedDeviceId}
                 onChange={(e) => setSelectedDeviceId(e.target.value)}
@@ -160,7 +205,7 @@ export const CommandsPage: React.FC = () => {
 
             <button
               type="submit"
-              disabled={isSubmitting || !selectedDeviceId}
+              disabled={!canDispatch || isSubmitting || (bulk ? bulkIds.length < 1 || bulkIds.length > 50 : !selectedDeviceId)}
               className="w-full py-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold flex items-center justify-center gap-2 shadow-lg shadow-emerald-950/40 disabled:opacity-50"
             >
               <Send className="w-4 h-4" />

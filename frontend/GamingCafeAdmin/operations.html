@@ -2,6 +2,9 @@
 <html lang="en"><head><meta charset="utf-8"><title>GCMS</title></head>
 <body><p>Opening the Gaming Floor application…</p>
 <script>
-  const route = location.hash.startsWith('#/') ? location.hash.slice(1) : '/';
+  // Legacy links (operations.html#/approvals) open the same page in the Gaming Floor shell.
+  // Only same-site paths are allowed: "#//other-site" must not become an off-site redirect.
+  var route = location.hash.slice(1);
+  if (!/^\/(?![\/\\])/.test(route)) route = '/';
   location.replace(route);
 </script></body></html>
