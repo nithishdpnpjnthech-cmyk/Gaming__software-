@@ -69,6 +69,21 @@
 .arena-page [data-state="Offline"] {
   --station-color: var(--offline);
 }
+/* Online but heartbeats stopped: shown before the server's offline timeout. */
+.arena-page [data-late] {
+  --station-color: #facc15;
+  animation: arena-late-pulse 1.2s ease-in-out infinite;
+}
+.arena-late-note,
+.arena-connection[data-late] h3 {
+  color: #facc15;
+}
+@keyframes arena-late-pulse {
+  50% { opacity: 0.55; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .arena-page [data-late] { animation: none; }
+}
 .arena-blueprint {
   border: 1px solid var(--border);
   border-top-color: var(--primary-pressed);

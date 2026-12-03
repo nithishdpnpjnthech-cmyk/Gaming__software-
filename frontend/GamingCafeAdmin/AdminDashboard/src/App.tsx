@@ -5,6 +5,7 @@ import {
   useLocation,
   useNavigate,
 } from "react-router-dom";
+import axios from "axios";
 import {
   Component,
   CircleHelp,
@@ -76,7 +77,8 @@ import { AuditBackup } from "./features/operations/AuditBackup";
 import { Help } from "./features/operations/Help";
 import { branches, useBranch, type Branch } from "./services/branches";
 import { Display } from "./features/operations/Display";
-import { AuthProvider } from "../../src/contexts/AuthContext";
+import { AuthProvider, useAuth as useAccount } from "../../src/contexts/AuthContext";
+import { SessionsPage } from "../../src/pages/SessionsPage";
 import { stopSignalR } from "../../src/services/signalr";
 import { DevicesPage } from "../../src/pages/DevicesPage";
 import { PendingApprovalsPage } from "../../src/pages/PendingApprovalsPage";
@@ -96,6 +98,12 @@ const schema = z.object({
   username: z.string().trim().min(1, "Enter your username."),
   password: z.string().min(1, "Enter your password."),
 });
+// Backend roles (JWT) → shell roles. The server stays the source of truth.
+function toRole(serverRoles: string[] = []): Role {
+  if (serverRoles.includes("SUPER_ADMIN")) return "Owner";
+  if (serverRoles.includes("ADMIN")) return "Manager";
+  return "Cashier";
+}
 function Login() {
   const navigate = useNavigate();
   const cache = useQueryClient();
@@ -273,6 +281,7 @@ const modules: Module[] = [
   },
 ];
 modules.push(
+  { label: "Session manager", path: "/sessions/manage", icon: <Timer size={17} />, Screen: SessionsPage },
   { label: "Customers", path: "/customers", icon: <Users size={17} />, Screen: CustomerPage },
   { label: "Devices", path: "/devices", icon: <Monitor size={17} />, Screen: DevicesPage },
   { label: "Pending approvals", path: "/approvals", icon: <ClipboardList size={17} />, Screen: PendingApprovalsPage },
@@ -523,6 +532,7 @@ function Dashboard() {
               />
             ))}
             <Route path="/dashboard" element={<Overview data={data} />} />
+            <Route path="/login" element={<Navigate to="/" replace />} />
             <Route path="/members/:id" element={<Members data={data} />} />
             <Route path="/floor/:stationId" element={<Floor data={data} />} />
             <Route path="*" element={<EmptyState title="Page not found" detail="Choose a page from the navigation." />} />
@@ -554,7 +564,24 @@ function StaffApp() {
         <Route path="*" element={<Navigate to="/login" replace />} />
       </Routes>
     );
-  return <AuthProvider><Dashboard /></AuthProvider>;
+  return <AuthProvider><AccountSync><Dashboard /></AccountSync></AuthProvider>;
+}
+// On every load (incl. refresh / deep link) confirm the token with /auth/me and
+// take the role from the server, so a stale or edited local role never opens a page.
+function AccountSync({ children }: { children: ReactNode }) {
+  const { user: account, isLoading } = useAccount();
+  const current = useAuth((s) => s.user);
+  const signIn = useAuth((s) => s.signIn);
+  const signOut = useAuth((s) => s.signOut);
+  const role = account ? toRole(account.roles) : null;
+  const synced = !!account && current?.name === account.username && current.role === role;
+  useEffect(() => {
+    if (isLoading) return;
+    if (!account || !role) { void stopSignalR(); signOut(); return; }
+    if (!synced) signIn(account.username, role);
+  }, [account, isLoading, role, signIn, signOut, synced]);
+  if (isLoading || !synced) return <QueryState />;
+  return <>{children}</>;
 }
 
 export function App() {

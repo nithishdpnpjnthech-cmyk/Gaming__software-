@@ -207,24 +207,30 @@ public class DeviceRepository : IDeviceRepository
 
     public async Task AddNetworkInterfacesAsync(IEnumerable<DeviceNetworkInterface> nics, CancellationToken ct = default)
     {
+        // The macaddr column treats 02-00-..., 02:00:... and 0200... as the same address, so compare
+        // in the canonical form the column reads back as. Otherwise a NIC stored at registration is
+        // missed and re-inserted, the unique (device_id, mac_address) key fails and the whole
+        // heartbeat is rejected. Malformed MACs are dropped instead of failing the heartbeat.
         var reported = nics
-            .Where(n => n.DeviceId != Guid.Empty && !string.IsNullOrWhiteSpace(n.MacAddress))
-            .GroupBy(n => (n.DeviceId, MacAddress: n.MacAddress.Trim()), new DeviceNicKeyComparer())
+            .Where(n => n.DeviceId != Guid.Empty)
+            .Select(n => (Nic: n, Mac: MacAddressFormat.Normalize(n.MacAddress)))
+            .Where(x => x.Mac != null)
+            .Select(x => { x.Nic.MacAddress = x.Mac!; return x.Nic; })
+            .GroupBy(n => (n.DeviceId, n.MacAddress), new DeviceNicKeyComparer())
             .Select(group => group.Last())
             .ToList();
         if (reported.Count == 0)
             return;
 
         var deviceIds = reported.Select(n => n.DeviceId).Distinct().ToArray();
-        var macAddresses = reported.Select(n => n.MacAddress.Trim()).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         var existingByKey = (await _db.DeviceNetworkInterfaces
-                .Where(n => deviceIds.Contains(n.DeviceId) && macAddresses.Contains(n.MacAddress))
+                .Where(n => deviceIds.Contains(n.DeviceId))
                 .ToListAsync(ct))
-            .ToDictionary(n => (n.DeviceId, n.MacAddress), new DeviceNicKeyComparer());
+            .GroupBy(n => (n.DeviceId, MacAddressFormat.Normalize(n.MacAddress) ?? n.MacAddress), new DeviceNicKeyComparer())
+            .ToDictionary(group => group.Key, group => group.First(), new DeviceNicKeyComparer());
 
         foreach (var nic in reported)
         {
-            nic.MacAddress = nic.MacAddress.Trim();
             existingByKey.TryGetValue((nic.DeviceId, nic.MacAddress), out var existing);
 
             if (existing != null)
@@ -252,6 +258,21 @@ public class DeviceRepository : IDeviceRepository
 
         public int GetHashCode((Guid DeviceId, string MacAddress) key) =>
             HashCode.Combine(key.DeviceId, StringComparer.OrdinalIgnoreCase.GetHashCode(key.MacAddress));
+    }
+}
+
+/// <summary>Canonical MAC address text, matching how the PostgreSQL macaddr column is read back.</summary>
+public static class MacAddressFormat
+{
+    /// <summary>Returns "AA:BB:CC:DD:EE:FF" for any common 6-byte format, or null if it is not a MAC address.</summary>
+    public static string? Normalize(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+            return null;
+        var hex = new string(value.Trim().Where(c => c is not (':' or '-' or '.')).ToArray());
+        if (hex.Length != 12 || !hex.All(Uri.IsHexDigit))
+            return null;
+        return string.Join(":", Enumerable.Range(0, 6).Select(i => hex.Substring(i * 2, 2).ToUpperInvariant()));
     }
 }
 

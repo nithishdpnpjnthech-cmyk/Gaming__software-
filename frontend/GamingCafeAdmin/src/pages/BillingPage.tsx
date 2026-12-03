@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { apiClient } from '../services/api';
 import { useAuth } from '../contexts/AuthContext';
+import { getSignalRConnection, paymentEvents } from '../services/signalr';
 
 type Payment = { id: string; amount: number; paymentMethod: string; paymentStatus: string; paidAt: string };
 type Invoice = { id: string; invoiceNumber: string; sessionId: string; subtotal: number; discountAmount: number; taxAmount: number; taxPercentageSnapshot: number | null; totalAmount: number; currency: string; invoiceStatus: string; createdAtUtc: string; payments?: Payment[] };
@@ -26,6 +27,23 @@ export const BillingPage: React.FC = () => {
     finally { setLoading(false); }
   };
   useEffect(() => { void load(); }, [offset]);
+
+  // Reload the visible page when another screen or the server records a payment or refund.
+  const loadRef = useRef(load);
+  loadRef.current = load;
+  useEffect(() => {
+    const hub = getSignalRConnection();
+    let timer: number | undefined;
+    const onPayment = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => void loadRef.current(), 500);
+    };
+    paymentEvents.forEach(event => hub.on(event, onPayment));
+    return () => {
+      window.clearTimeout(timer);
+      paymentEvents.forEach(event => hub.off(event, onPayment));
+    };
+  }, []);
 
   const open = async (id: string) => {
     setError('');

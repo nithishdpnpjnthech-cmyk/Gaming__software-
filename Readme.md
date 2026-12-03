@@ -41,7 +41,6 @@ Gaming__software-/
     ClientTests/
     IntegrationTests/
     SecurityTests/
-  GamingCafe.sln
   GamingCafe.slnx
 ```
 
@@ -71,7 +70,7 @@ dotnet build .\GamingCafe.slnx
 dotnet test .\GamingCafe.slnx --no-build
 ```
 
-The teammate dashboard opens at the site root. Backend Operations is available at `/operations.html`. See [Frontend integration](Documentation/Frontend-Integration.md) for routes, API coverage, and browser-only modules.
+The Gaming Floor dashboard at the site root is the single staff entry; all operational pages are in its sidebar. Old `/operations.html#/…` links redirect into it. See [Frontend integration](Documentation/Frontend-Integration.md) for routes, API coverage, and browser-only modules.
 
 ### 3. Frontend Build
 ```powershell
