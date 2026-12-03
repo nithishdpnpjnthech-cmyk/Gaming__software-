@@ -7,6 +7,7 @@ export function RecordForm({
   submit,
   children,
   label = "Save",
+  disabled = false,
 }: {
   title: string;
   close: () => void;
@@ -14,6 +15,7 @@ export function RecordForm({
   submit: (values: Record<string, FormDataEntryValue>) => void;
   children: ReactNode;
   label?: string;
+  disabled?: boolean;
 }) {
   const onSubmit = (event: FormEvent<HTMLFormElement>) =>
     submit(formValues(event));
@@ -28,7 +30,7 @@ export function RecordForm({
       <form className="stack" onSubmit={onSubmit}>
         {children}
         <div className="row">
-          <button className="primary" disabled={busy}>
+          <button className="primary" disabled={busy || disabled}>
             {busy ? "Saving…" : label}
           </button>
           <button className="secondary" type="button" onClick={close}>

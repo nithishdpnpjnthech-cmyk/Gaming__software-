@@ -18,9 +18,6 @@ public interface IHardwareMonitor
 
 public class HardwareMonitor : IHardwareMonitor
 {
-    private static DateTime _lastCpuSampleTime = DateTime.UtcNow;
-    private static TimeSpan _lastTotalProcessorTime = Process.GetCurrentProcess().TotalProcessorTime;
-
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
     private class MEMORYSTATUSEX
     {
@@ -41,49 +38,22 @@ public class HardwareMonitor : IHardwareMonitor
     public HeartbeatDto CollectTelemetry(Guid deviceId, string agentVersion)
     {
         var nics = GetNetworkInterfaces();
-        double ramUsage = GetRamUsagePercent();
-        double diskUsage = GetPrimaryDiskUsagePercent();
-        double cpuUsage = GetCpuUsagePercent();
+        double? ramUsage = GetRamUsagePercent();
+        double? diskUsage = GetPrimaryDiskUsagePercent();
 
         return new HeartbeatDto
         {
             DeviceId = deviceId,
             AgentVersion = agentVersion,
             PowerState = "ON",
-            CpuUsagePercent = Math.Round(cpuUsage, 1),
-            RamUsagePercent = Math.Round(ramUsage, 1),
-            DiskUsagePercent = Math.Round(diskUsage, 1),
-            GpuName = "Gaming GPU Display Adapter",
-            GpuUsagePercent = 0.0,
-            ActiveWindowsUser = Environment.UserName,
+            CpuUsagePercent = null,
+            RamUsagePercent = ramUsage.HasValue ? Math.Round(ramUsage.Value, 1) : null,
+            DiskUsagePercent = diskUsage.HasValue ? Math.Round(diskUsage.Value, 1) : null,
             NetworkInterfaces = nics
         };
     }
 
-    private static double GetCpuUsagePercent()
-    {
-        try
-        {
-            var now = DateTime.UtcNow;
-            var elapsed = (now - _lastCpuSampleTime).TotalMilliseconds;
-            if (elapsed < 500) return 5.0; // Minimal default fallback
-
-            var currentTotal = Process.GetCurrentProcess().TotalProcessorTime;
-            var cpuTime = (currentTotal - _lastTotalProcessorTime).TotalMilliseconds;
-
-            _lastCpuSampleTime = now;
-            _lastTotalProcessorTime = currentTotal;
-
-            double percent = (cpuTime / (Environment.ProcessorCount * elapsed)) * 100.0;
-            return Math.Clamp(percent, 0.0, 100.0);
-        }
-        catch
-        {
-            return 5.0;
-        }
-    }
-
-    private static double GetRamUsagePercent()
+    private static double? GetRamUsagePercent()
     {
         try
         {
@@ -94,10 +64,10 @@ public class HardwareMonitor : IHardwareMonitor
             }
         }
         catch { }
-        return 25.0;
+        return null;
     }
 
-    private static double GetPrimaryDiskUsagePercent()
+    private static double? GetPrimaryDiskUsagePercent()
     {
         try
         {
@@ -111,7 +81,7 @@ public class HardwareMonitor : IHardwareMonitor
             }
         }
         catch { }
-        return 40.0;
+        return null;
     }
 
     public List<NetworkInterfaceDto> GetNetworkInterfaces()
@@ -131,6 +101,7 @@ public class HardwareMonitor : IHardwareMonitor
                     .FirstOrDefault(u => u.Address.AddressFamily == AddressFamily.InterNetwork);
 
                 string mac = nic.GetPhysicalAddress().ToString();
+                if (mac.Length != 12) continue;
                 if (mac.Length == 12)
                 {
                     mac = string.Join(":", Enumerable.Range(0, 6).Select(i => mac.Substring(i * 2, 2)));
@@ -141,26 +112,18 @@ public class HardwareMonitor : IHardwareMonitor
                 list.Add(new NetworkInterfaceDto
                 {
                     InterfaceName = nic.Name,
-                    MacAddress = string.IsNullOrEmpty(mac) ? "00:00:00:00:00:00" : mac,
-                    IpAddress = unicast?.Address.ToString() ?? "127.0.0.1",
-                    SubnetCidr = unicast != null ? $"{unicast.Address}/24" : "127.0.0.1/32",
+                    MacAddress = mac,
+                    IpAddress = unicast?.Address.ToString(),
+                    SubnetCidr = unicast != null ? $"{unicast.Address}/{unicast.PrefixLength}" : null,
                     IsPrimary = isPrimary,
-                    WolSupported = true,
-                    WolEnabled = true
+                    WolSupported = null,
+                    WolEnabled = false
                 });
             }
         }
         catch
         {
-            list.Add(new NetworkInterfaceDto
-            {
-                InterfaceName = "Ethernet",
-                MacAddress = "02:00:00:00:00:01",
-                IpAddress = "127.0.0.1",
-                SubnetCidr = "127.0.0.1/32",
-                IsPrimary = true,
-                WolEnabled = true
-            });
+            // No interface data is preferable to fabricated interface data.
         }
 
         return list;

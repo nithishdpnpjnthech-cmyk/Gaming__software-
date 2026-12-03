@@ -81,6 +81,8 @@ public class DeviceAuthResponseDto
 public class HeartbeatDto
 {
     public Guid DeviceId { get; set; }
+    public string ConnectionId { get; set; } = string.Empty;
+    public long SequenceNumber { get; set; }
     public string? AgentVersion { get; set; }
     public string PowerState { get; set; } = "ON";
     public double? CpuUsagePercent { get; set; }
@@ -90,6 +92,14 @@ public class HeartbeatDto
     public double? GpuUsagePercent { get; set; }
     public string? ActiveWindowsUser { get; set; }
     public List<NetworkInterfaceDto> NetworkInterfaces { get; set; } = new();
+}
+
+public class HeartbeatAckDto
+{
+    public bool Accepted { get; set; }
+    public string Status { get; set; } = string.Empty;
+    public long SequenceNumber { get; set; }
+    public DateTime ServerTimestampUtc { get; set; }
 }
 
 public class DeviceCommandDto
@@ -178,7 +188,7 @@ public class GamingSessionDto
     
     public decimal BaseAmount { get; set; }
     public decimal DiscountAmount { get; set; }
-    public decimal GstPercentage { get; set; } = 18.00m;
+    public decimal GstPercentage { get; set; }
     public decimal TaxAmount { get; set; }
     public decimal TotalAmount { get; set; }
     public string PaymentStatus { get; set; } = string.Empty;
@@ -251,7 +261,7 @@ public class PriceCalculationResultDto
     public decimal AppliedHourlyRate { get; set; }
     public Guid? PackageId { get; set; }
     public string? PackageName { get; set; }
-    public decimal GstPercentage { get; set; } = 18.00m;
+    public decimal GstPercentage { get; set; }
 }
 
 public class SessionExtensionRequestDto
@@ -279,6 +289,15 @@ public class ReviewExtensionRequestDto
 public class ClientExtensionRequestDto
 {
     public Guid SessionId { get; set; }
+    public int AdditionalMinutes { get; set; }
+}
+
+public class ExtensionReviewNotificationDto
+{
+    public Guid RequestId { get; set; }
+    public Guid SessionId { get; set; }
+    public Guid DeviceId { get; set; }
+    public string Status { get; set; } = string.Empty;
     public int AdditionalMinutes { get; set; }
 }
 

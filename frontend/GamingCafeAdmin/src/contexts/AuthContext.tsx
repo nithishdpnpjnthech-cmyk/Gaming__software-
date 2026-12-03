@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useState, useEffect } from 'react';
 import { apiClient } from '../services/api';
 import { User } from '../types';
+import { stopSignalR } from '../services/signalr';
 
 interface AuthContextType {
   user: User | null;
@@ -53,6 +54,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const logout = () => {
     localStorage.removeItem('gcms_token');
     localStorage.removeItem('gcms_user');
+    void stopSignalR().catch(error => console.error('Failed to stop the live connection:', error));
     setToken(null);
     setUser(null);
   };

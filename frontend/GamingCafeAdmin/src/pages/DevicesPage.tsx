@@ -78,6 +78,27 @@ export const DevicesPage: React.FC = () => {
     }
   };
 
+  const handleToggleMaintenance = async (device: Device) => {
+    const nextState = !device.isMaintenance;
+    const reason = nextState ? window.prompt('Enter maintenance reason:', device.maintenanceReason || 'Scheduled hardware maintenance') : null;
+    if (nextState && reason === null) return;
+
+    setIsActionLoading(true);
+    setMessage('');
+    try {
+      await apiClient.patch(`/devices/${device.id}/maintenance`, {
+        isMaintenance: nextState,
+        reason: reason || null
+      });
+      setMessage(`Maintenance mode ${nextState ? 'enabled' : 'disabled'} for ${device.deviceCode}.`);
+      fetchDevices();
+    } catch (err: any) {
+      setMessage(`Failed to update maintenance mode: ${err.response?.data?.message || err.message}`);
+    } finally {
+      setIsActionLoading(false);
+    }
+  };
+
   const filtered = devices.filter(
     (d) =>
       d.deviceCode.toLowerCase().includes(search.toLowerCase()) ||
@@ -177,6 +198,14 @@ export const DevicesPage: React.FC = () => {
                           ></span>
                           {isOnline ? 'ONLINE' : 'OFFLINE'}
                         </span>
+                        {device.isMaintenance && (
+                          <span className="ml-1.5 inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-500/15 text-amber-400 border border-amber-500/30">
+                            MAINTENANCE
+                          </span>
+                        )}
+                        <div className="text-[10px] text-slate-500 mt-1">
+                          Kiosk: {device.observedKioskState || 'UNKNOWN'} (desired: {device.desiredKioskState || 'LOCKED'})
+                        </div>
                       </td>
                       <td className="px-5 py-4 text-slate-400">
                         {device.status?.lastSeenAt
@@ -224,6 +253,20 @@ export const DevicesPage: React.FC = () => {
                           >
                             <Power className="w-3.5 h-3.5" />
                           </button>
+                          {device.registrationStatus === 'APPROVED' && (
+                            <button
+                              title={device.isMaintenance ? 'Exit Maintenance Mode' : 'Mark Under Maintenance'}
+                              disabled={isActionLoading}
+                              onClick={() => handleToggleMaintenance(device)}
+                              className={`px-2 py-1 rounded text-[11px] font-semibold transition-colors ${
+                                device.isMaintenance
+                                  ? 'bg-emerald-900/40 hover:bg-emerald-900/70 text-emerald-300'
+                                  : 'bg-amber-900/40 hover:bg-amber-900/70 text-amber-300'
+                              }`}
+                            >
+                              {device.isMaintenance ? 'End Maint' : 'Maint'}
+                            </button>
+                          )}
                           {device.registrationStatus === 'APPROVED' && (
                             <button
                               title="Revoke Credentials"

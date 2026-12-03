@@ -1,6 +1,12 @@
 # Gaming Cafe Management System (GCMS)
 
-A complete, enterprise-grade Gaming Cafe Management System built with .NET 10, React 18, TypeScript, PostgreSQL, WPF, and Windows Services.
+A gaming cafe management system built with .NET 10, React 18, TypeScript, PostgreSQL, WPF, and Windows Services. Production readiness is not yet established; see `Documentation/Audit/DEVELOPMENT_ROADMAP.md` for outstanding implementation and verification.
+
+Session pricing requires an active hourly rate and an owner-confirmed `billing.tax_percent` system setting. A super administrator can set a value between 0 and 100 in Settings; prices are treated as tax-inclusive. Missing or invalid configuration blocks quotes. Confirm the applicable tax rule before deployment; no rate is assumed. Extension approval creates an unpaid invoice. Cash must be explicitly confirmed in Billing after it is received.
+
+The Agent stores its backend device ID and server authority in its DPAPI-protected identity. Existing configuration IDs are migrated on startup. A changed server authority or conflicting ID is rejected and requires an administrator-managed identity migration or re-enrollment; do not delete `identity.bin` as a routine configuration reset. LAN certificate and physical workstation acceptance are still required before deployment.
+
+The heartbeat contract now requires the current SignalR connection ID and a positive sequence number, and returns a structured acknowledgement. Deploy the updated API and Agent together: earlier Agents and simulators without this protocol will have heartbeats rejected. Sequences are scoped to a SignalR connection and reset safely on a new connection. The Agent keeps a DPAPI-protected command journal under ProgramData; if execution is interrupted, the outcome is reported as unknown rather than automatically rerunning the command. Keep this journal during upgrades and investigate interrupted commands before taking action.
 
 ---
 
@@ -50,7 +56,12 @@ psql -U postgres -d postgres -c "CREATE DATABASE gamingcafe_gcms;"
 psql -U postgres -d gamingcafe_gcms -f Database/Scripts/01_schema.sql
 psql -U postgres -d gamingcafe_gcms -f Database/Seeds/02_seeds.sql
 psql -U postgres -d gamingcafe_gcms -f Database/Scripts/04_business_session_schema.sql
+psql -U postgres -d gamingcafe_gcms -f Database/Scripts/05_command_types_patch.sql
+psql -U postgres -d gamingcafe_gcms -f Database/Scripts/06_remove_tax_default.sql
+psql -U postgres -d gamingcafe_gcms -f Database/Scripts/07_invoice_tax_snapshot.sql
 ```
+
+Scripts `06` and `07` require the table owner or a database administrator. Apply them before running the updated API against an existing database; they preserve existing invoice data, and earlier invoices have no recorded tax-rate snapshot. The cash workflow supports explicit confirmation of the full remaining amount only. Refunds, payment failures and durable notification delivery are not complete.
 
 ### 2. Backend Build & Tests
 ```powershell

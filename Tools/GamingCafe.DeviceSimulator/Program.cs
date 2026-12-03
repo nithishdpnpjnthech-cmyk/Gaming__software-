@@ -1,7 +1,9 @@
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
+using Microsoft.AspNetCore.Http.Connections;
 using Microsoft.AspNetCore.SignalR.Client;
 using GamingCafe.Shared.DTOs;
 
@@ -44,7 +46,7 @@ public static class Program
 
         try
         {
-            // Phase 1: Register, Approve (if admin token provided), Challenge-Response RSA-PSS Auth, SignalR Connect
+            // Register, approve, authenticate with the same certificate protocol as the agent, and connect.
             foreach (var dev in devices)
             {
                 await dev.RegisterAsync(http, cts.Token);
@@ -118,6 +120,7 @@ public sealed class SimulatedDevice : IAsyncDisposable
     private readonly RSA _rsa;
     private readonly string _publicKeyPem;
     private readonly string _thumbprint;
+    private readonly X509Certificate2 _certificate;
     private HubConnection? _hub;
     private string? _jwt;
     private long _sequence;
@@ -133,7 +136,9 @@ public sealed class SimulatedDevice : IAsyncDisposable
         DeviceCode = $"{prefix}-{index:00}";
         _rsa = RSA.Create(2048);
         _publicKeyPem = _rsa.ExportSubjectPublicKeyInfoPem();
-        _thumbprint = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes($"SIM-{DeviceCode}-{Guid.NewGuid()}")));
+        var request = new CertificateRequest($"CN={DeviceCode}", _rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        _certificate = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddDays(1));
+        _thumbprint = Convert.ToHexString(_certificate.GetCertHash(HashAlgorithmName.SHA256));
     }
 
     public async Task RegisterAsync(HttpClient http, CancellationToken ct)
@@ -146,8 +151,8 @@ public sealed class SimulatedDevice : IAsyncDisposable
             HardwareFingerprintHash = _thumbprint,
             AgentVersion = "1.0.0-sim",
             CertificateThumbprint = _thumbprint,
-            CertificateSerialNumber = $"SIM-{_index:0000}",
-            CertificateSubject = $"CN={DeviceCode}",
+            CertificateSerialNumber = _certificate.SerialNumber,
+            CertificateSubject = _certificate.Subject,
             PublicKeyPem = _publicKeyPem,
             NetworkInterfaces = new List<NetworkInterfaceDto>
             {
@@ -186,7 +191,8 @@ public sealed class SimulatedDevice : IAsyncDisposable
             DeviceCode = DeviceCode,
             CertificateThumbprint = _thumbprint,
             Challenge = chal.Challenge,
-            ChallengeSignature = Convert.ToBase64String(new byte[64])
+            ChallengeSignature = Convert.ToHexString(new byte[64]),
+            CertificateBase64 = Convert.ToBase64String(_certificate.RawData)
         }, ct);
         Console.WriteLine($"[{DeviceCode}] Invalid signature test -> HTTP {(int)loginResp.StatusCode} (expected 401)");
     }
@@ -202,25 +208,32 @@ public sealed class SimulatedDevice : IAsyncDisposable
         chalResp.EnsureSuccessStatusCode();
         var chal = (await chalResp.Content.ReadFromJsonAsync<DeviceAuthChallengeResponseDto>(ct))!;
 
-        byte[] sig = _rsa.SignData(Encoding.UTF8.GetBytes(chal.Challenge), HashAlgorithmName.SHA256, RSASignaturePadding.Pss);
+        byte[] sig = _rsa.SignData(Encoding.UTF8.GetBytes(chal.Challenge), HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
         var loginResp = await http.PostAsJsonAsync("/api/auth/device/login", new DeviceAuthRequestDto
         {
             DeviceId = BackendDeviceId,
             DeviceCode = DeviceCode,
             CertificateThumbprint = _thumbprint,
             Challenge = chal.Challenge,
-            ChallengeSignature = Convert.ToBase64String(sig)
+            ChallengeSignature = Convert.ToHexString(sig),
+            CertificateBase64 = Convert.ToBase64String(_certificate.RawData)
         }, ct);
         loginResp.EnsureSuccessStatusCode();
         var auth = (await loginResp.Content.ReadFromJsonAsync<DeviceAuthResponseDto>(ct))!;
         _jwt = auth.AccessToken;
-        Console.WriteLine($"[{DeviceCode}] Authenticated (RSA-PSS -> JWT issued).");
+        Console.WriteLine($"[{DeviceCode}] Authenticated (RSA PKCS#1 SHA-256 -> JWT issued).");
     }
 
     public async Task ConnectSignalRAsync(CancellationToken ct)
     {
         _hub = new HubConnectionBuilder()
-            .WithUrl($"{_serverUrl}/hubs/agent", o => o.AccessTokenProvider = () => Task.FromResult(_jwt))
+            // This utility is evidence for an actual WSS upgrade, not merely a successful
+            // SignalR negotiate response followed by a long-polling fallback.
+            .WithUrl($"{_serverUrl}/hubs/agent", o =>
+            {
+                o.Transports = HttpTransportType.WebSockets;
+                o.AccessTokenProvider = () => Task.FromResult(_jwt);
+            })
             .WithAutomaticReconnect()
             .Build();
 
@@ -248,6 +261,7 @@ public sealed class SimulatedDevice : IAsyncDisposable
         var hb = new HeartbeatDto
         {
             DeviceId = BackendDeviceId,
+            ConnectionId = _hub.ConnectionId ?? string.Empty,
             SequenceNumber = seq,
             AgentVersion = "1.0.0-sim",
             PowerState = "ON",
@@ -279,6 +293,7 @@ public sealed class SimulatedDevice : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         if (_hub != null) await _hub.DisposeAsync();
+        _certificate.Dispose();
         _rsa.Dispose();
     }
 }
@@ -321,6 +336,8 @@ public sealed record SimulatorOptions(
                 case "--admin-token": adminToken = args[++i]; break;
             }
         }
+        if (!Uri.TryCreate(server, UriKind.Absolute, out var serverUri) || serverUri.Scheme != Uri.UriSchemeHttps)
+            throw new ArgumentException("--server must be an https:// URL with a certificate trusted by this machine.");
         return new SimulatorOptions(server, Math.Max(1, devices), prefix, Math.Max(1, interval), scenario, runSeconds, adminUser, adminPass, adminToken);
     }
 }

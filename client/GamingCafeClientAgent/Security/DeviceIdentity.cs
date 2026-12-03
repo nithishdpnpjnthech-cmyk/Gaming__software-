@@ -21,12 +21,15 @@ public class DeviceIdentityData
     public string CertificateSubject { get; set; } = string.Empty;
     public string CertificateBase64 { get; set; } = string.Empty;
     public string? PrivateKeyBase64 { get; set; }
+    public Guid? BackendDeviceId { get; set; }
+    public string? BackendServerUrl { get; set; }
 }
 
 public interface IDeviceIdentityManager
 {
     DeviceIdentityData Identity { get; }
     Task InitializeAsync();
+    Task SaveBackendRegistrationAsync(Guid deviceId, string serverUrl);
     string SignChallenge(string challenge);
 }
 
@@ -100,7 +103,7 @@ public class DeviceIdentityManager : IDeviceIdentityManager
         }
 
         _identity = GenerateNewIdentity();
-        await PersistIdentityAsync();
+        await PersistIdentityAsync(false);
     }
 
     private static DeviceIdentityData GenerateNewIdentity()
@@ -144,14 +147,43 @@ public class DeviceIdentityManager : IDeviceIdentityManager
         };
     }
 
-    private async Task PersistIdentityAsync()
+    public async Task SaveBackendRegistrationAsync(Guid deviceId, string serverUrl)
+    {
+        if (deviceId == Guid.Empty || !Uri.TryCreate(serverUrl, UriKind.Absolute, out var server) || server.Scheme != Uri.UriSchemeHttps)
+            throw new ArgumentException("A valid device ID and HTTPS server URL are required.");
+        var authority = server.GetLeftPart(UriPartial.Authority);
+        if (_identity.BackendDeviceId.HasValue &&
+            (_identity.BackendDeviceId != deviceId || !string.Equals(_identity.BackendServerUrl, authority, StringComparison.OrdinalIgnoreCase)))
+            throw new InvalidOperationException("The protected identity is registered to a different server or device. Re-enrollment is required.");
+        var oldId = _identity.BackendDeviceId;
+        var oldServer = _identity.BackendServerUrl;
+        _identity.BackendDeviceId = deviceId;
+        _identity.BackendServerUrl = authority;
+        try { await PersistIdentityAsync(true); }
+        catch { _identity.BackendDeviceId = oldId; _identity.BackendServerUrl = oldServer; throw; }
+    }
+
+    private async Task PersistIdentityAsync(bool replace)
     {
         byte[] rawBytes = JsonSerializer.SerializeToUtf8Bytes(_identity);
         try
         {
             byte[] encryptedBytes = ProtectedData.Protect(rawBytes, null, DataProtectionScope.LocalMachine);
-            await using var stream = new FileStream(_identityPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-            await stream.WriteAsync(encryptedBytes);
+            if (!replace)
+            {
+                await using var stream = new FileStream(_identityPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                await stream.WriteAsync(encryptedBytes);
+            }
+            else
+            {
+                var temporaryPath = Path.Combine(_storageDirectory, $"identity.{Guid.NewGuid():N}.tmp");
+                try
+                {
+                    await File.WriteAllBytesAsync(temporaryPath, encryptedBytes);
+                    File.Move(temporaryPath, _identityPath, true);
+                }
+                finally { if (File.Exists(temporaryPath)) File.Delete(temporaryPath); }
+            }
         }
         finally
         {

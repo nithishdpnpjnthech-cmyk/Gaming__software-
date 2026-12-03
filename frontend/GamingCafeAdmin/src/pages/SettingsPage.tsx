@@ -1,20 +1,25 @@
 import React, { useEffect, useState } from 'react';
 import { apiClient } from '../services/api';
 import { Settings, Save, Check } from 'lucide-react';
+import { useAuth } from '../contexts/AuthContext';
 
 export const SettingsPage: React.FC = () => {
+  const { user } = useAuth();
   const [settings, setSettings] = useState<Record<string, string>>({});
   const [heartbeatInterval, setHeartbeatInterval] = useState('5');
   const [heartbeatTimeout, setHeartbeatTimeout] = useState('15');
   const [cafeName, setCafeName] = useState('Elite Gaming Lounge');
   const [message, setMessage] = useState('');
   const [isSaving, setIsSaving] = useState(false);
+  const [taxPercent, setTaxPercent] = useState('');
+  const [taxMessage, setTaxMessage] = useState('');
 
   useEffect(() => {
     const fetchSettings = async () => {
       try {
         const res = await apiClient.get<Record<string, string>>('/settings');
         setSettings(res.data);
+        if (res.data['billing.tax_percent'] !== undefined) setTaxPercent(res.data['billing.tax_percent']);
         if (res.data['heartbeat_interval_seconds']) {
           setHeartbeatInterval(res.data['heartbeat_interval_seconds'].replace(/"/g, ''));
         }
@@ -47,6 +52,18 @@ export const SettingsPage: React.FC = () => {
     } finally {
       setIsSaving(false);
     }
+  };
+
+  const saveTax = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const rate = Number(taxPercent);
+    if (taxPercent.trim() === '' || !Number.isFinite(rate) || rate < 0 || rate > 100) {
+      setTaxMessage('Enter a percentage between 0 and 100.'); return;
+    }
+    try {
+      await apiClient.put('/settings/billing.tax_percent', JSON.stringify(String(rate)));
+      setTaxMessage('Tax setting saved. Existing invoices are unchanged.');
+    } catch { setTaxMessage('Tax setting could not be saved.'); }
   };
 
   return (
@@ -127,6 +144,13 @@ export const SettingsPage: React.FC = () => {
           </button>
         </div>
       </form>
+      {user?.roles?.includes('SUPER_ADMIN') && <form onSubmit={saveTax} className="bg-slate-900 border border-slate-800 rounded-xl p-6 space-y-3">
+        <label className="block text-sm font-semibold" htmlFor="tax-rate">Tax percentage included in listed prices</label>
+        <p className="text-xs text-slate-400">The owner must confirm the applicable rule. Existing invoice amounts are not recalculated.</p>
+        <input id="tax-rate" type="number" min="0" max="100" step="0.01" required value={taxPercent} onChange={e => setTaxPercent(e.target.value)} className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white" />
+        <button type="submit" className="px-4 py-2 bg-emerald-600 rounded-lg">Save tax rate</button>
+        {taxMessage && <p role="status" className="text-sm text-slate-300">{taxMessage}</p>}
+      </form>}
     </div>
   );
 };

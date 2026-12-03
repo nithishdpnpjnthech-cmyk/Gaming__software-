@@ -42,6 +42,7 @@ try
     builder.Services.AddSingleton<IDeviceIdentityManager, DeviceIdentityManager>();
     builder.Services.AddSingleton<IHardwareMonitor, HardwareMonitor>();
     builder.Services.AddSingleton<ICommandExecutor, CommandExecutor>();
+    builder.Services.AddSingleton<CommandJournal>();
     builder.Services.AddSingleton<GamingCafe.ClientAgent.LockScreen.ILockScreenIpcServer, GamingCafe.ClientAgent.LockScreen.LockScreenIpcServer>();
     builder.Services.AddSingleton<GamingCafe.ClientAgent.LockScreen.IInteractiveSessionLauncher, GamingCafe.ClientAgent.LockScreen.InteractiveSessionLauncher>();
 

@@ -72,6 +72,22 @@ import { AuditBackup } from "./features/operations/AuditBackup";
 import { Help } from "./features/operations/Help";
 import { branches, useBranch, type Branch } from "./services/branches";
 import { Display } from "./features/operations/Display";
+import { AuthProvider } from "../../src/contexts/AuthContext";
+import { stopSignalR } from "../../src/services/signalr";
+import { DevicesPage } from "../../src/pages/DevicesPage";
+import { PendingApprovalsPage } from "../../src/pages/PendingApprovalsPage";
+import { CommandsPage } from "../../src/pages/CommandsPage";
+import { UsersPage } from "../../src/pages/UsersPage";
+import { RolesPage } from "../../src/pages/RolesPage";
+import { AuditLogsPage } from "../../src/pages/AuditLogsPage";
+import { SecurityEventsPage } from "../../src/pages/SecurityEventsPage";
+import { SecurityPoliciesPage } from "../../src/pages/SecurityPoliciesPage";
+import { BillingPage } from "../../src/pages/BillingPage";
+import { CustomerPage } from "../../src/pages/customerPage";
+import { ReportsPage } from "../../src/pages/ReportsPage";
+import { NotificationsPage } from "../../src/pages/NotificationsPage";
+import { SettingsPage as SystemSettingsPage } from "../../src/pages/SettingsPage";
+import "./operations-utilities.css";
 const schema = z.object({
   username: z.string().trim().min(1, "Enter your username."),
   password: z.string().min(1, "Enter your password."),
@@ -189,7 +205,7 @@ const modules: Module[] = [
     label: "Billing & POS",
     path: "/billing",
     icon: <Receipt size={17} />,
-    Screen: Billing,
+    Screen: BillingPage,
   },
   {
     label: "Food & beverage",
@@ -234,23 +250,34 @@ const modules: Module[] = [
     label: "Reports",
     path: "/reports",
     icon: <ChartNoAxesCombined size={17} />,
-    Screen: Reports,
+    Screen: ReportsPage,
     allowed: ["Owner", "Manager"],
   },
   {
     label: "Settings",
     path: "/settings",
     icon: <Settings size={17} />,
-    Screen: SettingsPage,
+    Screen: SystemSettingsPage,
     allowed: ["Owner"],
   },
   {
     label: "Notifications",
     path: "/notifications",
     icon: <Bell size={17} />,
-    Screen: Notifications,
+    Screen: NotificationsPage,
   },
 ];
+modules.push(
+  { label: "Customers", path: "/customers", icon: <Users size={17} />, Screen: CustomerPage },
+  { label: "Devices", path: "/devices", icon: <Monitor size={17} />, Screen: DevicesPage },
+  { label: "Pending approvals", path: "/approvals", icon: <ClipboardList size={17} />, Screen: PendingApprovalsPage },
+  { label: "Remote commands", path: "/commands", icon: <Monitor size={17} />, Screen: CommandsPage, allowed: ["Owner", "Manager"] },
+  { label: "Users", path: "/users", icon: <Users size={17} />, Screen: UsersPage, allowed: ["Owner", "Manager"] },
+  { label: "Roles & permissions", path: "/roles", icon: <UserRoundCog size={17} />, Screen: RolesPage, allowed: ["Owner", "Manager"] },
+  { label: "Audit logs", path: "/audit-logs", icon: <ClipboardList size={17} />, Screen: AuditLogsPage, allowed: ["Owner", "Manager"] },
+  { label: "Security policies", path: "/security-policies", icon: <Monitor size={17} />, Screen: SecurityPoliciesPage, allowed: ["Owner", "Manager"] },
+  { label: "Security events", path: "/security-events", icon: <Monitor size={17} />, Screen: SecurityEventsPage }
+);
 
 const navigation = [
   {
@@ -258,12 +285,12 @@ const navigation = [
     paths: ["/", "/floor", "/sessions", "/bookings", "/cash-drawer"],
   },
   { label: "Sales", paths: ["/billing", "/food"] },
-  { label: "People", paths: ["/members", "/staff"] },
+  { label: "People", paths: ["/customers", "/members", "/staff", "/users", "/roles"] },
   { label: "Content", paths: ["/games", "/tournaments", "/settings/offers"] },
   { label: "Business", paths: ["/reports", "/expenses"] },
   {
     label: "System",
-    paths: ["/settings", "/notifications", "/audit", "/help"],
+    paths: ["/devices", "/approvals", "/commands", "/security-policies", "/security-events", "/audit-logs", "/settings", "/notifications", "/audit", "/help"],
   },
 ];
 const designModule = {
@@ -321,7 +348,7 @@ function Expiration({
                 {data.stations.find((station) => station.id === s.station)
                   ?.name ?? s.station}{" "}
                 ·{" "}
-                {s.ends <= now ? "Time expired" : "Less than five minutes left"}
+                {s.ends <= now ? "Time expired — awaiting server completion; check server logs if this persists" : "Less than five minutes left"}
               </span>
               <div className="row">
                 <button className="secondary" onClick={() => setExtend(s.id)}>
@@ -424,10 +451,11 @@ function Dashboard() {
         closeCheckout();
         localStorage.removeItem("gcms_token");
         localStorage.removeItem("gcms_user");
+        void stopSignalR();
         signOut();
       }}
     >
-      <div className="muted" role="status">Live updates: {connection} · <a href="/operations.html">Backend operations</a> · Unconnected modules use local demo data.</div>
+      <div className="muted" role="status">Live updates: {connection} · Some unconnected modules use local demo data.</div>
       {data && starting && (
         <StartForm data={data} close={() => setStarting(false)} />
       )}
@@ -484,7 +512,7 @@ function StaffApp() {
         <Route path="*" element={<Navigate to="/login" replace />} />
       </Routes>
     );
-  return <Dashboard />;
+  return <AuthProvider><Dashboard /></AuthProvider>;
 }
 
 export function App() {

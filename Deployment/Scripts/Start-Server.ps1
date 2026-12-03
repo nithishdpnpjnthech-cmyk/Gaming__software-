@@ -3,8 +3,7 @@
 param([switch]$Foreground)
 
 $ErrorActionPreference = "Stop"
-$rc1Root = Split-Path -Parent $PSScriptRoot
-$serverDir = Join-Path $rc1Root "Server"
+$serverDir = Split-Path -Parent $PSScriptRoot
 $serverExe = Join-Path $serverDir "GamingCafe.Api.exe"
 $configPath = Join-Path $serverDir "appsettings.json"
 

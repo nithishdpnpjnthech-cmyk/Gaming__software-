@@ -1,0 +1,217 @@
+using GamingCafe.Api.Data;
+using GamingCafe.Api.Models;
+using Microsoft.EntityFrameworkCore;
+using System.Text.Json;
+
+namespace GamingCafe.Api.Services;
+
+public sealed class BillingService(GamingCafeDbContext db)
+{
+    public async Task<List<SessionInvoice>> ListInvoicesAsync(int offset, int limit, CancellationToken ct)
+    {
+        if (offset < 0 || limit < 1 || limit > 100) throw new ArgumentException("Invalid pagination.");
+        return await db.SessionInvoices.AsNoTracking().OrderByDescending(x => x.CreatedAtUtc).ThenByDescending(x => x.Id)
+            .Skip(offset).Take(limit).ToListAsync(ct);
+    }
+
+    public Task<SessionInvoice?> GetInvoiceAsync(Guid id, CancellationToken ct) =>
+        db.SessionInvoices.AsNoTracking().Include(x => x.Payments).FirstOrDefaultAsync(x => x.Id == id, ct);
+
+    public async Task<SessionPayment> ConfirmCashAsync(Guid invoiceId, decimal amount, string key, Guid staffId, CancellationToken ct, bool allowPartial = false)
+    {
+        if (staffId == Guid.Empty || amount <= 0 || decimal.Round(amount, 2) != amount ||
+            string.IsNullOrWhiteSpace(key) || key.Length > 128)
+            throw new ArgumentException("A staff identity, positive amount with at most two decimals and idempotency key are required.");
+
+        var existing = await db.SessionPayments.AsNoTracking().FirstOrDefaultAsync(x => x.IdempotencyKey == key, ct);
+        if (existing != null)
+        {
+            if (existing.InvoiceId != invoiceId || existing.Amount != amount || existing.PaymentMethod != "CASH" || existing.PaymentStatus != "PAID")
+                throw new InvalidOperationException("The idempotency key is already used for a different payment.");
+            return existing;
+        }
+        var invoice = await db.SessionInvoices.Include(x => x.Payments).Include(x => x.Session)
+            .FirstOrDefaultAsync(x => x.Id == invoiceId, ct) ?? throw new KeyNotFoundException("Invoice not found.");
+        if (invoice.InvoiceStatus is not ("ISSUED" or "PARTIALLY_PAID") || invoice.Session == null || invoice.Session.SessionStatus == "CANCELLED")
+            throw new InvalidOperationException("Invoice cannot be paid in its current state.");
+
+        var confirmed = invoice.Payments.Where(x => x.PaymentStatus is "PAID" or "REFUNDED").Sum(x => x.Amount);
+        var remaining = invoice.TotalAmount - confirmed;
+        if (amount > remaining)
+            throw new InvalidOperationException("Cash confirmation cannot exceed the remaining invoice balance.");
+        if (!allowPartial && amount != remaining)
+            throw new InvalidOperationException("Cash confirmation must match the remaining invoice balance.");
+
+        var now = DateTime.UtcNow;
+        bool isFullPayment = (confirmed + amount) >= invoice.TotalAmount;
+        var payment = new SessionPayment
+        {
+            Id = Guid.NewGuid(),
+            InvoiceId = invoice.Id,
+            SessionId = invoice.SessionId,
+            PaymentType = "ADJUSTMENT",
+            Amount = amount,
+            Currency = invoice.Currency,
+            PaymentMethod = "CASH",
+            PaymentStatus = "PAID",
+            IdempotencyKey = key,
+            RecordedByUserId = staffId,
+            PaidAt = now,
+            CreatedAt = now
+        };
+
+        invoice.InvoiceStatus = isFullPayment ? "PAID" : "PARTIALLY_PAID";
+        invoice.UpdatedAtUtc = now;
+
+        var hasOtherUnpaid = await db.SessionInvoices.AnyAsync(x => x.SessionId == invoice.SessionId && x.Id != invoice.Id &&
+            (x.InvoiceStatus == "ISSUED" || x.InvoiceStatus == "PARTIALLY_PAID"), ct);
+        invoice.Session.PaymentStatus = (isFullPayment && !hasOtherUnpaid) ? "PAID" : "PARTIALLY_PAID";
+        invoice.Session.UpdatedAt = now;
+
+        db.SessionPayments.Add(payment);
+        db.AuditLogs.Add(new AuditLog
+        {
+            UserId = staffId,
+            Action = isFullPayment ? "CASH_PAYMENT_CONFIRMED" : "PARTIAL_CASH_PAYMENT_CONFIRMED",
+            TargetType = "SessionInvoice",
+            TargetId = invoice.Id,
+            Details = JsonSerializer.Serialize(new { paymentId = payment.Id, amount, currency = invoice.Currency, invoiceStatus = invoice.InvoiceStatus }),
+            OccurredAt = now
+        });
+        db.NotificationOutbox.Add(new NotificationOutbox
+        {
+            EventType = "PAYMENT_CONFIRMED",
+            TargetGroup = "AdminDashboard",
+            MethodName = "PaymentConfirmed",
+            PayloadJson = JsonSerializer.Serialize(new { invoiceId = invoice.Id, sessionId = invoice.SessionId, paymentId = payment.Id, amount, invoiceStatus = invoice.InvoiceStatus, timestamp = now }),
+            CreatedAtUtc = now,
+            NextAttemptAtUtc = now
+        });
+
+        try { await db.SaveChangesAsync(ct); }
+        catch (DbUpdateException ex) { throw new InvalidOperationException("Invoice or payment changed concurrently; refresh and retry with the same key.", ex); }
+        return payment;
+    }
+
+    public async Task<SessionPayment> RecordPaymentFailureAsync(Guid invoiceId, decimal amount, string key, string reason, Guid staffId, CancellationToken ct)
+    {
+        if (staffId == Guid.Empty || amount <= 0 || decimal.Round(amount, 2) != amount ||
+            string.IsNullOrWhiteSpace(key) || key.Length > 128 || string.IsNullOrWhiteSpace(reason))
+            throw new ArgumentException("Staff identity, positive amount, idempotency key, and failure reason are required.");
+
+        var existing = await db.SessionPayments.AsNoTracking().FirstOrDefaultAsync(x => x.IdempotencyKey == key, ct);
+        if (existing != null)
+        {
+            if (existing.InvoiceId != invoiceId || existing.PaymentStatus != "FAILED")
+                throw new InvalidOperationException("The idempotency key is already used for a different payment.");
+            return existing;
+        }
+
+        var invoice = await db.SessionInvoices.Include(x => x.Session)
+            .FirstOrDefaultAsync(x => x.Id == invoiceId, ct) ?? throw new KeyNotFoundException("Invoice not found.");
+
+        var now = DateTime.UtcNow;
+        var failedPayment = new SessionPayment
+        {
+            Id = Guid.NewGuid(),
+            InvoiceId = invoice.Id,
+            SessionId = invoice.SessionId,
+            PaymentType = "INITIAL_PAYMENT",
+            Amount = amount,
+            Currency = invoice.Currency,
+            PaymentMethod = "CASH",
+            PaymentReference = reason.Length > 100 ? reason[..100] : reason,
+            PaymentStatus = "FAILED",
+            IdempotencyKey = key,
+            RecordedByUserId = staffId,
+            PaidAt = now,
+            CreatedAt = now
+        };
+
+        db.SessionPayments.Add(failedPayment);
+        db.AuditLogs.Add(new AuditLog
+        {
+            UserId = staffId,
+            Action = "PAYMENT_FAILED",
+            TargetType = "SessionInvoice",
+            TargetId = invoice.Id,
+            Details = JsonSerializer.Serialize(new { paymentId = failedPayment.Id, amount, reason }),
+            OccurredAt = now
+        });
+        db.NotificationOutbox.Add(new NotificationOutbox
+        {
+            EventType = "PAYMENT_FAILED",
+            TargetGroup = "AdminDashboard",
+            MethodName = "PaymentFailed",
+            PayloadJson = JsonSerializer.Serialize(new { invoiceId = invoice.Id, sessionId = invoice.SessionId, amount, reason, timestamp = now }),
+            CreatedAtUtc = now,
+            NextAttemptAtUtc = now
+        });
+
+        await db.SaveChangesAsync(ct);
+        return failedPayment;
+    }
+
+    public async Task<SessionPayment> ConfirmCashRefundAsync(Guid invoiceId, decimal amount, string key, Guid adminId, CancellationToken ct)
+    {
+        if (adminId == Guid.Empty || amount <= 0 || decimal.Round(amount, 2) != amount || string.IsNullOrWhiteSpace(key) || key.Length > 128)
+            throw new ArgumentException("An administrator, positive amount with at most two decimals and idempotency key are required.");
+        var existing = await db.SessionPayments.AsNoTracking().FirstOrDefaultAsync(x => x.IdempotencyKey == key, ct);
+        if (existing != null)
+        {
+            if (existing.InvoiceId != invoiceId || existing.Amount != -amount || existing.PaymentType != "REFUND" || existing.PaymentMethod != "CASH" || existing.PaymentStatus != "REFUNDED")
+                throw new InvalidOperationException("The idempotency key is already used for a different payment.");
+            return existing;
+        }
+        var invoice = await db.SessionInvoices.Include(x => x.Payments).Include(x => x.Session)
+            .FirstOrDefaultAsync(x => x.Id == invoiceId, ct) ?? throw new KeyNotFoundException("Invoice not found.");
+        if (invoice.InvoiceStatus is not ("PAID" or "PARTIALLY_PAID") || invoice.Session == null)
+            throw new InvalidOperationException("Only a paid or partially paid invoice can be refunded.");
+        var confirmed = invoice.Payments.Where(x => x.PaymentStatus is "PAID" or "REFUNDED").ToList();
+        if (confirmed.Any(x => x.PaymentMethod != "CASH") || amount != confirmed.Sum(x => x.Amount))
+            throw new InvalidOperationException("Confirm the full recorded cash balance; non-cash and partial refunds are not supported.");
+        var now = DateTime.UtcNow;
+        var refund = new SessionPayment
+        {
+            Id = Guid.NewGuid(),
+            InvoiceId = invoice.Id,
+            SessionId = invoice.SessionId,
+            PaymentType = "REFUND",
+            Amount = -amount,
+            Currency = invoice.Currency,
+            PaymentMethod = "CASH",
+            PaymentStatus = "REFUNDED",
+            IdempotencyKey = key,
+            RecordedByUserId = adminId,
+            PaidAt = now,
+            CreatedAt = now
+        };
+        invoice.InvoiceStatus = "REFUNDED";
+        invoice.UpdatedAtUtc = now;
+        var others = await db.SessionInvoices.Where(x => x.SessionId == invoice.SessionId && x.Id != invoice.Id).Select(x => x.InvoiceStatus).ToListAsync(ct);
+        invoice.Session.PaymentStatus = others.Any(x => x is "PAID" or "PARTIALLY_PAID") ? "PARTIALLY_PAID" : others.Any(x => x == "ISSUED") ? "PENDING" : "REFUNDED";
+        invoice.Session.UpdatedAt = now;
+        db.SessionPayments.Add(refund);
+        db.AuditLogs.Add(new AuditLog
+        {
+            UserId = adminId,
+            Action = "CASH_REFUND_CONFIRMED",
+            TargetType = "SessionInvoice",
+            TargetId = invoice.Id,
+            Details = JsonSerializer.Serialize(new { paymentId = refund.Id, amount, currency = invoice.Currency }),
+            OccurredAt = now
+        });
+        db.NotificationOutbox.Add(new NotificationOutbox
+        {
+            EventType = "REFUND_CONFIRMED",
+            TargetGroup = "AdminDashboard",
+            MethodName = "RefundConfirmed",
+            PayloadJson = JsonSerializer.Serialize(new { invoiceId = invoice.Id, sessionId = invoice.SessionId, paymentId = refund.Id, amount, timestamp = now }),
+            CreatedAtUtc = now,
+            NextAttemptAtUtc = now
+        });
+        try { await db.SaveChangesAsync(ct); }
+        catch (DbUpdateException ex) { throw new InvalidOperationException("Invoice or payment changed concurrently; refresh and retry with the same key.", ex); }
+        return refund;
+    }
+}

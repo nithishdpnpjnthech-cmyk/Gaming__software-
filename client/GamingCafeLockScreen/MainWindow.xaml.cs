@@ -55,6 +55,14 @@ public partial class MainWindow : Window
             });
         };
 
+        _ipcClient.OnCommandReceived += async msg => await Dispatcher.InvokeAsync(() =>
+        {
+            if (msg.MessageType != "LOCK" && msg.MessageType != "UNLOCK") return false;
+            if (!_stateMachine.ApplyIpcMessage(msg)) return false;
+            RefreshUi();
+            return true;
+        });
+
         _ipcClient.Start();
         RefreshUi();
     }

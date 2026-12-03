@@ -34,6 +34,7 @@ import { ArenaPlan } from "../components/ArenaPlan";
 import { ArenaSlot } from "../components/ArenaSlot";
 import { ArenaDetails } from "../components/ArenaDetails";
 import { ArenaViews } from "../components/ArenaViews";
+import { StartForm } from "../../sessions/components/StartForm";
 import {
   bookingTime,
   stationLabel,
@@ -69,6 +70,7 @@ export function Floor({ data }: { data: Cafe }) {
   const role = useAuth((s) => s.user?.role);
   const now = useClock();
   const [action, setAction] = useState("");
+  const [starting, setStarting] = useState(false);
   const openCheckout = useSessionCheckout((s) => s.open);
   const stop = (sessionId: string) => openCheckout([sessionId]);
   const { save, busy: localBusy } = useCafeUpdate();
@@ -196,12 +198,9 @@ export function Floor({ data }: { data: Cafe }) {
     if (value === id) setId(rest[0] ?? "");
   }
   function startSelected(member: string, mode: "Prepaid" | "Postpaid") {
-    save((d) => {
-      cleanExpired(d);
-      if (floorStatus(d, id, "", hours) !== "Available")
-        throw new Error("That station is no longer available.");
-      start(d, id, member, hours * 60, mode, seatPrices[id]);
-    }, "Your session is ready.");
+    // The server owns session creation and pricing. Open the real start form
+    // instead of modifying the browser-local floor data.
+    setStarting(true);
   }
   function markAvailable() {
     save((d) => {
@@ -434,6 +433,7 @@ export function Floor({ data }: { data: Cafe }) {
           }}
         />
       )}
+      {starting && <StartForm data={data} station={id} close={() => setStarting(false)} />}
       {action === "extend" && session && (
         <ExtendForm session={session} close={close} />
       )}{" "}
