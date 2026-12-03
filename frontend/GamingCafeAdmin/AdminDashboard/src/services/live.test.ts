@@ -40,4 +40,19 @@ describe("live floor mapping", () => {
     expect(never.connection).toEqual({ online: false, lastHeartbeat: undefined, ipAddress: undefined, powerState: undefined, powerStateSince: undefined, agentVersion: undefined });
     expect(never.status).toBe("Offline");
   });
+
+  it("knows whether the GST rate is set, and stays unknown if settings can't be read", async () => {
+    const respond = (settings: unknown) => vi.mocked(apiClient.get).mockImplementation(async (path: string) => {
+      if (path === "/settings") { if (settings instanceof Error) throw settings; return { data: settings } as never; }
+      return { data: path === "/dashboard" ? {} : [] } as never;
+    });
+    respond({ "billing.tax_percent": "18" });
+    expect((await loadLiveCafe(seed())).taxRateSet).toBe(true);
+    respond({ heartbeat_interval_seconds: "5" });
+    expect((await loadLiveCafe(seed())).taxRateSet).toBe(false);
+    respond(new Error("403"));
+    const result = await loadLiveCafe(seed());
+    expect(result.taxRateSet).toBeUndefined();
+    expect(result.liveSummary).toBeDefined();
+  });
 });

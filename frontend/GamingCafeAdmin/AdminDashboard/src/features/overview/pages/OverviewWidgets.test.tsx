@@ -37,6 +37,13 @@ describe("liveAttention", () => {
     ]);
   });
 
+  it("warns everyone when the GST rate is not set, and only then", () => {
+    const missing = { ...live(), taxRateSet: false };
+    expect(liveAttention(missing, now, "Cashier")[0]).toEqual({ label: "GST rate not set: sessions can't start", path: "/settings", total: 1 });
+    expect(liveAttention({ ...live(), taxRateSet: true }, now, "Owner").map(i => i.path)).not.toContain("/settings");
+    expect(liveAttention({ ...live(), taxRateSet: undefined }, now, "Owner").map(i => i.path)).not.toContain("/settings");
+  });
+
   it("hides security failures from cashiers", () => {
     expect(liveAttention(live(), now, "Cashier").map(i => i.path)).not.toContain("/security-events");
   });
