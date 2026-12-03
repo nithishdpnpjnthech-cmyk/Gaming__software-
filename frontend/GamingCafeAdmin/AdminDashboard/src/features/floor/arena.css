@@ -590,7 +590,19 @@
   }
   .arena-inspector[data-selected="true"] {
     inset: auto 6px 6px;
+    width: calc(100vw - 12px);
+    max-width: calc(100vw - 12px);
+    box-sizing: border-box;
   }
+  .arena-inspector[data-selected="true"] .arena-inspector-inner {
+    width: 100%;
+    max-width: 100%;
+    box-sizing: border-box;
+    overflow-x: hidden;
+    overflow-wrap: anywhere;
+  }
+  .arena-inspector .row { flex-wrap: wrap; min-width: 0; }
+  .arena-inspector input, .arena-inspector select, .arena-inspector button { max-width: 100%; }
 }
 .arena-calendar {
   position: relative;

@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { useLocation } from 'react-router-dom';
 import { apiClient } from '../services/api';
+import { getSignalRConnection, startSignalR } from '../services/signalr';
 import { Device, GamingSession, SessionPackage, SessionExtensionRequest } from '../types';
 import { 
   Play, Pause, PlayCircle, Clock, PlusCircle, XCircle, 
@@ -28,7 +29,6 @@ export const SessionsPage: React.FC = () => {
   const [selectedPackageId, setSelectedPackageId] = useState('');
   const [durationMinutes, setDurationMinutes] = useState(60);
   const [discountAmount, setDiscountAmount] = useState(0);
-  const [paymentMethod, setPaymentMethod] = useState('CASH');
   const [calculatedPrice, setCalculatedPrice] = useState<number | null>(null);
   const [quoteError, setQuoteError] = useState(false);
 
@@ -36,6 +36,8 @@ export const SessionsPage: React.FC = () => {
   const [isExtendModalOpen, setIsExtendModalOpen] = useState(false);
   const [extendSessionTarget, setExtendSessionTarget] = useState<GamingSession | null>(null);
   const [extendMinutes, setExtendMinutes] = useState(30);
+  const [extendQuote, setExtendQuote] = useState<number | null>(null);
+  const [extendQuoteError, setExtendQuoteError] = useState(false);
 
   const fetchData = async () => {
     try {
@@ -60,8 +62,17 @@ export const SessionsPage: React.FC = () => {
 
   useEffect(() => {
     fetchData();
+    const hub = getSignalRConnection();
+    const onExtensionRequest = () => { void fetchData(); };
+    hub.on('ExtensionRequestReceived', onExtensionRequest);
+    hub.on('ExtensionReviewed', onExtensionRequest);
+    void startSignalR();
     const interval = setInterval(fetchData, 4000);
-    return () => clearInterval(interval);
+    return () => {
+      clearInterval(interval);
+      hub.off('ExtensionRequestReceived', onExtensionRequest);
+      hub.off('ExtensionReviewed', onExtensionRequest);
+    };
   }, []);
 
   useEffect(() => {
@@ -78,6 +89,18 @@ export const SessionsPage: React.FC = () => {
     return () => request.abort();
   }, [isStartModalOpen, pricingType, selectedPackageId, durationMinutes, discountAmount]);
 
+  useEffect(() => {
+    setExtendQuote(null);
+    setExtendQuoteError(false);
+    if (!isExtendModalOpen) return;
+    const request = new AbortController();
+    apiClient.get<{ totalAmount: number }>('/sessions/calculate-price', {
+      params: { pricingType: 'HOURLY', durationMinutes: extendMinutes }, signal: request.signal,
+    }).then(response => setExtendQuote(response.data.totalAmount))
+      .catch(() => { if (!request.signal.aborted) setExtendQuoteError(true); });
+    return () => request.abort();
+  }, [isExtendModalOpen, extendMinutes]);
+
   const handleStartSession = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedDevice) return;
@@ -91,8 +114,7 @@ export const SessionsPage: React.FC = () => {
         pricingType,
         packageId: pricingType === 'PACKAGE' ? selectedPackageId : null,
         durationMinutes: pricingType === 'PACKAGE' ? (packages.find(p => p.id === selectedPackageId)?.durationMinutes || durationMinutes) : durationMinutes,
-        discountAmount: Number(discountAmount),
-        paymentMethod
+        discountAmount: Number(discountAmount)
       });
       setIsStartModalOpen(false);
       setCustomerName('');
@@ -137,8 +159,7 @@ export const SessionsPage: React.FC = () => {
     try {
       await apiClient.post(`/sessions/extension-requests/${requestId}/review`, {
         approved,
-        adminNotes: approved ? 'Approved by admin' : 'Rejected by admin',
-        paymentMethod: 'CASH'
+        adminNotes: approved ? 'Approved by admin' : 'Rejected by admin'
       });
       await fetchData();
     } catch (err: any) {
@@ -152,8 +173,7 @@ export const SessionsPage: React.FC = () => {
 
     try {
       await apiClient.post(`/sessions/${extendSessionTarget.id}/extend`, {
-        additionalMinutes: Number(extendMinutes),
-        paymentMethod: 'CASH'
+        additionalMinutes: Number(extendMinutes)
       });
       setIsExtendModalOpen(false);
       setExtendSessionTarget(null);
@@ -454,18 +474,7 @@ export const SessionsPage: React.FC = () => {
                     className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-white text-sm focus:outline-none focus:border-indigo-500"
                   />
                 </div>
-                <div>
-                  <label className="block text-xs font-bold text-slate-300 mb-1">Payment Method</label>
-                  <select 
-                    value={paymentMethod}
-                    onChange={e => setPaymentMethod(e.target.value)}
-                    className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-white text-sm focus:outline-none focus:border-indigo-500"
-                  >
-                    <option value="CASH">Cash</option>
-                    <option value="UPI">UPI / QR Code</option>
-                    <option value="CARD">Credit/Debit Card</option>
-                  </select>
-                </div>
+                <p className="text-xs text-slate-400">Starting creates an unpaid invoice. Confirm cash receipt separately in Billing.</p>
               </div>
 
               {/* Total Calculation Display */}
@@ -516,11 +525,15 @@ export const SessionsPage: React.FC = () => {
                   onChange={e => setExtendMinutes(Number(e.target.value))}
                   className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-white text-sm focus:outline-none focus:border-indigo-500"
                 >
-                  <option value={15}>15 Minutes (₹15)</option>
-                  <option value={30}>30 Minutes (₹30)</option>
-                  <option value={60}>60 Minutes (₹60)</option>
-                  <option value={120}>120 Minutes (₹120)</option>
+                  <option value={15}>15 Minutes</option>
+                  <option value={30}>30 Minutes</option>
+                  <option value={60}>60 Minutes</option>
+                  <option value={120}>120 Minutes</option>
                 </select>
+                <p className="text-xs text-slate-400 mt-2">
+                  {extendQuoteError ? 'Price unavailable. Check the configured rate.' :
+                    extendQuote === null ? 'Calculating price…' : `Estimated charge: ₹${extendQuote.toFixed(2)}. Approval creates an unpaid invoice; the charge is recalculated on confirmation.`}
+                </p>
               </div>
 
               <div className="flex justify-end gap-3 pt-3">
@@ -533,6 +546,7 @@ export const SessionsPage: React.FC = () => {
                 </button>
                 <button 
                   type="submit"
+                  disabled={extendQuote === null}
                   className="px-5 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-sm font-bold"
                 >
                   Confirm & Extend

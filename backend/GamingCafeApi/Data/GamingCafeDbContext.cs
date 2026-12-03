@@ -42,6 +42,7 @@ public class GamingCafeDbContext : DbContext
     public DbSet<SessionPayment> SessionPayments => Set<SessionPayment>();
     public DbSet<SessionTransaction> SessionTransactions => Set<SessionTransaction>();
     public DbSet<SessionEvent> SessionEvents => Set<SessionEvent>();
+    public DbSet<NotificationOutbox> NotificationOutbox => Set<NotificationOutbox>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -212,11 +213,17 @@ public class GamingCafeDbContext : DbContext
             entity.Property(e => e.RegistrationStatus).HasColumnName("registration_status").HasMaxLength(20).HasDefaultValue("PENDING").IsRequired();
             entity.Property(e => e.ApprovedBy).HasColumnName("approved_by");
             entity.Property(e => e.ApprovedAt).HasColumnName("approved_at");
+            entity.Property(e => e.IsMaintenance).HasColumnName("is_maintenance").HasDefaultValue(false);
+            entity.Property(e => e.MaintenanceReason).HasColumnName("maintenance_reason");
+            entity.Property(e => e.DesiredKioskState).HasColumnName("desired_kiosk_state").HasMaxLength(20).HasDefaultValue("LOCKED");
+            entity.Property(e => e.ObservedKioskState).HasColumnName("observed_kiosk_state").HasMaxLength(20).HasDefaultValue("UNKNOWN");
+            entity.Property(e => e.KioskStateUpdatedAtUtc).HasColumnName("kiosk_state_updated_at_utc");
             entity.Property(e => e.CreatedAt).HasColumnName("created_at");
             entity.Property(e => e.UpdatedAt).HasColumnName("updated_at");
             if (isNpgsql)
             {
                 entity.Property(e => e.ApprovedAt).HasColumnType("timestamptz");
+                entity.Property(e => e.KioskStateUpdatedAtUtc).HasColumnType("timestamptz");
                 entity.Property(e => e.CreatedAt).HasColumnType("timestamptz");
                 entity.Property(e => e.UpdatedAt).HasColumnType("timestamptz");
             }
@@ -405,7 +412,7 @@ public class GamingCafeDbContext : DbContext
             entity.Property(e => e.DeviceId).HasColumnName("device_id");
             entity.Property(e => e.RequestedBy).HasColumnName("requested_by");
             entity.Property(e => e.CommandType).HasColumnName("command_type").HasMaxLength(30).IsRequired();
-            entity.Property(e => e.CommandStatus).HasColumnName("command_status").HasMaxLength(30).HasDefaultValue("PENDING").IsRequired();
+            entity.Property(e => e.CommandStatus).HasColumnName("command_status").HasMaxLength(30).HasDefaultValue("PENDING").IsRequired().IsConcurrencyToken();
             entity.Property(e => e.Reason).HasColumnName("reason");
             entity.Property(e => e.RequestedAt).HasColumnName("requested_at");
             entity.Property(e => e.ExpiresAt).HasColumnName("expires_at");
@@ -533,7 +540,7 @@ public class GamingCafeDbContext : DbContext
             entity.Property(e => e.CustomerId).HasColumnName("customer_id");
             entity.Property(e => e.CustomerName).HasColumnName("customer_name").HasMaxLength(100).IsRequired();
             entity.Property(e => e.CustomerPhone).HasColumnName("customer_phone").HasMaxLength(20);
-            entity.Property(e => e.SessionStatus).HasColumnName("session_status").HasMaxLength(30).IsRequired();
+            entity.Property(e => e.SessionStatus).HasColumnName("session_status").HasMaxLength(30).IsRequired().IsConcurrencyToken();
             entity.Property(e => e.PricingType).HasColumnName("pricing_type").HasMaxLength(30).IsRequired();
             
             entity.Property(e => e.RateId).HasColumnName("rate_id");
@@ -548,13 +555,13 @@ public class GamingCafeDbContext : DbContext
             entity.Property(e => e.AllocatedDurationMinutes).HasColumnName("allocated_duration_minutes");
             entity.Property(e => e.ElapsedSeconds).HasColumnName("elapsed_seconds");
             entity.Property(e => e.StartTimeUtc).HasColumnName("start_time_utc");
-            entity.Property(e => e.EndTimeUtc).HasColumnName("end_time_utc");
+            entity.Property(e => e.EndTimeUtc).HasColumnName("end_time_utc").IsConcurrencyToken();
             entity.Property(e => e.ActualEndTimeUtc).HasColumnName("actual_end_time_utc");
             entity.Property(e => e.PausedAtUtc).HasColumnName("paused_at_utc");
             entity.Property(e => e.TotalPausedSeconds).HasColumnName("total_paused_seconds");
             entity.Property(e => e.BaseAmount).HasColumnName("base_amount").HasPrecision(10, 2);
             entity.Property(e => e.DiscountAmount).HasColumnName("discount_amount").HasPrecision(10, 2);
-            entity.Property(e => e.GstPercentageSnapshot).HasColumnName("gst_percentage_snapshot").HasPrecision(5, 2).HasDefaultValue(18.00m);
+            entity.Property(e => e.GstPercentageSnapshot).HasColumnName("gst_percentage_snapshot").HasPrecision(5, 2);
             entity.Property(e => e.TaxAmount).HasColumnName("tax_amount").HasPrecision(10, 2);
             entity.Property(e => e.TotalAmount).HasColumnName("total_amount").HasPrecision(10, 2);
             entity.Property(e => e.PaymentStatus).HasColumnName("payment_status").HasMaxLength(30).IsRequired();
@@ -562,7 +569,7 @@ public class GamingCafeDbContext : DbContext
             entity.Property(e => e.CreatedByUserId).HasColumnName("created_by_user_id");
             entity.Property(e => e.Notes).HasColumnName("notes");
             entity.Property(e => e.CreatedAt).HasColumnName("created_at");
-            entity.Property(e => e.UpdatedAt).HasColumnName("updated_at");
+            entity.Property(e => e.UpdatedAt).HasColumnName("updated_at").IsConcurrencyToken();
 
             if (isNpgsql)
             {
@@ -613,7 +620,7 @@ public class GamingCafeDbContext : DbContext
             entity.Property(e => e.DeviceId).HasColumnName("device_id");
             entity.Property(e => e.RequestedDurationMinutes).HasColumnName("requested_duration_minutes");
             entity.Property(e => e.CalculatedAmount).HasColumnName("calculated_amount").HasPrecision(10, 2);
-            entity.Property(e => e.RequestStatus).HasColumnName("request_status").HasMaxLength(30).IsRequired();
+            entity.Property(e => e.RequestStatus).HasColumnName("request_status").HasMaxLength(30).IsRequired().IsConcurrencyToken();
             entity.Property(e => e.AdminNotes).HasColumnName("admin_notes");
             entity.Property(e => e.ReviewedByUserId).HasColumnName("reviewed_by_user_id");
             entity.Property(e => e.RequestedAt).HasColumnName("requested_at");
@@ -756,9 +763,10 @@ public class GamingCafeDbContext : DbContext
             entity.Property(e => e.Subtotal).HasColumnName("subtotal").HasPrecision(10, 2);
             entity.Property(e => e.DiscountAmount).HasColumnName("discount_amount").HasPrecision(10, 2).HasDefaultValue(0.00m);
             entity.Property(e => e.TaxAmount).HasColumnName("tax_amount").HasPrecision(10, 2).HasDefaultValue(0.00m);
+            entity.Property(e => e.TaxPercentageSnapshot).HasColumnName("tax_percentage_snapshot").HasPrecision(5, 2);
             entity.Property(e => e.TotalAmount).HasColumnName("total_amount").HasPrecision(10, 2);
             entity.Property(e => e.Currency).HasColumnName("currency").HasMaxLength(10).HasDefaultValue("INR");
-            entity.Property(e => e.InvoiceStatus).HasColumnName("invoice_status").HasMaxLength(50).IsRequired();
+            entity.Property(e => e.InvoiceStatus).HasColumnName("invoice_status").HasMaxLength(50).IsRequired().IsConcurrencyToken();
             entity.Property(e => e.CreatedAtUtc).HasColumnName("created_at_utc");
             entity.Property(e => e.UpdatedAtUtc).HasColumnName("updated_at_utc");
 
@@ -819,6 +827,31 @@ public class GamingCafeDbContext : DbContext
 
             entity.HasIndex(e => e.InvoiceId).HasDatabaseName("idx_session_payments_invoice");
             entity.HasIndex(e => e.SessionId).HasDatabaseName("idx_session_payments_session");
+        });
+
+        modelBuilder.Entity<NotificationOutbox>(entity =>
+        {
+            entity.ToTable("notification_outbox");
+            entity.HasKey(e => e.Id);
+            entity.Property(e => e.Id).HasColumnName("id");
+            entity.Property(e => e.EventType).HasColumnName("event_type").HasMaxLength(100).IsRequired();
+            entity.Property(e => e.TargetGroup).HasColumnName("target_group").HasMaxLength(100).IsRequired();
+            entity.Property(e => e.MethodName).HasColumnName("method_name").HasMaxLength(100).IsRequired();
+            entity.Property(e => e.PayloadJson).HasColumnName("payload_json").IsRequired();
+            if (isNpgsql) entity.Property(e => e.PayloadJson).HasColumnType("jsonb");
+            entity.Property(e => e.Status).HasColumnName("status").HasMaxLength(20).HasDefaultValue("PENDING").IsRequired();
+            entity.Property(e => e.AttemptCount).HasColumnName("attempt_count");
+            entity.Property(e => e.MaxAttempts).HasColumnName("max_attempts").HasDefaultValue(5);
+            entity.Property(e => e.NextAttemptAtUtc).HasColumnName("next_attempt_at_utc");
+            entity.Property(e => e.LastError).HasColumnName("last_error");
+            entity.Property(e => e.CreatedAtUtc).HasColumnName("created_at_utc");
+            entity.Property(e => e.DeliveredAtUtc).HasColumnName("delivered_at_utc");
+            if (isNpgsql)
+            {
+                entity.Property(e => e.NextAttemptAtUtc).HasColumnType("timestamptz");
+                entity.Property(e => e.CreatedAtUtc).HasColumnType("timestamptz");
+                entity.Property(e => e.DeliveredAtUtc).HasColumnType("timestamptz");
+            }
         });
     }
 }

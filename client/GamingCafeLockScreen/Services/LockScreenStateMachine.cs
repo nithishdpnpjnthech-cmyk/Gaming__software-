@@ -60,6 +60,18 @@ public class LockScreenStateMachine
 
         switch (type)
         {
+            case "EXTENSION_RESULT":
+                try
+                {
+                    var result = JsonSerializer.Deserialize<ExtensionReviewNotificationDto>(message.PayloadJson ?? "");
+                    if (result == null || result.SessionId != SessionId) return false;
+                    if (result.Status == "APPROVED") NotificationMessage = "Extension approved. The session timer will update shortly.";
+                    else if (result.Status == "REJECTED") NotificationMessage = "Extension request rejected. Please contact the counter.";
+                    else return false;
+                    return true;
+                }
+                catch (JsonException) { return false; }
+
             case "LOCK":
                 bool isExpiry = !string.IsNullOrWhiteSpace(message.PayloadJson) &&
                                 message.PayloadJson.Contains("expired", StringComparison.OrdinalIgnoreCase);

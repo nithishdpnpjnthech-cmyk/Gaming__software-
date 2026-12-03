@@ -31,6 +31,7 @@ public class SessionTimerBackgroundService : BackgroundService
     {
         if (!await ServerStartup.WaitAsync(_lifetime, stoppingToken)) return;
         _logger.LogInformation("SessionTimerBackgroundService started. Monitoring active gaming session timers...");
+        var sentEmptySnapshot = false;
 
         while (!stoppingToken.IsCancellationRequested)
         {
@@ -64,9 +65,12 @@ public class SessionTimerBackgroundService : BackgroundService
                 }
 
                 // Broadcast summary to AdminDashboard
-                if (activeSessions.Count > 0)
+                // An empty snapshot is a state change too: clients must learn when the
+                // last active session has expired or ended.
+                if (activeSessions.Count > 0 || !sentEmptySnapshot)
                 {
                     await hubContext.Clients.Group("AdminDashboard").SendAsync("ActiveSessionsUpdated", activeSessions, stoppingToken);
+                    sentEmptySnapshot = activeSessions.Count == 0;
                 }
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)

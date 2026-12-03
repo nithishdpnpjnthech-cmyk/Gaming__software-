@@ -13,14 +13,26 @@
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="10.0.0" />
-    <PackageReference Include="Microsoft.AspNetCore.OpenApi" Version="10.0.0" />
+    <EmbeddedResource Include="..\..\Database\Scripts\01_schema.sql" Link="Database\Migrations\01_schema.sql" />
+    <EmbeddedResource Include="..\..\Database\Seeds\03_roles_permissions.sql" Link="Database\Migrations\03_roles_permissions.sql" />
+    <EmbeddedResource Include="..\..\Database\Scripts\04_business_session_schema.sql" Link="Database\Migrations\04_business_session_schema.sql" />
+    <EmbeddedResource Include="..\..\Database\Scripts\05_command_types_patch.sql" Link="Database\Migrations\05_command_types_patch.sql" />
+    <EmbeddedResource Include="..\..\Database\Scripts\06_remove_tax_default.sql" Link="Database\Migrations\06_remove_tax_default.sql" />
+    <EmbeddedResource Include="..\..\Database\Scripts\07_invoice_tax_snapshot.sql" Link="Database\Migrations\07_invoice_tax_snapshot.sql" />
+    <EmbeddedResource Include="..\..\Database\Scripts\08_notification_outbox_and_maintenance.sql" Link="Database\Migrations\08_notification_outbox_and_maintenance.sql" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="10.0.15" />
+    <PackageReference Include="Microsoft.AspNetCore.OpenApi" Version="10.0.15" />
     <PackageReference Include="Npgsql.EntityFrameworkCore.PostgreSQL" Version="10.0.0" />
     <PackageReference Include="Microsoft.EntityFrameworkCore.Design" Version="10.0.0">
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
       <PrivateAssets>all</PrivateAssets>
     </PackageReference>
     <PackageReference Include="Microsoft.EntityFrameworkCore.InMemory" Version="10.0.0" />
+    <!-- EF design tooling brings PKCS 9.0.0 transitively; use its patched 9.0 servicing release. -->
+    <PackageReference Include="System.Security.Cryptography.Pkcs" Version="9.0.21" PrivateAssets="all" />
     <PackageReference Include="BCrypt.Net-Next" Version="4.0.3" />
     <PackageReference Include="Serilog.AspNetCore" Version="8.0.3" />
     <PackageReference Include="Serilog.Sinks.File" Version="5.0.0" />
