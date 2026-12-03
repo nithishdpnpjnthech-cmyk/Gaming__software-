@@ -155,8 +155,18 @@ public class StartSessionRequestDto
     public Guid? PackageId { get; set; }
     public int DurationMinutes { get; set; }
     public decimal DiscountAmount { get; set; }
+    public Guid? QuoteId { get; set; }
     public string PaymentMethod { get; set; } = "CASH"; // CASH, UPI, CARD, WALLET
     public string? Notes { get; set; }
+}
+
+public class CreateQuoteRequestDto
+{
+    public string PricingType { get; set; } = string.Empty; // HOURLY, PACKAGE
+    public int DurationMinutes { get; set; }
+    public Guid? PackageId { get; set; }
+    public decimal DiscountAmount { get; set; }
+    public Guid? CustomerId { get; set; }
 }
 
 public class GamingSessionDto
@@ -189,6 +199,9 @@ public class GamingSessionDto
     public decimal BaseAmount { get; set; }
     public decimal DiscountAmount { get; set; }
     public decimal GstPercentage { get; set; }
+    public string? TaxMethod { get; set; }
+    public string? RateTypeApplied { get; set; }
+    public Guid? QuoteId { get; set; }
     public decimal TaxAmount { get; set; }
     public decimal TotalAmount { get; set; }
     public string PaymentStatus { get; set; } = string.Empty;
@@ -245,6 +258,9 @@ public class SessionRateDto
     public int? PeakStartHour { get; set; }
     public int? PeakEndHour { get; set; }
     public bool IsActive { get; set; }
+    public string? Description { get; set; }
+    public bool IsDefault { get; set; }
+    public decimal? MinimumCharge { get; set; }
 }
 
 public class PriceCalculationResultDto
@@ -262,6 +278,15 @@ public class PriceCalculationResultDto
     public Guid? PackageId { get; set; }
     public string? PackageName { get; set; }
     public decimal GstPercentage { get; set; }
+    public string TaxMethod { get; set; } = string.Empty; // INCLUSIVE, EXCLUSIVE
+    public string RoundingRule { get; set; } = string.Empty;
+    public decimal? MinimumCharge { get; set; }
+    public bool MinimumChargeApplied { get; set; }
+    public decimal? ExtensionHourlyRate { get; set; }
+    public string? CustomerType { get; set; }
+    public DateTime CalculatedAtUtc { get; set; }
+    public Guid? QuoteId { get; set; }
+    public DateTime? QuoteExpiresAtUtc { get; set; }
 }
 
 public class SessionExtensionRequestDto

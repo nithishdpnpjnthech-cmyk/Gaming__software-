@@ -37,6 +37,14 @@ public class SessionsController : ControllerBase
             var session = await _sessionService.StartSessionAsync(request, adminId);
             return Ok(session);
         }
+        catch (PricingConfigurationException ex)
+        {
+            return Conflict(ex.ToResponse());
+        }
+        catch (KeyNotFoundException ex)
+        {
+            return NotFound(new { message = ex.Message });
+        }
         catch (InvalidOperationException ex)
         {
             return BadRequest(new { message = ex.Message });
@@ -124,9 +132,17 @@ public class SessionsController : ControllerBase
             var session = await _sessionService.ExtendSessionAsync(id, request, adminId);
             return Ok(session);
         }
+        catch (PricingConfigurationException ex)
+        {
+            return Conflict(ex.ToResponse());
+        }
         catch (KeyNotFoundException ex)
         {
             return NotFound(new { message = ex.Message });
+        }
+        catch (ArgumentException ex)
+        {
+            return BadRequest(new { message = ex.Message });
         }
         catch (InvalidOperationException ex)
         {
@@ -226,8 +242,31 @@ public class SessionsController : ControllerBase
             var price = await _sessionService.CalculatePriceAsync(pricingType, durationMinutes, packageId, discount);
             return Ok(price);
         }
+        catch (PricingConfigurationException ex) { return Conflict(ex.ToResponse()); }
         catch (ArgumentException ex) { return BadRequest(new { message = ex.Message }); }
         catch (InvalidOperationException ex) { return Conflict(new { message = ex.Message }); }
+    }
+
+    /// <summary>Creates a binding, persisted quote. Pass its id as quoteId when starting the session.</summary>
+    [Authorize(Roles = "SUPER_ADMIN,ADMIN")]
+    [HttpPost("quotes")]
+    public async Task<ActionResult<PriceCalculationResultDto>> CreateQuote([FromBody] CreateQuoteRequestDto request)
+    {
+        try
+        {
+            var quote = await _sessionService.CreateQuoteAsync(request, GetCurrentUserId());
+            return Ok(quote);
+        }
+        catch (PricingConfigurationException ex) { return Conflict(ex.ToResponse()); }
+        catch (ArgumentException ex) { return BadRequest(new { message = ex.Message }); }
+        catch (InvalidOperationException ex) { return Conflict(new { message = ex.Message }); }
+    }
+
+    [HttpGet("quotes/{quoteId:guid}")]
+    public async Task<ActionResult<PriceCalculationResultDto>> GetQuote(Guid quoteId)
+    {
+        var quote = await _sessionService.GetQuoteAsync(quoteId);
+        return quote == null ? NotFound(new { message = "Quote not found." }) : Ok(quote);
     }
 
     // -------------------------------------------------------------
@@ -241,6 +280,10 @@ public class SessionsController : ControllerBase
         {
             var result = await _sessionService.RequestExtensionAsync(id, request.AdditionalMinutes);
             return Ok(result);
+        }
+        catch (PricingConfigurationException ex)
+        {
+            return Conflict(ex.ToResponse());
         }
         catch (Exception ex)
         {
@@ -264,6 +307,10 @@ public class SessionsController : ControllerBase
             var adminId = GetCurrentUserId();
             var result = await _sessionService.ReviewExtensionRequestAsync(requestId, review, adminId);
             return Ok(result);
+        }
+        catch (PricingConfigurationException ex)
+        {
+            return Conflict(ex.ToResponse());
         }
         catch (Exception ex)
         {

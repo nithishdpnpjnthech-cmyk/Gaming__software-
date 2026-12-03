@@ -512,7 +512,17 @@ public class DeviceLogsController : ControllerBase
 public class SystemSettingsController : ControllerBase
 {
     private readonly ISystemSettingsRepository _settingsRepo;
-    public SystemSettingsController(ISystemSettingsRepository settingsRepo) => _settingsRepo = settingsRepo;
+    private readonly ITaxConfigurationProvider _taxConfig;
+    public SystemSettingsController(ISystemSettingsRepository settingsRepo, ITaxConfigurationProvider taxConfig)
+    {
+        _settingsRepo = settingsRepo;
+        _taxConfig = taxConfig;
+    }
+
+    /// <summary>Reports whether the persisted billing configuration allows prices to be calculated, and what is missing.</summary>
+    [Authorize(Roles = "SUPER_ADMIN,ADMIN")]
+    [HttpGet("billing/validation")]
+    public async Task<IActionResult> ValidateBilling() => Ok(await _taxConfig.GetStatusAsync());
 
     [Authorize(Roles = "SUPER_ADMIN,ADMIN,STAFF")]
     [HttpGet]
@@ -526,14 +536,14 @@ public class SystemSettingsController : ControllerBase
     [HttpPut("{key}")]
     public async Task<IActionResult> SetSetting(string key, [FromBody] string jsonValue)
     {
-        if (key == "billing.tax_percent")
+        if (BillingSettingKeys.IsBillingKey(key))
         {
-            try
-            {
-                var rate = System.Text.Json.JsonSerializer.Deserialize<decimal>(jsonValue);
-                if (rate < 0 || rate > 100 || decimal.Round(rate, 2) != rate) return BadRequest(new { message = "Tax percentage must be between 0 and 100 with at most two decimal places." });
-            }
-            catch (System.Text.Json.JsonException) { return BadRequest(new { message = "Tax percentage must be a JSON number." }); }
+            var status = await _taxConfig.GetStatusAsync();
+            var error = BillingSettingsValidator.ValidateForWrite(key, jsonValue, status.ZeroTaxApproved);
+            if (error == null && key == BillingSettingKeys.ZeroTaxApproved && status.TaxPercent == 0
+                && BillingSettingsValidator.ValidateBoolean(key, jsonValue, out var approved) == null && !approved)
+                error = $"The current tax rate is 0. Set a non-zero {BillingSettingKeys.TaxPercent} before withdrawing zero-rate approval.";
+            if (error != null) return BadRequest(new { message = error, code = PricingConfigurationException.ErrorCode, settingKey = key });
         }
         if (key == "heartbeat_timeout_seconds")
         {

@@ -137,7 +137,10 @@ builder.Services.AddScoped<IAuthService, AuthService>();
 builder.Services.AddScoped<IDeviceService, DeviceService>();
 builder.Services.AddScoped<IDeviceCommandService, DeviceCommandService>();
 builder.Services.AddScoped<IDashboardService, DashboardService>();
-builder.Services.AddScoped<IPricingEngine, PricingEngine>();
+builder.Services.AddScoped<ITaxConfigurationProvider, TaxConfigurationProvider>();
+builder.Services.AddScoped<IPricingEngine>(sp => new PricingEngine(
+    sp.GetRequiredService<ISessionRepository>(), sp.GetRequiredService<ITaxConfigurationProvider>()));
+builder.Services.AddScoped<PricingAdminService>();
 builder.Services.AddScoped<IGamingSessionService, GamingSessionService>();
 builder.Services.AddScoped<BillingService>();
 builder.Services.AddScoped<CustomerService>();
