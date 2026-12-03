@@ -140,13 +140,15 @@ type Customer = { id: string; name: string; phone: string | null; isActive: bool
 const epoch = (iso?: string) => { const ms = iso ? Date.parse(iso) : NaN; return Number.isNaN(ms) ? undefined : ms; };
 
 export async function loadLiveCafe(data: Cafe): Promise<Cafe> {
-  const [devices, sessions, active, customers, summary, payments] = await Promise.all([
+  const [devices, sessions, active, customers, summary, payments, settings] = await Promise.all([
     apiClient.get<Device[]>("/devices"),
     apiClient.get<GamingSession[]>("/sessions", { params: { limit: 100 } }),
     apiClient.get<GamingSession[]>("/sessions/active"),
     apiClient.get<Customer[]>("/customers", { params: { limit: 100 } }),
     apiClient.get<DashboardSummary>("/dashboard"),
     apiClient.get<{ time: string; amount: number }[]>("/dashboard/session-payments"),
+    // Only used to warn when the GST rate is missing; a failure here must not hide the dashboard.
+    apiClient.get<Record<string, string>>("/settings").catch(() => ({ data: undefined })),
   ]);
   const all = new Map([...sessions.data, ...active.data].map(session => [session.id, session]));
   const records: Session[] = [...all.values()].map(session => ({
@@ -182,6 +184,10 @@ export async function loadLiveCafe(data: Cafe): Promise<Cafe> {
   return {
     ...data,
     liveSummary: summary.data,
+    // undefined = unknown (settings could not be read); false = no rate, sessions cannot be priced.
+    taxRateSet: settings.data && typeof settings.data === "object" && !Array.isArray(settings.data)
+      ? !!settings.data["billing.tax_percent"]?.trim()
+      : undefined,
     sessionPayments: payments.data.map(payment => ({ time: Date.parse(payment.time), amount: payment.amount })),
     stations,
     floorLayout: [...layout, ...floorLayout(unassigned).filter(zone => zone.rows.length > 0).map(zone => ({ ...zone, id: `live-${zone.id}` }))],
