@@ -123,6 +123,41 @@ public class LockScreenTests
     }
 
     [Fact]
+    public void MaintenanceLease_RequiresTrustedConnection_AndRelocksOnDisconnect()
+    {
+        var state = new LockScreenStateMachine();
+        var maintenance = new LockScreenIpcMessage
+        {
+            MessageType = "MAINTENANCE_MODE",
+            PayloadJson = JsonSerializer.Serialize(new MaintenanceState(DateTimeOffset.UtcNow.AddMinutes(1)))
+        };
+
+        state.ApplyIpcMessage(maintenance).Should().BeFalse();
+        state.UiState.Should().Be(CompanionUiState.Locked);
+
+        state.SetConnectionState(true);
+        state.ApplyIpcMessage(maintenance).Should().BeTrue();
+        state.UiState.Should().Be(CompanionUiState.Maintenance);
+        state.SessionId.Should().BeEmpty();
+
+        state.SetConnectionState(false);
+        state.UiState.Should().Be(CompanionUiState.Locked);
+        state.MaintenanceExpiresAtUtc.Should().BeNull();
+    }
+
+    [Fact]
+    public void MaintenanceLease_RejectsMalformedAndExpiredStatus()
+    {
+        var state = new LockScreenStateMachine();
+        state.SetConnectionState(true);
+        var maintenance = new LockScreenIpcMessage { MessageType = "MAINTENANCE_MODE", PayloadJson = "{" };
+        state.ApplyIpcMessage(maintenance).Should().BeFalse();
+        maintenance.PayloadJson = JsonSerializer.Serialize(new MaintenanceState(DateTimeOffset.UtcNow.AddSeconds(-1)));
+        state.ApplyIpcMessage(maintenance).Should().BeFalse();
+        state.UiState.Should().Be(CompanionUiState.Locked);
+    }
+
+    [Fact]
     public async Task ApprovalPoll_DroppedConnectionReturnsNoStatus()
     {
         using var listener = new TcpListener(IPAddress.Loopback, 0);
@@ -327,7 +362,7 @@ public class LockScreenTests
     public async Task NamedPipeIpc_Roundtrip_ExtensionRequest_And_ReconnectReplay()
     {
         string pipeName = $"GamingCafe_IPC_Test_{Guid.NewGuid():N}";
-        using var server = new LockScreenIpcServer(NullLogger<LockScreenIpcServer>.Instance, pipeName);
+        using var server = new LockScreenIpcServer(NullLogger<LockScreenIpcServer>.Instance, pipeName, serviceSession: false);
         using var client = new LockScreenIpcClient(pipeName);
 
         int? receivedMinutes = null;
@@ -450,7 +485,7 @@ public class LockScreenTests
     public async Task CommandRequest_RequiresCorrelatedLockScreenResult()
     {
         var pipeName = $"GamingCafe_IPC_Test_{Guid.NewGuid():N}";
-        using var server = new LockScreenIpcServer(NullLogger<LockScreenIpcServer>.Instance, pipeName);
+        using var server = new LockScreenIpcServer(NullLogger<LockScreenIpcServer>.Instance, pipeName, serviceSession: false);
         using var client = new LockScreenIpcClient(pipeName);
         var connected = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         client.OnConnectionChanged += value => { if (value) connected.TrySetResult(true); };

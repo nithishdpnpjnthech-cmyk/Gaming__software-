@@ -3,7 +3,8 @@ import { devices } from "../../../src/services/devices";
 import { routes } from "../../../src/services/routes";
 import { useToasts } from "../../../shared-ui/src/store";
 import { useEffect, useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQueryClient, type QueryClient } from "@tanstack/react-query";
+import type { HubConnection } from "@microsoft/signalr";
 import { getSignalRConnection, paymentEvents, startSignalR, subscribeSignalRState } from "../../../src/services/signalr";
 import { apiClient } from "../../../src/services/api";
 import type { DashboardSummary, Device, GamingSession } from "../../../src/types";
@@ -85,26 +86,37 @@ export function throttle(run: () => void, wait: number, lead = 300) {
   return schedule;
 }
 
-export function useLiveUpdates() {
-  const cache = useQueryClient();
-  const [state, setState] = useState("Connecting");
-  useEffect(() => {
+type SharedLifecycle = { subscribe: (listener: (state: string) => void) => () => void; start: () => Promise<void> };
+export function subscribeToLiveUpdates(hub: HubConnection, cache: QueryClient, setState: (state: string) => void, lifecycle?: SharedLifecycle) {
     let disposed = false;
-    let startTimer: number | undefined;
-    const hub = getSignalRConnection();
-    const refresh = throttle(() => {
-      if (!disposed) void cache.invalidateQueries({ queryKey: ["cafe"] });
-    }, REFRESH_EVERY_MS);
-    const invalidate = () => { if (!disposed) refresh(); };
+    let refreshTimer: number | undefined;
+    let refreshInventory = false;
+    const invalidate = () => {
+      if (disposed || refreshTimer !== undefined) return;
+      refreshTimer = window.setTimeout(() => {
+        refreshTimer = undefined;
+        if (disposed) return;
+        if (refreshInventory) { refreshInventory = false; void cache.invalidateQueries({ queryKey: deviceOperationsKeys.devices }); }
+        void cache.invalidateQueries({ queryKey: ["cafe"] });
+      }, 1000);
+    };
+    const invalidateDevices = () => { if (!disposed) { refreshInventory = true; invalidate(); } };
+    const invalidateEnrollment = () => {
+      if (disposed) return;
+      void cache.invalidateQueries({ queryKey: deviceOperationsKeys.pending });
+      void cache.invalidateQueries({ queryKey: deviceOperationsKeys.devices });
+      invalidate();
+    };
     const onHeartbeat = (event: HeartbeatEvent) => {
       let reload = false;
+      if (typeof cache.setQueriesData !== "function") { invalidateDevices(); return; }
       cache.setQueriesData<Cafe>({ queryKey: ["cafe"] }, data => {
         if (!data) return data;
         const result = applyHeartbeat(data, event ?? {});
         reload ||= result.refresh;
         return result.cafe;
       });
-      if (reload) invalidate();
+      if (reload) invalidateDevices();
     };
     const onActiveSessions = (active: ActiveSessionEvent[]) => {
       const changed = cache.getQueriesData<Cafe>({ queryKey: ["cafe"] })
@@ -112,30 +124,45 @@ export function useLiveUpdates() {
       if (changed) invalidate();
     };
     const change = (value: string) => { if (!disposed) setState(value); };
-    refreshEvents.forEach(event => hub.on(event, invalidate));
+    const presence = ["DeviceConnected", "DeviceDisconnected", "DeviceStatusChanged"];
+    refreshEvents.filter(event => !presence.includes(event)).forEach(event => hub.on(event, invalidate));
+    presence.forEach(event => hub.on(event, invalidateDevices));
+    hub.on("DeviceEnrollmentChanged", invalidateEnrollment);
     hub.on("HeartbeatReceived", onHeartbeat);
     hub.on("ActiveSessionsUpdated", onActiveSessions);
-    const unsubscribe = subscribeSignalRState(value => { change(value); if (value === "Connected") invalidate(); });
+    const stateChanged = (value: string) => { change(value); if (value === "Connected") invalidateEnrollment(); };
+    let unsubscribe: (() => void) | undefined;
+    if (lifecycle) unsubscribe = lifecycle.subscribe(stateChanged);
+    else {
+      hub.onreconnecting(() => change("Reconnecting"));
+      hub.onreconnected(() => stateChanged("Connected"));
+      hub.onclose(() => change("Offline"));
+    }
     const start = async () => {
       if (disposed) return;
-      await startSignalR(() => change("Connected"));
+      if (lifecycle) { await lifecycle.start(); return; }
+      if (hub.state !== "Disconnected") return;
+      try { await hub.start(); stateChanged("Connected"); } catch { change("Offline"); }
     };
-    startTimer = window.setTimeout(() => {
-      startTimer = undefined;
-      void start();
-    }, 0);
+    void start();
     const retry = window.setInterval(() => void start(), 15000);
     return () => {
       disposed = true;
-      if (startTimer !== undefined) window.clearTimeout(startTimer);
       window.clearInterval(retry);
-      refresh.cancel();
-      refreshEvents.forEach(event => hub.off(event, invalidate));
+      if (refreshTimer !== undefined) window.clearTimeout(refreshTimer);
+      refreshEvents.filter(event => !presence.includes(event)).forEach(event => hub.off(event, invalidate));
+      presence.forEach(event => hub.off(event, invalidateDevices));
+      hub.off("DeviceEnrollmentChanged", invalidateEnrollment);
       hub.off("HeartbeatReceived", onHeartbeat);
       hub.off("ActiveSessionsUpdated", onActiveSessions);
-      unsubscribe();
+      unsubscribe?.();
     };
-  }, [cache]);
+}
+export function useLiveUpdates() {
+  const cache = useQueryClient();
+  const [state, setState] = useState("Connecting");
+  useEffect(() => subscribeToLiveUpdates(getSignalRConnection(), cache, setState,
+    { subscribe: subscribeSignalRState, start: () => startSignalR() }), [cache]);
   return state;
 }
 
@@ -154,6 +181,7 @@ export async function loadLiveCafe(data: Cafe): Promise<Cafe> {
     apiClient.get<Record<string, string>>("/settings").catch(() => ({ data: undefined })),
   ]);
   const all = new Map([...sessions.data, ...active.data].map(session => [session.id, session]));
+  const maintenanceStations = new Set((summary.data.devices ?? []).filter(device => device.isInMaintenance).map(device => device.id));
   const records: Session[] = [...all.values()].map(session => ({
     id: session.id,
     station: session.deviceId,
@@ -165,11 +193,11 @@ export async function loadLiveCafe(data: Cafe): Promise<Cafe> {
     remaining: session.remainingSeconds * 1000,
     amount: session.totalAmount,
   }));
-  const stations: Cafe["stations"] = deviceList.filter(device => device.registrationStatus === "APPROVED").map(device => ({
+  const stations: Cafe["stations"] = devices.data.filter(device => device.registrationStatus === "APPROVED").map(device => ({
     id: device.id,
     name: device.displayName || device.deviceCode,
     type: "PC",
-    status: device.isMaintenance ? "Maintenance" : !device.isOnline ? "Offline" : records.some(s => s.station === device.id && s.state !== "Ended") ? "In Use" : "Available",
+    status: (device.isMaintenance || maintenanceStations.has(device.id)) ? "Maintenance" : !device.isOnline ? "Offline" : records.some(s => s.station === device.id && s.state !== "Ended") ? "In Use" : "Available",
     connection: {
       online: device.isOnline === true,
       lastHeartbeat: epoch(device.status?.lastSeenAt),

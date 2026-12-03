@@ -92,7 +92,8 @@ public class Device
     public Guid? ApprovedBy { get; set; }
     public User? ApprovedByUser { get; set; }
     public DateTime? ApprovedAt { get; set; }
-    public bool IsMaintenance { get; set; } = false;
+    public bool IsMaintenance { get; set; }
+    public DateTime? MaintenanceUntilUtc { get; set; }
     public string? MaintenanceReason { get; set; }
     public string DesiredKioskState { get; set; } = "LOCKED";
     public string ObservedKioskState { get; set; } = "UNKNOWN";
@@ -126,9 +127,11 @@ public class DeviceCredential
 
 public class DeviceStatus
 {
+    public DateTimeOffset? MaintenanceExpiresAtUtc { get; set; }
     public Guid DeviceId { get; set; }
     public Device? Device { get; set; }
     public DateTime? LastSeenAt { get; set; }
+    public string? ObservationEpoch { get; set; }
     public string? LastIpAddress { get; set; } // inet
     public string? ReportedPowerState { get; set; } // ON, SLEEP, HIBERNATE, SHUTDOWN, UNKNOWN
     public DateTime? LastStatusChangeAt { get; set; }

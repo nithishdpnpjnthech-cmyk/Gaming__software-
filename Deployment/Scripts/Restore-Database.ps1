@@ -1,19 +1,24 @@
 <#
 .SYNOPSIS
-    Restores a verified PostgreSQL backup archive into a target database.
+    Restores a verified PostgreSQL backup archive into an explicit target database.
 #>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
     [string]$BackupFile,
-    [string]$DatabaseName = "gamingcafe_gcms",
+    [Parameter(Mandatory = $true)]
+    [string]$DatabaseName,
     [string]$PgUser = "postgres",
     [string]$PgBinDir = "C:\Program Files\PostgreSQL\18\bin",
+    [switch]$AllowSourceDatabase,
     [switch]$Force
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+
+. (Join-Path $PSScriptRoot "DatabaseTargetGuard.ps1")
+$safeDb = Assert-SafeDatabaseName -DatabaseName $DatabaseName -AllowSourceDatabase:$AllowSourceDatabase
 
 if (-not (Test-Path $BackupFile)) { throw "Backup file not found: $BackupFile" }
 
@@ -27,8 +32,16 @@ if (Test-Path $shaFile) {
     Write-Host "[OK] SHA-256 checksum verified." -ForegroundColor Green
 }
 
+$psql = Join-Path $PgBinDir "psql.exe"
+if (Test-Path $psql) {
+    $actualDb = [string](& $psql -X -w -At -v ON_ERROR_STOP=1 -U $PgUser -d $safeDb -c "SELECT current_database();")
+    if ($LASTEXITCODE -ne 0 -or $actualDb.Trim() -cne $safeDb) {
+        throw "PostgreSQL current_database() verification failed for restore target '$safeDb'."
+    }
+}
+
 if (-not $Force) {
-    $confirm = Read-Host "Type RESTORE to overwrite database '$DatabaseName' from '$BackupFile'"
+    $confirm = Read-Host "Type RESTORE to overwrite database '$safeDb' from '$BackupFile'"
     if ($confirm -ne "RESTORE") {
         Write-Host "Restore cancelled." -ForegroundColor Yellow
         exit 0
@@ -38,7 +51,7 @@ if (-not $Force) {
 $pgRestore = Join-Path $PgBinDir "pg_restore.exe"
 if (-not (Test-Path $pgRestore)) { throw "pg_restore.exe not found at $pgRestore" }
 
-& $pgRestore -U $PgUser -d $DatabaseName --clean --if-exists -v $BackupFile
+& $pgRestore -U $PgUser -d $safeDb --clean --if-exists -v $BackupFile
 if ($LASTEXITCODE -ne 0) { throw "pg_restore failed with exit code $LASTEXITCODE" }
 
-Write-Host "[OK] Database '$DatabaseName' restored successfully from $BackupFile." -ForegroundColor Green
+Write-Host "[OK] Database '$safeDb' restored successfully from $BackupFile." -ForegroundColor Green

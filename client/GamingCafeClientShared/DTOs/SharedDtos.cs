@@ -85,6 +85,7 @@ public class HeartbeatDto
     public long SequenceNumber { get; set; }
     public string? AgentVersion { get; set; }
     public string PowerState { get; set; } = "ON";
+    public DateTimeOffset? MaintenanceExpiresAtUtc { get; set; }
     public double? CpuUsagePercent { get; set; }
     public double? RamUsagePercent { get; set; }
     public double? DiskUsagePercent { get; set; }

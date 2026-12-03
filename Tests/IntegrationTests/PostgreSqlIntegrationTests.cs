@@ -12,6 +12,9 @@ using FluentAssertions;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
+using Microsoft.AspNetCore.Http.Connections;
+using Microsoft.AspNetCore.SignalR;
+using Microsoft.AspNetCore.SignalR.Client;
 using Microsoft.Extensions.DependencyInjection;
 using GamingCafe.Api.Data;
 using GamingCafe.Api.Models;
@@ -21,6 +24,7 @@ using GamingCafe.Api.Controllers;
 using GamingCafe.Api.Repositories;
 using GamingCafe.Api.Services;
 using GamingCafe.Shared.DTOs;
+using GamingCafe.Shared.Constants;
 using Xunit;
 
 namespace GamingCafe.IntegrationTests;
@@ -32,6 +36,92 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
     public PostgreSqlIntegrationTests(WebApplicationFactory<Program> factory)
     {
         _factory = factory;
+    }
+
+    [Fact]
+    public async Task MaintenanceAudit_RetryIsIdempotent_AndUsesAuthenticatedDevice()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+        var jwt = scope.ServiceProvider.GetRequiredService<IJwtTokenService>();
+        var deviceId = Guid.NewGuid();
+        var thumbprint = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+        var device = new Device
+        {
+            Id = deviceId,
+            DeviceCode = $"MAINT-{deviceId:N}"[..14],
+            DisplayName = "Maintenance Integration Station",
+            RegistrationStatus = RegistrationStatuses.Approved,
+            Credentials = [new() { CertificateThumbprint = thumbprint, CredentialStatus = CredentialStatuses.Active }]
+        };
+        var audit = new MaintenanceAuditEvent(Guid.NewGuid(), Guid.NewGuid(), "REPORTED-CODE",
+            Guid.NewGuid(), DateTimeOffset.UtcNow, "AUTH_FAILURE", false);
+        db.Devices.Add(device);
+        await db.SaveChangesAsync(timeout.Token);
+
+        HubConnection Connect(string token) => new HubConnectionBuilder()
+            .WithUrl("https://localhost/hubs/agent", options =>
+            {
+                options.Transports = HttpTransportType.LongPolling;
+                options.HttpMessageHandlerFactory = _ => _factory.Server.CreateHandler();
+                options.AccessTokenProvider = () => Task.FromResult<string?>(token);
+            })
+            .Build();
+
+        try
+        {
+            var adminUser = new User { Id = Guid.NewGuid(), Username = "maintenance-test" };
+            await using var admin = Connect(jwt.GenerateUserToken(adminUser, ["ADMIN"], []));
+            await using var agent = Connect(jwt.GenerateDeviceToken(device, thumbprint));
+            await admin.StartAsync(timeout.Token);
+            await FluentActions.Awaiting(() => admin.InvokeAsync<bool>("SyncMaintenanceAudit",
+                new[] { audit }, timeout.Token)).Should().ThrowAsync<HubException>();
+            await agent.StartAsync(timeout.Token);
+            (await agent.InvokeAsync<bool>("SyncMaintenanceAudit", new[] { audit }, timeout.Token)).Should().BeTrue();
+            (await agent.InvokeAsync<bool>("SyncMaintenanceAudit", new[] { audit }, timeout.Token)).Should().BeTrue();
+
+            var stored = await db.Database.SqlQuery<string>($"""
+                SELECT payload::text AS "Value" FROM maintenance_audit_events
+                WHERE device_id = {deviceId} AND event_id = {audit.EventId}
+                """).ToListAsync(timeout.Token);
+            var entry = JsonSerializer.Deserialize<MaintenanceAuditEvent>(stored.Should().ContainSingle().Which);
+            entry!.DeviceId.Should().Be(deviceId);
+            entry.DeviceCode.Should().Be(device.DeviceCode);
+
+            await agent.InvokeAsync("SendHeartbeat", new HeartbeatDto
+            {
+                DeviceId = deviceId,
+                ConnectionId = agent.ConnectionId!,
+                SequenceNumber = 1,
+                MaintenanceExpiresAtUtc = DateTimeOffset.UtcNow.AddMinutes(5)
+            }, timeout.Token);
+            var dashboard = scope.ServiceProvider.GetRequiredService<IDashboardService>();
+            (await dashboard.GetDashboardSummaryAsync(timeout.Token)).Devices
+                .Should().Contain(d => d.Id == deviceId && d.IsInMaintenance);
+
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                UPDATE device_status SET maintenance_expires_at_utc = now() - interval '1 second',
+                    last_seen_at = now() - interval '2 minutes' WHERE device_id = {deviceId}
+                """, timeout.Token);
+            var expiryDeadline = DateTime.UtcNow.AddSeconds(6);
+            while (DateTime.UtcNow < expiryDeadline && !await db.AuditLogs.AnyAsync(a =>
+                a.TargetId == deviceId && a.Action == "DEVICE_MAINTENANCE_EXPIRED", timeout.Token))
+                await Task.Delay(200, timeout.Token);
+            (await db.AuditLogs.AnyAsync(a => a.TargetId == deviceId &&
+                a.Action == "DEVICE_MAINTENANCE_EXPIRED", timeout.Token)).Should().BeTrue();
+            using var refreshed = _factory.Services.CreateScope();
+            (await refreshed.ServiceProvider.GetRequiredService<IDashboardService>()
+                .GetDashboardSummaryAsync(timeout.Token)).Devices
+                .Should().Contain(d => d.Id == deviceId && !d.IsInMaintenance && !d.IsOnline);
+        }
+        finally
+        {
+            await db.Database.ExecuteSqlInterpolatedAsync(
+                $"DELETE FROM maintenance_audit_events WHERE device_id = {deviceId}");
+            db.Devices.Remove(device);
+            await db.SaveChangesAsync();
+        }
     }
 
     [Fact]
@@ -267,11 +357,25 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
         using var scope = _factory.Services.CreateScope();
         var jwtService = scope.ServiceProvider.GetRequiredService<GamingCafe.Api.Authentication.IJwtTokenService>();
 
-        var deviceToken = jwtService.GenerateDeviceToken(new Device
+        var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+        await using var setup = await db.Database.BeginTransactionAsync();
+        var thumbprint = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+        var device = new Device
         {
-            Id = Guid.NewGuid(),
-            DeviceCode = "PC-ROGUE"
-        }, "THUMB-ROGUE");
+            DeviceCode = $"RBAC-{Guid.NewGuid():N}",
+            DisplayName = "Authorized test device",
+            RegistrationStatus = "APPROVED"
+        };
+        device.Credentials.Add(new DeviceCredential
+        {
+            CertificateThumbprint = thumbprint,
+            CredentialStatus = "ACTIVE"
+        });
+        db.Devices.Add(device);
+        await db.SaveChangesAsync();
+        await setup.CommitAsync();
+
+        var deviceToken = jwtService.GenerateDeviceToken(device, thumbprint);
 
         client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", deviceToken);
         var resp = await client.PostAsJsonAsync("/api/sessions/start", new StartSessionRequestDto
@@ -322,6 +426,49 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
 
             succeeded.Should().Be(1);
             rejected.Should().Be(1);
+
+            // Concurrent partial payments on an already PARTIALLY_PAID invoice must also serialize via UpdatedAtUtc concurrency token.
+            var partialDeviceId = Guid.NewGuid();
+            var partialSessionId = Guid.NewGuid();
+            var partialInvoiceId = Guid.NewGuid();
+            db1.ChangeTracker.Clear();
+            db2.ChangeTracker.Clear();
+            db1.Devices.Add(new Device { Id = partialDeviceId, DeviceCode = $"PG-PART-{Guid.NewGuid().ToString()[..6].ToUpper()}", DisplayName = "Partial Conc Test", RegistrationStatus = "APPROVED" });
+            db1.GamingSessions.Add(new GamingSession { Id = partialSessionId, DeviceId = partialDeviceId, CustomerName = "Partial Conc", SessionStatus = "ACTIVE", PaymentStatus = "PENDING", AllocatedDurationMinutes = 60, TotalAmount = 100m });
+            db1.SessionInvoices.Add(new SessionInvoice { Id = partialInvoiceId, SessionId = partialSessionId, InvoiceNumber = $"INV-PART-{Guid.NewGuid().ToString()[..6]}", TotalAmount = 100m, InvoiceStatus = "ISSUED" });
+            await db1.SaveChangesAsync();
+
+            await svc1.ConfirmCashAsync(partialInvoiceId, 40m, $"part-init-{Guid.NewGuid():N}", staff, default, allowPartial: true);
+            db1.ChangeTracker.Clear();
+            db2.ChangeTracker.Clear();
+            var p1 = svc1.ConfirmCashAsync(partialInvoiceId, 40m, $"part-a-{Guid.NewGuid():N}", staff, default, allowPartial: true);
+            var p2 = svc2.ConfirmCashAsync(partialInvoiceId, 40m, $"part-b-{Guid.NewGuid():N}", staff, default, allowPartial: true);
+            int partOk = 0, partRejected = 0;
+            foreach (var t in new[] { p1, p2 })
+            {
+                try { await t; partOk++; }
+                catch (InvalidOperationException) { partRejected++; }
+            }
+            partOk.Should().Be(1);
+            partRejected.Should().Be(1);
+
+            // Concurrent cash refunds with distinct idempotency keys must allow at most one refund.
+            db1.ChangeTracker.Clear();
+            db2.ChangeTracker.Clear();
+            var r1 = svc1.ConfirmCashRefundAsync(invoiceId, 50m, $"ref-a-{Guid.NewGuid():N}", staff, default);
+            var r2 = svc2.ConfirmCashRefundAsync(invoiceId, 50m, $"ref-b-{Guid.NewGuid():N}", staff, default);
+            int refOk = 0, refRejected = 0;
+            foreach (var t in new[] { r1, r2 })
+            {
+                try { await t; refOk++; }
+                catch (InvalidOperationException) { refRejected++; }
+            }
+            refOk.Should().Be(1);
+            refRejected.Should().Be(1);
+
+            var pattern2 = $"%{partialInvoiceId}%";
+            await db1.Database.ExecuteSqlInterpolatedAsync($"DELETE FROM notification_outbox WHERE payload_json::text LIKE {pattern2}");
+            await db1.AuditLogs.Where(a => a.TargetId == partialInvoiceId).ExecuteDeleteAsync();
         }
         finally
         {

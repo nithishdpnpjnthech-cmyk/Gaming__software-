@@ -9,10 +9,22 @@ public sealed class GamingCafeDbContextFactory : IDesignTimeDbContextFactory<Gam
     public GamingCafeDbContext CreateDbContext(string[] args)
     {
         var connection = Environment.GetEnvironmentVariable("GAMINGCAFE_MIGRATIONS_CONNECTION");
-        if (string.IsNullOrWhiteSpace(connection))
-            throw new InvalidOperationException("Set GAMINGCAFE_MIGRATIONS_CONNECTION before invoking EF Core design-time tooling.");
+        var envVars = Environment.GetEnvironmentVariables();
+        bool hasExpectedEnv = envVars.Contains("GAMINGCAFE_EXPECTED_MIGRATION_DATABASE");
+        var expectedDb = hasExpectedEnv ? Environment.GetEnvironmentVariable("GAMINGCAFE_EXPECTED_MIGRATION_DATABASE") : null;
+        bool isolatedOnly = string.Equals(
+            Environment.GetEnvironmentVariable("GAMINGCAFE_ISOLATED_TARGET_ONLY"),
+            "true",
+            StringComparison.OrdinalIgnoreCase);
+
+        var validated = DatabaseTargetGuard.ResolveMigrationsConnection(
+            connection,
+            expectedDb,
+            hasExpectedEnv,
+            allowSourceDatabase: !isolatedOnly);
+
         var options = new DbContextOptionsBuilder<GamingCafeDbContext>()
-            .UseNpgsql(connection)
+            .UseNpgsql(validated)
             .Options;
         return new GamingCafeDbContext(options);
     }

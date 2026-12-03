@@ -10,7 +10,8 @@ public enum CompanionUiState
     Locked,
     Active,
     Paused,
-    Expired
+    Expired,
+    Maintenance
 }
 
 /// <summary>
@@ -35,6 +36,7 @@ public class LockScreenStateMachine
     public int RemainingSeconds { get; private set; }
     public int AllocatedDurationMinutes { get; private set; }
     public bool IsIpcConnected { get; private set; }
+    public DateTimeOffset? MaintenanceExpiresAtUtc { get; private set; }
     public AgentBackendConnectionState BackendConnectionState { get; private set; } = AgentBackendConnectionState.Unavailable;
     public string? ConnectionGuidance
     {
@@ -76,6 +78,8 @@ public class LockScreenStateMachine
     public void SetConnectionState(bool connected)
     {
         IsIpcConnected = connected;
+        if (!connected && UiState == CompanionUiState.Maintenance)
+            ApplyIpcMessage(new LockScreenIpcMessage { MessageType = "LOCK" });
         if (!connected) BackendConnectionState = AgentBackendConnectionState.Unavailable;
     }
 
@@ -123,6 +127,7 @@ public class LockScreenStateMachine
                 catch (JsonException) { return false; }
 
             case "LOCK":
+                MaintenanceExpiresAtUtc = null;
                 bool isExpiry = !string.IsNullOrWhiteSpace(message.PayloadJson) &&
                                 message.PayloadJson.Contains("expired", StringComparison.OrdinalIgnoreCase);
                 UiState = isExpiry ? CompanionUiState.Expired : CompanionUiState.Locked;
@@ -134,6 +139,22 @@ public class LockScreenStateMachine
                     ? "Your gaming session has expired. Request an extension or contact the counter."
                     : "Station Locked. Please contact the counter to start a session.";
                 return true;
+
+            case "MAINTENANCE_MODE":
+                try
+                {
+                    var lease = JsonSerializer.Deserialize<MaintenanceState>(message.PayloadJson ?? "null");
+                    if (!IsIpcConnected || lease == null || lease.ExpiresAtUtc <= DateTimeOffset.UtcNow)
+                        return false;
+                    MaintenanceExpiresAtUtc = lease.ExpiresAtUtc;
+                    UiState = CompanionUiState.Maintenance;
+                    SessionStatusText = "MAINTENANCE_MODE";
+                    return true;
+                }
+                catch (JsonException)
+                {
+                    return false;
+                }
 
             case "UNLOCK":
                 UiState = CompanionUiState.Active;
@@ -230,6 +251,9 @@ public class LockScreenStateMachine
 
     public void TickOneSecond()
     {
+        if (UiState == CompanionUiState.Maintenance && MaintenanceExpiresAtUtc <= DateTimeOffset.UtcNow)
+            ApplyIpcMessage(new LockScreenIpcMessage { MessageType = "LOCK" });
+
         if (UiState != CompanionUiState.Active)
             return;
 

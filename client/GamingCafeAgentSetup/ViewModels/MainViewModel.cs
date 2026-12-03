@@ -6,11 +6,14 @@ using System.Net;
 using System.Net.Http;
 using System.Net.Http.Json;
 using System.Net.NetworkInformation;
+using System.Net.Sockets;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Input;
 using GamingCafe.Shared.Constants;
@@ -44,7 +47,8 @@ public class MainViewModel : INotifyPropertyChanged
         Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "GamingCafe");
     private static readonly string ConfigPath = Path.Combine(StorageDir, "agent_config.json");
 
-    private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(5) };
+    private readonly HttpClient _http = new(new HttpClientHandler { AllowAutoRedirect = false })
+        { Timeout = TimeSpan.FromSeconds(5) };
 
     public event PropertyChangedEventHandler? PropertyChanged;
     protected void OnPropertyChanged([CallerMemberName] string? name = null)
@@ -252,7 +256,14 @@ public class MainViewModel : INotifyPropertyChanged
             }
 
             var manager = new GamingCafe.ClientAgent.Security.DeviceIdentityManager();
-            Task.Run(manager.InitializeAsync).GetAwaiter().GetResult();
+            bool allowNewIdentity = true;
+            if (File.Exists(ConfigPath))
+            {
+                using var config = JsonDocument.Parse(File.ReadAllText(ConfigPath));
+                if (config.RootElement.TryGetProperty("BackendDeviceId", out var deviceId))
+                    allowNewIdentity = deviceId.ValueKind == JsonValueKind.Null;
+            }
+            Task.Run(() => manager.InitializeAsync(allowNewIdentity)).GetAwaiter().GetResult();
             var identity = manager.Identity;
             DeviceCode = identity.DeviceCode;
             Thumbprint = identity.CertificateThumbprint;
@@ -276,6 +287,10 @@ public class MainViewModel : INotifyPropertyChanged
                 if (doc.RootElement.TryGetProperty("BackendDeviceId", out var b) && b.TryGetGuid(out var bg))
                     BackendDeviceId = bg;
             }
+        }
+        catch (InvalidDataException)
+        {
+            StatusMessage = "This Agent identity requires supervised administrator re-enrollment. Preserve the existing files.";
         }
         catch
         {
@@ -309,32 +324,57 @@ public class MainViewModel : INotifyPropertyChanged
         }
 
         IsBusy = true;
+        IsConnectionValid = false;
         ConnectionStatus = "Connecting...";
         StatusMessage = "Checking the server's HTTPS connection...";
 
         try
         {
-            var res = await _http.GetFromJsonAsync<ServerHealthResponseDto>($"{baseUrl}/api/health");
-            if (res != null && res.Status == "Healthy")
-            {
-                ConnectionStatus = $"Connected (Server v{res.Version}, DB: {(res.DatabaseConnected ? "OK" : "Waiting")})";
-                IsConnectionValid = true;
-                StatusMessage = "Server connection verified successfully!";
-            }
-            else
-            {
-                ConnectionStatus = "Server reachable but reported degraded status.";
-                IsConnectionValid = true;
-            }
+            var endpoint = new Uri(baseUrl);
+            using var dnsTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            var addresses = await Dns.GetHostAddressesAsync(endpoint.IdnHost, dnsTimeout.Token);
+            if (addresses.Length == 0) throw new InvalidOperationException("DNS returned no server addresses.");
+
+            StatusMessage = "Checking the server TCP port...";
+            using var tcp = new TcpClient();
+            using var tcpTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            await tcp.ConnectAsync(addresses, endpoint.Port, tcpTimeout.Token);
+
+            StatusMessage = "Checking HTTPS certificate trust and API health...";
+            using var health = await _http.GetAsync($"{baseUrl}/api/health");
+            var res = health.IsSuccessStatusCode
+                ? await health.Content.ReadFromJsonAsync<ServerHealthResponseDto>() : null;
+            if (res is null || !res.DatabaseConnected || res.Status != "Healthy")
+                throw new InvalidOperationException("The HTTPS server responded, but API health or PostgreSQL is unavailable.");
+
+            StatusMessage = "Checking the SignalR route...";
+            using var hub = await _http.PostAsync($"{baseUrl}/hubs/agent/negotiate?negotiateVersion=1", null);
+            if (hub.StatusCode != HttpStatusCode.Unauthorized)
+                throw new InvalidOperationException("The SignalR route did not return the expected authentication challenge.");
+
+            ConnectionStatus = $"Connected (Server v{res.Version}, DB: OK)";
+            IsConnectionValid = true;
+            StatusMessage = "HTTPS health and the protected SignalR route verified. The Agent connects after approval.";
         }
-        catch
+        catch (HttpRequestException ex) when (ex.HttpRequestError == HttpRequestError.SecureConnectionError)
         {
-            ConnectionStatus = "Connection failed";
-            IsConnectionValid = false;
-            StatusMessage = "Could not connect. Verify server IP, port, and LAN firewall.";
+            StatusMessage = "TLS validation failed. Check the server SAN, expiration, and administrator-approved certificate trust.";
+        }
+        catch (SocketException ex) when (ex.SocketErrorCode is SocketError.HostNotFound or SocketError.NoData or SocketError.TryAgain)
+        {
+            StatusMessage = "The server hostname could not be resolved. Check LAN DNS and use the hostname on the certificate.";
+        }
+        catch (InvalidOperationException ex)
+        {
+            StatusMessage = ex.Message;
+        }
+        catch (Exception ex) when (ex is SocketException or HttpRequestException or OperationCanceledException or JsonException)
+        {
+            StatusMessage = "Connection test failed. Check the displayed server address, port, and authorized LAN firewall rule.";
         }
         finally
         {
+            if (!IsConnectionValid) ConnectionStatus = "Connection failed";
             IsBusy = false;
         }
     }
@@ -465,7 +505,7 @@ public class MainViewModel : INotifyPropertyChanged
                 "REJECTED" => "An administrator rejected this device. Contact your administrator before resubmitting.",
                 "REVOKED" => "This device's approval was revoked. Contact your administrator.",
                 RegistrationStatuses.Approved when status.CredentialStatus == CredentialStatuses.Active =>
-                    "Device approved. Starting the client agent...",
+                    "Device approved. Staging the Client Suite...",
                 RegistrationStatuses.Approved =>
                     "Device approved, but its credential is inactive. Contact your administrator.",
                 "NOT_FOUND" => "The server could not find this registration. Check your settings and register again.",
@@ -475,10 +515,10 @@ public class MainViewModel : INotifyPropertyChanged
             if (status.RegistrationStatus == RegistrationStatuses.Approved &&
                 status.CredentialStatus == CredentialStatuses.Active)
             {
-                if (await Services.InstallerService.InstallAndStartServiceAsync())
+                if (await Services.InstallerService.InstallAndStartServiceAsync(ServerIp.Trim(), int.Parse(ServerPort)))
                     CurrentStep = 6;
                 else
-                    StatusMessage = "Device approved, but the client agent could not be installed. Contact your administrator.";
+                    StatusMessage = "Device approved, but staged installation failed. Run the installer from the full Client Suite as a Windows administrator.";
             }
         }
         catch
@@ -496,16 +536,14 @@ public class MainViewModel : INotifyPropertyChanged
         try
         {
             Directory.CreateDirectory(StorageDir);
-            var config = new
-            {
-                ServerHost = ServerIp.Trim(),
-                ServerPort = int.Parse(ServerPort),
-                UseHttps,
-                DisplayName,
-                HeartbeatIntervalSeconds = 5,
-                TokenRefreshMarginSeconds = 180,
-                BackendDeviceId = BackendDeviceId == Guid.Empty ? (Guid?)null : BackendDeviceId
-            };
+            var config = File.Exists(ConfigPath)
+                ? JsonNode.Parse(File.ReadAllText(ConfigPath))?.AsObject() ?? throw new JsonException()
+                : new JsonObject();
+            config["ServerHost"] = ServerIp.Trim();
+            config["ServerPort"] = int.Parse(ServerPort);
+            config["UseHttps"] = UseHttps;
+            config["DisplayName"] = DisplayName;
+            if (BackendDeviceId != Guid.Empty) config["BackendDeviceId"] = BackendDeviceId.ToString();
 
             File.WriteAllText(ConfigPath, JsonSerializer.Serialize(config, new JsonSerializerOptions { WriteIndented = true }));
             return true;

@@ -108,9 +108,10 @@ public class CommandExecutor : ICommandExecutor
 
                 case CommandTypes.Unlock:
                     // Station unlocked for authorized gaming session
+                    var unlockPayload = new { reason = command.Reason ?? "Authorized unlock" };
                     if (_ipcServer != null)
                     {
-                        bool applied = await _ipcServer.RequestCommandAsync("UNLOCK", new { reason = command.Reason ?? "Authorized unlock" }, TimeSpan.FromSeconds(5));
+                        bool applied = await _ipcServer.RequestCommandAsync("UNLOCK", unlockPayload, TimeSpan.FromSeconds(5));
                         ack.Status = applied ? "SUCCEEDED" : "FAILED";
                         if (!applied) ack.ErrorMessage = "Lock screen did not confirm the unlock request.";
                     }

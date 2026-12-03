@@ -10,7 +10,15 @@ public class LockScreenIpcMessage
     public Guid? CorrelationId { get; set; }
     public bool? Succeeded { get; set; }
     public DateTime TimestampUtc { get; set; } = DateTime.UtcNow;
+    public Guid RequestId { get; set; }
 }
+
+public sealed record MaintenanceState(DateTimeOffset ExpiresAtUtc);
+
+public sealed record MaintenanceAuditEvent(
+    Guid EventId, Guid LocalDeviceId, string DeviceCode, Guid? DeviceId,
+    DateTimeOffset TimestampUtc, string EventType, bool AdminLinkConnected,
+    DateTimeOffset? StartedAtUtc = null, long? DurationSeconds = null);
 
 public class LockScreenTimeSyncPayload
 {

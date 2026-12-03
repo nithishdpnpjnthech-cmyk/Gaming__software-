@@ -573,4 +573,3 @@ public sealed class DeviceFlowHttpTests(WebApplicationFactory<Program> factory)
         return (id, admin);
     }
 }
-
