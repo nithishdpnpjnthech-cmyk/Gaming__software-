@@ -1,0 +1,101 @@
+using System.Text.Json;
+using GamingCafe.Api.Data;
+using GamingCafe.Api.Hubs;
+using GamingCafe.Api.Models;
+using Microsoft.AspNetCore.SignalR;
+using Microsoft.EntityFrameworkCore;
+
+namespace GamingCafe.Api.BackgroundServices;
+
+public sealed class NotificationOutboxDispatcher : BackgroundService
+{
+    private readonly IServiceProvider _serviceProvider;
+    private readonly ILogger<NotificationOutboxDispatcher> _logger;
+
+    public NotificationOutboxDispatcher(IServiceProvider serviceProvider, ILogger<NotificationOutboxDispatcher> logger)
+    {
+        _serviceProvider = serviceProvider;
+        _logger = logger;
+    }
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        _logger.LogInformation("NotificationOutboxDispatcher started.");
+        while (!stoppingToken.IsCancellationRequested)
+        {
+            try
+            {
+                await DispatchPendingAsync(stoppingToken);
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Error in NotificationOutboxDispatcher loop.");
+            }
+
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(2), stoppingToken);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+        }
+    }
+
+    public async Task<int> DispatchPendingAsync(CancellationToken ct = default)
+    {
+        using var scope = _serviceProvider.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+        var hub = scope.ServiceProvider.GetService<IHubContext<AgentHub>>();
+        var now = DateTime.UtcNow;
+
+        var pending = await db.NotificationOutbox
+            .Where(o => o.Status == "PENDING" && o.NextAttemptAtUtc <= now)
+            .OrderBy(o => o.CreatedAtUtc)
+            .Take(25)
+            .ToListAsync(ct);
+
+        int deliveredCount = 0;
+        foreach (var item in pending)
+        {
+            try
+            {
+                if (hub != null)
+                {
+                    using var doc = JsonDocument.Parse(item.PayloadJson);
+                    await hub.Clients.Group(item.TargetGroup).SendAsync(item.MethodName, doc.RootElement.Clone(), ct);
+                }
+                item.Status = "DELIVERED";
+                item.DeliveredAtUtc = DateTime.UtcNow;
+                item.LastError = null;
+                deliveredCount++;
+            }
+            catch (Exception ex)
+            {
+                item.AttemptCount++;
+                item.LastError = ex.Message.Length > 500 ? ex.Message[..500] : ex.Message;
+                if (item.AttemptCount >= item.MaxAttempts)
+                {
+                    item.Status = "FAILED";
+                    _logger.LogError(ex, "Outbox notification {Id} ({EventType}) exhausted {Max} attempts.", item.Id, item.EventType, item.MaxAttempts);
+                }
+                else
+                {
+                    int backoffSeconds = Math.Min(300, (int)(5 * Math.Pow(2, item.AttemptCount - 1)));
+                    item.NextAttemptAtUtc = DateTime.UtcNow.AddSeconds(backoffSeconds);
+                    _logger.LogWarning(ex, "Outbox notification {Id} delivery failed (attempt {Attempt}); retrying in {Sec}s.", item.Id, item.AttemptCount, backoffSeconds);
+                }
+            }
+        }
+
+        if (pending.Count > 0)
+            await db.SaveChangesAsync(ct);
+
+        return deliveredCount;
+    }
+}

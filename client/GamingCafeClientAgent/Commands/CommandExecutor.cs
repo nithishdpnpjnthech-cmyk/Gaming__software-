@@ -56,21 +56,21 @@ public class CommandExecutor : ICommandExecutor
             switch (command.CommandType.ToUpper())
             {
                 case CommandTypes.GetStatus:
-                    // Handled by agent triggering an immediate heartbeat
-                    ack.Status = "SUCCEEDED";
+                    ack.Status = "FAILED";
+                    ack.ErrorMessage = "Status refresh requires the connected agent.";
                     break;
 
                 case CommandTypes.Lock:
                     if (_ipcServer != null)
                     {
-                        await _ipcServer.BroadcastMessageAsync("LOCK", new { reason = command.Reason ?? "Locked by administrator" });
-                        ack.Status = "SUCCEEDED";
+                        bool applied = await _ipcServer.RequestCommandAsync("LOCK", new { reason = command.Reason ?? "Locked by administrator" }, TimeSpan.FromSeconds(5));
+                        ack.Status = applied ? "SUCCEEDED" : "FAILED";
+                        if (!applied) ack.ErrorMessage = "Lock screen did not confirm the lock request.";
                     }
                     else
                     {
-                        bool locked = LockWorkStation();
-                        ack.Status = locked ? "SUCCEEDED" : "FAILED";
-                        if (!locked) ack.ErrorMessage = $"LockWorkStation returned false (Win32: {Marshal.GetLastWin32Error()})";
+                        ack.Status = "FAILED";
+                        ack.ErrorMessage = "Lock screen communication is unavailable.";
                     }
                     break;
 
@@ -110,10 +110,15 @@ public class CommandExecutor : ICommandExecutor
                     // Station unlocked for authorized gaming session
                     if (_ipcServer != null)
                     {
-                        await _ipcServer.BroadcastMessageAsync("UNLOCK", new { reason = command.Reason ?? "Authorized unlock" });
+                        bool applied = await _ipcServer.RequestCommandAsync("UNLOCK", new { reason = command.Reason ?? "Authorized unlock" }, TimeSpan.FromSeconds(5));
+                        ack.Status = applied ? "SUCCEEDED" : "FAILED";
+                        if (!applied) ack.ErrorMessage = "Lock screen did not confirm the unlock request.";
                     }
-                    _logger.LogInformation("Workstation unlocked for active gaming session.");
-                    ack.Status = "SUCCEEDED";
+                    else
+                    {
+                        ack.Status = "FAILED";
+                        ack.ErrorMessage = "Lock screen communication is unavailable.";
+                    }
                     break;
 
                 case CommandTypes.StartSession:
@@ -121,8 +126,11 @@ public class CommandExecutor : ICommandExecutor
                 case CommandTypes.ResumeSession:
                 case CommandTypes.EndSession:
                 case CommandTypes.UpdateSessionTimer:
-                    _logger.LogInformation("Session operational command processed: {Type}", command.CommandType);
-                    ack.Status = "SUCCEEDED";
+                    // Session state is delivered separately by the server; this command
+                    // has no payload or execution handler and must not report success.
+                    _logger.LogWarning("Session command {Type} has no execution handler.", command.CommandType);
+                    ack.Status = "FAILED";
+                    ack.ErrorMessage = "Session command execution is not supported by this agent.";
                     break;
 
                 default:

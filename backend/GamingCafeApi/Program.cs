@@ -30,6 +30,39 @@ using GamingCafe.Api.Services;
 
 var builder = WebApplication.CreateBuilder(args);
 
+if (args.Contains("--provision-first-admin", StringComparer.Ordinal))
+{
+    if (!OperatingSystem.IsWindows() || Console.IsInputRedirected || Console.IsOutputRedirected ||
+        !new System.Security.Principal.WindowsPrincipal(System.Security.Principal.WindowsIdentity.GetCurrent())
+            .IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator))
+        throw new UnauthorizedAccessException("First administrator setup requires an elevated interactive Windows console on the server.");
+    var setupConnection = builder.Configuration.GetConnectionString("DefaultConnection");
+    if (string.IsNullOrWhiteSpace(setupConnection) || new NpgsqlConnectionStringBuilder(setupConnection).SslMode != SslMode.VerifyFull)
+        throw new InvalidOperationException("Provisioning requires a configured PostgreSQL connection with SSL Mode=VerifyFull.");
+    Console.Write("Administrator username: ");
+    var username = Console.ReadLine() ?? "";
+    static string ReadSecret(string prompt)
+    {
+        Console.Write(prompt);
+        var chars = new System.Collections.Generic.List<char>();
+        ConsoleKeyInfo key;
+        while ((key = Console.ReadKey(intercept: true)).Key != ConsoleKey.Enter)
+        {
+            if (key.Key == ConsoleKey.Backspace) { if (chars.Count > 0) chars.RemoveAt(chars.Count - 1); }
+            else if (!char.IsControl(key.KeyChar)) chars.Add(key.KeyChar);
+        }
+        Console.WriteLine();
+        return new string(chars.ToArray());
+    }
+    var password = ReadSecret("Password (at least 12 characters): ");
+    if (password != ReadSecret("Confirm password: ")) throw new InvalidOperationException("Passwords do not match.");
+    var options = new DbContextOptionsBuilder<GamingCafeDbContext>().UseNpgsql(setupConnection).Options;
+    await using var setupDb = new GamingCafeDbContext(options);
+    await FirstAdminProvisioner.ProvisionAsync(setupDb, true, username, password);
+    Console.WriteLine("Initial administrator created. The setup command is now closed.");
+    return;
+}
+
 if (builder.Environment.IsProduction())
 {
     var endpoints = builder.Configuration.GetSection("Kestrel:Endpoints").GetChildren().ToArray();
@@ -94,6 +127,7 @@ builder.Services.AddDbContext<GamingCafeDbContext>(options =>
 
 // DI Registrations
 builder.Services.AddScoped<IUserRepository, UserRepository>();
+builder.Services.AddSingleton<DeviceConnectionTracker>();
 builder.Services.AddScoped<IDeviceRepository, DeviceRepository>();
 builder.Services.AddScoped<ICommandRepository, CommandRepository>();
 builder.Services.AddScoped<ILogRepository, LogRepository>();
@@ -107,11 +141,13 @@ builder.Services.AddScoped<IDeviceCommandService, DeviceCommandService>();
 builder.Services.AddScoped<IDashboardService, DashboardService>();
 builder.Services.AddScoped<IPricingEngine, PricingEngine>();
 builder.Services.AddScoped<IGamingSessionService, GamingSessionService>();
+builder.Services.AddScoped<BillingService>();
 builder.Services.AddScoped<CustomerService>();
 
 // Hosted Services
 builder.Services.AddHostedService<DeviceTimeoutBackgroundService>();
 builder.Services.AddHostedService<GamingCafe.Api.BackgroundServices.SessionTimerBackgroundService>();
+builder.Services.AddHostedService<NotificationOutboxDispatcher>();
 
 // SignalR Hardened for Production WSS
 builder.Services.AddSingleton<AgentConnections>();

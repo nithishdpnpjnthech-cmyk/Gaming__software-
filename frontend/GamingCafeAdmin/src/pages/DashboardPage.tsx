@@ -30,19 +30,20 @@ export const DashboardPage: React.FC = () => {
     startSignalR();
     const hub = getSignalRConnection();
 
-    hub.on('DeviceConnected', () => fetchSummary());
-    hub.on('DeviceDisconnected', () => fetchSummary());
-    hub.on('DeviceStatusChanged', () => fetchSummary());
-    hub.on('HeartbeatReceived', () => fetchSummary());
+    const refresh = () => { void fetchSummary(); };
+    hub.on('DeviceConnected', refresh);
+    hub.on('DeviceDisconnected', refresh);
+    hub.on('DeviceStatusChanged', refresh);
+    hub.on('HeartbeatReceived', refresh);
 
     const interval = setInterval(fetchSummary, 5000);
 
     return () => {
       clearInterval(interval);
-      hub.off('DeviceConnected');
-      hub.off('DeviceDisconnected');
-      hub.off('DeviceStatusChanged');
-      hub.off('HeartbeatReceived');
+      hub.off('DeviceConnected', refresh);
+      hub.off('DeviceDisconnected', refresh);
+      hub.off('DeviceStatusChanged', refresh);
+      hub.off('HeartbeatReceived', refresh);
     };
   }, []);
 

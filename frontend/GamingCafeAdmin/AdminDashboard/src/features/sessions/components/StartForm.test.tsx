@@ -1,0 +1,28 @@
+import { describe, it, expect, vi } from "vitest";
+import { render, screen, waitFor } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter } from "react-router-dom";
+import { StartForm } from "./StartForm";
+import { seed } from "../../../mock-data/cafe";
+import { apiClient } from "../../../../../src/services/api";
+import axios from "axios";
+
+vi.mock("../../../../../src/services/api", () => ({ apiClient: { get: vi.fn() }, API_BASE: "https://test.invalid" }));
+vi.mock("../../../services/live", () => ({ useSessionAction: () => ({ act: vi.fn(), busy: false }) }));
+
+describe("session start pricing", () => {
+  it("shows the server configuration error and prevents starting without a quote", async () => {
+    vi.mocked(apiClient.get).mockImplementation(async (path: string) => {
+      if (path === "/sessions/packages") return { data: [] } as never;
+      throw new axios.AxiosError("Conflict", "ERR_BAD_RESPONSE", undefined, undefined,
+        { status: 409, statusText: "Conflict", headers: {}, config: {} as never, data: { message: "Set billing.tax_percent before calculating prices." } });
+    });
+    const cafe = seed();
+    cafe.stations = [{ id: "pc-1", name: "PC 1", type: "PC", status: "Available" }];
+    cafe.sessions = [];
+    render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><MemoryRouter><StartForm data={cafe} close={() => {}} /></MemoryRouter></QueryClientProvider>);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Set billing.tax_percent before calculating prices.");
+    await waitFor(() => expect(screen.getByRole("button", { name: "Start session" })).toBeDisabled());
+    expect(vi.mocked(apiClient.get).mock.calls.filter(([path]) => path === "/sessions/calculate-price")).toHaveLength(1);
+  });
+});

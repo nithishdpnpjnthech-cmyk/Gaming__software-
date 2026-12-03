@@ -11,6 +11,7 @@ using System.Threading.Tasks;
 using FluentAssertions;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.DependencyInjection;
 using GamingCafe.Api.Data;
 using GamingCafe.Api.Models;
@@ -61,7 +62,9 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
         var sessionRepo = new SessionRepository(db);
         var cmdRepo = new CommandRepository(db);
         var logRepo = new LogRepository(db);
-        var pricing = new PricingEngine(sessionRepo);
+        var settingsRepo = new SystemSettingsRepository(db);
+        await settingsRepo.SetSettingValueAsync("billing.tax_percent", "18");
+        var pricing = new PricingEngine(sessionRepo, settingsRepo);
         var cmdService = new DeviceCommandService(cmdRepo, deviceRepo, logRepo);
         var sessionService = new GamingSessionService(sessionRepo, deviceRepo, pricing, logRepo, cmdService);
         var dashboard = new DashboardController(scope.ServiceProvider.GetRequiredService<IDashboardService>(), db);
@@ -143,7 +146,61 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
 
         sessionDto.SessionStatus.Should().Be("ACTIVE");
         sessionDto.CustomerId.Should().Be(customer.Id);
+        (await NetPaymentsAsync()).Should().Be(initialNet);
+        var initialInvoice = (await sessionRepo.GetInvoicesForSessionAsync(sessionDto.Id)).Single();
+        initialInvoice.InvoiceStatus.Should().Be("ISSUED");
+        var billing = new BillingService(db);
+        await billing.ConfirmCashAsync(initialInvoice.Id, initialInvoice.TotalAmount, $"PG-initial-{Guid.NewGuid():N}", adminId, default);
         (await NetPaymentsAsync()).Should().Be(initialNet + sessionDto.TotalAmount);
+
+        // Force an invoice uniqueness failure and verify EF's transaction savepoint rolls back all changes.
+        var pending = await sessionService.RequestExtensionAsync(sessionDto.Id, 15);
+        var eventsBeforeFailure = await db.SessionEvents.CountAsync(e => e.SessionId == sessionDto.Id);
+        var auditsBeforeFailure = await db.AuditLogs.CountAsync(a => a.TargetId == sessionDto.Id);
+        var pendingEntity = (await sessionRepo.GetExtensionRequestByIdAsync(pending.Id))!;
+        var before = (await sessionRepo.GetByIdAsync(sessionDto.Id))!;
+        var existingInvoice = (await sessionRepo.GetInvoicesForSessionAsync(sessionDto.Id))[0];
+        before.AllocatedDurationMinutes += 15;
+        before.UpdatedAt = DateTime.UtcNow;
+        pendingEntity.RequestStatus = "APPROVED";
+        var conflictingInvoice = new SessionInvoice { Id = Guid.NewGuid(), SessionId = sessionDto.Id,
+            InvoiceNumber = existingInvoice.InvoiceNumber, Subtotal = 1, TotalAmount = 1, InvoiceStatus = "ISSUED" };
+        var extensionEvent = new SessionEvent { SessionId = sessionDto.Id, DeviceId = reg.BackendDeviceId,
+            EventType = "EXTENSION_APPROVED", ActorType = "ADMIN", OccurredAt = DateTime.UtcNow };
+        var audit = new AuditLog { UserId = adminId, Action = "SESSION_EXTENDED", TargetType = "GamingSession", TargetId = sessionDto.Id };
+        await FluentActions.Invoking(() => sessionRepo.SaveExtensionAsync(before, pendingEntity, conflictingInvoice, extensionEvent, audit))
+            .Should().ThrowAsync<DbUpdateException>();
+        db.ChangeTracker.Clear();
+        (await sessionRepo.GetByIdAsync(sessionDto.Id))!.AllocatedDurationMinutes.Should().Be(60);
+        (await sessionRepo.GetExtensionRequestByIdAsync(pending.Id))!.RequestStatus.Should().Be("PENDING");
+        (await sessionRepo.GetInvoicesForSessionAsync(sessionDto.Id)).Should().ContainSingle();
+        (await db.SessionEvents.CountAsync(e => e.SessionId == sessionDto.Id)).Should().Be(eventsBeforeFailure);
+        (await db.AuditLogs.CountAsync(a => a.TargetId == sessionDto.Id)).Should().Be(auditsBeforeFailure);
+
+        // Exercise a stale review using a second context in the same rollback-only PostgreSQL transaction.
+        var staleRequest = (await sessionRepo.GetExtensionRequestByIdAsync(pending.Id))!;
+        var staleSession = (await sessionRepo.GetByIdAsync(sessionDto.Id))!;
+        var otherOptions = new DbContextOptionsBuilder<GamingCafeDbContext>().UseNpgsql(db.Database.GetDbConnection()).Options;
+        await using (var other = new GamingCafeDbContext(otherOptions))
+        {
+            await other.Database.UseTransactionAsync(tx.GetDbTransaction());
+            var competing = (await other.SessionExtensionRequests.FindAsync(pending.Id))!;
+            competing.RequestStatus = "REJECTED";
+            await other.SaveChangesAsync();
+        }
+        staleRequest.RequestStatus = "APPROVED";
+        staleSession.AllocatedDurationMinutes += 15;
+        staleSession.UpdatedAt = DateTime.UtcNow;
+        var newInvoice = new SessionInvoice { Id = Guid.NewGuid(), SessionId = sessionDto.Id,
+            InvoiceNumber = $"INV-TEST-{Guid.NewGuid():N}", Subtotal = 1, TotalAmount = 1, InvoiceStatus = "ISSUED" };
+        await FluentActions.Invoking(() => sessionRepo.SaveExtensionAsync(staleSession, staleRequest, newInvoice,
+            new SessionEvent { SessionId = sessionDto.Id, DeviceId = reg.BackendDeviceId, EventType = "EXTENSION_APPROVED", ActorType = "ADMIN" },
+            new AuditLog { UserId = adminId, Action = "SESSION_EXTENDED", TargetType = "GamingSession", TargetId = sessionDto.Id }))
+            .Should().ThrowAsync<InvalidOperationException>();
+        db.ChangeTracker.Clear();
+        (await sessionRepo.GetByIdAsync(sessionDto.Id))!.AllocatedDurationMinutes.Should().Be(60);
+        (await sessionRepo.GetExtensionRequestByIdAsync(pending.Id))!.RequestStatus.Should().Be("REJECTED");
+        (await sessionRepo.GetInvoicesForSessionAsync(sessionDto.Id)).Should().ContainSingle();
 
         // 5. Pause, Resume, Extend, Cancel (Refund)
         await sessionService.PauseSessionAsync(sessionDto.Id, adminId);
@@ -153,16 +210,24 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
             AdditionalMinutes = 30,
             PaymentMethod = "CASH"
         }, adminId);
-        await sessionService.CancelSessionAsync(sessionDto.Id, adminId, "PG Integration Refund Test");
+        await FluentActions.Invoking(() => sessionService.CancelSessionAsync(sessionDto.Id, adminId, "PG Integration Refund Test"))
+            .Should().ThrowAsync<InvalidOperationException>().WithMessage("*outstanding refund*");
 
         // 6. Verify compatibility VIEW session_transactions reads from session_payments!
         var txRows = await sessionRepo.GetTransactionsForSessionAsync(sessionDto.Id);
-        txRows.Should().HaveCount(3); // INITIAL_PAYMENT, EXTENSION_PAYMENT, REFUND
-        txRows[0].TransactionType.Should().Be("INITIAL_PAYMENT");
-        txRows[1].TransactionType.Should().Be("EXTENSION_PAYMENT");
-        txRows[2].TransactionType.Should().Be("REFUND");
-        txRows[2].Amount.Should().BeNegative();
-        (await NetPaymentsAsync()).Should().Be(initialNet);
+        txRows.Should().ContainSingle(); // Extension approval does not record a payment.
+        txRows[0].TransactionType.Should().Be("ADJUSTMENT");
+        (await NetPaymentsAsync()).Should().Be(initialNet + sessionDto.TotalAmount);
+
+        // Confirm an actual manual-cash record explicitly; replay the same key without a second ledger entry.
+        var unpaid = (await sessionRepo.GetInvoicesForSessionAsync(sessionDto.Id)).Single(i => i.InvoiceStatus == "ISSUED");
+        var key = $"PG-cash-{Guid.NewGuid():N}";
+        var recorded = await billing.ConfirmCashAsync(unpaid.Id, unpaid.TotalAmount, key, adminId, default);
+        var repeated = await billing.ConfirmCashAsync(unpaid.Id, unpaid.TotalAmount, key, adminId, default);
+        repeated.Id.Should().Be(recorded.Id);
+        (await sessionRepo.GetPaymentsForSessionAsync(sessionDto.Id)).Should().HaveCount(2);
+        (await sessionRepo.GetInvoiceByIdAsync(unpaid.Id))!.InvoiceStatus.Should().Be("PAID");
+        (await NetPaymentsAsync()).Should().Be(initialNet + sessionDto.TotalAmount + unpaid.TotalAmount);
 
         // Rollback transaction so test leaves zero test records in gamingcafe_gcms
         await tx.RollbackAsync();
@@ -218,5 +283,82 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
         });
 
         resp.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+    }
+
+    [Fact]
+    public async Task PostgreSql_ConcurrentCashConfirmation_WithSeparateTransactions_PreventsDoublePayment()
+    {
+        using var scope1 = _factory.Services.CreateScope();
+        using var scope2 = _factory.Services.CreateScope();
+        var db1 = scope1.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+        var db2 = scope2.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+
+        var deviceId = Guid.NewGuid();
+        var sessionId = Guid.NewGuid();
+        var invoiceId = Guid.NewGuid();
+        var deviceCode = $"PG-CONC-{Guid.NewGuid().ToString()[..6].ToUpper()}";
+
+        db1.Devices.Add(new Device { Id = deviceId, DeviceCode = deviceCode, DisplayName = "Conc Test", RegistrationStatus = "APPROVED" });
+        db1.GamingSessions.Add(new GamingSession { Id = sessionId, DeviceId = deviceId, CustomerName = "Conc Gamer", SessionStatus = "ACTIVE", PaymentStatus = "PENDING", AllocatedDurationMinutes = 60, TotalAmount = 50m });
+        db1.SessionInvoices.Add(new SessionInvoice { Id = invoiceId, SessionId = sessionId, InvoiceNumber = $"INV-CONC-{Guid.NewGuid().ToString()[..6]}", TotalAmount = 50m, InvoiceStatus = "ISSUED" });
+        await db1.SaveChangesAsync();
+
+        try
+        {
+            var svc1 = new BillingService(db1);
+            var svc2 = new BillingService(db2);
+            var staff = Guid.Parse("00000000-0000-0000-0000-000000000100");
+
+            var t1 = svc1.ConfirmCashAsync(invoiceId, 50m, $"key-a-{Guid.NewGuid():N}", staff, default);
+            var t2 = svc2.ConfirmCashAsync(invoiceId, 50m, $"key-b-{Guid.NewGuid():N}", staff, default);
+
+            int succeeded = 0;
+            int rejected = 0;
+            foreach (var t in new[] { t1, t2 })
+            {
+                try { await t; succeeded++; }
+                catch (InvalidOperationException) { rejected++; }
+            }
+
+            succeeded.Should().Be(1);
+            rejected.Should().Be(1);
+        }
+        finally
+        {
+            // session_payments is append-only (enforced by PostgreSQL trigger), so clean up outbox and audit entries only.
+            var pattern = $"%{invoiceId}%";
+            await db1.Database.ExecuteSqlInterpolatedAsync($"DELETE FROM notification_outbox WHERE payload_json::text LIKE {pattern}");
+            await db1.AuditLogs.Where(a => a.TargetId == invoiceId).ExecuteDeleteAsync();
+        }
+    }
+
+    [Fact]
+    public async Task PostgreSql_MaintenanceMode_BlocksNewSession_WithoutDestroyingActiveSession()
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+        var deviceRepo = new DeviceRepository(db);
+        var sessionRepo = new SessionRepository(db);
+        var logRepo = new LogRepository(db);
+        var deviceService = new DeviceService(deviceRepo, logRepo);
+
+        var device = new Device { Id = Guid.NewGuid(), DeviceCode = $"PG-MAINT-{Guid.NewGuid().ToString()[..6].ToUpper()}", DisplayName = "Maint Rig", RegistrationStatus = "APPROVED" };
+        db.Devices.Add(device);
+        await db.SaveChangesAsync();
+
+        try
+        {
+            var adminId = Guid.Parse("00000000-0000-0000-0000-000000000100");
+            bool ok = await deviceService.SetMaintenanceModeAsync(device.Id, true, "GPU fan check", adminId);
+            ok.Should().BeTrue();
+            var reloaded = await db.Devices.AsNoTracking().FirstAsync(d => d.Id == device.Id);
+            reloaded.IsMaintenance.Should().BeTrue();
+            reloaded.MaintenanceReason.Should().Be("GPU fan check");
+        }
+        finally
+        {
+            await db.AuditLogs.Where(a => a.TargetId == device.Id).ExecuteDeleteAsync();
+            await db.Devices.Where(d => d.Id == device.Id).ExecuteDeleteAsync();
+        }
     }
 }

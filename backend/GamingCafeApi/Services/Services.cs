@@ -12,6 +12,8 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.SignalR;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 using GamingCafe.Api.Authentication;
 using GamingCafe.Api.Hubs;
 using GamingCafe.Api.Interfaces;
@@ -276,6 +278,7 @@ public interface IDeviceService
     Task<List<Device>> GetAllDevicesAsync(string? status = null, CancellationToken ct = default);
     Task<Device?> GetDeviceByIdAsync(Guid deviceId, CancellationToken ct = default);
     Task<bool> UpdateDisplayNameAsync(Guid deviceId, string displayName, CancellationToken ct = default);
+    Task<bool> SetMaintenanceModeAsync(Guid deviceId, bool isMaintenance, string? reason, Guid adminUserId, CancellationToken ct = default);
 }
 
 public class DeviceService : IDeviceService
@@ -562,6 +565,30 @@ public class DeviceService : IDeviceService
         await _deviceRepo.UpdateAsync(device, ct);
         return true;
     }
+
+    public async Task<bool> SetMaintenanceModeAsync(Guid deviceId, bool isMaintenance, string? reason, Guid adminUserId, CancellationToken ct = default)
+    {
+        var device = await _deviceRepo.GetByIdAsync(deviceId, ct);
+        if (device == null) return false;
+
+        var now = DateTime.UtcNow;
+        device.IsMaintenance = isMaintenance;
+        device.MaintenanceReason = isMaintenance ? (string.IsNullOrWhiteSpace(reason) ? "Marked for maintenance by administrator" : reason.Trim()) : null;
+        device.UpdatedAt = now;
+        await _deviceRepo.UpdateAsync(device, ct);
+
+        await _logRepo.AddAuditLogAsync(new AuditLog
+        {
+            UserId = adminUserId,
+            Action = isMaintenance ? "DEVICE_MAINTENANCE_ENABLED" : "DEVICE_MAINTENANCE_DISABLED",
+            TargetType = "Device",
+            TargetId = device.Id,
+            Details = JsonSerializer.Serialize(new { device.DeviceCode, isMaintenance, device.MaintenanceReason }),
+            OccurredAt = now
+        }, ct);
+
+        return true;
+    }
 }
 
 public interface IDeviceCommandService
@@ -688,21 +715,22 @@ public class DeviceCommandService : IDeviceCommandService
 
     public async Task<bool> AcknowledgeCommandAsync(CommandAckDto ack, CancellationToken ct = default)
     {
+        var status = ack.Status?.ToUpperInvariant();
+        if (status is not ("SUCCEEDED" or "FAILED" or "EXPIRED")) return false;
         var command = await _commandRepo.GetByIdAsync(ack.CommandId, ct);
         if (command == null || command.DeviceId != ack.DeviceId) return false;
-
-        var status = ack.Status.ToUpperInvariant();
-        // Older agents report EXPIRED when execution never starts.
-        if (status == "EXPIRED") status = "FAILED";
-        if (status is not ("SUCCEEDED" or "FAILED")) return false;
-        if (command.CommandStatus == status && command.DispatchedAt.HasValue) return true;
-        if (command.CommandStatus != "DISPATCHED") return false;
+        if (command.CommandStatus is "SUCCEEDED" or "FAILED" or "EXPIRED" or "CANCELLED")
+            return command.CommandStatus == status;
+        if (command.CommandStatus is not ("PENDING" or "DISPATCHED" or "ACKNOWLEDGED")) return false;
 
         command.CommandStatus = status;
-        command.CompletedAt = ack.ExecutedAtUtc;
+        command.CompletedAt = DateTime.UtcNow;
         command.ErrorMessage = ack.ErrorMessage;
 
-        var applied = await _commandRepo.CompleteCommandAsync(command, new DeviceCommandLog
+        try { await _commandRepo.UpdateCommandAsync(command, ct); }
+        catch (DbUpdateConcurrencyException) { return false; }
+
+        await _commandRepo.AddCommandLogAsync(new DeviceCommandLog
         {
             CommandId = command.Id,
             EventType = status,
@@ -856,10 +884,12 @@ public interface IPricingEngine
 public class PricingEngine : IPricingEngine
 {
     private readonly ISessionRepository _sessionRepo;
+    private readonly ISystemSettingsRepository _settingsRepo;
 
-    public PricingEngine(ISessionRepository sessionRepo)
+    public PricingEngine(ISessionRepository sessionRepo, ISystemSettingsRepository settingsRepo)
     {
         _sessionRepo = sessionRepo;
+        _settingsRepo = settingsRepo;
     }
 
     public async Task<PriceCalculationResultDto> CalculateSessionPriceAsync(
@@ -872,6 +902,16 @@ public class PricingEngine : IPricingEngine
     {
         if (durationMinutes <= 0)
             throw new ArgumentException("Duration must be greater than zero.", nameof(durationMinutes));
+        if (discountAmount < 0) throw new ArgumentException("Discount cannot be negative.", nameof(discountAmount));
+
+        var taxJson = await _settingsRepo.GetSettingValueAsync("billing.tax_percent", ct);
+        if (string.IsNullOrWhiteSpace(taxJson))
+            throw new InvalidOperationException("Set billing.tax_percent before calculating prices.");
+        decimal taxRate;
+        try { taxRate = JsonSerializer.Deserialize<decimal>(taxJson); }
+        catch (JsonException ex) { throw new InvalidOperationException("billing.tax_percent must be a JSON number between 0 and 100.", ex); }
+        if (taxRate < 0 || taxRate > 100 || decimal.Round(taxRate, 2) != taxRate)
+            throw new InvalidOperationException("billing.tax_percent must be between 0 and 100 with at most two decimal places.");
 
         var calcTime = calculationTimeUtc ?? DateTime.UtcNow;
 
@@ -895,7 +935,7 @@ public class PricingEngine : IPricingEngine
                 decimal pkgBase = package.Price;
                 decimal pkgDiscount = Math.Min(discountAmount, pkgBase);
                 decimal pkgTotal = Math.Max(0, pkgBase - pkgDiscount);
-                decimal tax = Math.Round(pkgTotal * 0.18m / 1.18m, 2); // 18% GST tax-inclusive breakdown
+                decimal tax = Math.Round(pkgTotal * taxRate / (100m + taxRate), 2);
 
                 return new PriceCalculationResultDto
                 {
@@ -910,15 +950,20 @@ public class PricingEngine : IPricingEngine
                     PackageName = package.Name,
                     AppliedRateName = $"Package: {package.Name}",
                     AppliedHourlyRate = package.DurationMinutes > 0 ? Math.Round(package.Price / (package.DurationMinutes / 60.0m), 2) : package.Price,
-                    GstPercentage = 18.00m
+                    GstPercentage = taxRate
                 };
             }
+            throw new InvalidOperationException("The selected package is unavailable.");
         }
+
+        if (!pricingType.Equals("HOURLY", StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException("A valid pricing type and package are required.", nameof(pricingType));
 
         // Standard, Peak, or Weekend Hourly Pricing
         var rate = await _sessionRepo.GetDefaultRateAsync(ct);
-        decimal hourlyRate = rate?.HourlyRate ?? 60.00m;
-        string rateName = rate?.Name ?? "Standard Gaming";
+        if (rate == null) throw new InvalidOperationException("No default hourly rate is configured.");
+        decimal hourlyRate = rate.HourlyRate;
+        string rateName = rate.Name;
         string rateType = "STANDARD";
 
         // Check weekend
@@ -947,7 +992,7 @@ public class PricingEngine : IPricingEngine
         decimal baseAmount = Math.Round(hours * hourlyRate, 2);
         decimal appliedDiscount = Math.Min(discountAmount, baseAmount);
         decimal finalTotal = Math.Max(0, baseAmount - appliedDiscount);
-        decimal gstTax = Math.Round(finalTotal * 0.18m / 1.18m, 2);
+        decimal gstTax = Math.Round(finalTotal * taxRate / (100m + taxRate), 2);
 
         return new PriceCalculationResultDto
         {
@@ -961,7 +1006,7 @@ public class PricingEngine : IPricingEngine
             RateId = rate?.Id,
             AppliedRateName = rateName,
             AppliedHourlyRate = hourlyRate,
-            GstPercentage = 18.00m
+            GstPercentage = taxRate
         };
     }
 }
@@ -1001,6 +1046,7 @@ public class GamingSessionService : IGamingSessionService
     private readonly ILogRepository _logRepo;
     private readonly IDeviceCommandService _cmdService;
     private readonly IHubContext<AgentHub>? _hubContext;
+    private readonly ILogger<GamingSessionService>? _logger;
 
     public GamingSessionService(
         ISessionRepository sessionRepo,
@@ -1008,7 +1054,8 @@ public class GamingSessionService : IGamingSessionService
         IPricingEngine pricingEngine,
         ILogRepository logRepo,
         IDeviceCommandService cmdService,
-        IHubContext<AgentHub>? hubContext = null)
+        IHubContext<AgentHub>? hubContext = null,
+        ILogger<GamingSessionService>? logger = null)
     {
         _sessionRepo = sessionRepo;
         _deviceRepo = deviceRepo;
@@ -1016,6 +1063,7 @@ public class GamingSessionService : IGamingSessionService
         _logRepo = logRepo;
         _cmdService = cmdService;
         _hubContext = hubContext;
+        _logger = logger;
     }
 
     public async Task<GamingSessionDto> StartSessionAsync(StartSessionRequestDto request, Guid adminUserId, CancellationToken ct = default)
@@ -1033,6 +1081,8 @@ public class GamingSessionService : IGamingSessionService
         var device = await _deviceRepo.GetByIdAsync(deviceId, ct);
         if (device == null || device.RegistrationStatus != RegistrationStatuses.Approved)
             throw new InvalidOperationException("Session can only be started on an approved PC.");
+        if (device.IsMaintenance)
+            throw new InvalidOperationException($"PC {device.DeviceCode} is under maintenance and cannot start a new session.");
 
         // Check if there is already an active session on this PC
         var existingActive = await _sessionRepo.GetActiveSessionForDeviceAsync(deviceId, ct);
@@ -1078,7 +1128,7 @@ public class GamingSessionService : IGamingSessionService
             GstPercentageSnapshot = pricing.GstPercentage,
             TaxAmount = pricing.TaxAmount,
             TotalAmount = pricing.TotalAmount,
-            PaymentStatus = PaymentStatuses.Paid,
+            PaymentStatus = "PENDING",
             PaymentMethod = request.PaymentMethod.ToUpper(),
             CreatedByUserId = adminUserId,
             Notes = request.Notes,
@@ -1095,31 +1145,14 @@ public class GamingSessionService : IGamingSessionService
             Subtotal = session.BaseAmount,
             DiscountAmount = session.DiscountAmount,
             TaxAmount = session.TaxAmount,
+            TaxPercentageSnapshot = pricing.GstPercentage,
             TotalAmount = session.TotalAmount,
             Currency = "INR",
-            InvoiceStatus = "PAID",
+            InvoiceStatus = "ISSUED",
             CreatedAtUtc = nowUtc,
             UpdatedAtUtc = nowUtc
         };
         session.Invoices.Add(invoice);
-
-        // Record Initial Payment linked to Invoice (with unique idempotency key)
-        string paymentIdempotencyKey = Guid.NewGuid().ToString();
-        session.Payments.Add(new SessionPayment
-        {
-            Id = Guid.NewGuid(),
-            InvoiceId = invoice.Id,
-            SessionId = session.Id,
-            PaymentType = "INITIAL_PAYMENT",
-            Amount = session.TotalAmount,
-            Currency = "INR",
-            PaymentMethod = session.PaymentMethod,
-            PaymentStatus = PaymentStatuses.Paid,
-            IdempotencyKey = paymentIdempotencyKey,
-            RecordedByUserId = adminUserId,
-            PaidAt = nowUtc,
-            CreatedAt = nowUtc
-        });
 
         // Record Lifecycle Events
         session.Events.Add(new SessionEvent
@@ -1132,19 +1165,6 @@ public class GamingSessionService : IGamingSessionService
             TriggeredByUserId = adminUserId,
             ActorType = "ADMIN",
             EventData = JsonSerializer.Serialize(new { session.Id, device.DeviceCode, session.CustomerName, durationMinutes, session.TotalAmount }),
-            OccurredAt = nowUtc
-        });
-
-        session.Events.Add(new SessionEvent
-        {
-            SessionId = session.Id,
-            DeviceId = session.DeviceId,
-            EventType = "SESSION_PAID",
-            ElapsedSecondsAtEvent = 0,
-            RemainingSecondsAtEvent = durationMinutes * 60,
-            TriggeredByUserId = adminUserId,
-            ActorType = "ADMIN",
-            EventData = JsonSerializer.Serialize(new { amount = session.TotalAmount, method = session.PaymentMethod }),
             OccurredAt = nowUtc
         });
 
@@ -1361,15 +1381,28 @@ public class GamingSessionService : IGamingSessionService
     }
 
     public async Task<GamingSessionDto> ExtendSessionAsync(Guid sessionId, ExtendSessionRequestDto request, Guid adminUserId, CancellationToken ct = default)
+        => await ExtendSessionCoreAsync(sessionId, request, adminUserId, null, ct);
+
+    private async Task<GamingSessionDto> ExtendSessionCoreAsync(Guid sessionId, ExtendSessionRequestDto request, Guid adminUserId, SessionExtensionRequest? extensionRequest, CancellationToken ct)
     {
         var session = await _sessionRepo.GetByIdAsync(sessionId, ct);
         if (session == null) throw new KeyNotFoundException("Session not found.");
         if (session.SessionStatus != SessionStatuses.Active && session.SessionStatus != SessionStatuses.Paused)
             throw new InvalidOperationException("Can only extend active or paused sessions.");
+        if (extensionRequest != null && (extensionRequest.SessionId != session.Id || extensionRequest.DeviceId != session.DeviceId || extensionRequest.RequestStatus != ExtensionRequestStatuses.Pending))
+            throw new InvalidOperationException("Extension request is not pending for this device and session.");
+        if (request.AdditionalMinutes < 1 || request.AdditionalMinutes > 480)
+            throw new ArgumentException("Extension duration must be between 1 and 480 minutes.");
+        if (request.CustomPrice.HasValue)
+            throw new InvalidOperationException("Custom extension prices are not supported; configure the hourly rate.");
 
         var now = DateTime.UtcNow;
-        decimal price = request.CustomPrice ?? (await _pricingEngine.CalculateSessionPriceAsync(
-            "HOURLY", request.AdditionalMinutes, null, 0, now, ct)).TotalAmount;
+        if (session.SessionStatus == SessionStatuses.Active && (!session.EndTimeUtc.HasValue || session.EndTimeUtc.Value <= now))
+            throw new InvalidOperationException("An expired session cannot be extended.");
+        var pricing = await _pricingEngine.CalculateSessionPriceAsync("HOURLY", request.AdditionalMinutes, null, 0, now, ct);
+        decimal price = pricing.TotalAmount;
+        if (extensionRequest != null && extensionRequest.CalculatedAmount != price)
+            throw new InvalidOperationException("The configured price has changed since the request; obtain a new quote before approval.");
 
         session.AllocatedDurationMinutes += request.AdditionalMinutes;
         if (session.EndTimeUtc.HasValue)
@@ -1378,9 +1411,9 @@ public class GamingSessionService : IGamingSessionService
         }
         session.BaseAmount += price;
         session.TotalAmount += price;
+        session.TaxAmount += pricing.TaxAmount;
+        if (price > 0) session.PaymentStatus = session.PaymentStatus == PaymentStatuses.Paid ? "PARTIALLY_PAID" : "PENDING";
         session.UpdatedAt = now;
-
-        await _sessionRepo.UpdateSessionAsync(session, ct);
 
         // Create Extension Invoice
         var extInvoice = new SessionInvoice
@@ -1390,34 +1423,15 @@ public class GamingSessionService : IGamingSessionService
             InvoiceNumber = $"INV-{now:yyyyMMdd}-{Guid.NewGuid().ToString()[..8].ToUpper()}",
             Subtotal = price,
             DiscountAmount = 0.00m,
-            TaxAmount = Math.Round(price * 0.18m / 1.18m, 2),
+            TaxAmount = pricing.TaxAmount,
+            TaxPercentageSnapshot = pricing.GstPercentage,
             TotalAmount = price,
             Currency = "INR",
-            InvoiceStatus = "PAID",
+            InvoiceStatus = "ISSUED",
             CreatedAtUtc = now,
             UpdatedAtUtc = now
         };
-        await _sessionRepo.CreateInvoiceAsync(extInvoice, ct);
-
-        // Record Extension Payment linked to Invoice
-        await _sessionRepo.AddPaymentAsync(new SessionPayment
-        {
-            Id = Guid.NewGuid(),
-            InvoiceId = extInvoice.Id,
-            SessionId = session.Id,
-            PaymentType = "EXTENSION_PAYMENT",
-            Amount = price,
-            Currency = "INR",
-            PaymentMethod = request.PaymentMethod.ToUpper(),
-            PaymentStatus = PaymentStatuses.Paid,
-            IdempotencyKey = Guid.NewGuid().ToString(),
-            RecordedByUserId = adminUserId,
-            PaidAt = now,
-            CreatedAt = now
-        }, ct);
-
-        // Record Lifecycle Event
-        await _sessionRepo.RecordSessionEventAsync(new SessionEvent
+        var sessionEvent = new SessionEvent
         {
             SessionId = session.Id,
             DeviceId = session.DeviceId,
@@ -1428,18 +1442,28 @@ public class GamingSessionService : IGamingSessionService
             ActorType = "ADMIN",
             EventData = JsonSerializer.Serialize(new { additionalMinutes = request.AdditionalMinutes, price }),
             OccurredAt = now
-        }, ct);
+        };
 
         // Audit Log
-        await _logRepo.AddAuditLogAsync(new AuditLog
+        var audit = new AuditLog
         {
             UserId = adminUserId,
             Action = "SESSION_EXTENDED",
             TargetType = "GamingSession",
             TargetId = session.Id,
-            Details = JsonSerializer.Serialize(new { additionalMinutes = request.AdditionalMinutes, price }),
+            Details = JsonSerializer.Serialize(new { additionalMinutes = request.AdditionalMinutes, price, requestId = extensionRequest?.Id }),
             OccurredAt = now
-        }, ct);
+        };
+
+        if (extensionRequest != null)
+        {
+            extensionRequest.RequestStatus = ExtensionRequestStatuses.Approved;
+            extensionRequest.CalculatedAmount = price;
+            extensionRequest.ReviewedByUserId = adminUserId;
+            extensionRequest.ReviewedAt = now;
+            extensionRequest.AdminNotes = request.Notes;
+        }
+        await _sessionRepo.SaveExtensionAsync(session, extensionRequest, extInvoice, sessionEvent, audit, ct);
 
         return MapToDto(session, session.Device?.DeviceCode ?? "", session.Device?.DisplayName ?? "");
     }
@@ -1509,51 +1533,19 @@ public class GamingSessionService : IGamingSessionService
         if (session == null) throw new KeyNotFoundException("Session not found.");
         if (session.SessionStatus == SessionStatuses.Cancelled)
             throw new InvalidOperationException("Session is already cancelled.");
+        var netPaid = session.Payments.Where(p => p.PaymentStatus is "PAID" or "REFUNDED").Sum(p => p.Amount);
+        if (netPaid != 0)
+            throw new InvalidOperationException("Confirm any outstanding refund before cancelling this session.");
 
         var now = DateTime.UtcNow;
         session.SessionStatus = SessionStatuses.Cancelled;
         session.ActualEndTimeUtc = now;
-        session.PaymentStatus = PaymentStatuses.Refunded;
+        session.PaymentStatus = session.Payments.Any(p => p.PaymentStatus == "REFUNDED") ? PaymentStatuses.Refunded : "PENDING";
         session.UpdatedAt = now;
+        var cancelledInvoices = session.Invoices.Where(i => i.InvoiceStatus is "ISSUED" or "PARTIALLY_PAID").ToList();
+        foreach (var invoice in cancelledInvoices) { invoice.InvoiceStatus = "CANCELLED"; invoice.UpdatedAtUtc = now; }
 
-        await _sessionRepo.UpdateSessionAsync(session, ct);
-
-        // Create Credit Note / Cancellation Invoice
-        var cancelInvoice = new SessionInvoice
-        {
-            Id = Guid.NewGuid(),
-            SessionId = session.Id,
-            InvoiceNumber = $"CN-{now:yyyyMMdd}-{Guid.NewGuid().ToString()[..8].ToUpper()}",
-            Subtotal = session.BaseAmount,
-            DiscountAmount = session.DiscountAmount,
-            TaxAmount = session.TaxAmount,
-            TotalAmount = session.TotalAmount,
-            Currency = "INR",
-            InvoiceStatus = "REFUNDED",
-            CreatedAtUtc = now,
-            UpdatedAtUtc = now
-        };
-        await _sessionRepo.CreateInvoiceAsync(cancelInvoice, ct);
-
-        // Record Signed Negative Refund Payment
-        await _sessionRepo.AddPaymentAsync(new SessionPayment
-        {
-            Id = Guid.NewGuid(),
-            InvoiceId = cancelInvoice.Id,
-            SessionId = session.Id,
-            PaymentType = "REFUND",
-            Amount = -session.TotalAmount,
-            Currency = "INR",
-            PaymentMethod = session.PaymentMethod,
-            PaymentStatus = PaymentStatuses.Refunded,
-            IdempotencyKey = Guid.NewGuid().ToString(),
-            RecordedByUserId = adminUserId,
-            PaidAt = now,
-            CreatedAt = now
-        }, ct);
-
-        // Record Lifecycle Event
-        await _sessionRepo.RecordSessionEventAsync(new SessionEvent
+        var sessionEvent = new SessionEvent
         {
             SessionId = session.Id,
             DeviceId = session.DeviceId,
@@ -1562,12 +1554,11 @@ public class GamingSessionService : IGamingSessionService
             RemainingSecondsAtEvent = 0,
             TriggeredByUserId = adminUserId,
             ActorType = "ADMIN",
-            EventData = JsonSerializer.Serialize(new { reason, refundedAmount = session.TotalAmount }),
+            EventData = JsonSerializer.Serialize(new { reason }),
             OccurredAt = now
-        }, ct);
+        };
 
-        // Audit Log
-        await _logRepo.AddAuditLogAsync(new AuditLog
+        var audit = new AuditLog
         {
             UserId = adminUserId,
             Action = "SESSION_CANCELLED",
@@ -1575,7 +1566,8 @@ public class GamingSessionService : IGamingSessionService
             TargetId = session.Id,
             Details = JsonSerializer.Serialize(new { reason }),
             OccurredAt = now
-        }, ct);
+        };
+        await _sessionRepo.SaveCancellationAsync(session, cancelledInvoices, sessionEvent, audit, ct);
 
         // Lock station
         try
@@ -1648,6 +1640,8 @@ public class GamingSessionService : IGamingSessionService
 
     public async Task<SessionExtensionRequestDto> RequestExtensionAsync(Guid sessionId, int additionalMinutes, CancellationToken ct = default)
     {
+        if (additionalMinutes < 1 || additionalMinutes > 480)
+            throw new ArgumentException("Extension duration must be between 1 and 480 minutes.");
         var session = await _sessionRepo.GetByIdAsync(sessionId, ct);
         if (session == null) throw new KeyNotFoundException("Session not found.");
         if (session.SessionStatus != SessionStatuses.Active && session.SessionStatus != SessionStatuses.Paused)
@@ -1709,28 +1703,39 @@ public class GamingSessionService : IGamingSessionService
             throw new InvalidOperationException("Extension request already reviewed.");
 
         var now = DateTime.UtcNow;
-        req.ReviewedByUserId = adminUserId;
-        req.ReviewedAt = now;
-        req.AdminNotes = review.AdminNotes;
 
         if (review.Approved)
         {
-            req.RequestStatus = ExtensionRequestStatuses.Approved;
-            await _sessionRepo.UpdateExtensionRequestAsync(req, ct);
-
-            // Execute actual session extension!
-            await ExtendSessionAsync(req.SessionId, new ExtendSessionRequestDto
+            await ExtendSessionCoreAsync(req.SessionId, new ExtendSessionRequestDto
             {
                 AdditionalMinutes = req.RequestedDurationMinutes,
-                CustomPrice = req.CalculatedAmount,
                 PaymentMethod = review.PaymentMethod,
-                Notes = $"Extension request approved by admin. {review.AdminNotes}"
-            }, adminUserId, ct);
+                Notes = review.AdminNotes
+            }, adminUserId, req, ct);
         }
         else
         {
             req.RequestStatus = ExtensionRequestStatuses.Rejected;
-            await _sessionRepo.UpdateExtensionRequestAsync(req, ct);
+            req.ReviewedByUserId = adminUserId;
+            req.ReviewedAt = now;
+            req.AdminNotes = review.AdminNotes;
+            await _sessionRepo.RejectExtensionRequestAsync(req, new AuditLog
+            {
+                UserId = adminUserId, Action = "EXTENSION_REJECTED", TargetType = "SessionExtensionRequest",
+                TargetId = req.Id, Details = JsonSerializer.Serialize(new { req.SessionId, req.DeviceId }), OccurredAt = now
+            }, ct);
+        }
+
+        if (_hubContext != null && !_sessionRepo.HasActiveTransaction)
+        {
+            var notification = new ExtensionReviewNotificationDto { RequestId = req.Id, SessionId = req.SessionId,
+                DeviceId = req.DeviceId, Status = req.RequestStatus, AdditionalMinutes = req.RequestedDurationMinutes };
+            try
+            {
+                await _hubContext.Clients.Group($"device_{req.DeviceId}").SendAsync("ExtensionReviewed", notification, ct);
+                await _hubContext.Clients.Group("AdminDashboard").SendAsync("ExtensionReviewed", notification, ct);
+            }
+            catch (Exception ex) { _logger?.LogWarning(ex, "Extension review {RequestId} was committed but notification delivery failed.", req.Id); }
         }
 
         return new SessionExtensionRequestDto

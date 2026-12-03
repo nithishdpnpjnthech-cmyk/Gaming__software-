@@ -44,7 +44,8 @@ public class DeviceTimeoutBackgroundService : BackgroundService
                 // Get timeout threshold
                 int timeoutSeconds = 15;
                 var timeoutSetting = await db.SystemSettings.FindAsync([ "heartbeat_timeout_seconds" ], stoppingToken);
-                if (timeoutSetting != null && int.TryParse(timeoutSetting.SettingValue.Trim('"', ' '), out var s))
+                if (timeoutSetting != null && int.TryParse(timeoutSetting.SettingValue.Trim('"', ' '), out var s) &&
+                    s is >= 10 and <= 3600)
                 {
                     timeoutSeconds = s;
                 }
@@ -61,13 +62,15 @@ public class DeviceTimeoutBackgroundService : BackgroundService
 
                 foreach (var device in timedOutDevices)
                 {
-                    // Check if last connection log was already TIMEOUT or DISCONNECTED
+                    // A disconnect can precede the heartbeat timeout, or another
+                    // connection for the same device may still be active. Notify
+                    // only when the authoritative last-seen timestamp has expired.
                     var lastLog = await db.DeviceConnectionLogs
                         .Where(l => l.DeviceId == device.Id)
                         .OrderByDescending(l => l.EventTime)
                         .FirstOrDefaultAsync(stoppingToken);
 
-                    if (lastLog == null || (lastLog.EventType != "TIMEOUT" && lastLog.EventType != "DISCONNECTED"))
+                    if (lastLog == null || lastLog.EventType != "TIMEOUT")
                     {
                         await db.DeviceConnectionLogs.AddAsync(new DeviceConnectionLog
                         {

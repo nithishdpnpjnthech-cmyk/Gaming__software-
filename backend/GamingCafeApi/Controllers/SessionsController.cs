@@ -221,8 +221,13 @@ public class SessionsController : ControllerBase
         [FromQuery] Guid? packageId = null,
         [FromQuery] decimal discount = 0)
     {
-        var price = await _sessionService.CalculatePriceAsync(pricingType, durationMinutes, packageId, discount);
-        return Ok(price);
+        try
+        {
+            var price = await _sessionService.CalculatePriceAsync(pricingType, durationMinutes, packageId, discount);
+            return Ok(price);
+        }
+        catch (ArgumentException ex) { return BadRequest(new { message = ex.Message }); }
+        catch (InvalidOperationException ex) { return Conflict(new { message = ex.Message }); }
     }
 
     // -------------------------------------------------------------

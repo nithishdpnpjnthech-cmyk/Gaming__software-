@@ -183,10 +183,6 @@ function Available({
           <dt>Equipment</dt>
           <dd>{specs(item)}</dd>
         </div>
-        <div>
-          <dt>Hourly rate</dt>
-          <dd>{money(item.zone?.rate ?? 120)}</dd>
-        </div>
       </dl>
       <h3>Duration</h3>
       <Duration value={props.hours} onChange={props.setHours} />
@@ -248,9 +244,7 @@ function Available({
               </button>
             ))}
           </div>
-          <strong>
-            {money(props.selection.total)} <small>including tax</small>
-          </strong>
+          <p className="muted">The server calculates the price in the start dialog.</p>
           <button
             className="primary"
             disabled={props.busy || !props.selection.ids.length}
