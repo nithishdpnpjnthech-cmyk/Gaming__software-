@@ -3,12 +3,15 @@ using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
 using GamingCafe.Api.Authentication;
+using GamingCafe.Api.Hubs;
 using GamingCafe.Api.Models;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.AspNetCore.SignalR;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
+using Moq;
 using Npgsql;
 
 namespace GamingCafe.IntegrationTests;
@@ -39,7 +42,9 @@ public sealed class StationMigrationTests : IAsyncLifetime
         await _db.OpenAsync();
         await ExecuteAsync(_db, $"CREATE SCHEMA {_schema};");
         foreach (var file in new[] { "01_schema.sql", "04_business_session_schema.sql", "branch_foundation.sql",
-                                     "05_command_types_patch.sql", "06_branch_foundation.sql", "stations.sql" })
+                                     "05_command_types_patch.sql", "06_branch_foundation.sql", "stations.sql",
+                                     "07_invoice_tax_snapshot.sql", "08_notification_outbox_and_maintenance.sql",
+                                     "09_enrollment_revision.sql" })
         {
             await ApplyAsync(file);
         }
@@ -134,10 +139,127 @@ public sealed class StationMigrationTests : IAsyncLifetime
     }
 
     [BranchFoundationFact]
+    public async Task RejectAndRevoke_RollBackDeviceAndStationWhenCredentialWriteFails()
+    {
+        await ApplyAsync("07_stations.sql");
+        var pending = Guid.NewGuid();
+        await ExecuteAsync(_db, $"""
+            INSERT INTO users (id, username, password_hash) VALUES ('{Admin}', 'enrollment-test-admin', 'unused');
+            INSERT INTO devices (id, device_code, display_name, registration_status)
+            VALUES ('{pending}', 'PENDING-REVIEW', 'Pending review', 'PENDING');
+            INSERT INTO device_credentials
+                (device_id, certificate_thumbprint, certificate_serial_number, certificate_subject, credential_status)
+            VALUES ('{Idle}', repeat('A', 64), 'test', 'CN=test', 'ACTIVE'),
+                   ('{pending}', repeat('B', 64), 'pending-test', 'CN=pending-test', 'PENDING');
+            ALTER TABLE device_credentials ADD CONSTRAINT test_reject_credential_update
+                CHECK (device_id NOT IN ('{Idle}', '{pending}') OR credential_status <> 'REVOKED');
+            """);
+        using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(host =>
+        {
+            host.UseSetting("ConnectionStrings:DefaultConnection", _db.ConnectionString);
+            host.UseSetting("Jwt:SecretKey", "StationStageTwoIntegrationTestsOnly_ChangeBeforeDeployment");
+            host.ConfigureServices(services => services.RemoveAll<IHostedService>());
+        });
+        using var client = factory.CreateClient();
+        var tokens = factory.Services.GetRequiredService<IJwtTokenService>();
+        var admin = new User { Id = Guid.Parse(Admin), Username = "enrollment-test-admin" };
+        client.DefaultRequestHeaders.Authorization =
+            new AuthenticationHeaderValue("Bearer", tokens.GenerateUserToken(admin, ["ADMIN"], []));
+
+        foreach (var (device, action, registration, credential) in new[]
+        {
+            (pending.ToString(), "reject", "PENDING", "PENDING"),
+            (Idle, "revoke", "APPROVED", "ACTIVE")
+        })
+        {
+            using var response = await client.PostAsync($"/api/devices/approvals/{device}/{action}", null);
+            Assert.Equal(HttpStatusCode.InternalServerError, response.StatusCode);
+            Assert.Equal(registration, await ScalarAsync(_db, $"SELECT registration_status FROM devices WHERE id = '{device}'"));
+            Assert.Equal(credential, await ScalarAsync(_db, $"SELECT credential_status FROM device_credentials WHERE device_id = '{device}'"));
+            Assert.Equal(Guid.Parse(Idle), await ScalarAsync(_db, $"SELECT device_id FROM stations WHERE id = '{Idle}'"));
+            Assert.Equal(0L, await ScalarAsync(_db, $"SELECT count(*) FROM audit_logs WHERE target_id = '{device}'"));
+        }
+    }
+
+    [BranchFoundationFact]
+    public Task Approve_RollsBackAndDoesNotNotifyWhenAuditWriteFails()
+        => AssertReviewRollsBackAsync("approve", "audit_logs", "target_id");
+
+    [BranchFoundationFact]
+    public Task Reject_RollsBackAndDoesNotNotifyWhenAuditWriteFails()
+        => AssertReviewRollsBackAsync("reject", "audit_logs", "target_id");
+
+    [BranchFoundationFact]
+    public Task Approve_RollsBackAndDoesNotNotifyWhenSecurityEventWriteFails()
+        => AssertReviewRollsBackAsync("approve", "security_events", "device_id");
+
+    private async Task AssertReviewRollsBackAsync(string action, string failingTable, string targetColumn)
+    {
+        await ApplyAsync("07_stations.sql");
+        var pending = Guid.NewGuid();
+        await ExecuteAsync(_db, $"""
+            INSERT INTO users (id, username, password_hash) VALUES ('{Admin}', 'atomic-review-admin', 'unused');
+            INSERT INTO devices (id, device_code, display_name, registration_status)
+            VALUES ('{pending}', 'ATOMIC-REVIEW', 'Atomic review', 'PENDING');
+            INSERT INTO device_credentials (device_id, certificate_thumbprint, credential_status)
+            VALUES ('{pending}', repeat('C', 64), 'PENDING');
+            ALTER TABLE {failingTable} ADD CONSTRAINT test_review_required_record_write
+                CHECK ({targetColumn} <> '{pending}');
+            """);
+
+        var hub = new Mock<IHubContext<AgentHub>>();
+        var hubClients = new Mock<IHubClients>();
+        var dashboard = new Mock<IClientProxy>();
+        dashboard.Setup(client => client.SendCoreAsync("DeviceEnrollmentChanged", It.IsAny<object?[]>(), It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        hubClients.Setup(clients => clients.Group("AdminDashboard")).Returns(dashboard.Object);
+        hub.SetupGet(context => context.Clients).Returns(hubClients.Object);
+        using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(host =>
+        {
+            host.UseSetting("ConnectionStrings:DefaultConnection", _db.ConnectionString);
+            host.UseSetting("Jwt:SecretKey", "StationStageTwoIntegrationTestsOnly_ChangeBeforeDeployment");
+            host.ConfigureServices(services =>
+            {
+                services.RemoveAll<IHostedService>();
+                services.RemoveAll<IHubContext<AgentHub>>();
+                services.AddSingleton(hub.Object);
+            });
+        });
+        using var client = factory.CreateClient();
+        var tokens = factory.Services.GetRequiredService<IJwtTokenService>();
+        var admin = new User { Id = Guid.Parse(Admin), Username = "atomic-review-admin" };
+        client.DefaultRequestHeaders.Authorization =
+            new AuthenticationHeaderValue("Bearer", tokens.GenerateUserToken(admin, ["ADMIN"], []));
+
+        using var response = await client.PostAsync($"/api/devices/approvals/{pending}/{action}", null);
+        Assert.Equal(HttpStatusCode.InternalServerError, response.StatusCode);
+        using var problem = await response.Content.ReadFromJsonAsync<JsonDocument>();
+        Assert.Contains("device review and its audit records could not be saved", problem!.RootElement.GetProperty("message").GetString());
+        Assert.NotEqual(Guid.Empty, problem.RootElement.GetProperty("correlationId").GetGuid());
+
+        Assert.Equal("PENDING", await ScalarAsync(_db, $"SELECT registration_status FROM devices WHERE id = '{pending}' AND approved_by IS NULL AND approved_at IS NULL"));
+        Assert.Equal("PENDING", await ScalarAsync(_db, $"SELECT credential_status FROM device_credentials WHERE device_id = '{pending}' AND issued_at IS NULL AND expires_at IS NULL AND revoked_at IS NULL"));
+        Assert.Equal(0L, await ScalarAsync(_db, $"SELECT count(*) FROM stations WHERE id = '{pending}' OR device_id = '{pending}'"));
+        Assert.Equal(0L, await ScalarAsync(_db, $"SELECT count(*) FROM audit_logs WHERE target_id = '{pending}'"));
+        Assert.Equal(0L, await ScalarAsync(_db, $"SELECT count(*) FROM security_events WHERE device_id = '{pending}'"));
+        dashboard.Verify(client => client.SendCoreAsync("DeviceEnrollmentChanged", It.IsAny<object?[]>(), It.IsAny<CancellationToken>()),
+            Times.Never);
+
+        await ExecuteAsync(_db, $"ALTER TABLE {failingTable} DROP CONSTRAINT test_review_required_record_write;");
+        using var retry = await client.PostAsync($"/api/devices/approvals/{pending}/{action}", null);
+        Assert.Equal(HttpStatusCode.OK, retry.StatusCode);
+        dashboard.Verify(client => client.SendCoreAsync("DeviceEnrollmentChanged", It.IsAny<object?[]>(), It.IsAny<CancellationToken>()),
+            Times.Once);
+    }
+
+    [BranchFoundationFact]
     public async Task LegacyAndStationStart_UseSameRoute_AndAdminCanReviewAndAssign()
     {
         await ApplyAsync("07_stations.sql");
-        await ExecuteAsync(_db, $"INSERT INTO users (id, username, password_hash) VALUES ('{Admin}', 'station-test-admin', 'unused')");
+        await ExecuteAsync(_db, $"""
+            INSERT INTO users (id, username, password_hash) VALUES ('{Admin}', 'station-test-admin', 'unused');
+            INSERT INTO system_settings (setting_key, setting_value) VALUES ('billing.tax_percent', '18');
+            """);
         using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(host =>
         {
             host.UseSetting("ConnectionStrings:DefaultConnection", _db.ConnectionString);

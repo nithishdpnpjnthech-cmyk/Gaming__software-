@@ -29,7 +29,7 @@ public class AgentHub : Hub, IAgentHubServer
     private readonly ICommandRepository _commandRepo;
     private readonly ILogRepository _logRepo;
     private readonly IDeviceCommandService _commandService;
-    private readonly AgentConnections _connections;
+    private readonly AgentConnections _agentConnections;
     private readonly ILogger<AgentHub> _logger;
     private readonly DeviceConnectionTracker _connections;
 
@@ -39,14 +39,16 @@ public class AgentHub : Hub, IAgentHubServer
         ILogRepository logRepo,
         IDeviceCommandService commandService,
         ILogger<AgentHub> logger,
-        DeviceConnectionTracker? connections = null)
+        DeviceConnectionTracker connections,
+        AgentConnections agentConnections)
     {
         _deviceRepo = deviceRepo;
         _commandRepo = commandRepo;
         _logRepo = logRepo;
         _commandService = commandService;
         _logger = logger;
-        _connections = connections ?? new DeviceConnectionTracker();
+        _connections = connections;
+        _agentConnections = agentConnections;
     }
 
     public override async Task OnConnectedAsync()
@@ -63,13 +65,13 @@ public class AgentHub : Hub, IAgentHubServer
                 return;
             }
 
-            _connections.Add(deviceId, Context);
+            _agentConnections.Add(deviceId, Context);
             var device = await DeviceEnrollment.IsCurrentAsync(user, _deviceRepo, Context.ConnectionAborted)
                 ? await _deviceRepo.GetByIdAsync(deviceId)
                 : null;
-            if (device == null || !_connections.Authorize(Context.ConnectionId))
+            if (device == null || !_agentConnections.Authorize(Context.ConnectionId))
             {
-                _connections.Remove(Context.ConnectionId);
+                _agentConnections.Remove(Context.ConnectionId);
                 _logger.LogWarning("Unapproved device {DeviceId} attempted SignalR connection. Aborting.", deviceId);
                 Context.Abort();
                 return;
@@ -153,6 +155,7 @@ public class AgentHub : Hub, IAgentHubServer
 
     public override async Task OnDisconnectedAsync(Exception? exception)
     {
+        _agentConnections.Remove(Context.ConnectionId);
         var registered = _connections.Remove(Context.ConnectionId, out var trackedDeviceId);
         var user = Context.User;
         var tokenType = user?.FindFirstValue("token_type");
@@ -178,6 +181,19 @@ public class AgentHub : Hub, IAgentHubServer
         }
 
         await base.OnDisconnectedAsync(exception);
+    }
+
+    private async Task<Device?> GetAuthorizedDeviceAsync(Guid id)
+    {
+        var thumbprint = Context.User?.FindFirstValue("thumbprint");
+        if (thumbprint is not { Length: 64 })
+            return null;
+        var device = await _deviceRepo.GetByIdAsync(id, Context.ConnectionAborted);
+        return device?.RegistrationStatus == RegistrationStatuses.Approved &&
+            device.Credentials.Any(credential => credential.CertificateThumbprint == thumbprint &&
+                credential.CredentialStatus == CredentialStatuses.Active &&
+                (!credential.ExpiresAt.HasValue || credential.ExpiresAt.Value > DateTime.UtcNow))
+            ? device : null;
     }
 
     [Authorize(Roles = "Device")]

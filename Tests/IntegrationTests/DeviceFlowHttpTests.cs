@@ -6,6 +6,7 @@ using System.Text.Json;
 using GamingCafe.Api.Authentication;
 using GamingCafe.Api.Data;
 using GamingCafe.Api.Models;
+using GamingCafe.Api.Interfaces;
 using GamingCafe.Shared.Constants;
 using GamingCafe.Shared.DTOs;
 using Microsoft.AspNetCore.Http.Connections;
@@ -57,7 +58,7 @@ public sealed class DeviceFlowHttpTests(WebApplicationFactory<Program> factory)
         using var pending = await GetAsync(client, "/api/devices/approvals/pending");
         Assert.Contains(pending.RootElement.EnumerateArray(), row => row.GetProperty("id").GetGuid() == id);
         Assert.Equal(HttpStatusCode.OK, (await client.PostAsync($"/api/devices/approvals/{id}/approve", null)).StatusCode);
-        Assert.Equal(HttpStatusCode.OK, (await client.PostAsync($"/api/devices/approvals/{id}/approve", null)).StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict, (await client.PostAsync($"/api/devices/approvals/{id}/approve", null)).StatusCode);
         using var detail = await GetAsync(client, $"/api/devices/{id}");
         Assert.Equal(admin.Id, detail.RootElement.GetProperty("approvedBy").GetGuid());
         Assert.NotEqual(default, detail.RootElement.GetProperty("approvedAt").GetDateTime());
@@ -67,6 +68,92 @@ public sealed class DeviceFlowHttpTests(WebApplicationFactory<Program> factory)
             row.GetProperty("targetId").GetGuid() == id);
         Assert.Equal("DEVICE_APPROVED", entry.GetProperty("action").GetString());
         Assert.Equal(admin.Username, entry.GetProperty("username").GetString());
+    }
+
+    [Theory]
+    [InlineData("approve", RegistrationStatuses.Approved, CredentialStatuses.Active)]
+    [InlineData("reject", RegistrationStatuses.Rejected, CredentialStatuses.Revoked)]
+    [InlineData("revoke", RegistrationStatuses.Revoked, CredentialStatuses.Revoked)]
+    public async Task EnrollmentNotification_FollowsPersistedDeviceAndCredentialState(
+        string action, string registrationStatus, string credentialStatus)
+    {
+        var (id, admin) = await SeedAsync(action == "revoke" ? RegistrationStatuses.Approved : RegistrationStatuses.Pending);
+        var adminToken = UserToken(admin);
+        using var client = Client(adminToken);
+        await using var dashboard = Connect(adminToken);
+        var notification = new TaskCompletionSource<Guid>(TaskCreationOptions.RunContinuationsAsynchronously);
+        dashboard.On<JsonElement>("DeviceEnrollmentChanged", evt => notification.TrySetResult(evt.GetProperty("deviceId").GetGuid()));
+        await dashboard.StartAsync();
+
+        using var response = await client.PostAsync($"/api/devices/approvals/{id}/{action}", null);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal(id, await notification.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+
+        using var anonymous = factory.CreateClient();
+        var snapshot = await anonymous.GetFromJsonAsync<DeviceApprovalStatusDto>(
+            $"/api/devices/status/poll?deviceId={id}&deviceCode={id:N}");
+        Assert.Equal(registrationStatus, snapshot!.RegistrationStatus);
+        Assert.Equal(credentialStatus, snapshot.CredentialStatus);
+
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+        var reviewAudit = Assert.Single(await db.AuditLogs.Where(log => log.TargetId == id).ToListAsync());
+        Assert.Equal(admin.Id, reviewAudit.UserId);
+        Assert.Equal($"DEVICE_{(action == "approve" ? "APPROVED" : action == "reject" ? "REJECTED" : "REVOKED")}", reviewAudit.Action);
+        if (action == "approve")
+        {
+            var provisioned = Assert.Single(await db.SecurityEvents.Where(evt =>
+                evt.DeviceId == id && evt.EventType == "DEVICE_CREDENTIAL_PROVISIONED").ToListAsync());
+            Assert.Equal("SUCCESS", provisioned.Outcome);
+        }
+    }
+
+    [Fact]
+    public async Task InventoryAndDashboard_UseConfiguredHeartbeatGraceAfterDisconnect()
+    {
+        var (id, admin) = await SeedAsync(RegistrationStatuses.Approved);
+        var (expired, _) = await SeedAsync(RegistrationStatuses.Approved);
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+        var settings = scope.ServiceProvider.GetRequiredService<ISystemSettingsRepository>();
+        const string key = "heartbeat_timeout_seconds";
+        var previous = await settings.GetSettingValueAsync(key);
+        await settings.SetSettingValueAsync(key, "120");
+        using var client = Client(UserToken(admin));
+        try
+        {
+            await using var agent = Connect(DeviceToken(id));
+            await agent.StartAsync();
+            await agent.InvokeAsync("SendHeartbeat", new HeartbeatDto { DeviceId = id });
+            await agent.StopAsync();
+
+            var status = await db.DeviceStatuses.SingleAsync(row => row.DeviceId == id);
+            status.LastSeenAt = DateTime.UtcNow.AddSeconds(-40);
+            db.DeviceStatuses.Add(new DeviceStatus { DeviceId = expired, LastSeenAt = DateTime.UtcNow.AddMinutes(-4) });
+            await db.SaveChangesAsync();
+
+            using var inventory = await GetAsync(client, "/api/devices");
+            using var summary = await GetAsync(client, "/api/dashboard");
+            var dashboardDevices = summary.RootElement.GetProperty("devices");
+            static bool Online(JsonElement list, Guid id) => list.EnumerateArray()
+                .Single(row => row.GetProperty("id").GetGuid() == id).GetProperty("isOnline").GetBoolean();
+
+            Assert.True(Online(inventory.RootElement, id));
+            Assert.True(Online(dashboardDevices, id));
+            Assert.False(Online(inventory.RootElement, expired));
+            Assert.False(Online(dashboardDevices, expired));
+        }
+        finally
+        {
+            if (previous != null)
+                await settings.SetSettingValueAsync(key, previous);
+            else
+            {
+                var setting = await db.SystemSettings.FindAsync(key);
+                if (setting != null) db.SystemSettings.Remove(setting);
+                await db.SaveChangesAsync();
+            }
+        }
     }
 
     [Fact]
@@ -80,13 +167,122 @@ public sealed class DeviceFlowHttpTests(WebApplicationFactory<Program> factory)
             DeviceId = id, DeviceCode = id.ToString("N"), CertificateThumbprint = Thumbprint(id)
         });
         Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
-        Assert.False((await client.PostAsync($"/api/devices/approvals/{id}/approve", null)).IsSuccessStatusCode);
+        Assert.Equal(HttpStatusCode.Conflict, (await client.PostAsync($"/api/devices/approvals/{id}/approve", null)).StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict, (await client.PostAsync($"/api/devices/approvals/{id}/reject", null)).StatusCode);
     }
 
-    [Theory]
-    [InlineData("revoke")]
-    [InlineData("reject")]
-    public async Task EnrollmentReview_DisconnectsAgentAndInvalidatesHttpToken(string action)
+    [Fact]
+    public async Task PendingReview_RequiresAdminAndCommitsOnlyOneCompetingDecision()
+    {
+        var (id, admin) = await SeedAsync(RegistrationStatuses.Pending);
+        var route = $"/api/devices/approvals/{id}";
+        using var anonymous = factory.CreateClient();
+        using var staff = Client(UserToken(admin, "STAFF"));
+        Assert.Equal(HttpStatusCode.Unauthorized, (await anonymous.GetAsync("/api/devices/approvals/pending")).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await staff.GetAsync("/api/devices/approvals/pending")).StatusCode);
+        foreach (var action in new[] { "approve", "reject" })
+        {
+            Assert.Equal(HttpStatusCode.Unauthorized, (await anonymous.PostAsync($"{route}/{action}", null)).StatusCode);
+            Assert.Equal(HttpStatusCode.Forbidden, (await staff.PostAsync($"{route}/{action}", null)).StatusCode);
+        }
+
+        using var approver = Client(UserToken(admin));
+        var (_, secondAdmin) = await SeedAsync(RegistrationStatuses.Pending);
+        using var rejector = Client(UserToken(secondAdmin, "SUPER_ADMIN"));
+        var results = await Task.WhenAll(approver.PostAsync($"{route}/approve", null), rejector.PostAsync($"{route}/reject", null));
+        Assert.Single(results, result => result.StatusCode == HttpStatusCode.OK);
+        Assert.Single(results, result => result.StatusCode == HttpStatusCode.Conflict);
+        var approved = results[0].StatusCode == HttpStatusCode.OK;
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+        var device = await db.Devices.Include(d => d.Credentials).SingleAsync(d => d.Id == id);
+        Assert.Equal(approved ? RegistrationStatuses.Approved : RegistrationStatuses.Rejected, device.RegistrationStatus);
+        Assert.Equal(approved ? CredentialStatuses.Active : CredentialStatuses.Revoked, Assert.Single(device.Credentials).CredentialStatus);
+        var audit = Assert.Single(await db.AuditLogs.Where(log => log.TargetId == id).ToListAsync());
+        Assert.Equal(approved ? "DEVICE_APPROVED" : "DEVICE_REJECTED", audit.Action);
+        Assert.Equal(approved ? admin.Id : secondAdmin.Id, audit.UserId);
+        Assert.Equal(HttpStatusCode.NotFound, (await approver.PostAsync($"/api/devices/approvals/{Guid.NewGuid()}/reject", null)).StatusCode);
+    }
+
+    [Fact]
+    public async Task Resubmission_OnlyCurrentRevisionCanApproveOrRejectTheSameIdentity()
+    {
+        var (id, admin) = await SeedAsync(RegistrationStatuses.Pending);
+        using var client = Client(UserToken(admin));
+        using var anonymous = factory.CreateClient();
+        var route = $"/api/devices/approvals/{id}";
+
+        async Task<int> PendingRevisionAsync()
+        {
+            using var queue = await GetAsync(client, "/api/devices/approvals/pending");
+            return Assert.Single(queue.RootElement.EnumerateArray(), row => row.GetProperty("id").GetGuid() == id)
+                .GetProperty("enrollmentRevision").GetInt32();
+        }
+
+        var stale = await PendingRevisionAsync();
+        using var rejected = await client.PostAsync($"{route}/reject?enrollmentRevision={stale}", null);
+        Assert.Equal(HttpStatusCode.OK, rejected.StatusCode);
+
+        using var resubmitted = await anonymous.PostAsJsonAsync("/api/devices/register", new DeviceRegistrationRequestDto
+        {
+            DeviceCode = id.ToString("N"),
+            DisplayName = "Resubmitted test station",
+            CertificateThumbprint = Thumbprint(id)
+        });
+        resubmitted.EnsureSuccessStatusCode();
+        var registration = await resubmitted.Content.ReadFromJsonAsync<DeviceRegistrationResponseDto>();
+        Assert.Equal(id, registration!.BackendDeviceId);
+        var current = await PendingRevisionAsync();
+        Assert.Equal(stale + 1, current);
+
+        foreach (var action in new[] { "approve", "reject" })
+        {
+            using var outdated = await client.PostAsync($"{route}/{action}?enrollmentRevision={stale}", null);
+            using var omitted = await client.PostAsync($"{route}/{action}", null);
+            Assert.Equal(HttpStatusCode.Conflict, outdated.StatusCode);
+            Assert.Equal(HttpStatusCode.Conflict, omitted.StatusCode);
+        }
+        Assert.Equal(current, await PendingRevisionAsync());
+        using var approved = await client.PostAsync($"{route}/approve?enrollmentRevision={current}", null);
+        Assert.Equal(HttpStatusCode.OK, approved.StatusCode);
+
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+        var device = await db.Devices.Include(row => row.Credentials).SingleAsync(row => row.Id == id);
+        Assert.Equal(current, device.EnrollmentRevision);
+        Assert.Equal(RegistrationStatuses.Approved, device.RegistrationStatus);
+        var credential = Assert.Single(device.Credentials);
+        Assert.Equal(Thumbprint(id), credential.CertificateThumbprint);
+        Assert.Equal(CredentialStatuses.Active, credential.CredentialStatus);
+        Assert.Equal(2, await db.AuditLogs.CountAsync(row => row.TargetId == id &&
+            (row.Action == "DEVICE_APPROVED" || row.Action == "DEVICE_REJECTED")));
+    }
+
+    [Fact]
+    public async Task PendingReview_RejectsStaleDatabaseWriterAndPreservesWinningCredential()
+    {
+        var (id, admin) = await SeedAsync(RegistrationStatuses.Pending);
+        using var scope = factory.Services.CreateScope();
+        var repository = scope.ServiceProvider.GetRequiredService<IDeviceRepository>();
+        var staleDevice = (await repository.GetByIdAsync(id))!;
+        Assert.Equal(RegistrationStatuses.Pending, staleDevice.RegistrationStatus);
+
+        using var client = Client(UserToken(admin));
+        using var approved = await client.PostAsync($"/api/devices/approvals/{id}/approve", null);
+        Assert.Equal(HttpStatusCode.OK, approved.StatusCode);
+
+        staleDevice.RegistrationStatus = RegistrationStatuses.Rejected;
+        Assert.Single(staleDevice.Credentials).CredentialStatus = CredentialStatuses.Revoked;
+        await Assert.ThrowsAsync<DbUpdateConcurrencyException>(() => repository.UpdateAsync(staleDevice));
+
+        using var verificationScope = factory.Services.CreateScope();
+        var persisted = (await verificationScope.ServiceProvider.GetRequiredService<IDeviceRepository>().GetByIdAsync(id))!;
+        Assert.Equal(RegistrationStatuses.Approved, persisted.RegistrationStatus);
+        Assert.Equal(CredentialStatuses.Active, Assert.Single(persisted.Credentials).CredentialStatus);
+    }
+
+    [Fact]
+    public async Task Revoke_DisconnectsAgentAndInvalidatesHttpToken()
     {
         var (id, admin) = await SeedAsync(RegistrationStatuses.Approved);
         using var client = Client(UserToken(admin));
@@ -97,7 +293,9 @@ public sealed class DeviceFlowHttpTests(WebApplicationFactory<Program> factory)
         await hub.StartAsync();
         await hub.InvokeAsync("SendHeartbeat", new HeartbeatDto { DeviceId = id });
 
-        Assert.Equal(HttpStatusCode.OK, (await client.PostAsync($"/api/devices/approvals/{id}/{action}", null)).StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict, (await client.PostAsync($"/api/devices/approvals/{id}/reject", null)).StatusCode);
+        Assert.Equal(HubConnectionState.Connected, hub.State);
+        Assert.Equal(HttpStatusCode.OK, (await client.PostAsync($"/api/devices/approvals/{id}/revoke", null)).StatusCode);
         await closed.Task.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(HubConnectionState.Disconnected, hub.State);
         using var agent = Client(token);
@@ -208,7 +406,7 @@ public sealed class DeviceFlowHttpTests(WebApplicationFactory<Program> factory)
         var (id, admin) = await SeedAsync(RegistrationStatuses.Approved);
         using var agent = Client(DeviceToken(id));
         await using var dashboard = Connect(UserToken(admin));
-        await using var device = Connect(DeviceToken(id));
+        await using var device = Connect(DeviceToken(id), negotiate: true);
         var events = new System.Collections.Concurrent.ConcurrentQueue<Guid>();
         var accepted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var subscription = dashboard.On<JsonElement>("CommandAcknowledged", value =>
@@ -218,7 +416,15 @@ public sealed class DeviceFlowHttpTests(WebApplicationFactory<Program> factory)
         });
         await dashboard.StartAsync();
         await device.StartAsync();
-        await device.InvokeAsync("SendHeartbeat", new HeartbeatDto { DeviceId = id });
+        var connectionId = device.ConnectionId;
+        Assert.False(string.IsNullOrWhiteSpace(connectionId));
+        var initialHeartbeat = await device.InvokeAsync<HeartbeatAckDto>("SendHeartbeat", new HeartbeatDto
+        {
+            DeviceId = id,
+            ConnectionId = connectionId!,
+            SequenceNumber = 1
+        });
+        Assert.True(initialHeartbeat.Accepted, initialHeartbeat.Status);
 
         async Task<Guid> DispatchAsync()
         {
@@ -249,7 +455,13 @@ public sealed class DeviceFlowHttpTests(WebApplicationFactory<Program> factory)
 
         var barrier = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var heartbeat = dashboard.On<JsonElement>("HeartbeatReceived", _ => barrier.TrySetResult());
-        await device.InvokeAsync("SendHeartbeat", new HeartbeatDto { DeviceId = id });
+        var finalHeartbeat = await device.InvokeAsync<HeartbeatAckDto>("SendHeartbeat", new HeartbeatDto
+        {
+            DeviceId = id,
+            ConnectionId = connectionId!,
+            SequenceNumber = 2
+        });
+        Assert.True(finalHeartbeat.Accepted, finalHeartbeat.Status);
         await barrier.Task.WaitAsync(TimeSpan.FromSeconds(3));
         Assert.Equal(new[] { commandId }, events.ToArray());
     }
@@ -308,11 +520,16 @@ public sealed class DeviceFlowHttpTests(WebApplicationFactory<Program> factory)
     private static async Task<JsonDocument> GetAsync(HttpClient client, string route)
         => (await client.GetFromJsonAsync<JsonDocument>(route))!;
 
-    private HubConnection Connect(string token) => new HubConnectionBuilder()
+    private HubConnection Connect(string token, bool negotiate = false) => new HubConnectionBuilder()
         .WithUrl(new Uri(factory.Server.BaseAddress, "/hubs/agent"), options =>
         {
             options.Transports = HttpTransportType.WebSockets;
-            options.SkipNegotiation = true;
+            options.SkipNegotiation = !negotiate;
+            if (negotiate)
+            {
+                options.HttpMessageHandlerFactory = _ => factory.Server.CreateHandler();
+                options.AccessTokenProvider = () => Task.FromResult<string?>(token);
+            }
             options.WebSocketFactory = async (context, ct) =>
             {
                 var socket = factory.Server.CreateWebSocketClient();

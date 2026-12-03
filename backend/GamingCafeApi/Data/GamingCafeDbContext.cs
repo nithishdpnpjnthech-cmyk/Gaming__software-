@@ -211,7 +211,9 @@ public class GamingCafeDbContext : DbContext
             entity.Property(e => e.Hostname).HasColumnName("hostname").HasMaxLength(255);
             entity.Property(e => e.HardwareFingerprintHash).HasColumnName("hardware_fingerprint_hash").HasMaxLength(128);
             entity.Property(e => e.AgentVersion).HasColumnName("agent_version").HasMaxLength(30);
-            entity.Property(e => e.RegistrationStatus).HasColumnName("registration_status").HasMaxLength(20).HasDefaultValue("PENDING").IsRequired();
+            // A competing enrollment change must roll back the device and credential writes together.
+            entity.Property(e => e.RegistrationStatus).HasColumnName("registration_status").HasMaxLength(20).HasDefaultValue("PENDING").IsRequired().IsConcurrencyToken();
+            entity.Property(e => e.EnrollmentRevision).HasColumnName("enrollment_revision").HasDefaultValue(1).IsConcurrencyToken();
             entity.Property(e => e.ApprovedBy).HasColumnName("approved_by");
             entity.Property(e => e.ApprovedAt).HasColumnName("approved_at");
             entity.Property(e => e.IsMaintenance).HasColumnName("is_maintenance").HasDefaultValue(false);

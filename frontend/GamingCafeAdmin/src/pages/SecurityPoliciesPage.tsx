@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { devices as deviceService } from '../services/devices';
+import { apiClient } from '../services/api';
 import { commands as commandService } from '../services/commands';
 import { Device, SecurityEvent } from '../types';
 import { 

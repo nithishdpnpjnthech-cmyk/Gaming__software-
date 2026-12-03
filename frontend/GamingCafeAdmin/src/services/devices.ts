@@ -4,6 +4,7 @@ import { NotImplementedError, routes } from './routes';
 
 export interface PendingDevice {
   id: string;
+  enrollmentRevision: number;
   deviceCode: string;
   displayName: string;
   hostname: string | null;
@@ -40,9 +41,10 @@ export const devices = {
   async pending(signal?: AbortSignal) {
     return (await apiClient.get<PendingDevice[]>(routes.pendingDevices, { signal, timeout: 10000 })).data;
   },
-  async review(id: string, decision: 'approve' | 'reject') {
+  async review(id: string, decision: 'approve' | 'reject', enrollmentRevision?: number) {
     const path = decision === 'approve' ? routes.approveDevice(id) : routes.rejectDevice(id);
-    return (await apiClient.post(path, undefined, { timeout: 10000 })).data;
+    const params = enrollmentRevision === undefined ? undefined : { enrollmentRevision };
+    return (await apiClient.post(path, undefined, { timeout: 10000, params })).data;
   },
   async revoke(id: string) {
     return (await apiClient.post(routes.revokeDevice(id))).data;

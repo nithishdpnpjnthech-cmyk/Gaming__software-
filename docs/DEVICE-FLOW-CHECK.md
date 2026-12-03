@@ -70,3 +70,24 @@ ORDER BY d.device_code;
 | Frontend Node tests | 6 | 6 | 0 | 0 |
 
 The first regression run failed for stale JWT acceptance, missing ack notifications, incorrect offline text and absent HTTP retries. The cleanup test first failed because the maintenance script was absent. The requester-shape test and permanent HTTP rejection case already passed. The final .NET solution run used an isolated artifacts directory because the workspace API binaries were open. Both repository solutions reference the same four test projects. The four older projects under Tests/GamingCafe.*Tests are outside both solutions and reference missing src/ projects. Frontend checks used `npm.cmd test` and `npm.cmd run build` from `frontend/GamingCafeAdmin`.
+
+## A01 enrollment revision contract
+
+`GET /api/devices/approvals/pending` includes the positive integer
+`enrollmentRevision` for each row. Clients should capture the revision when
+they open confirmation and submit it as `?enrollmentRevision=<value>` on the
+existing bodyless approve or reject POST. Reviewing an outdated revision or
+omitting it on a protected attempt returns HTTP 409. Refresh the queue and
+open a new confirmation after a conflict.
+
+Legacy callers can still omit the revision for attempt 1. The migration
+requires an explicit revision for pre-upgrade pending entries, and any
+rejected device that registers again advances its revision while keeping its
+device ID and certificate binding. Repeating a registration that is still
+pending keeps the same revision.
+
+J01/K01 handoff for review: enrollment consumers should pass the captured
+revision, and floor or station consumers should refresh on the existing
+post-commit enrollment event without treating a pending revision as a new
+device or station identity. This note records the implemented contract and
+does not record owner approval.

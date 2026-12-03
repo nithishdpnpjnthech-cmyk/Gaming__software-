@@ -43,6 +43,7 @@ import { Sessions } from "./features/sessions/pages/Sessions";
 import { Billing } from "./features/billing/pages/Billing";
 import { useCafe } from "./services/cafe";
 import { QueryState } from "../../shared-ui/src/ui";
+import { readApiError, readLoginError } from "../../src/services/api-error";
 import { Food } from "./features/food/pages/Food";
 import { Members } from "./features/members/pages/Members";
 import { Bookings } from "./features/bookings/pages/Bookings";
@@ -98,7 +99,9 @@ const schema = z.object({
 function Login() {
   const navigate = useNavigate();
   const cache = useQueryClient();
-  const notify = useToasts((state) => state.notify);
+  const { search } = useLocation();
+  const [feedback, setFeedback] = useState<string | null>(null);
+  const reauthenticate = new URLSearchParams(search).get("reason") === "session";
   const signIn = useAuth((s) => s.signIn);
   const { register, handleSubmit, formState: { errors, isSubmitting } } =
     useForm<z.infer<typeof schema>>({ resolver: zodResolver(schema) });
@@ -109,6 +112,7 @@ function Login() {
         <section className="panel stack">
           <div className="login-brand"><span className="brand-logo-glow"><BrandLogo size="xl" showText /></span></div>
           <form className="stack" onSubmit={handleSubmit(async (values) => {
+            setFeedback("");
             try {
               const { data } = await apiClient.post<{
                 token: string;
@@ -118,7 +122,7 @@ function Login() {
                 : data.user.roles.includes("ADMIN") ? "Manager"
                 : data.user.roles.includes("STAFF") ? "Cashier" : undefined;
               if (!role) {
-                notify("You don't have permission to sign in to this dashboard.");
+                setFeedback("You don't have permission to sign in to this dashboard.");
                 return;
               }
               localStorage.setItem("gcms_token", data.token);
@@ -126,7 +130,7 @@ function Login() {
               cache.clear();
               signIn(data.user.username, role);
               navigate("/", { replace: true });
-            } catch { notify("Sign-in failed. Check your credentials and server connection."); }
+            } catch (error) { setFeedback(readLoginError(error)); }
           })}>
             <PageHeading title="Staff sign in" description="Sign in with your Gaming Cafe account." />
             <FormField label="Username" error={errors.username?.message}>
@@ -135,7 +139,9 @@ function Login() {
             <FormField label="Password" error={errors.password?.message}>
               <input type="password" autoComplete="current-password" {...register("password")} />
             </FormField>
-            <button className="primary" disabled={isSubmitting}>Sign in</button>
+            {feedback && <p role="alert">{feedback}</p>}
+            {feedback === null && reauthenticate && <p role="status">Your session is no longer valid. Please sign in again.</p>}
+            <button className="primary" disabled={isSubmitting}>{isSubmitting ? "Signing in?" : "Sign in"}</button>
           </form>
         </section>
       </div>
@@ -389,6 +395,7 @@ function Dashboard() {
   const closeCheckout = useSessionCheckout((s) => s.close);
   const query = useCafe();
   const data = query.data;
+  const loadError = query.isError ? readApiError(query.error) : undefined;
   const shift = data?.shifts?.[0];
   const permitted = (module: Module) =>
     !module.allowed || (!!user && module.allowed.includes(user.role));
@@ -474,7 +481,14 @@ function Dashboard() {
         signOut();
       }}
     >
-      <div className="muted" role="status">Live updates: {connection} · Some unconnected modules use local demo data.</div>
+      <div className="muted" role="status">Admin browser SignalR feed: {connection} · <a href="/operations.html">Backend operations</a> · Unconnected modules use local demo data.</div>
+      {data && !query.isError && connection !== "Connected" && (
+        <p role="status">Live updates are unavailable. Dashboard data still refreshes through the API.</p>
+      )}
+      {data && query.isError && <div className="row">
+        <p role="status">Dashboard data is stale. Showing the last successful update.</p>
+        <button className="secondary" disabled={query.isFetching} onClick={() => void query.refetch()}>Retry</button>
+      </div>}
       {data && starting && (
         <StartForm data={data} close={() => setStarting(false)} />
       )}
@@ -519,6 +533,9 @@ function Dashboard() {
             element={
               <QueryState
                 error={query.isError}
+                errorDetail={loadError?.correlationId
+                  ? `Dashboard data is unavailable. ${loadError.message} (Reference ${loadError.correlationId})`
+                  : loadError && `Dashboard data is unavailable. ${loadError.message}. Try again.`}
                 retry={() => void query.refetch()}
               />
             }

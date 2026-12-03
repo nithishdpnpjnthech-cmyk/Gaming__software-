@@ -5,17 +5,12 @@ import { Activity, Lock, Unlock, Power, RotateCw, Moon, Timer, Radio } from "luc
 import { DataTable, Drawer, EmptyState, FormField, Modal, PageHeading, QueryState, StatusBadge } from "../../../shared-ui/src/ui";
 import { useAuth, useToasts } from "../../../shared-ui/src/store";
 import { devices, type PendingDevice } from "../../../src/services/devices";
-import { deviceOperations } from "../services/device-operations";
+import { deviceOperations, deviceOperationsKeys as keys, devicePresenceNotice, deviceReviewError, refreshDeviceReview } from "../services/device-operations";
+import { useAuth as useBackendAuth } from "../../../src/contexts/AuthContext";
 import { commands } from "../../../src/services/commands";
 import { readApiError } from "../../../src/services/api-error";
 import type { AuditLog, Device, DeviceCommand } from "../../../src/types";
 
-const keys = {
-  pending: ["device-operations", "pending"],
-  devices: ["device-operations", "devices"],
-  audit: ["device-operations", "audit"],
-  history: ["device-operations", "history"],
-};
 const unsupported = "Not supported by the server yet";
 const time = (value?: string | null) => value ? new Date(value).toLocaleString() : "Unavailable";
 const presence = (device: Device) => device.isOnline ? "Online" : "Offline";
@@ -36,8 +31,8 @@ export function usePendingDevices({ enabled = true, announce = false } = {}) {
   return query;
 }
 
-function useDevices() {
-  return useQuery({ queryKey: keys.devices, queryFn: () => devices.list(), refetchInterval: 15000, retry: false });
+function useDevices(enabled = true) {
+  return useQuery({ queryKey: keys.devices, enabled, queryFn: () => devices.list(), refetchInterval: 15000, retry: false });
 }
 
 function useCanManage() {
@@ -68,10 +63,18 @@ export function ApiFailure({ error, retry, announce = true }: { error: unknown; 
   </div>;
 }
 
-function LoadState({ query }: { query: { isError: boolean; isPending: boolean; error: unknown; refetch: () => unknown } }) {
-  if (query.isError) return <ApiFailure error={query.error} retry={() => void query.refetch()} />;
+function LoadState({ query, announce = true }: { query: { isError: boolean; isPending: boolean; error: unknown; refetch: () => unknown }; announce?: boolean }) {
+  if (query.isError) return <ApiFailure error={query.error} retry={() => void query.refetch()} announce={announce} />;
   if (query.isPending) return <QueryState />;
   return null;
+}
+
+function InventoryState({ query }: { query: ReturnType<typeof useDevices> }) {
+  const notice = devicePresenceNotice(query.isError, query.data !== undefined);
+  return <>
+    {notice && <p role="status">{notice}</p>}
+    <LoadState query={query} announce={false} />
+  </>;
 }
 
 function Unavailable({ children, title = unsupported }: { children: ReactNode; title?: string }) {
@@ -133,7 +136,106 @@ function DeviceDetails({ id, close }: { id: string; close: () => void }) {
   </Drawer>;
 }
 
-type Review = { kind: "approve" | "reject" | "rename" | "revoke"; id: string; name: string };
+type Review = { kind: "approve" | "reject" | "rename" | "revoke"; id: string; name: string; enrollmentRevision?: number };
+
+function usePendingReviewPermissions() {
+  const roles = useBackendAuth().user?.roles ?? [];
+  const canReview = roles.includes("SUPER_ADMIN") || roles.includes("ADMIN");
+  return { canReview, canRead: canReview || roles.includes("STAFF") };
+}
+
+function DeviceReviewDialog({ review, busy, error, close, submit, disabled = false, children }: {
+  review: Review;
+  busy: boolean;
+  error: unknown;
+  close: () => void;
+  submit: () => void;
+  disabled?: boolean;
+  children?: ReactNode;
+}) {
+  const isPendingReview = review.kind === "approve" || review.kind === "reject";
+  const unavailable = isPendingReview ? deviceReviewError(error) : undefined;
+  return <Modal open title={review.kind[0].toUpperCase() + review.kind.slice(1) + " device"} onOpen={open => !open && !busy && close()}>
+    <form className="stack" onSubmit={event => { event.preventDefault(); if (!busy && !disabled && !unavailable) submit(); }}>
+      <p>{review.kind === "revoke" ? "Revoke access for " : review.kind === "reject" ? "Reject enrollment for " : "Device: "}{review.name}</p>
+      {children}
+      {unavailable ? <p role="alert">{unavailable}</p> : error != null && <ApiFailure error={error} />}
+      <div className="row">
+        <button className="primary" disabled={busy || disabled || !!unavailable}>{busy ? "Saving…" : "Confirm"}</button>
+        <button type="button" className="secondary" disabled={busy} onClick={close}>Cancel</button>
+      </div>
+    </form>
+  </Modal>;
+}
+
+export function PendingPcReviewPanel() {
+  const { canRead, canReview } = usePendingReviewPermissions();
+  const pending = usePendingDevices({ enabled: canRead });
+  const inventory = useDevices(canRead);
+  const cache = useQueryClient();
+  const notify = useToasts(s => s.notify);
+  const [review, setReview] = useState<Review>();
+  const [error, setError] = useState<unknown>();
+  const [busy, setBusy] = useState(false);
+  const submitting = useRef(false);
+  if (!canRead) return null;
+
+  const byId = new Map(inventory.data?.map(device => [device.id, device]));
+  const startReview = (kind: "approve" | "reject", device: PendingDevice) => {
+    setError(undefined);
+    setReview({ kind, id: device.id, name: `${device.displayName} (${device.deviceCode})`, enrollmentRevision: device.enrollmentRevision });
+  };
+  async function submit() {
+    if (!canReview || !review || (review.kind !== "approve" && review.kind !== "reject") || submitting.current) return;
+    if (!review.enrollmentRevision || !cache.getQueryData<PendingDevice[]>(keys.pending)?.some(device =>
+      device.id === review.id && device.enrollmentRevision === review.enrollmentRevision)) {
+      notify("The enrollment changed or is unavailable. Refresh the queue before reviewing.");
+      setReview(undefined);
+      await refreshDeviceReview(cache);
+      return;
+    }
+    submitting.current = true;
+    setBusy(true);
+    setError(undefined);
+    try {
+      await deviceOperations.review(review.id, review.kind, review.enrollmentRevision);
+      notify(review.kind === "approve" ? "Device approved." : "Device rejected.");
+      await refreshDeviceReview(cache);
+      setReview(undefined);
+    } catch (failure) {
+      setError(failure);
+      await refreshDeviceReview(cache);
+    } finally {
+      submitting.current = false;
+      setBusy(false);
+    }
+  }
+
+  return <section className="panel stack device-operations" aria-label="Pending PC approvals">
+    <h2>Pending PC approvals</h2>
+    <LoadState query={pending} announce={false} />
+    {inventory.isPending && <p role="status">Loading last-seen information…</p>}
+    {inventory.isError && <ApiFailure error={inventory.error} retry={() => void inventory.refetch()} announce={false} />}
+    {pending.data?.length === 0 && <EmptyState title="No pending devices" />}
+    {pending.data && pending.data.length > 0 && <DataTable rows={pending.data} columns={[
+      { label: "Device name", value: device => device.displayName },
+      { label: "Device code", value: device => device.deviceCode },
+      { label: "Hostname", value: device => device.hostname ?? "Unavailable" },
+      { label: "Last seen", value: device => {
+        const inventoryDevice = byId.get(device.id);
+        if (!inventoryDevice) return "Unavailable";
+        const value = inventoryDevice.status?.lastSeenAt;
+        return value ? time(value) : "No heartbeat recorded";
+      } },
+      { label: "Registered", value: device => time(device.createdAt) },
+    ]} actions={canReview ? device => <div className="row">
+      <button className="primary" disabled={busy || pending.isError} onClick={() => startReview("approve", device)}>Approve</button>
+      <button className="secondary" disabled={busy || pending.isError} onClick={() => startReview("reject", device)}>Reject</button>
+    </div> : undefined} />}
+    {review && <DeviceReviewDialog review={review} busy={busy} error={error} disabled={!canReview}
+      close={() => setReview(undefined)} submit={() => void submit()} />}
+  </section>;
+}
 
 export function DeviceApproval() {
   const pending = usePendingDevices();
@@ -141,6 +243,7 @@ export function DeviceApproval() {
   const cache = useQueryClient();
   const notify = useToasts(s => s.notify);
   const canManage = useCanManage();
+  const { canReview } = usePendingReviewPermissions();
   const [tab, setTab] = useState("Pending");
   const [filter, setFilter] = useState("All");
   const [search, setSearch] = useState("");
@@ -148,6 +251,7 @@ export function DeviceApproval() {
   const [review, setReview] = useState<Review>();
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
+  const submitting = useRef(false);
   const [reviewError, setReviewError] = useState<unknown>();
   const all = inventory.data ?? [];
   const pendingRows = pending.data ?? [];
@@ -158,12 +262,25 @@ export function DeviceApproval() {
     searchDevice(device, search) && (filter === "All" || presence(device) === filter));
   const cards = pendingRows.filter(device => searchDevice(device, search) && filter !== "Online");
   const startReview = (kind: Review["kind"], device: Device | PendingDevice) => {
-    setReview({ kind, id: device.id, name: device.displayName });
+    setReview({
+      kind, id: device.id, name: device.displayName,
+      enrollmentRevision: "enrollmentRevision" in device ? device.enrollmentRevision : undefined,
+    });
     setName(kind === "rename" ? device.displayName : "");
     setReviewError(undefined);
   };
   async function submit() {
-    if (!review || !canManage || busy) return;
+    if (!review || submitting.current) return;
+    const isPendingReview = review.kind === "approve" || review.kind === "reject";
+    if (!(isPendingReview ? canReview : canManage) || (review.kind === "rename" && !name.trim())) return;
+    if (isPendingReview && (!review.enrollmentRevision || !cache.getQueryData<PendingDevice[]>(keys.pending)?.some(device =>
+      device.id === review.id && device.enrollmentRevision === review.enrollmentRevision))) {
+      notify("The enrollment changed or is unavailable. Refresh the queue before reviewing.");
+      setReview(undefined);
+      await refreshDeviceReview(cache);
+      return;
+    }
+    submitting.current = true;
     setBusy(true);
     setReviewError(undefined);
     try {
@@ -172,7 +289,7 @@ export function DeviceApproval() {
       } else if (review.kind === "revoke") {
         await devices.revoke(review.id);
       } else {
-        await deviceOperations.review(review.id, review.kind);
+        await deviceOperations.review(review.id, review.kind, review.enrollmentRevision);
         if (review.kind === "approve" && name.trim() && name.trim() !== review.name) {
           setReview({ ...review, kind: "rename" });
           notify("Device approved.");
@@ -186,8 +303,14 @@ export function DeviceApproval() {
     } catch (error) {
       setReviewError(error);
     } finally {
+      if (isPendingReview) {
+        await refreshDeviceReview(cache);
+        void cache.invalidateQueries({ queryKey: keys.audit });
+      } else {
+        void cache.invalidateQueries({ queryKey: ["device-operations"] });
+      }
+      submitting.current = false;
       setBusy(false);
-      void cache.invalidateQueries({ queryKey: ["device-operations"] });
     }
   }
   const tabs = ["Pending", "Approved", "Rejected and Revoked", "All"];
@@ -202,7 +325,7 @@ export function DeviceApproval() {
       {["All", "Online", "Offline"].map(value => <button key={value} className={filter === value ? "primary" : "secondary"}
         aria-pressed={filter === value} onClick={() => setFilter(value)}>{value === "All" ? "Any presence" : value}</button>)}
     </div>
-    <LoadState query={tab === "Pending" ? pending : inventory} />
+    {tab === "Pending" ? <LoadState query={pending} /> : <InventoryState query={inventory} />}
     {tab === "Pending" && pending.data && (cards.length ? <div className="device-card-grid">{cards.map(device => {
       const nic = device.networkInterfaces.find(item => item.isPrimary) ?? device.networkInterfaces[0];
       const minutes = Math.max(0, Math.floor((Date.now() - Date.parse(device.createdAt)) / 60000));
@@ -217,7 +340,7 @@ export function DeviceApproval() {
           <div><dt>First seen</dt><dd>{minutes < 1 ? "Just now" : minutes + " min ago"}</dd></div>
         </dl>
         <div className="row">
-          {canManage && <><button className="primary" onClick={() => startReview("approve", device)}>Approve</button>
+          {canReview && <><button className="primary" onClick={() => startReview("approve", device)}>Approve</button>
             <button className="secondary" onClick={() => startReview("reject", device)}>Reject</button></>}
           <button className="secondary" onClick={() => setDetails(device.id)}>View details</button>
         </div>
@@ -241,16 +364,13 @@ export function DeviceApproval() {
     </details>} />}
     <p className="device-muted">Station assignment and device deletion — Not available on the server yet.</p>
     {details && <DeviceDetails id={details} close={() => setDetails("")} />}
-    {review && <Modal open title={review.kind[0].toUpperCase() + review.kind.slice(1) + " device"} onOpen={open => !open && !busy && setReview(undefined)}>
-      <form className="stack" onSubmit={event => { event.preventDefault(); void submit(); }}>
-        <p>{review.kind === "revoke" ? "Revoke access for " : review.kind === "reject" ? "Reject enrollment for " : "Device: "}{review.name}</p>
+    {review && <DeviceReviewDialog review={review} busy={busy} error={reviewError}
+      disabled={review.kind === "rename" ? !name.trim() : (review.kind === "approve" || review.kind === "reject") && !canReview}
+      close={() => setReview(undefined)} submit={() => void submit()}>
         {(review.kind === "approve" || review.kind === "rename") && <FormField label={review.kind === "approve" ? "Display name (optional)" : "Display name"}>
           <input value={name} onChange={event => setName(event.target.value)} />
         </FormField>}
-        {reviewError != null && <ApiFailure error={reviewError} />}
-        <button className="primary" disabled={busy || (review.kind === "rename" && !name.trim())}>{busy ? "Saving…" : "Confirm"}</button>
-      </form>
-    </Modal>}
+    </DeviceReviewDialog>}
   </section>;
 }
 
@@ -364,14 +484,14 @@ export function RemoteCommands() {
             <button className="secondary" onClick={() => setSelected(visible.filter(device => device.isOnline && device.registrationStatus === "APPROVED").slice(0, 50).map(device => device.id))}>Select all online</button>
             <button className="secondary" onClick={() => setSelected([])}>Clear</button>
           </div>}
-          <LoadState query={inventory} />
+          <InventoryState query={inventory} />
           {inventory.data && !visible.length && <p>No devices match these filters.</p>}
           <div className="stack device-targets">
             {visible.map(device => <label key={device.id} className="device-target">
               <input type={canManage ? "checkbox" : "radio"} name={canManage ? undefined : "history-device"}
                 disabled={busy || (canManage && (device.registrationStatus !== "APPROVED" || (selected.length >= 50 && !selected.includes(device.id))))}
                 checked={selected.includes(device.id)} onChange={() => canManage ? toggle(device.id) : setSelected([device.id])} />
-              <span>{device.displayName}<small>{device.deviceCode} / {presence(device)} / {device.registrationStatus}</small></span>
+              <span>{device.displayName}<small>{device.deviceCode} / {presence(device)} / {device.registrationStatus}</small><small>Last seen {time(device.status?.lastSeenAt)}</small></span>
             </label>)}
           </div>
           {canManage && <small>{targets.length} selected / 50 maximum</small>}

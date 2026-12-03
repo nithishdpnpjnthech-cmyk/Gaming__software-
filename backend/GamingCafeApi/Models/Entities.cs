@@ -88,6 +88,7 @@ public class Device
     public string? HardwareFingerprintHash { get; set; }
     public string? AgentVersion { get; set; }
     public string RegistrationStatus { get; set; } = "PENDING"; // PENDING, APPROVED, REJECTED, REVOKED
+    public int EnrollmentRevision { get; set; } = 1;
     public Guid? ApprovedBy { get; set; }
     public User? ApprovedByUser { get; set; }
     public DateTime? ApprovedAt { get; set; }

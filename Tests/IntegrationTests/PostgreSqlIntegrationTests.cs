@@ -357,8 +357,11 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
         }
         finally
         {
+            await using var cleanup = await db.Database.BeginTransactionAsync();
             await db.AuditLogs.Where(a => a.TargetId == device.Id).ExecuteDeleteAsync();
+            await db.Stations.Where(s => s.DeviceId == device.Id).ExecuteDeleteAsync();
             await db.Devices.Where(d => d.Id == device.Id).ExecuteDeleteAsync();
+            await cleanup.CommitAsync();
         }
     }
 }

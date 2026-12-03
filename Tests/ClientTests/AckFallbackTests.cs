@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Logging.Abstractions;
 using System.Net;
 using System.Net.Http;
 using GamingCafe.ClientAgent.Communication;
@@ -16,7 +17,7 @@ public class AckFallbackTests
         using var http = new HttpClient(handler);
         var config = new Mock<IAgentConfigurationStore>();
         config.SetupGet(store => store.Config).Returns(new AgentConfig { ServerHost = "station.test" });
-        var client = new ApiClient(http, config.Object);
+        var client = new ApiClient(http, config.Object, NullLogger<ApiClient>.Instance);
         Assert.True(await client.AcknowledgeCommandAsync(new CommandAckDto(), "device-token"));
         Assert.Equal(3, handler.Attempts);
     }
@@ -28,7 +29,7 @@ public class AckFallbackTests
         using var http = new HttpClient(handler);
         var config = new Mock<IAgentConfigurationStore>();
         config.SetupGet(store => store.Config).Returns(new AgentConfig { ServerHost = "station.test" });
-        var client = new ApiClient(http, config.Object);
+        var client = new ApiClient(http, config.Object, NullLogger<ApiClient>.Instance);
         Assert.False(await client.AcknowledgeCommandAsync(new CommandAckDto(), "device-token"));
         Assert.Equal(1, handler.Attempts);
     }

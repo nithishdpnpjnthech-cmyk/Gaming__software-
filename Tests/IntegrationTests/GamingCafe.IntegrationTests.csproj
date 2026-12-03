@@ -39,7 +39,11 @@
           Link="BranchFoundation/branch_foundation.sql" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
   <ItemGroup>
-    <None Include="..\..\Database\Scripts\07_stations.sql;..\..\Database\Scripts\07_stations_rollback.sql"
+    <None Include="..\..\Database\Scripts\07_stations.sql;..\..\Database\Scripts\07_stations_rollback.sql;..\..\Database\Scripts\07_invoice_tax_snapshot.sql"
+          Link="BranchFoundation/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\..\Database\Scripts\08_notification_outbox_and_maintenance.sql"
+          Link="BranchFoundation/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\..\Database\Scripts\09_enrollment_revision.sql"
           Link="BranchFoundation/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <None Update="Fixtures\stations.sql"
           Link="BranchFoundation/stations.sql" CopyToOutputDirectory="PreserveNewest" />

@@ -2,6 +2,7 @@ import { useAuth } from '../contexts/AuthContext';
 import { NotImplementedError, routes } from '../services/routes';
 import React, { useEffect, useState } from 'react';
 import { devices as deviceService } from '../services/devices';
+import { apiClient } from '../services/api';
 import { commands as commandService } from '../services/commands';
 import { Device } from '../types';
 import {
@@ -98,6 +99,34 @@ export const DevicesPage: React.FC = () => {
       fetchDevices();
     } catch (err: any) {
       setMessage(`Failed to update maintenance mode: ${err.response?.data?.message || err.message}`);
+    } finally {
+      setIsActionLoading(false);
+    }
+  };
+
+  const openDetails = async (id: string) => {
+    setIsActionLoading(true);
+    setMessage('');
+    try {
+      setSelectedDevice(await deviceService.get(id));
+    } catch {
+      setMessage('Could not load device details.');
+    } finally {
+      setIsActionLoading(false);
+    }
+  };
+
+  const rename = async (device: Device) => {
+    const displayName = window.prompt('Device display name', device.displayName)?.trim();
+    if (!displayName || displayName === device.displayName) return;
+    setIsActionLoading(true);
+    setMessage('');
+    try {
+      const updated = await deviceService.rename(device.id, displayName);
+      setSelectedDevice(current => current?.id === updated.id ? { ...current, ...updated } : current);
+      await fetchDevices();
+    } catch (err: any) {
+      setMessage(err.response?.data?.message || 'Could not rename device.');
     } finally {
       setIsActionLoading(false);
     }

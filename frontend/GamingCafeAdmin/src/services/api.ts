@@ -26,14 +26,13 @@ apiClient.interceptors.request.use((config) => {
 apiClient.interceptors.response.use(
   (response) => response,
   (error) => {
-    if (error.response?.status === 401) {
+    if (error.response?.status === 401 && error.config?.url !== '/auth/login') {
       localStorage.removeItem('gcms_token');
       localStorage.removeItem('gcms_user');
       const isOperations = window.location.pathname.endsWith('/operations.html');
       const login = isOperations ? '/operations.html#/login' : '/login';
-      if (String(error.config?.url) !== '/auth/login' &&
-          window.location.pathname + window.location.hash !== login) {
-        window.location.href = login;
+      if (window.location.pathname + window.location.hash !== login) {
+        window.location.href = isOperations ? login : "/login?reason=session";
       }
     }
     return Promise.reject(error);

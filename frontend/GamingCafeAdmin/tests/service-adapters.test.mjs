@@ -15,7 +15,7 @@ const entry = path.join(directory, 'adapters.cjs');
 await build({
   stdin: {
     resolveDir: fileURLToPath(new URL('../', import.meta.url)),
-    contents: "export { apiClient } from './src/services/api'; export { devices } from './src/services/devices'; export { commands } from './src/services/commands'; export { NotImplementedError } from './src/services/routes'; export { deviceOperations } from './AdminDashboard/src/services/device-operations'; export { readApiError } from './src/services/api-error'; export { AxiosError } from 'axios';",
+    contents: "export { apiClient } from './src/services/api'; export { devices } from './src/services/devices'; export { commands } from './src/services/commands'; export { NotImplementedError } from './src/services/routes'; export { deviceOperations } from './AdminDashboard/src/services/device-operations'; export { readApiError, readLoginError } from './src/services/api-error'; export { subscribeToLiveUpdates } from './AdminDashboard/src/services/live'; export { devicePresenceNotice } from './AdminDashboard/src/services/device-operations'; export { AxiosError } from 'axios';",
   },
   bundle: true,
   platform: 'node',
@@ -26,7 +26,7 @@ await build({
 
 globalThis.window = { location: { origin: 'https://console.example' } };
 globalThis.localStorage = { getItem: () => 'test-token' };
-const { apiClient, devices, commands, NotImplementedError, deviceOperations, readApiError, AxiosError } = createRequire(import.meta.url)(entry);
+const { apiClient, devices, commands, NotImplementedError, deviceOperations, readApiError, readLoginError, subscribeToLiveUpdates, devicePresenceNotice, AxiosError } = createRequire(import.meta.url)(entry);
 
 // Mirrors the API controller response projections, with test identifiers and timestamps.
 const id = '11111111-1111-1111-1111-111111111111';
@@ -108,10 +108,10 @@ test('unavailable operations throw a typed error without issuing an HTTP request
 
 test('page operations load pending devices and review them using bodyless requests', async () => {
   await check(() => deviceOperations.pending(), 'get', '/devices/approvals/pending', captured.pending);
-  await check(() => deviceOperations.review(id, 'approve'), 'post', '/devices/approvals/' + id + '/approve',
-    captured.approve);
-  await check(() => deviceOperations.review(id, 'reject'), 'post', '/devices/approvals/' + id + '/reject',
-    captured.reject);
+  await check(() => deviceOperations.review(id, 'approve', 2), 'post', '/devices/approvals/' + id + '/approve',
+    captured.approve, { params: { enrollmentRevision: 2 } });
+  await check(() => deviceOperations.review(id, 'reject', 2), 'post', '/devices/approvals/' + id + '/reject',
+    captured.reject, { params: { enrollmentRevision: 2 } });
 });
 
 test('page dispatch uses the single route and retains each result from a mixed bulk response', async () => {
@@ -135,3 +135,156 @@ test('page errors preserve correlation IDs and format transport and permission f
     "You don't have permission for this action");
   assert.equal(readApiError(new AxiosError('Network Error')).message, "Can't reach the server");
 });
+
+
+test('presence events refresh inventory after one debounce and recover on reconnect', async () => {
+  const original = globalThis.window;
+  const timers = new Map();
+  const handlers = new Map();
+  const callbacks = {};
+  const invalidated = [];
+  const states = [];
+  const hub = {
+    state: 'Disconnected',
+    async start() { this.state = 'Connected'; },
+    async stop() { this.state = 'Disconnected'; },
+    on: (name, callback) => handlers.set(name, callback),
+    off: name => handlers.delete(name),
+    onreconnecting: callback => { callbacks.reconnecting = callback; },
+    onreconnected: callback => { callbacks.reconnected = callback; },
+    onclose: callback => { callbacks.close = callback; },
+  };
+  globalThis.window = {
+    ...original,
+    setTimeout(callback, delay) {
+      assert.equal(delay, 1000);
+      const id = Symbol();
+      timers.set(id, callback);
+      return id;
+    },
+    clearTimeout: id => timers.delete(id),
+    setInterval(callback, delay) {
+      assert.equal(delay, 15000);
+      callbacks.retry = callback;
+      return 1;
+    },
+    clearInterval: () => { delete callbacks.retry; },
+  };
+  const flush = () => {
+    assert.equal(timers.size, 1);
+    const [id, callback] = timers.entries().next().value;
+    timers.delete(id);
+    callback();
+  };
+  const cache = { invalidateQueries: ({ queryKey }) => invalidated.push(queryKey.join('/')) };
+  const dispose = subscribeToLiveUpdates(hub, cache, state => states.push(state));
+  try {
+    await Promise.resolve();
+    flush();
+    invalidated.length = 0;
+    for (const event of ['DeviceConnected', 'DeviceDisconnected', 'HeartbeatReceived', 'DeviceStatusChanged']) {
+      handlers.get('CommandAcknowledged')();
+      handlers.get(event)();
+      handlers.get(event)();
+      assert.deepEqual(invalidated, []);
+      flush();
+      assert.deepEqual(invalidated.splice(0), ['device-operations/devices', 'cafe']);
+    }
+
+    callbacks.reconnecting();
+    callbacks.reconnected();
+    assert.deepEqual(states, ['Connected', 'Reconnecting', 'Connected']);
+    assert.deepEqual(invalidated.splice(0), ['device-operations/pending', 'device-operations/devices']);
+    flush();
+    assert.deepEqual(invalidated.splice(0), ['cafe']);
+
+    handlers.get('DeviceEnrollmentChanged')();
+    assert.deepEqual(invalidated.splice(0), ['device-operations/pending', 'device-operations/devices']);
+    flush();
+    assert.deepEqual(invalidated.splice(0), ['cafe']);
+
+    hub.state = 'Disconnected';
+    callbacks.close();
+    callbacks.retry();
+    await Promise.resolve();
+    assert.deepEqual(states.slice(-2), ['Offline', 'Connected']);
+    assert.deepEqual(invalidated.splice(0), ['device-operations/pending', 'device-operations/devices']);
+  } finally {
+    dispose();
+    globalThis.window = original;
+  }
+  assert.equal(timers.size, 0);
+  assert.equal(handlers.size, 0);
+});
+
+test('device presence distinguishes stale cached data from unavailable data and clears on recovery', () => {
+  assert.match(devicePresenceNotice(true, true), /stale.*last confirmed/);
+  assert.match(devicePresenceNotice(true, false), /unavailable/);
+  assert.equal(devicePresenceNotice(false, true), null);
+  assert.equal(devicePresenceNotice(false, false), null);
+});
+
+
+test('login errors explain rejected credentials, permissions, throttling and outages', async () => {
+  const cases = [
+    [401, /Invalid username or password.*inactive/],
+    [403, /permission to sign in/],
+    [429, /Too many sign-in attempts/],
+    [503, /sign-in server is unavailable/],
+    [undefined, /sign-in server is unavailable/],
+  ];
+
+  for (const [status, message] of cases) {
+    const values = { gcms_token: 'saved-token', gcms_user: 'saved-user' };
+    const location = { origin: 'https://console.example', pathname: '/login', hash: '', href: '/login' };
+    await withRejectedRequest(status, location, values, async () => {
+      await assert.rejects(apiClient.post('/auth/login', {}), error => {
+        assert.match(readLoginError(error), message);
+        return true;
+      });
+      assert.equal(location.href, '/login');
+      assert.deepEqual(values, { gcms_token: 'saved-token', gcms_user: 'saved-user' });
+    });
+  }
+});
+
+test('only protected 401 clears the session and redirects to the correct sign-in form', async () => {
+  for (const [pathname, hash, status, redirect] of [
+    ['/devices', '', 401, '/login?reason=session'],
+    ['/operations.html', '#/devices', 401, '/operations.html#/login'],
+    ['/devices', '', 403, undefined],
+    ['/devices', '', 429, undefined],
+    ['/devices', '', 503, undefined],
+    ['/devices', '', undefined, undefined],
+  ]) {
+    const values = { gcms_token: 'saved-token', gcms_user: 'saved-user' };
+    const location = { origin: 'https://console.example', pathname, hash, href: pathname + hash };
+    await withRejectedRequest(status, location, values, async () => {
+      await assert.rejects(apiClient.get('/devices'));
+      assert.equal(location.href, redirect ?? pathname + hash);
+      assert.deepEqual(values, redirect ? {} : { gcms_token: 'saved-token', gcms_user: 'saved-user' });
+    });
+  }
+});
+
+async function withRejectedRequest(status, location, values, run) {
+  const originalWindow = globalThis.window;
+  const originalStorage = globalThis.localStorage;
+  const originalAdapter = apiClient.defaults.adapter;
+  globalThis.window = { location };
+  globalThis.localStorage = {
+    getItem: key => values[key],
+    removeItem: key => { delete values[key]; },
+  };
+  apiClient.defaults.adapter = async config => {
+    const response = status === undefined ? undefined : { status, data: {}, headers: {}, config };
+    throw new AxiosError('request failed', undefined, config, undefined, response);
+  };
+  try {
+    await run();
+  } finally {
+    globalThis.window = originalWindow;
+    globalThis.localStorage = originalStorage;
+    apiClient.defaults.adapter = originalAdapter;
+  }
+}

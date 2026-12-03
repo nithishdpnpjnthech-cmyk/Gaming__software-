@@ -36,6 +36,7 @@ import { ArenaSlot } from "../components/ArenaSlot";
 import { ArenaDetails } from "../components/ArenaDetails";
 import { ArenaViews } from "../components/ArenaViews";
 import { StartForm } from "../../sessions/components/StartForm";
+import { PendingPcReviewPanel } from "../../device-operations";
 import {
   bookingTime,
   stationLabel,
@@ -279,6 +280,7 @@ export function Floor({ data }: { data: Cafe }) {
         <LayoutEditor data={data} close={() => setEditing(false)} />
       ) : (
         <>
+          <PendingPcReviewPanel />
           <section
             className="panel arena-toolbar stack"
             aria-label="Floor controls"

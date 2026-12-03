@@ -1,57 +1,79 @@
+import { deviceOperationsKeys } from "./device-operations";
 import { devices } from "../../../src/services/devices";
 import { routes } from "../../../src/services/routes";
 import { useToasts } from "../../../shared-ui/src/store";
 import { useEffect, useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
-import { getSignalRConnection, startSignalR, subscribeSignalRState } from "../../../src/services/signalr";
-import { apiClient } from "../../../src/services/api";
-import type { DashboardSummary, Device, GamingSession } from "../../../src/types";
+import { useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { HubConnectionBuilder, HubConnectionState, type HubConnection } from "@microsoft/signalr";
+import { API_BASE, apiClient } from "../../../src/services/api";
+import type { DashboardSummary, GamingSession } from "../../../src/types";
 import type { Cafe, Session } from "../types";
 import { floorLayout } from "../../../shared-ui/src/floor";
 import axios from "axios";
 
-const events = [
-  "DeviceConnected",
-  "DeviceDisconnected",
-  "DeviceStatusChanged",
-  "HeartbeatReceived",
-  "CommandAcknowledged",
-  "ExtensionRequestReceived",
-  "ExtensionReviewed",
-  "ActiveSessionsUpdated",
-  "KioskStateUpdated",
-];
+const presenceEvents = ["DeviceConnected", "DeviceDisconnected", "DeviceStatusChanged", "HeartbeatReceived"];
+const cafeEvents = ["CommandAcknowledged", "ExtensionRequestReceived"];
+
+export function subscribeToLiveUpdates(hub: HubConnection, cache: QueryClient, setState: (state: string) => void) {
+  let disposed = false;
+  let refresh: number | undefined;
+  let refreshInventory = false;
+
+  const scheduleRefresh = () => {
+    if (disposed || refresh !== undefined) return;
+    refresh = window.setTimeout(() => {
+      refresh = undefined;
+      if (refreshInventory) {
+        refreshInventory = false;
+        void cache.invalidateQueries({ queryKey: deviceOperationsKeys.devices }, { cancelRefetch: false });
+      }
+      void cache.invalidateQueries({ queryKey: ["cafe"] });
+    }, 1000);
+  };
+  const invalidatePresence = () => {
+    refreshInventory = true;
+    scheduleRefresh();
+  };
+  const invalidateEnrollment = () => {
+    if (disposed) return;
+    void cache.invalidateQueries({ queryKey: deviceOperationsKeys.pending });
+    void cache.invalidateQueries({ queryKey: deviceOperationsKeys.devices });
+    scheduleRefresh();
+  };
+  const change = (value: string) => { if (!disposed) setState(value); };
+  presenceEvents.forEach(event => hub.on(event, invalidatePresence));
+  cafeEvents.forEach(event => hub.on(event, scheduleRefresh));
+  hub.on("DeviceEnrollmentChanged", invalidateEnrollment);
+  hub.onreconnecting(() => change("Reconnecting"));
+  hub.onreconnected(() => { change("Connected"); invalidateEnrollment(); });
+  hub.onclose(() => change("Offline"));
+  const start = async () => {
+    if (hub.state !== HubConnectionState.Disconnected || disposed) return;
+    try { await hub.start(); change("Connected"); invalidateEnrollment(); }
+    catch { change("Offline"); }
+  };
+  void start();
+  const retry = window.setInterval(() => void start(), 15000);
+  return () => {
+    disposed = true;
+    window.clearInterval(retry);
+    window.clearTimeout(refresh);
+    presenceEvents.forEach(event => hub.off(event, invalidatePresence));
+    cafeEvents.forEach(event => hub.off(event, scheduleRefresh));
+    hub.off("DeviceEnrollmentChanged", invalidateEnrollment);
+    void hub.stop().catch(() => undefined);
+  };
+}
 
 export function useLiveUpdates() {
   const cache = useQueryClient();
   const [state, setState] = useState("Connecting");
   useEffect(() => {
-    let disposed = false;
-    let refresh: number | undefined;
-    const hub = getSignalRConnection();
-    const invalidate = () => {
-      if (disposed || refresh !== undefined) return;
-      refresh = window.setTimeout(() => {
-        refresh = undefined;
-        void cache.invalidateQueries({ queryKey: ["cafe"] });
-      }, 1000);
-    };
-    const change = (value: string) => { if (!disposed) setState(value); };
-    events.forEach(event => hub.on(event, invalidate));
-    const unsubscribe = subscribeSignalRState(value => { change(value); if (value === "Connected") invalidate(); });
-    const start = async () => {
-      if (disposed) return;
-      await startSignalR(() => change("Connected"));
-    };
-    void start();
-    const retry = window.setInterval(() => void start(), 15000);
-    return () => {
-      disposed = true;
-      window.clearInterval(retry);
-      window.clearTimeout(refresh);
-      events.forEach(event => hub.off(event, invalidate));
-      unsubscribe();
-    };
+    const hub = new HubConnectionBuilder()
+      .withUrl(`${API_BASE}${routes.deviceHub}`, { accessTokenFactory: () => localStorage.getItem("gcms_token") ?? "" })
+      .withAutomaticReconnect()
+      .build();
+    return subscribeToLiveUpdates(hub, cache, setState);
   }, [cache]);
   return state;
 }
@@ -59,7 +81,7 @@ export function useLiveUpdates() {
 type Customer = { id: string; name: string; phone: string | null; isActive: boolean; createdAtUtc: string };
 
 export async function loadLiveCafe(data: Cafe): Promise<Cafe> {
-  const [stations, sessions, active, customers, summary, payments] = await Promise.all([
+  const [deviceList, sessions, active, customers, summary, payments] = await Promise.all([
     devices.list(),
     apiClient.get<GamingSession[]>("/sessions", { params: { limit: 100 } }),
     apiClient.get<GamingSession[]>("/sessions/active"),
@@ -79,7 +101,7 @@ export async function loadLiveCafe(data: Cafe): Promise<Cafe> {
     remaining: session.remainingSeconds * 1000,
     amount: session.totalAmount,
   }));
-  const stations: Cafe["stations"] = devices.data.filter(device => device.registrationStatus === "APPROVED").map(device => ({
+  const stations: Cafe["stations"] = deviceList.filter(device => device.registrationStatus === "APPROVED").map(device => ({
     id: device.id,
     name: device.displayName || device.deviceCode,
     type: "PC",

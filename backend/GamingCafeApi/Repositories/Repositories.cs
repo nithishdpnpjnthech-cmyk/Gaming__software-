@@ -134,6 +134,16 @@ public class DeviceRepository : IDeviceRepository
         await _db.SaveChangesAsync(ct);
     }
 
+    public async Task SaveEnrollmentReviewAsync(AuditLog auditLog, SecurityEvent? securityEvent, CancellationToken ct = default)
+    {
+        // GetByIdAsync tracks the device and its credentials in this context.
+        // Save the review, including the audit records, in one EF transaction.
+        _db.AuditLogs.Add(auditLog);
+        if (securityEvent is not null)
+            _db.SecurityEvents.Add(securityEvent);
+        await _db.SaveChangesAsync(ct);
+    }
+
     public async Task<DeviceCredential?> GetCredentialByThumbprintAsync(string thumbprint, CancellationToken ct = default)
         => await _db.DeviceCredentials
             .Include(c => c.Device)

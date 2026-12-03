@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { useLocation } from 'react-router-dom';
 import { apiClient } from '../services/api';
+import { devices as deviceService } from '../services/devices';
 import { getSignalRConnection, startSignalR } from '../services/signalr';
 import { Device, GamingSession, SessionPackage, SessionExtensionRequest } from '../types';
 import { 

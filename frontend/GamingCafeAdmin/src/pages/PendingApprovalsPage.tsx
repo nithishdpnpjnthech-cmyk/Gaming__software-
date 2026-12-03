@@ -51,6 +51,10 @@ export const PendingApprovalsPage: React.FC = () => {
 
   const handleDecision = async (device: PendingDevice, decision: 'approve' | 'reject') => {
     if (!canReview || isLoading || loadError || actionInProgress.current) return;
+    if (!device.enrollmentRevision) {
+      setNotice({ text: 'The enrollment revision is unavailable. Refresh the queue before reviewing.', error: true });
+      return;
+    }
     const label = decision === 'approve' ? 'Approve' : 'Reject';
     if (!window.confirm(`${label} ${device.displayName} (${device.deviceCode})?`)) return;
     actionInProgress.current = true;
@@ -59,14 +63,16 @@ export const PendingApprovalsPage: React.FC = () => {
     request.current?.abort();
     request.current = undefined;
     try {
-      await deviceService.review(device.id, decision);
+      await deviceService.review(device.id, decision, device.enrollmentRevision);
       setDevices(current => current.filter(item => item.id !== device.id));
       setNotice({ text: `${device.displayName} was ${decision === 'approve' ? 'approved' : 'rejected'}.` });
     } catch (err) {
       const status = isAxiosError(err) ? err.response?.status : undefined;
       const text = status === 403
         ? 'You do not have permission to review devices.'
-        : status === 404
+        : status === 409
+          ? 'This enrollment changed or was already reviewed. Check the refreshed queue.'
+          : status === 404
           ? 'The server could not find this device for review. The queue is being refreshed.'
           : `Could not confirm the result for ${device.displayName}. Check the refreshed queue before retrying.`;
       setNotice({ text, error: true });

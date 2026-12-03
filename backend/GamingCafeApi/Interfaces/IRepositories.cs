@@ -25,6 +25,7 @@ public interface IDeviceRepository
     Task<List<Device>> GetAllAsync(string? status = null, CancellationToken ct = default);
     Task AddAsync(Device device, CancellationToken ct = default);
     Task UpdateAsync(Device device, CancellationToken ct = default);
+    Task SaveEnrollmentReviewAsync(AuditLog auditLog, SecurityEvent? securityEvent, CancellationToken ct = default);
     Task<DeviceCredential?> GetCredentialByThumbprintAsync(string thumbprint, CancellationToken ct = default);
     Task<DeviceCredential?> GetActiveCredentialByDeviceIdAsync(Guid deviceId, CancellationToken ct = default);
     Task AddCredentialAsync(DeviceCredential credential, CancellationToken ct = default);
