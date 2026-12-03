@@ -168,6 +168,9 @@ if (string.IsNullOrWhiteSpace(jwtSecret) || jwtSecret.Contains("ReplaceInProduct
     if (!useInMemory)
         throw new InvalidOperationException("Jwt:SecretKey must be configured via User Secrets or Environment Variables.");
     jwtSecret = "GamingCafeTestOnlySecretKey_DoNotUseInProduction_32Bytes!";
+    // JwtTokenService reads Jwt:SecretKey as well; share the in-memory fallback so the tokens it issues
+    // (staff and device) validate against the bearer handler configured below.
+    builder.Configuration["Jwt:SecretKey"] = jwtSecret;
 }
 if (builder.Environment.IsProduction() && Encoding.UTF8.GetByteCount(jwtSecret) < 32)
     throw new InvalidOperationException("Production JWT signing key must be at least 32 bytes.");
@@ -253,6 +256,14 @@ builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddOpenApi();
 
 var app = builder.Build();
+
+if (useInMemory)
+{
+    // Development-only: the in-memory database has no SQL seed, so mirror Database/Seeds/02_seeds.sql
+    // (roles, permissions, default admin). Production rejects in-memory mode at startup.
+    using var scope = app.Services.CreateScope();
+    InMemoryDevSeeder.Seed(scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>());
+}
 
 app.UseMiddleware<ExceptionHandlingMiddleware>();
 
