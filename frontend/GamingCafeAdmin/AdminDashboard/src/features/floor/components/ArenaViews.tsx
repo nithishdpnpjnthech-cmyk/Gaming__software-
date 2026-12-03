@@ -102,6 +102,7 @@ export function ArenaViews({
           <small>
             {item.type} · {money(item.zone?.rate ?? 120)}/hr
           </small>
+          {item.late && <small className="arena-late-note" role="status">Heartbeat late</small>}
           {item.session && item.status === "In Use" && (
             <>
               <div className="row">

@@ -1,6 +1,9 @@
 import * as signalR from '@microsoft/signalr';
 import { API_BASE } from './api';
 
+/** Sent to the AdminDashboard group (through the notification outbox) when money moves. */
+export const paymentEvents = ['PaymentConfirmed', 'PaymentFailed', 'RefundConfirmed'] as const;
+
 let connection: signalR.HubConnection | null = null;
 let starting: Promise<void> | null = null;
 const listeners = new Set<(state: string) => void>();

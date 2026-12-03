@@ -130,7 +130,7 @@ export function CustomerPage() {
           {selected && (
             <div className="space-y-2">
               {canEdit && selected.isActive && (
-                <Link className="text-emerald-400 underline" to="/sessions" state={{ customer: selected }}>Choose a PC for this customer</Link>
+                <Link className="text-emerald-400 underline" to="/sessions/manage" state={{ customer: selected }}>Choose a PC for this customer</Link>
               )}
               {!canEdit && <p>{selected.name} · {selected.email ?? 'No email'} · {selected.phone ?? 'No phone'}</p>}
               <h2 className="font-semibold">Session history</h2>

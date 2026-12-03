@@ -29,10 +29,9 @@ apiClient.interceptors.response.use(
     if (error.response?.status === 401) {
       localStorage.removeItem('gcms_token');
       localStorage.removeItem('gcms_user');
-      const isOperations = window.location.pathname.endsWith('/operations.html');
-      const login = isOperations ? '/operations.html#/login' : '/login';
+      const login = '/login';
       if (String(error.config?.url) !== '/auth/login' &&
-          window.location.pathname + window.location.hash !== login) {
+          window.location.pathname !== login) {
         window.location.href = login;
       }
     }

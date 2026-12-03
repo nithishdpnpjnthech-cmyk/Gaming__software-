@@ -132,9 +132,10 @@ export function ArenaTile({
         type="button"
         className="arena-desk-button"
         data-state={item.status}
+        data-late={item.late || undefined}
         data-arena-station={item.id}
         aria-pressed={selected}
-        aria-label={stationLabel(item) + ", " + item.status}
+        aria-label={stationLabel(item) + ", " + item.status + (item.late ? ", heartbeat late" : "")}
         onClick={onPick}
         initial={reduced ? false : { opacity: 0, scale: 0.94 }}
         animate={{ opacity: 1, scale: 1 }}
@@ -151,6 +152,7 @@ export function ArenaTile({
           <strong>
             {stationLabel(item)} · {item.status}
           </strong>
+          {item.late && <span className="arena-late-note">Heartbeat late</span>}
           <span>{specs(item)}</span>
           <span>{money(item.zone?.rate ?? 120)}/hr</span>
           {item.status === "In Use" && item.session && (

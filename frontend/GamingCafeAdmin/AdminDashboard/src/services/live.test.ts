@@ -20,4 +20,24 @@ describe("live floor mapping", () => {
     expect(seats).toContain("pc-2");
     expect(seats).not.toContain("pc-3");
   });
+
+  it("carries heartbeat and connection information onto each station", async () => {
+    vi.mocked(apiClient.get).mockImplementation(async (path: string) => ({ data: path === "/devices" ? [
+      { id: "pc-1", displayName: "Station 1", registrationStatus: "APPROVED", isOnline: true, agentVersion: "1.4.2",
+        status: { lastSeenAt: "2026-12-03T06:00:05Z", lastIpAddress: "192.168.1.21", reportedPowerState: "ON", lastStatusChangeAt: "2026-12-03T04:30:00Z" } },
+      { id: "pc-2", displayName: "Station 2", registrationStatus: "APPROVED", isOnline: false },
+    ] : path === "/dashboard" ? {} : [] }) as never);
+    const [connected, never] = (await loadLiveCafe(seed())).stations;
+    expect(connected.connection).toEqual({
+      online: true,
+      lastHeartbeat: Date.parse("2026-12-03T06:00:05Z"),
+      ipAddress: "192.168.1.21",
+      powerState: "ON",
+      powerStateSince: Date.parse("2026-12-03T04:30:00Z"),
+      agentVersion: "1.4.2",
+    });
+    expect(connected.status).toBe("Available");
+    expect(never.connection).toEqual({ online: false, lastHeartbeat: undefined, ipAddress: undefined, powerState: undefined, powerStateSince: undefined, agentVersion: undefined });
+    expect(never.status).toBe("Offline");
+  });
 });

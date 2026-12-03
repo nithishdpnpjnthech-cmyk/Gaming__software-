@@ -13,6 +13,24 @@
   gap: 12px;
   grid-template-columns: repeat(3, minmax(0, 1fr));
 }
+.overview-card-link {
+  display: block;
+  color: inherit;
+  text-decoration: none;
+  border-radius: 16px;
+}
+.overview-card-link > .stat {
+  height: 100%;
+  transition: border-color 0.15s, translate 0.15s;
+}
+.overview-card-link:hover > .stat {
+  border-color: var(--accent);
+  translate: 0 -2px;
+}
+.overview-card-link:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
 .overview-secondary-metrics {
   display: grid;
   gap: 12px;

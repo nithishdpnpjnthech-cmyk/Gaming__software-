@@ -2,9 +2,17 @@ import React, { useEffect, useState } from 'react';
 import { apiClient } from '../services/api';
 import { User } from '../types';
 import { Users, UserPlus, Check, X, Shield, Lock } from 'lucide-react';
+import { ListPager, ListToolbar, useList } from '../components/ListControls';
 
 export const UsersPage: React.FC = () => {
   const [users, setUsers] = useState<User[]>([]);
+  const list = useList(users, {
+    text: u => [u.username, u.email, ...(u.roles ?? [])],
+    filters: [
+      { label: 'Role', get: u => u.roles?.join(', ') || 'STAFF' },
+      { label: 'Status', get: u => (u.isActive ? 'ACTIVE' : 'DEACTIVATED') },
+    ],
+  });
   const [showAddModal, setShowAddModal] = useState(false);
   const [newUsername, setNewUsername] = useState('');
   const [newEmail, setNewEmail] = useState('');
@@ -73,6 +81,8 @@ export const UsersPage: React.FC = () => {
         </button>
       </div>
 
+      <ListToolbar list={list} placeholder="Search username, email or role" />
+
       <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden">
         <table className="w-full text-left text-xs">
           <thead className="bg-slate-950/50 text-slate-400 border-b border-slate-800 uppercase font-semibold">
@@ -86,7 +96,14 @@ export const UsersPage: React.FC = () => {
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-800/60 text-slate-300">
-            {users.map((u) => (
+            {list.rows.length === 0 && (
+              <tr>
+                <td colSpan={6} className="py-12 text-center text-slate-500">
+                  {users.length ? 'No users match your search or filters.' : 'No users yet.'}
+                </td>
+              </tr>
+            )}
+            {list.rows.map((u) => (
               <tr key={u.id} className="hover:bg-slate-800/30">
                 <td className="px-5 py-4 font-bold text-white flex items-center gap-2">
                   <Shield className="w-4 h-4 text-emerald-400" />
@@ -121,6 +138,7 @@ export const UsersPage: React.FC = () => {
           </tbody>
         </table>
       </div>
+      <ListPager list={list} />
 
       {/* Add User Modal */}
       {showAddModal && (

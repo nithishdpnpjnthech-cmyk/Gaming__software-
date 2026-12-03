@@ -37,6 +37,7 @@ import { ArenaViews } from "../components/ArenaViews";
 import { StartForm } from "../../sessions/components/StartForm";
 import {
   bookingTime,
+  heartbeatLate,
   stationLabel,
   statuses,
   type ArenaStation,
@@ -133,6 +134,7 @@ export function Floor({ data }: { data: Cafe }) {
       reservation,
       remaining,
       progress,
+      late: heartbeatLate({ ...station, status: state }, now),
       game:
         session && games.length
           ? games[Math.abs(session.started) % games.length]?.name

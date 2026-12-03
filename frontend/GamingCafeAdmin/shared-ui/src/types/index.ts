@@ -11,6 +11,16 @@ export interface Station {
   status: Status;
   locked?: boolean;
   notes?: string;
+  /** Live agent link from /api/devices; absent for demo stations. Times are epoch ms. */
+  connection?: StationConnection;
+}
+export interface StationConnection {
+  online: boolean;
+  lastHeartbeat?: number;
+  ipAddress?: string;
+  powerState?: string;
+  powerStateSince?: number;
+  agentVersion?: string;
 }
 export type PaymentMode = "Cash" | "UPI" | "Card" | "Wallet";
 export interface Session {
