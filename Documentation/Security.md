@@ -40,7 +40,7 @@ Client Agent (Gaming PC)                             Backend API Server
 
 ## 2. Windows DPAPI Local Secret Protection
 Configuration parameters on the client workstation (including backend URLs, Device Code, and registered Backend Device UUID) are encrypted at rest using **Windows Data Protection API (DPAPI)** with `DataProtectionScope.LocalMachine`.
-- Even if an attacker inspects `C:\ProgramData\GamingCafeAgent\agent-config.dat`, the payload cannot be decrypted without local machine DPAPI privileges.
+- Even if an attacker inspects `C:\ProgramData\GamingCafe\identity.bin`, the payload cannot be decrypted without local machine DPAPI privileges. The folder itself is restricted to SYSTEM and Administrators.
 - No plain-text passwords, tokens, or private keys exist on disk.
 
 ---
