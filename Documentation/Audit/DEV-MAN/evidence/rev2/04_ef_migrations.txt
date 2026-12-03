@@ -1,0 +1,3 @@
+applied: 20261202120000_InitialPostgreSqlSchema
+applied: 20261203120000_PricingSnapshotAndQuotes
+pricing_quotes rows: 0
