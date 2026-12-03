@@ -73,6 +73,9 @@ public interface ISessionRepository
     Task UpdateSessionAsync(GamingSession session, CancellationToken ct = default);
     Task SaveExtensionAsync(GamingSession session, SessionExtensionRequest? request, SessionInvoice invoice, SessionEvent sessionEvent, AuditLog audit, CancellationToken ct = default);
     Task SaveCancellationAsync(GamingSession session, IReadOnlyCollection<SessionInvoice> invoices, SessionEvent sessionEvent, AuditLog audit, CancellationToken ct = default);
+    Task SaveDiscountAsync(GamingSession session, SessionInvoice invoice, SessionEvent sessionEvent, AuditLog audit, CancellationToken ct = default);
+    Task AddQuoteAsync(PricingQuote quote, CancellationToken ct = default);
+    Task<PricingQuote?> GetQuoteByIdAsync(Guid id, CancellationToken ct = default);
 
     Task<List<SessionPackage>> GetActivePackagesAsync(CancellationToken ct = default);
     Task<SessionPackage?> GetPackageByIdAsync(Guid id, CancellationToken ct = default);
