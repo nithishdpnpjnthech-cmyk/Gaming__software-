@@ -1,3 +1,4 @@
+import { routes } from './routes';
 import * as signalR from '@microsoft/signalr';
 import { API_BASE } from './api';
 
@@ -16,7 +17,7 @@ export const subscribeSignalRState = (listener: (state: string) => void) => {
 export const getSignalRConnection = (): signalR.HubConnection => {
   if (!connection) {
     connection = new signalR.HubConnectionBuilder()
-      .withUrl(`${API_BASE}/hubs/agent`, {
+      .withUrl(`${API_BASE}${routes.deviceHub}`, {
         accessTokenFactory: () => localStorage.getItem('gcms_token') || '',
       })
       .withAutomaticReconnect([0, 2000, 5000, 10000])

@@ -633,16 +633,18 @@ export function EmptyState({
 }
 export function QueryState({
   error,
+  errorDetail,
   retry,
 }: {
   error?: boolean;
+  errorDetail?: string;
   retry?: () => void;
 }) {
   return error ? (
     <div role="alert" className="panel stack">
       <EmptyState
         title="Could not load the data"
-        detail="Give it another try in a moment."
+        detail={errorDetail ?? "Give it another try in a moment."}
       />
       <button className="secondary" onClick={retry}>
         Retry

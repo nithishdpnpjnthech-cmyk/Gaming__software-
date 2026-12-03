@@ -6,6 +6,7 @@ using System.Threading.Tasks;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.Extensions.Logging;
+using GamingCafe.Api.Authentication;
 using GamingCafe.Api.Interfaces;
 using GamingCafe.Api.Models;
 using GamingCafe.Api.Services;
@@ -28,6 +29,7 @@ public class AgentHub : Hub, IAgentHubServer
     private readonly ICommandRepository _commandRepo;
     private readonly ILogRepository _logRepo;
     private readonly IDeviceCommandService _commandService;
+    private readonly AgentConnections _agentConnections;
     private readonly ILogger<AgentHub> _logger;
     private readonly DeviceConnectionTracker _connections;
 
@@ -37,23 +39,23 @@ public class AgentHub : Hub, IAgentHubServer
         ILogRepository logRepo,
         IDeviceCommandService commandService,
         ILogger<AgentHub> logger,
-        DeviceConnectionTracker? connections = null)
+        DeviceConnectionTracker connections,
+        AgentConnections agentConnections)
     {
         _deviceRepo = deviceRepo;
         _commandRepo = commandRepo;
         _logRepo = logRepo;
         _commandService = commandService;
         _logger = logger;
-        _connections = connections ?? new DeviceConnectionTracker();
+        _connections = connections;
+        _agentConnections = agentConnections;
     }
 
     public override async Task OnConnectedAsync()
     {
         Context.Items[HeartbeatStateKey] = new HeartbeatState();
         var user = Context.User;
-        var tokenType = user?.FindFirstValue("token_type");
-
-        if (tokenType == "device" || user?.IsInRole("Device") == true)
+        if (DeviceEnrollment.IsDevice(user))
         {
             var deviceIdClaim = user?.FindFirstValue("device_id") ?? user?.FindFirstValue(ClaimTypes.NameIdentifier);
             if (!Guid.TryParse(deviceIdClaim, out var deviceId))
@@ -63,9 +65,13 @@ public class AgentHub : Hub, IAgentHubServer
                 return;
             }
 
-            var device = await GetAuthorizedDeviceAsync(deviceId);
-            if (device == null)
+            _agentConnections.Add(deviceId, Context);
+            var device = await DeviceEnrollment.IsCurrentAsync(user, _deviceRepo, Context.ConnectionAborted)
+                ? await _deviceRepo.GetByIdAsync(deviceId)
+                : null;
+            if (device == null || !_agentConnections.Authorize(Context.ConnectionId))
             {
+                _agentConnections.Remove(Context.ConnectionId);
                 _logger.LogWarning("Unapproved device {DeviceId} attempted SignalR connection. Aborting.", deviceId);
                 Context.Abort();
                 return;
@@ -120,6 +126,7 @@ public class AgentHub : Hub, IAgentHubServer
             var pendingCommands = await _commandRepo.GetPendingCommandsForDeviceAsync(deviceId);
             foreach (var cmd in pendingCommands)
             {
+                if (!await _commandRepo.MarkDispatchedAsync(cmd)) continue;
                 await Clients.Caller.SendAsync("ReceiveCommand", new DeviceCommandDto
                 {
                     CommandId = cmd.Id,
@@ -148,6 +155,7 @@ public class AgentHub : Hub, IAgentHubServer
 
     public override async Task OnDisconnectedAsync(Exception? exception)
     {
+        _agentConnections.Remove(Context.ConnectionId);
         var registered = _connections.Remove(Context.ConnectionId, out var trackedDeviceId);
         var user = Context.User;
         var tokenType = user?.FindFirstValue("token_type");
@@ -180,7 +188,7 @@ public class AgentHub : Hub, IAgentHubServer
         var thumbprint = Context.User?.FindFirstValue("thumbprint");
         if (thumbprint is not { Length: 64 })
             return null;
-        var device = await _deviceRepo.GetByIdAsync(id);
+        var device = await _deviceRepo.GetByIdAsync(id, Context.ConnectionAborted);
         return device?.RegistrationStatus == RegistrationStatuses.Approved &&
             device.Credentials.Any(credential => credential.CertificateThumbprint == thumbprint &&
                 credential.CredentialStatus == CredentialStatuses.Active &&
@@ -351,7 +359,7 @@ public class AgentHub : Hub, IAgentHubServer
         {
             _logger.LogWarning("Command ack rejected: Authenticated ID {AuthId} does not match payload {PayloadId}",
                 deviceIdClaim, ack.DeviceId);
-            return;
+            throw new HubException("Command acknowledgement was not accepted.");
         }
 
         if (await GetAuthorizedDeviceAsync(deviceId) is null)
@@ -365,8 +373,6 @@ public class AgentHub : Hub, IAgentHubServer
             return;
         }
 
-        // Notify Admin Dashboard
-        await Clients.Group("AdminDashboard").SendAsync("CommandAcknowledged", ack);
     }
 
     [Authorize(Roles = "Device")]
@@ -378,11 +384,6 @@ public class AgentHub : Hub, IAgentHubServer
         if (!Guid.TryParse(deviceIdClaim, out var deviceId) || logs == null || logs.Count == 0)
             return;
 
-        if (await GetAuthorizedDeviceAsync(deviceId) is null)
-        {
-            Context.Abort();
-            return;
-        }
         var entities = logs.Select(l => new AgentLog
         {
             EventId = l.EventId == Guid.Empty ? Guid.NewGuid() : l.EventId,
@@ -407,12 +408,6 @@ public class AgentHub : Hub, IAgentHubServer
 
         if (!Guid.TryParse(deviceIdClaim, out var deviceId))
             return;
-
-        if (await GetAuthorizedDeviceAsync(deviceId) is null)
-        {
-            Context.Abort();
-            return;
-        }
 
         // Resolve IGamingSessionService from IServiceProvider
         var sessionService = Context.GetHttpContext()?.RequestServices.GetService<IGamingSessionService>();

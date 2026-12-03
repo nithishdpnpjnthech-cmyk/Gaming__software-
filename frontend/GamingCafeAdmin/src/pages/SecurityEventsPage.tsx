@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { apiClient } from '../services/api';
+import { devices as deviceService } from '../services/devices';
 import { SecurityEvent } from '../types';
 import { ShieldAlert, RefreshCw } from 'lucide-react';
 import { ListPager, ListToolbar, useList } from '../components/ListControls';
@@ -18,8 +18,8 @@ export const SecurityEventsPage: React.FC = () => {
   const fetchEvents = async () => {
     setIsLoading(true);
     try {
-      const res = await apiClient.get<SecurityEvent[]>('/devices/logs/security?limit=100');
-      setEvents(res.data);
+      const res = await deviceService.securityEvents(100);
+      setEvents(res);
     } catch (err) {
       console.error(err);
     } finally {

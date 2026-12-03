@@ -10,6 +10,8 @@ using Microsoft.Extensions.Logging;
 using GamingCafe.Api.Data;
 using GamingCafe.Api.Hubs;
 using GamingCafe.Api.Models;
+using GamingCafe.Api.Interfaces;
+using GamingCafe.Api.Services;
 using GamingCafe.Shared.Constants;
 
 namespace GamingCafe.Api.BackgroundServices;
@@ -41,16 +43,8 @@ public class DeviceTimeoutBackgroundService : BackgroundService
                 var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
                 var hubContext = scope.ServiceProvider.GetRequiredService<IHubContext<AgentHub>>();
 
-                // Get timeout threshold
-                int timeoutSeconds = 15;
-                var timeoutSetting = await db.SystemSettings.FindAsync([ "heartbeat_timeout_seconds" ], stoppingToken);
-                if (timeoutSetting != null && int.TryParse(timeoutSetting.SettingValue.Trim('"', ' '), out var s) &&
-                    s is >= 10 and <= 3600)
-                {
-                    timeoutSeconds = s;
-                }
-
-                var cutoff = DateTime.UtcNow.AddSeconds(-timeoutSeconds);
+                var settings = scope.ServiceProvider.GetRequiredService<ISystemSettingsRepository>();
+                var cutoff = await DevicePresence.GetCutoffAsync(settings, stoppingToken);
 
                 var timedOutDevices = await db.Devices
                     .Include(d => d.Status)

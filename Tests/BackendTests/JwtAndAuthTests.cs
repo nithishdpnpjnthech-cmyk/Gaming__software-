@@ -122,7 +122,11 @@ public class JwtAndAuthTests
         var userId = Guid.NewGuid();
         db.Devices.Add(new Device { Id = deviceId, DeviceCode = "TEST", DisplayName = "Test" });
         db.Users.Add(new User { Id = userId, Username = "admin", PasswordHash = "test" });
-        db.DeviceCommands.Add(new DeviceCommand { Id = id, DeviceId = deviceId, RequestedBy = userId, CommandType = "LOCK", CommandStatus = "DISPATCHED", ExpiresAt = DateTime.UtcNow.AddMinutes(1) });
+        db.DeviceCommands.Add(new DeviceCommand
+        {
+            Id = id, DeviceId = deviceId, RequestedBy = userId, CommandType = "LOCK", CommandStatus = "DISPATCHED",
+            DispatchedAt = DateTime.UtcNow, ExpiresAt = DateTime.UtcNow.AddMinutes(1)
+        });
         await db.SaveChangesAsync();
         var service = new DeviceCommandService(new CommandRepository(db), new DeviceRepository(db), new LogRepository(db));
         var ack = new CommandAckDto { CommandId = id, DeviceId = deviceId, Status = "SUCCEEDED" };

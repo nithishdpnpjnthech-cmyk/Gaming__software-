@@ -261,7 +261,7 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
     }
 
     [Fact]
-    public async Task DeviceJwt_IsBlockedFromAdminSessionsController_With403Forbidden()
+    public async Task UnknownDeviceJwt_IsRejectedFromAdminSessionsController()
     {
         var client = _factory.CreateClient();
         using var scope = _factory.Services.CreateScope();
@@ -282,7 +282,7 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
             PricingType = "HOURLY"
         });
 
-        resp.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        resp.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
     }
 
     [Fact]
@@ -357,8 +357,11 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
         }
         finally
         {
+            await using var cleanup = await db.Database.BeginTransactionAsync();
             await db.AuditLogs.Where(a => a.TargetId == device.Id).ExecuteDeleteAsync();
+            await db.Stations.Where(s => s.DeviceId == device.Id).ExecuteDeleteAsync();
             await db.Devices.Where(d => d.Id == device.Id).ExecuteDeleteAsync();
+            await cleanup.CommitAsync();
         }
     }
 }

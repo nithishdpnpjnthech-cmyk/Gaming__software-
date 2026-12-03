@@ -1,3 +1,6 @@
+import { deviceOperationsKeys } from "./device-operations";
+import { devices } from "../../../src/services/devices";
+import { routes } from "../../../src/services/routes";
 import { useToasts } from "../../../shared-ui/src/store";
 import { useEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
@@ -162,7 +165,7 @@ export async function loadLiveCafe(data: Cafe): Promise<Cafe> {
     remaining: session.remainingSeconds * 1000,
     amount: session.totalAmount,
   }));
-  const stations: Cafe["stations"] = devices.data.filter(device => device.registrationStatus === "APPROVED").map(device => ({
+  const stations: Cafe["stations"] = deviceList.filter(device => device.registrationStatus === "APPROVED").map(device => ({
     id: device.id,
     name: device.displayName || device.deviceCode,
     type: "PC",
@@ -210,9 +213,12 @@ export function useSessionAction() {
   const notify = useToasts(s => s.notify);
   const [busy, setBusy] = useState(false);
   async function act(path: string, payload?: object, onSuccess?: () => void) {
+    return run(() => apiClient.post(path, payload), onSuccess);
+  }
+  async function run(request: () => Promise<unknown>, onSuccess?: () => void) {
     setBusy(true);
     try {
-      await apiClient.post(path, payload);
+      await request();
       void cache.invalidateQueries({ queryKey: ["cafe"] });
       onSuccess?.();
     } catch (error) {
@@ -224,5 +230,5 @@ export function useSessionAction() {
       setBusy(false);
     }
   }
-  return { busy, act };
+  return { busy, act, run };
 }
