@@ -1,5 +1,5 @@
 ## Login (seeded test admin)
-  POST /api/auth/login body={"username":"admin","password":"Admin@12345"} -> 200
+  POST /api/auth/login body={"username":"admin","password":"<redacted>"} -> 200
 
 ===== 1. Missing tax configuration: actionable 409, no fallback =====
 Quote with no billing settings
