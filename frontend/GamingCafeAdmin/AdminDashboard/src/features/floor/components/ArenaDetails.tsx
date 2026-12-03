@@ -1,7 +1,7 @@
 import { hourly, usage, minute } from "../../../services/session-billing";
 import { useState } from "react";
 import { motion } from "framer-motion";
-import { Activity, CalendarDays, X } from "lucide-react";
+import { Activity, CalendarDays, Wifi, WifiOff, X } from "lucide-react";
 import {
   EmptyState,
   FormField,
@@ -257,6 +257,52 @@ function Available({
     </>
   );
 }
+export function since(time: number, now: number) {
+  const seconds = Math.max(0, Math.round((now - time) / 1000));
+  if (seconds < 60) return seconds + " s ago";
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return minutes + " min ago";
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return hours + " h ago";
+  return Math.floor(hours / 24) + " d ago";
+}
+const stamp = (time: number) =>
+  new Date(time).toLocaleString("en-IN", { day: "numeric", month: "short", hour: "numeric", minute: "2-digit", second: "2-digit" });
+export function Connection({ item, now }: { item: ArenaStation; now: number }) {
+  const link = item.connection;
+  if (!link) return null;
+  return (
+    <section className="stack" aria-label="Connection information">
+      <h3 className="row">
+        {link.online ? <Wifi size={17} /> : <WifiOff size={17} />}
+        {link.online ? "Agent connected" : "Agent disconnected"}
+      </h3>
+      <dl className="arena-facts">
+        <div>
+          <dt>Last heartbeat</dt>
+          <dd title={link.lastHeartbeat ? stamp(link.lastHeartbeat) : undefined}>
+            {link.lastHeartbeat ? since(link.lastHeartbeat, now) + " · " + stamp(link.lastHeartbeat) : "Never received"}
+          </dd>
+        </div>
+        <div>
+          <dt>IP address</dt>
+          <dd>{link.ipAddress ?? "Unknown"}</dd>
+        </div>
+        <div>
+          <dt>Power state</dt>
+          <dd>
+            {link.powerState ?? "Unknown"}
+            {link.powerStateSince ? " since " + stamp(link.powerStateSince) : ""}
+          </dd>
+        </div>
+        <div>
+          <dt>Agent version</dt>
+          <dd>{link.agentVersion ?? "Unknown"}</dd>
+        </div>
+      </dl>
+    </section>
+  );
+}
 function Live({ item, props }: { item: ArenaStation; props: Props }) {
   const session = item.session;
   if (!session) return <EmptyState title="Session information unavailable" />;
@@ -416,6 +462,7 @@ export function ArenaDetails(props: Props) {
             <div>
               <StatusBadge status={item.status} />
             </div>
+            <Connection item={item} now={now} />
             {item.status === "Available" ? (
               <Available key={item.id} item={item} data={data} props={props} />
             ) : item.status === "In Use" ? (

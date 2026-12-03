@@ -60,6 +60,7 @@ export function useLiveUpdates() {
 }
 
 type Customer = { id: string; name: string; phone: string | null; isActive: boolean; createdAtUtc: string };
+const epoch = (iso?: string) => { const ms = iso ? Date.parse(iso) : NaN; return Number.isNaN(ms) ? undefined : ms; };
 
 export async function loadLiveCafe(data: Cafe): Promise<Cafe> {
   const [devices, sessions, active, customers, summary, payments] = await Promise.all([
@@ -87,6 +88,14 @@ export async function loadLiveCafe(data: Cafe): Promise<Cafe> {
     name: device.displayName || device.deviceCode,
     type: "PC",
     status: device.isMaintenance ? "Maintenance" : !device.isOnline ? "Offline" : records.some(s => s.station === device.id && s.state !== "Ended") ? "In Use" : "Available",
+    connection: {
+      online: device.isOnline === true,
+      lastHeartbeat: epoch(device.status?.lastSeenAt),
+      ipAddress: device.status?.lastIpAddress || undefined,
+      powerState: device.status?.reportedPowerState || undefined,
+      powerStateSince: epoch(device.status?.lastStatusChangeAt),
+      agentVersion: device.agentVersion || undefined,
+    },
   }));
   const stationIds = new Set(stations.map(station => station.id));
   const saved = data.floorLayout ?? [];
