@@ -147,6 +147,7 @@ public class ServerHealthResponseDto
 
 public class StartSessionRequestDto
 {
+    public Guid? StationId { get; set; }
     public Guid DeviceId { get; set; }
     public Guid? CustomerId { get; set; }
     public string CustomerName { get; set; } = string.Empty;

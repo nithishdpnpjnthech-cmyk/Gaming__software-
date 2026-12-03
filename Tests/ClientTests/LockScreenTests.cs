@@ -1,10 +1,18 @@
 using System;
+using System.Net;
+using System.Net.Http;
+using System.Net.Sockets;
+using GamingCafe.ClientAgent.Communication;
+using GamingCafe.ClientAgent.Configuration;
 using System.Text.Json;
 using System.Threading.Tasks;
 using FluentAssertions;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
+using GamingCafe.ClientAgent.Agent;
 using GamingCafe.ClientAgent.Commands;
+using GamingCafe.ClientAgent.Hardware;
+using GamingCafe.ClientAgent.Security;
 using GamingCafe.ClientAgent.LockScreen;
 using GamingCafe.LockScreen.Services;
 using GamingCafe.Shared.Constants;
@@ -115,6 +123,207 @@ public class LockScreenTests
     }
 
     [Fact]
+    public async Task ApprovalPoll_DroppedConnectionReturnsNoStatus()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var config = new Mock<IAgentConfigurationStore>();
+        config.SetupGet(store => store.Config).Returns(new AgentConfig
+        {
+            ServerPort = ((IPEndPoint)listener.LocalEndpoint).Port
+        });
+        using var http = new HttpClient(new SocketsHttpHandler { UseProxy = false })
+        {
+            Timeout = TimeSpan.FromSeconds(5)
+        };
+        var api = new ApiClient(http, config.Object, NullLogger<ApiClient>.Instance);
+
+        var poll = api.PollApprovalStatusAsync(Guid.NewGuid(), "test-device");
+        using (await listener.AcceptTcpClientAsync().WaitAsync(TimeSpan.FromSeconds(5)))
+        {
+            // Close the connection before responding to the enrollment request.
+        }
+        listener.Stop();
+
+        (await poll).Should().BeNull();
+    }
+
+    [Theory]
+    [InlineData(RegistrationStatuses.Pending)]
+    [InlineData(RegistrationStatuses.Rejected)]
+    [InlineData(RegistrationStatuses.Revoked)]
+    public void Enrollment_DenialAndUnavailableStateDoNotUnlock(string status)
+    {
+        var state = new LockScreenStateMachine();
+        state.SetConnectionState(true);
+        var denied = new DeviceEnrollmentSnapshot(status, CredentialStatuses.Revoked, true);
+        state.ApplyIpcMessage(Enrollment(denied)).Should().BeTrue();
+        state.EnrollmentStatusText.Should().Be(status);
+        state.ConnectionGuidance.Should().Contain("Contact the counter");
+
+        state.ApplyIpcMessage(Enrollment(denied with { IsAvailable = false })).Should().BeTrue();
+        state.EnrollmentStatusText.Should().Be("Unavailable");
+        state.ApplyIpcMessage(new LockScreenIpcMessage { MessageType = "UNLOCK" }).Should().BeFalse();
+
+        var approved = new DeviceEnrollmentSnapshot(RegistrationStatuses.Approved, CredentialStatuses.Active, true);
+        state.ApplyIpcMessage(Enrollment(approved)).Should().BeTrue();
+        state.EnrollmentStatusText.Should().Be(RegistrationStatuses.Approved);
+        state.UiState.Should().Be(CompanionUiState.Locked);
+
+        state.ApplyIpcMessage(new LockScreenIpcMessage { MessageType = "UNLOCK" }).Should().BeTrue();
+        state.ApplyIpcMessage(Enrollment(approved with { IsAvailable = false })).Should().BeTrue();
+        state.UiState.Should().Be(CompanionUiState.Active);
+        state.ApplyIpcMessage(Enrollment(denied)).Should().BeTrue();
+        state.UiState.Should().Be(CompanionUiState.Locked);
+    }
+
+    private static LockScreenIpcMessage Enrollment(DeviceEnrollmentSnapshot snapshot) => new()
+    {
+        MessageType = DeviceEnrollmentSnapshot.MessageType,
+        PayloadJson = JsonSerializer.Serialize(snapshot)
+    };
+
+    [Fact]
+    public async Task AgentStartup_BackendUnavailablePublishesDisconnectedAndShutdownClosesPipe()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var config = new Mock<IAgentConfigurationStore>();
+        config.SetupGet(store => store.IsConfigured).Returns(true);
+        config.SetupGet(store => store.Config).Returns(new AgentConfig
+        {
+            BackendDeviceId = Guid.NewGuid(),
+            ServerPort = ((IPEndPoint)listener.LocalEndpoint).Port
+        });
+        var identity = new Mock<IDeviceIdentityManager>();
+        identity.Setup(manager => manager.InitializeAsync()).Returns(Task.CompletedTask);
+        identity.SetupGet(manager => manager.Identity).Returns(new DeviceIdentityData { DeviceCode = "test-device" });
+        using var http = new HttpClient(new SocketsHttpHandler { UseProxy = false }) { Timeout = TimeSpan.FromSeconds(5) };
+        string pipeName = $"GamingCafe_IPC_Test_{Guid.NewGuid():N}";
+        using var server = new LockScreenIpcServer(NullLogger<LockScreenIpcServer>.Instance, pipeName);
+        using var client = new LockScreenIpcClient(pipeName);
+        using var worker = new AgentWorkerService(config.Object, identity.Object, new ApiClient(http, config.Object, NullLogger<ApiClient>.Instance),
+            Mock.Of<IHardwareMonitor>(), Mock.Of<ICommandExecutor>(), server, NullLogger<AgentWorkerService>.Instance);
+
+        var initial = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var disconnected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pipeClosed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.OnConnectionChanged += connected =>
+        {
+            if (!connected && disconnected.Task.IsCompletedSuccessfully) pipeClosed.TrySetResult();
+        };
+        client.OnMessageReceived += message =>
+        {
+            if (message.MessageType != AgentBackendConnectionSnapshot.MessageType) return;
+            var snapshot = JsonSerializer.Deserialize<AgentBackendConnectionSnapshot>(message.PayloadJson!);
+            if (snapshot?.State == AgentBackendConnectionState.Unavailable) initial.TrySetResult();
+            if (snapshot?.State == AgentBackendConnectionState.Disconnected) disconnected.TrySetResult();
+        };
+
+        await worker.StartAsync(CancellationToken.None);
+        try
+        {
+            client.Start();
+            await initial.Task.WaitAsync(TimeSpan.FromSeconds(4));
+            using (await listener.AcceptTcpClientAsync().WaitAsync(TimeSpan.FromSeconds(4)))
+            {
+                // Drop the Agent's approval poll before the backend can reply.
+            }
+            listener.Stop();
+            await disconnected.Task.WaitAsync(TimeSpan.FromSeconds(4));
+        }
+        finally
+        {
+            using var shutdown = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            await worker.StopAsync(shutdown.Token);
+        }
+
+        await pipeClosed.Task.WaitAsync(TimeSpan.FromSeconds(4));
+    }
+
+    [Fact]
+    public void BackendConnection_IsInformationalAcrossFailureReconnectAndPipeLoss()
+    {
+        var state = new LockScreenStateMachine();
+        state.BackendConnectionState.Should().Be(AgentBackendConnectionState.Unavailable);
+        state.SetConnectionState(true);
+        state.ApplyIpcMessage(BackendStatus(AgentBackendConnectionState.Connecting)).Should().BeTrue();
+        state.ApplyIpcMessage(BackendStatus(AgentBackendConnectionState.Disconnected)).Should().BeTrue();
+        state.BackendConnectionState.Should().Be(AgentBackendConnectionState.Disconnected);
+        state.UiState.Should().Be(CompanionUiState.Locked);
+
+        state.ApplyIpcMessage(BackendStatus(AgentBackendConnectionState.Connected)).Should().BeTrue();
+        state.UiState.Should().Be(CompanionUiState.Locked);
+        state.ApplyIpcMessage(new LockScreenIpcMessage { MessageType = "UNLOCK" }).Should().BeTrue();
+        state.ApplyIpcMessage(BackendStatus(AgentBackendConnectionState.Reconnecting)).Should().BeTrue();
+        state.BackendConnectionState.Should().Be(AgentBackendConnectionState.Reconnecting);
+        state.ApplyIpcMessage(BackendStatus(AgentBackendConnectionState.Connected)).Should().BeTrue();
+        state.UiState.Should().Be(CompanionUiState.Active);
+
+        state.SetConnectionState(false);
+        state.BackendConnectionState.Should().Be(AgentBackendConnectionState.Unavailable);
+        state.ApplyIpcMessage(BackendStatus(AgentBackendConnectionState.Connected)).Should().BeFalse();
+        state.SetConnectionState(true);
+        state.BackendConnectionState.Should().Be(AgentBackendConnectionState.Unavailable);
+        state.ApplyIpcMessage(BackendStatus((AgentBackendConnectionState)999)).Should().BeFalse();
+        state.ApplyIpcMessage(BackendStatus(AgentBackendConnectionState.Connected)).Should().BeTrue();
+        state.BackendConnectionState.Should().Be(AgentBackendConnectionState.Connected);
+        state.UiState.Should().Be(CompanionUiState.Active);
+
+        state.ApplyIpcMessage(Enrollment(new(RegistrationStatuses.Revoked, CredentialStatuses.Revoked, true)));
+        state.ApplyIpcMessage(BackendStatus(AgentBackendConnectionState.Connected)).Should().BeTrue();
+        state.ApplyIpcMessage(new LockScreenIpcMessage { MessageType = "UNLOCK" }).Should().BeFalse();
+        state.UiState.Should().Be(CompanionUiState.Locked);
+    }
+
+    [Fact]
+    public void ConnectionGuidance_ExplainsRecoveryWithoutChangingAccessOrTimer()
+    {
+        var state = new LockScreenStateMachine();
+        state.ConnectionGuidance.Should().Contain("Local Agent").And.Contain("automatically");
+        state.SetConnectionState(true);
+        state.ConnectionGuidance.Should().Contain("status unavailable");
+
+        state.ApplyIpcMessage(BackendStatus(AgentBackendConnectionState.Connecting));
+        state.ConnectionGuidance.Should().Contain("Connecting");
+        state.ApplyIpcMessage(BackendStatus(AgentBackendConnectionState.Connected));
+        state.ConnectionGuidance.Should().BeNull();
+        state.UiState.Should().Be(CompanionUiState.Locked);
+
+        state.ApplyIpcMessage(new LockScreenIpcMessage
+        {
+            MessageType = "UNLOCK",
+            PayloadJson = JsonSerializer.Serialize(new LockScreenTimeSyncPayload { RemainingSeconds = 120 })
+        });
+        state.ApplyIpcMessage(BackendStatus(AgentBackendConnectionState.Reconnecting));
+        state.ConnectionGuidance.Should().Contain("Reconnecting automatically");
+        state.ApplyIpcMessage(BackendStatus(AgentBackendConnectionState.Disconnected));
+        state.ConnectionGuidance.Should().Contain("retry automatically");
+        state.SetConnectionState(false);
+        state.ConnectionGuidance.Should().Contain("Local Agent");
+        state.UiState.Should().Be(CompanionUiState.Active);
+        state.RemainingSeconds.Should().Be(120);
+        state.TickOneSecond();
+        state.RemainingSeconds.Should().Be(119);
+
+        state.SetConnectionState(true);
+        state.ApplyIpcMessage(BackendStatus(AgentBackendConnectionState.Connected));
+        state.ConnectionGuidance.Should().BeNull();
+        state.UiState.Should().Be(CompanionUiState.Active);
+        state.ApplyIpcMessage(Enrollment(new(RegistrationStatuses.Revoked, CredentialStatuses.Revoked, true)));
+        state.SetConnectionState(false);
+        state.ConnectionGuidance.Should().Contain("revoked").And.Contain("Contact the counter");
+        state.ApplyIpcMessage(new LockScreenIpcMessage { MessageType = "UNLOCK" }).Should().BeFalse();
+        state.UiState.Should().Be(CompanionUiState.Locked);
+    }
+
+    private static LockScreenIpcMessage BackendStatus(AgentBackendConnectionState state) => new()
+    {
+        MessageType = AgentBackendConnectionSnapshot.MessageType,
+        PayloadJson = JsonSerializer.Serialize(new AgentBackendConnectionSnapshot(state))
+    };
+
+    [Fact]
     public async Task NamedPipeIpc_Roundtrip_ExtensionRequest_And_ReconnectReplay()
     {
         string pipeName = $"GamingCafe_IPC_Test_{Guid.NewGuid():N}";
@@ -131,9 +340,18 @@ public class LockScreenTests
         };
 
         var msgTcs = new TaskCompletionSource<LockScreenIpcMessage>();
+        var backendTcs = new TaskCompletionSource<LockScreenIpcMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
         var connTcs = new TaskCompletionSource<bool>();
         client.OnConnectionChanged += connected => { if (connected) connTcs.TrySetResult(true); };
-        client.OnMessageReceived += msg => msgTcs.TrySetResult(msg);
+        var enrollmentTcs = new TaskCompletionSource<LockScreenIpcMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.OnMessageReceived += msg =>
+        {
+            if (msg.MessageType == DeviceEnrollmentSnapshot.MessageType) enrollmentTcs.TrySetResult(msg);
+            else if (msg.MessageType == AgentBackendConnectionSnapshot.MessageType) backendTcs.TrySetResult(msg);
+            else msgTcs.TrySetResult(msg);
+        };
+        var approved = new DeviceEnrollmentSnapshot(RegistrationStatuses.Approved, CredentialStatuses.Active, true);
+        await server.BroadcastMessageAsync(DeviceEnrollmentSnapshot.MessageType, approved);
 
         // Pre-seed state before client connects to verify state replay on connect!
         await server.BroadcastMessageAsync("UNLOCK", new LockScreenTimeSyncPayload
@@ -145,6 +363,8 @@ public class LockScreenTests
             SessionStatus = "ACTIVE"
         });
 
+        var connected = new AgentBackendConnectionSnapshot(AgentBackendConnectionState.Connected);
+        await server.BroadcastMessageAsync(AgentBackendConnectionSnapshot.MessageType, connected);
         server.Start();
         client.Start();
 
@@ -154,6 +374,9 @@ public class LockScreenTests
         var replayed = await Task.WhenAny(msgTcs.Task, Task.Delay(4000));
         replayed.Should().Be(msgTcs.Task, "Server should replay latest state on client connect");
         (await msgTcs.Task).MessageType.Should().Be("UNLOCK");
+        JsonSerializer.Deserialize<DeviceEnrollmentSnapshot>((await enrollmentTcs.Task.WaitAsync(TimeSpan.FromSeconds(4))).PayloadJson!).Should().Be(approved);
+
+        JsonSerializer.Deserialize<AgentBackendConnectionSnapshot>((await backendTcs.Task.WaitAsync(TimeSpan.FromSeconds(4))).PayloadJson!).Should().Be(connected);
 
         // Client sends EXTENSION_REQUEST
         bool sent = await client.SendExtensionRequestAsync(30);
@@ -167,11 +390,24 @@ public class LockScreenTests
         await Task.Delay(300);
         var reconnectTcs = new TaskCompletionSource<LockScreenIpcMessage>();
         using var client2 = new LockScreenIpcClient(pipeName);
-        client2.OnMessageReceived += msg => reconnectTcs.TrySetResult(msg);
+        var reconnectEnrollment = new TaskCompletionSource<LockScreenIpcMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reconnectBackend = new TaskCompletionSource<LockScreenIpcMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var disconnected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        client2.OnConnectionChanged += isConnected => { if (!isConnected) disconnected.TrySetResult(); };
+        client2.OnMessageReceived += msg =>
+        {
+            if (msg.MessageType == DeviceEnrollmentSnapshot.MessageType) reconnectEnrollment.TrySetResult(msg);
+            else if (msg.MessageType == AgentBackendConnectionSnapshot.MessageType) reconnectBackend.TrySetResult(msg);
+            else reconnectTcs.TrySetResult(msg);
+        };
         client2.Start();
 
         var replayed2 = await Task.WhenAny(reconnectTcs.Task, Task.Delay(4000));
         replayed2.Should().Be(reconnectTcs.Task, "Server should accept reconnected client and replay state");
+        JsonSerializer.Deserialize<DeviceEnrollmentSnapshot>((await reconnectEnrollment.Task.WaitAsync(TimeSpan.FromSeconds(4))).PayloadJson!).Should().Be(approved);
+        JsonSerializer.Deserialize<AgentBackendConnectionSnapshot>((await reconnectBackend.Task.WaitAsync(TimeSpan.FromSeconds(4))).PayloadJson!).Should().Be(connected);
+        server.Stop();
+        await disconnected.Task.WaitAsync(TimeSpan.FromSeconds(4));
     }
 
     [Fact]

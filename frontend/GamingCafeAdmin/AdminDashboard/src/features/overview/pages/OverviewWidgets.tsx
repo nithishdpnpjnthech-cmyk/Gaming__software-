@@ -75,6 +75,8 @@ export function liveAttention(data: Cafe, now: Date, role?: Role): AttentionItem
   const failures = (summary.recentSecurityEvents ?? []).filter(event =>
     event.outcome !== "SUCCESS" && now.getTime() - Date.parse(event.occurredAt) <= DAY_MS).length;
   return [
+    // Shown to everyone: staff can't start sessions until an owner sets the rate in Settings.
+    { label: "GST rate not set: sessions can't start", path: "/settings", total: data.taxRateSet === false ? 1 : 0 },
     { label: "Devices awaiting approval", path: "/approvals", total: summary.pendingApprovals },
     { label: "Offline PCs", path: "/floor", total: summary.offlineDevices },
     { label: "Stations in maintenance", path: "/floor", total: data.stations.filter(s => s.status === "Maintenance").length },

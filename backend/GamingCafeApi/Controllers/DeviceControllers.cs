@@ -11,6 +11,7 @@ using Microsoft.EntityFrameworkCore;
 using GamingCafe.Api.Data;
 using GamingCafe.Api.Hubs;
 using GamingCafe.Api.Interfaces;
+using GamingCafe.Api.Authentication;
 using GamingCafe.Api.Models;
 using GamingCafe.Api.Services;
 using GamingCafe.Shared.Constants;
@@ -26,12 +27,12 @@ public class DevicesController : ControllerBase
     private readonly IHubContext<AgentHub>? _hubContext;
     private readonly GamingCafeDbContext? _db;
 
-    public DevicesController(IDeviceService deviceService, IHubContext<AgentHub>? hubContext = null,
-        GamingCafeDbContext? db = null)
+    private readonly ISystemSettingsRepository _settings;
+
+    public DevicesController(IDeviceService deviceService, ISystemSettingsRepository settings)
     {
         _deviceService = deviceService;
-        _hubContext = hubContext;
-        _db = db;
+        _settings = settings;
     }
 
     [EnableRateLimiting("AuthPolicy")]
@@ -56,10 +57,10 @@ public class DevicesController : ControllerBase
 
     [Authorize(Roles = "SUPER_ADMIN,ADMIN,STAFF")]
     [HttpGet]
-    public async Task<IActionResult> GetAll([FromQuery] string? status)
+    public async Task<IActionResult> GetAll([FromQuery] string? status, CancellationToken ct)
     {
-        var devices = await _deviceService.GetAllDevicesAsync(status);
-        var heartbeatTimeoutSeconds = await GetHeartbeatTimeoutSecondsAsync();
+        var devices = await _deviceService.GetAllDevicesAsync(status, ct);
+        var cutoff = await DevicePresence.GetCutoffAsync(_settings, ct);
         var dtos = devices.Select(d => new
         {
             d.Id,
@@ -79,10 +80,7 @@ public class DevicesController : ControllerBase
             d.KioskStateUpdatedAtUtc,
             d.CreatedAt,
             d.UpdatedAt,
-            IsOnline = d.RegistrationStatus == RegistrationStatuses.Approved &&
-                       d.Status != null &&
-                       d.Status.LastSeenAt != null &&
-                       (DateTime.UtcNow - d.Status.LastSeenAt.Value).TotalSeconds <= heartbeatTimeoutSeconds,
+            IsOnline = DevicePresence.IsOnline(d, cutoff),
             Status = d.Status == null ? null : new
             {
                 d.Status.LastSeenAt,
@@ -216,13 +214,15 @@ public class DevicesController : ControllerBase
 public class DeviceApprovalController : ControllerBase
 {
     private readonly IDeviceService _deviceService;
+    private readonly ILogger<DeviceApprovalController> _logger;
     private readonly IHubContext<AgentHub>? _hubContext;
     private readonly DeviceConnectionTracker? _connections;
 
-    public DeviceApprovalController(IDeviceService deviceService, IHubContext<AgentHub>? hubContext = null,
+    public DeviceApprovalController(IDeviceService deviceService, ILogger<DeviceApprovalController> logger, IHubContext<AgentHub>? hubContext = null,
         DeviceConnectionTracker? connections = null)
     {
         _deviceService = deviceService;
+        _logger = logger;
         _hubContext = hubContext;
         _connections = connections;
     }
@@ -242,6 +242,7 @@ public class DeviceApprovalController : ControllerBase
             d.AgentVersion,
             d.CreatedAt,
             Thumbprint = d.Credentials.FirstOrDefault()?.CertificateThumbprint,
+            d.EnrollmentRevision,
             NetworkInterfaces = d.NetworkInterfaces.Select(n => new
             {
                 n.InterfaceName,
@@ -254,28 +255,46 @@ public class DeviceApprovalController : ControllerBase
 
     [Authorize(Roles = "SUPER_ADMIN,ADMIN")]
     [HttpPost("{id:guid}/approve")]
-    public async Task<IActionResult> Approve(Guid id)
-    {
-        var adminIdStr = User.FindFirstValue(ClaimTypes.NameIdentifier) ?? User.FindFirstValue("sub");
-        Guid.TryParse(adminIdStr, out var adminId);
-
-        var success = await _deviceService.ApproveDeviceAsync(id, adminId);
-        if (!success) return NotFound(new { message = "Device not found." });
-
-        return Ok(new { message = "Device approved and credential activated.", deviceId = id });
-    }
+    public async Task<IActionResult> Approve(Guid id, [FromQuery] int? enrollmentRevision, CancellationToken ct)
+        => await Review(id, approve: true, enrollmentRevision, ct);
 
     [Authorize(Roles = "SUPER_ADMIN,ADMIN")]
     [HttpPost("{id:guid}/reject")]
-    public async Task<IActionResult> Reject(Guid id)
+    public async Task<IActionResult> Reject(Guid id, [FromQuery] int? enrollmentRevision, CancellationToken ct)
+        => await Review(id, approve: false, enrollmentRevision, ct);
+
+    private async Task<IActionResult> Review(Guid id, bool approve, int? enrollmentRevision, CancellationToken ct)
     {
         var adminIdStr = User.FindFirstValue(ClaimTypes.NameIdentifier) ?? User.FindFirstValue("sub");
         Guid.TryParse(adminIdStr, out var adminId);
 
-        var success = await _deviceService.RejectDeviceAsync(id, adminId);
-        if (!success) return NotFound(new { message = "Device not found." });
-
-        return Ok(new { message = "Device rejected.", deviceId = id });
+        try
+        {
+            var success = approve
+                ? await _deviceService.ApproveDeviceAsync(id, adminId, ct, enrollmentRevision)
+                : await _deviceService.RejectDeviceAsync(id, adminId, ct, enrollmentRevision);
+            if (!success) return NotFound(new { message = "Device not found." });
+            return Ok(new { message = approve ? "Device approved and credential activated." : "Device rejected.", deviceId = id });
+        }
+        catch (DeviceReviewConflictException ex)
+        {
+            return Conflict(new { message = ex.Message });
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            return Conflict(new { message = "This device changed while being reviewed. Refresh the queue." });
+        }
+        catch (DbUpdateException ex)
+        {
+            var correlationId = Guid.NewGuid();
+            _logger.LogError(ex, "Could not save enrollment review for device {DeviceId}. CorrelationId: {CorrelationId}", id, correlationId);
+            return StatusCode(500, new
+            {
+                status = 500,
+                message = "The device review and its audit records could not be saved. Refresh the queue before trying again.",
+                correlationId
+            });
+        }
     }
 
     [Authorize(Roles = "SUPER_ADMIN,ADMIN")]
@@ -389,7 +408,8 @@ public class DeviceCommandsController : ControllerBase
                 cmd.CommandType,
                 cmd.CommandStatus,
                 cmd.RequestedAt,
-                cmd.ExpiresAt
+                cmd.ExpiresAt,
+                cmd.ErrorMessage
             });
         }
         catch (ArgumentException ex)
@@ -427,7 +447,7 @@ public class DeviceCommandsController : ControllerBase
     [HttpPost("ack")]
     public async Task<IActionResult> Acknowledge([FromBody] CommandAckDto ack)
     {
-        if (User.IsInRole("Device") &&
+        if (DeviceEnrollment.IsDevice(User) &&
             (!Guid.TryParse(User.FindFirstValue("device_id"), out var deviceId) || deviceId != ack.DeviceId))
             return Forbid();
 
@@ -642,5 +662,49 @@ public class HealthController : ControllerBase
         }
         catch { /* The readiness response must not expose connection details. */ }
         return StatusCode(503, new { status = "NotReady" });
+    }
+}
+
+[ApiController]
+[Route("api/devices/commands")]
+[Authorize(Roles = "SUPER_ADMIN,ADMIN")]
+public class BulkDeviceCommandsController(IDeviceCommandService commandService) : ControllerBase
+{
+    public record BulkDispatchRequest(Guid[] DeviceIds, string CommandType, string? Reason, int ExpirySeconds = 300);
+    public record BulkDispatchResult(Guid DeviceId, Guid? CommandId, string? CommandStatus, string? Message);
+
+    [HttpPost("dispatch-bulk")]
+    public async Task<IActionResult> DispatchBulk([FromBody] BulkDispatchRequest request)
+    {
+        if (request.DeviceIds is not { Length: >= 1 and <= 50 } || request.DeviceIds.Contains(Guid.Empty))
+            return BadRequest(new { message = "Provide between 1 and 50 valid device IDs." });
+
+        if (string.IsNullOrWhiteSpace(request.CommandType) ||
+            !CommandTypes.AllowedCommands.Contains(request.CommandType.ToUpper()) ||
+            request.ExpirySeconds is < 1 or > 3600)
+            return BadRequest(new { message = "Provide an allowed command and an expiry between 1 and 3600 seconds." });
+
+        var adminIdStr = User.FindFirstValue(ClaimTypes.NameIdentifier) ?? User.FindFirstValue("sub");
+        if (!Guid.TryParse(adminIdStr, out var adminId))
+            return Forbid();
+
+        var results = new List<BulkDispatchResult>();
+        foreach (var deviceId in request.DeviceIds.Distinct())
+        {
+            try
+            {
+                var command = await commandService.DispatchCommandAsync(
+                    deviceId, adminId, request.CommandType, request.Reason, request.ExpirySeconds);
+                results.Add(command is null
+                    ? new(deviceId, null, null, "Dispatch could not be confirmed.")
+                    : new(deviceId, command.Id, command.CommandStatus, command.ErrorMessage));
+            }
+            catch (InvalidOperationException ex)
+            {
+                results.Add(new(deviceId, null, null, ex.Message));
+            }
+        }
+
+        return Ok(results);
     }
 }

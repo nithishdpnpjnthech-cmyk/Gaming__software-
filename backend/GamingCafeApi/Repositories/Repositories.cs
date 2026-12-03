@@ -8,6 +8,7 @@ using Npgsql;
 using GamingCafe.Api.Data;
 using GamingCafe.Api.Interfaces;
 using GamingCafe.Api.Models;
+using GamingCafe.Shared.Constants;
 
 namespace GamingCafe.Api.Repositories;
 
@@ -74,6 +75,16 @@ public class DeviceRepository : IDeviceRepository
     private readonly GamingCafeDbContext _db;
     public DeviceRepository(GamingCafeDbContext db) => _db = db;
 
+    public Task<bool> HasActiveCredentialAsync(Guid id, string thumbprint, CancellationToken ct = default)
+    {
+        var now = DateTime.UtcNow;
+        return _db.Devices.AnyAsync(device => device.Id == id &&
+            device.RegistrationStatus == RegistrationStatuses.Approved &&
+            device.Credentials.Any(credential => credential.CertificateThumbprint == thumbprint &&
+                credential.CredentialStatus == CredentialStatuses.Active &&
+                (credential.ExpiresAt == null || credential.ExpiresAt > now)), ct);
+    }
+
     public async Task<Device?> GetByIdAsync(Guid id, CancellationToken ct = default)
         => await _db.Devices
             .Include(d => d.Status)
@@ -120,6 +131,16 @@ public class DeviceRepository : IDeviceRepository
     {
         device.UpdatedAt = DateTime.UtcNow;
         _db.Devices.Update(device);
+        await _db.SaveChangesAsync(ct);
+    }
+
+    public async Task SaveEnrollmentReviewAsync(AuditLog auditLog, SecurityEvent? securityEvent, CancellationToken ct = default)
+    {
+        // GetByIdAsync tracks the device and its credentials in this context.
+        // Save the review, including the audit records, in one EF transaction.
+        _db.AuditLogs.Add(auditLog);
+        if (securityEvent is not null)
+            _db.SecurityEvents.Add(securityEvent);
         await _db.SaveChangesAsync(ct);
     }
 
@@ -186,24 +207,30 @@ public class DeviceRepository : IDeviceRepository
 
     public async Task AddNetworkInterfacesAsync(IEnumerable<DeviceNetworkInterface> nics, CancellationToken ct = default)
     {
+        // The macaddr column treats 02-00-..., 02:00:... and 0200... as the same address, so compare
+        // in the canonical form the column reads back as. Otherwise a NIC stored at registration is
+        // missed and re-inserted, the unique (device_id, mac_address) key fails and the whole
+        // heartbeat is rejected. Malformed MACs are dropped instead of failing the heartbeat.
         var reported = nics
-            .Where(n => n.DeviceId != Guid.Empty && !string.IsNullOrWhiteSpace(n.MacAddress))
-            .GroupBy(n => (n.DeviceId, MacAddress: n.MacAddress.Trim()), new DeviceNicKeyComparer())
+            .Where(n => n.DeviceId != Guid.Empty)
+            .Select(n => (Nic: n, Mac: MacAddressFormat.Normalize(n.MacAddress)))
+            .Where(x => x.Mac != null)
+            .Select(x => { x.Nic.MacAddress = x.Mac!; return x.Nic; })
+            .GroupBy(n => (n.DeviceId, n.MacAddress), new DeviceNicKeyComparer())
             .Select(group => group.Last())
             .ToList();
         if (reported.Count == 0)
             return;
 
         var deviceIds = reported.Select(n => n.DeviceId).Distinct().ToArray();
-        var macAddresses = reported.Select(n => n.MacAddress.Trim()).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         var existingByKey = (await _db.DeviceNetworkInterfaces
-                .Where(n => deviceIds.Contains(n.DeviceId) && macAddresses.Contains(n.MacAddress))
+                .Where(n => deviceIds.Contains(n.DeviceId))
                 .ToListAsync(ct))
-            .ToDictionary(n => (n.DeviceId, n.MacAddress), new DeviceNicKeyComparer());
+            .GroupBy(n => (n.DeviceId, MacAddressFormat.Normalize(n.MacAddress) ?? n.MacAddress), new DeviceNicKeyComparer())
+            .ToDictionary(group => group.Key, group => group.First(), new DeviceNicKeyComparer());
 
         foreach (var nic in reported)
         {
-            nic.MacAddress = nic.MacAddress.Trim();
             existingByKey.TryGetValue((nic.DeviceId, nic.MacAddress), out var existing);
 
             if (existing != null)
@@ -234,6 +261,21 @@ public class DeviceRepository : IDeviceRepository
     }
 }
 
+/// <summary>Canonical MAC address text, matching how the PostgreSQL macaddr column is read back.</summary>
+public static class MacAddressFormat
+{
+    /// <summary>Returns "AA:BB:CC:DD:EE:FF" for any common 6-byte format, or null if it is not a MAC address.</summary>
+    public static string? Normalize(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+            return null;
+        var hex = new string(value.Trim().Where(c => c is not (':' or '-' or '.')).ToArray());
+        if (hex.Length != 12 || !hex.All(Uri.IsHexDigit))
+            return null;
+        return string.Join(":", Enumerable.Range(0, 6).Select(i => hex.Substring(i * 2, 2).ToUpperInvariant()));
+    }
+}
+
 public class CommandRepository : ICommandRepository
 {
     private readonly GamingCafeDbContext _db;
@@ -248,6 +290,7 @@ public class CommandRepository : ICommandRepository
 
     public async Task<List<DeviceCommand>> GetByDeviceIdAsync(Guid deviceId, int limit = 50, CancellationToken ct = default)
         => await _db.DeviceCommands
+            .Include(c => c.RequestedByUser)
             .Where(c => c.DeviceId == deviceId)
             .OrderByDescending(c => c.RequestedAt)
             .Take(limit)
@@ -271,10 +314,33 @@ public class CommandRepository : ICommandRepository
         await _db.SaveChangesAsync(ct);
     }
 
-    public async Task UpdateCommandAsync(DeviceCommand command, CancellationToken ct = default)
+    public async Task<bool> MarkDispatchedAsync(DeviceCommand command, CancellationToken ct = default)
     {
-        _db.DeviceCommands.Update(command);
-        await _db.SaveChangesAsync(ct);
+        command.CommandStatus = "DISPATCHED";
+        command.DispatchedAt = DateTime.UtcNow;
+        return await CompleteCommandAsync(command, new DeviceCommandLog
+        {
+            CommandId = command.Id,
+            EventType = "DISPATCHED",
+            Details = "Delivered a pending command on reconnect",
+            EventTime = command.DispatchedAt.Value
+        }, ct);
+    }
+
+    public async Task<bool> CompleteCommandAsync(DeviceCommand command, DeviceCommandLog log, CancellationToken ct = default)
+    {
+        _db.DeviceCommandLogs.Add(log);
+        try
+        {
+            await _db.SaveChangesAsync(ct);
+            return true;
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            _db.Entry(log).State = EntityState.Detached;
+            await _db.Entry(command).ReloadAsync(ct);
+            return false;
+        }
     }
 
     public async Task AddCommandLogAsync(DeviceCommandLog log, CancellationToken ct = default)
@@ -417,6 +483,10 @@ public class SessionRepository : ISessionRepository
             .Where(s => s.SessionStatus == "ACTIVE" || s.SessionStatus == "PAUSED")
             .ToListAsync(ct);
 
+    public Task<Guid?> GetAssignedDeviceForStationAsync(Guid stationId, CancellationToken ct = default)
+        => _db.Stations.Where(station => station.Id == stationId && station.IsActive)
+            .Select(station => station.DeviceId).SingleOrDefaultAsync(ct);
+
     public async Task CreateSessionAsync(GamingSession session, AuditLog auditLog, CancellationToken ct = default)
     {
         _db.GamingSessions.Add(session);
@@ -428,10 +498,18 @@ public class SessionRepository : ISessionRepository
         catch (DbUpdateException ex) when (ex.InnerException is PostgresException
         {
             SqlState: PostgresErrorCodes.UniqueViolation,
-            ConstraintName: "uq_single_active_session_per_device"
+            ConstraintName: "uq_single_active_session_per_device" or "uq_single_active_session_per_station"
         })
         {
-            throw new InvalidOperationException("This PC already has an active or paused session.", ex);
+            throw new InvalidOperationException("This PC or station already has an active or paused session.", ex);
+        }
+        catch (DbUpdateException ex) when (ex.InnerException is PostgresException
+        {
+            SqlState: PostgresErrorCodes.CheckViolation,
+            ConstraintName: "ck_gaming_sessions_current_station"
+        })
+        {
+            throw new InvalidOperationException("Select an active station with the approved device assigned.", ex);
         }
     }
 

@@ -70,3 +70,11 @@ The real-time hub supports bi-directional, sub-second communication between serv
 ### Client-to-Server Invocations:
 - `SendHeartbeat(HeartbeatDto heartbeat)`: Streams CPU, RAM, Disk, GPU, and Active User.
 - `AcknowledgeCommand(CommandAckDto ack)`: Confirms command completion or failure.
+
+## Bulk device command dispatch
+
+`POST /api/devices/commands/dispatch-bulk` requires a JWT with the `SUPER_ADMIN` or `ADMIN` role. Send `deviceIds` (1 to 50 UUIDs), `commandType` (an existing allowed command), optional `reason`, and optional `expirySeconds` (1 to 3600, default 300). Repeated device IDs are processed once per request.
+
+A valid request returns HTTP 200 with one result per distinct device, in input order. Each result has `deviceId`, `commandId`, `commandStatus`, and `message`. An ineligible device has a message and null command fields. Dispatch uses the existing command and audit records. The command history and agent acknowledgements report execution separately. Invalid batch input returns HTTP 400 with a message.
+
+A batch can partially dispatch. If the response is interrupted, check command history before retrying. Repeating the request can issue new commands.

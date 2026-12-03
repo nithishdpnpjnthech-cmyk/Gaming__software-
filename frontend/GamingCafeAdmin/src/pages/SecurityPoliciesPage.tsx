@@ -1,5 +1,7 @@
 import React, { useState, useEffect } from 'react';
+import { devices as deviceService } from '../services/devices';
 import { apiClient } from '../services/api';
+import { commands as commandService } from '../services/commands';
 import { Device, SecurityEvent } from '../types';
 import { 
   ShieldCheck, ShieldAlert, Lock, Unlock, Usb, RefreshCw, 
@@ -16,11 +18,11 @@ export const SecurityPoliciesPage: React.FC = () => {
     try {
       setLoading(true);
       const [devRes, secRes] = await Promise.all([
-        apiClient.get<Device[]>('/devices'),
-        apiClient.get<SecurityEvent[]>('/devices/logs/security?limit=50')
+        deviceService.list(),
+        deviceService.securityEvents(50)
       ]);
-      setDevices(devRes.data.filter(d => d.registrationStatus === 'APPROVED'));
-      setSecurityEvents(secRes.data);
+      setDevices(devRes.filter(d => d.registrationStatus === 'APPROVED'));
+      setSecurityEvents(secRes);
     } catch (err) {
       console.error('Failed to load security data:', err);
     } finally {
@@ -41,7 +43,7 @@ export const SecurityPoliciesPage: React.FC = () => {
         return;
       }
       const commandType = action === 'REFRESH_TELEMETRY' ? 'GET_STATUS' : 'LOCK';
-      await apiClient.post('/devices/commands/dispatch', {
+      await commandService.dispatch({
         deviceId,
         commandType,
         reason: `Security policy action: ${action}`,

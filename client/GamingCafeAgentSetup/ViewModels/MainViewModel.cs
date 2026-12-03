@@ -13,6 +13,7 @@ using System.Text;
 using System.Text.Json;
 using System.Threading.Tasks;
 using System.Windows.Input;
+using GamingCafe.Shared.Constants;
 using GamingCafe.Shared.DTOs;
 
 namespace GamingCafe.AgentSetup.ViewModels;
@@ -463,12 +464,16 @@ public class MainViewModel : INotifyPropertyChanged
                 "PENDING" => "This device is waiting for administrator approval.",
                 "REJECTED" => "An administrator rejected this device. Contact your administrator before resubmitting.",
                 "REVOKED" => "This device's approval was revoked. Contact your administrator.",
-                "APPROVED" => "Device approved. Starting the client agent...",
+                RegistrationStatuses.Approved when status.CredentialStatus == CredentialStatuses.Active =>
+                    "Device approved. Starting the client agent...",
+                RegistrationStatuses.Approved =>
+                    "Device approved, but its credential is inactive. Contact your administrator.",
                 "NOT_FOUND" => "The server could not find this registration. Check your settings and register again.",
                 _ => "The server returned an unknown approval status. Refresh to try again."
             };
 
-            if (status.RegistrationStatus == "APPROVED")
+            if (status.RegistrationStatus == RegistrationStatuses.Approved &&
+                status.CredentialStatus == CredentialStatuses.Active)
             {
                 if (await Services.InstallerService.InstallAndStartServiceAsync())
                     CurrentStep = 6;

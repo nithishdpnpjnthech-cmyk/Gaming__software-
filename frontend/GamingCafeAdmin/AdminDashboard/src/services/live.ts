@@ -1,3 +1,6 @@
+import { deviceOperationsKeys } from "./device-operations";
+import { devices } from "../../../src/services/devices";
+import { routes } from "../../../src/services/routes";
 import { useToasts } from "../../../shared-ui/src/store";
 import { useEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
@@ -140,13 +143,15 @@ type Customer = { id: string; name: string; phone: string | null; isActive: bool
 const epoch = (iso?: string) => { const ms = iso ? Date.parse(iso) : NaN; return Number.isNaN(ms) ? undefined : ms; };
 
 export async function loadLiveCafe(data: Cafe): Promise<Cafe> {
-  const [devices, sessions, active, customers, summary, payments] = await Promise.all([
+  const [devices, sessions, active, customers, summary, payments, settings] = await Promise.all([
     apiClient.get<Device[]>("/devices"),
     apiClient.get<GamingSession[]>("/sessions", { params: { limit: 100 } }),
     apiClient.get<GamingSession[]>("/sessions/active"),
     apiClient.get<Customer[]>("/customers", { params: { limit: 100 } }),
     apiClient.get<DashboardSummary>("/dashboard"),
     apiClient.get<{ time: string; amount: number }[]>("/dashboard/session-payments"),
+    // Only used to warn when the GST rate is missing; a failure here must not hide the dashboard.
+    apiClient.get<Record<string, string>>("/settings").catch(() => ({ data: undefined })),
   ]);
   const all = new Map([...sessions.data, ...active.data].map(session => [session.id, session]));
   const records: Session[] = [...all.values()].map(session => ({
@@ -160,7 +165,7 @@ export async function loadLiveCafe(data: Cafe): Promise<Cafe> {
     remaining: session.remainingSeconds * 1000,
     amount: session.totalAmount,
   }));
-  const stations: Cafe["stations"] = devices.data.filter(device => device.registrationStatus === "APPROVED").map(device => ({
+  const stations: Cafe["stations"] = deviceList.filter(device => device.registrationStatus === "APPROVED").map(device => ({
     id: device.id,
     name: device.displayName || device.deviceCode,
     type: "PC",
@@ -182,6 +187,10 @@ export async function loadLiveCafe(data: Cafe): Promise<Cafe> {
   return {
     ...data,
     liveSummary: summary.data,
+    // undefined = unknown (settings could not be read); false = no rate, sessions cannot be priced.
+    taxRateSet: settings.data && typeof settings.data === "object" && !Array.isArray(settings.data)
+      ? !!settings.data["billing.tax_percent"]?.trim()
+      : undefined,
     sessionPayments: payments.data.map(payment => ({ time: Date.parse(payment.time), amount: payment.amount })),
     stations,
     floorLayout: [...layout, ...floorLayout(unassigned).filter(zone => zone.rows.length > 0).map(zone => ({ ...zone, id: `live-${zone.id}` }))],
@@ -204,9 +213,12 @@ export function useSessionAction() {
   const notify = useToasts(s => s.notify);
   const [busy, setBusy] = useState(false);
   async function act(path: string, payload?: object, onSuccess?: () => void) {
+    return run(() => apiClient.post(path, payload), onSuccess);
+  }
+  async function run(request: () => Promise<unknown>, onSuccess?: () => void) {
     setBusy(true);
     try {
-      await apiClient.post(path, payload);
+      await request();
       void cache.invalidateQueries({ queryKey: ["cafe"] });
       onSuccess?.();
     } catch (error) {
@@ -218,5 +230,5 @@ export function useSessionAction() {
       setBusy(false);
     }
   }
-  return { busy, act };
+  return { busy, act, run };
 }
