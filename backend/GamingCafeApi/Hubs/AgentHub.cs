@@ -36,6 +36,7 @@ public class AgentHub : Hub, IAgentHubServer
     private readonly IDeviceCommandService _commandService;
     private readonly ILogger<AgentHub> _logger;
     private readonly DeviceConnectionTracker _connections;
+    private readonly GamingCafeDbContext? _db;
 
     public AgentHub(
         IDeviceRepository deviceRepo,
@@ -43,7 +44,8 @@ public class AgentHub : Hub, IAgentHubServer
         ILogRepository logRepo,
         IDeviceCommandService commandService,
         ILogger<AgentHub> logger,
-        DeviceConnectionTracker? connections = null)
+        DeviceConnectionTracker? connections = null,
+        GamingCafeDbContext? db = null)
     {
         _deviceRepo = deviceRepo;
         _commandRepo = commandRepo;
@@ -51,6 +53,7 @@ public class AgentHub : Hub, IAgentHubServer
         _commandService = commandService;
         _logger = logger;
         _connections = connections ?? new DeviceConnectionTracker();
+        _db = db;
     }
 
     public override async Task OnConnectedAsync()
@@ -69,6 +72,8 @@ public class AgentHub : Hub, IAgentHubServer
                 return;
             }
 
+            await using var transaction = await DeviceWriteTransaction.BeginAsync(
+                _db, deviceId.ToString(), Context.ConnectionAborted);
             var device = await GetAuthorizedDeviceAsync(deviceId);
             if (device == null)
             {
@@ -78,21 +83,23 @@ public class AgentHub : Hub, IAgentHubServer
             }
 
             var remoteIp = Context.GetHttpContext()?.Connection.RemoteIpAddress?.ToString();
-            _connections.Add(Context.ConnectionId, deviceId);
+            if (_db != null)
+            {
+                var status = device.Status;
+                if (status == null)
+                {
+                    status = new DeviceStatus { DeviceId = deviceId };
+                    _db.DeviceStatuses.Add(status);
+                }
+                status.ObservationEpoch = Context.ConnectionId;
+                await _db.SaveChangesAsync(Context.ConnectionAborted);
+            }
+            _connections.Add(Context.ConnectionId, deviceId, Context.Abort);
+            if (transaction != null) await transaction.CommitAsync(Context.ConnectionAborted);
 
             // Add to device-specific group
             await Groups.AddToGroupAsync(Context.ConnectionId, $"device_{deviceId}");
             await Groups.AddToGroupAsync(Context.ConnectionId, "AllDevices");
-
-            // Update device status
-            await _deviceRepo.UpdateDeviceStatusAsync(new DeviceStatus
-            {
-                DeviceId = deviceId,
-                LastSeenAt = DateTime.UtcNow,
-                LastIpAddress = remoteIp,
-                ReportedPowerState = "ON",
-                LastStatusChangeAt = DateTime.UtcNow
-            });
 
             // Log connection
             await _deviceRepo.AddConnectionLogAsync(new DeviceConnectionLog
@@ -188,7 +195,7 @@ public class AgentHub : Hub, IAgentHubServer
         var thumbprint = Context.User?.FindFirstValue("thumbprint");
         if (thumbprint is not { Length: 64 })
             return null;
-        var device = await _deviceRepo.GetByIdAsync(id);
+        var device = await _deviceRepo.GetByIdAsync(id, Context.ConnectionAborted);
         return device?.RegistrationStatus == RegistrationStatuses.Approved &&
             device.Credentials.Any(credential => credential.CertificateThumbprint == thumbprint &&
                 credential.CredentialStatus == CredentialStatuses.Active &&
@@ -236,26 +243,39 @@ public class AgentHub : Hub, IAgentHubServer
         if (!Guid.TryParse(claim, out var deviceId))
             return;
 
-        var device = await GetAuthorizedDeviceAsync(deviceId);
-        if (device is null)
+        var receivedAt = DateTime.UtcNow;
+        var ct = Context.ConnectionAborted;
+        var normalized = observedState?.Trim().ToUpperInvariant();
+        if (normalized is not ("LOCKED" or "UNLOCKED" or "TRANSITIONING" or "ERROR" or "UNKNOWN"))
             return;
 
-        var normalized = (observedState ?? "UNKNOWN").Trim().ToUpperInvariant();
-        if (normalized is not ("LOCKED" or "UNLOCKED" or "TRANSITIONING" or "ERROR" or "UNKNOWN"))
-            normalized = "UNKNOWN";
+        await using var transaction = await DeviceWriteTransaction.BeginAsync(_db, deviceId.ToString(), ct);
+        var device = await GetAuthorizedDeviceAsync(deviceId);
+        if (device is null)
+        {
+            Context.Abort();
+            return;
+        }
 
-        var now = DateTime.UtcNow;
+        if ((_db != null && device.Status?.ObservationEpoch != Context.ConnectionId) ||
+            device.KioskStateUpdatedAtUtc >= receivedAt)
+            return;
+
+        var changed = device.ObservedKioskState != normalized;
         device.ObservedKioskState = normalized;
-        device.KioskStateUpdatedAtUtc = now;
-        await _deviceRepo.UpdateAsync(device, Context.ConnectionAborted);
-
-        await Clients.Group("AdminDashboard").SendAsync("KioskStateUpdated", new
+        device.KioskStateUpdatedAtUtc = receivedAt;
+        var payload = new
         {
             deviceId,
             observedKioskState = normalized,
             desiredKioskState = device.DesiredKioskState,
-            timestamp = now
-        }, Context.ConnectionAborted);
+            timestamp = receivedAt
+        };
+        if (changed)
+            DeviceNotifications.Enqueue(_db, "KIOSK_STATE_UPDATED", "AdminDashboard", "KioskStateUpdated", payload);
+
+        await _deviceRepo.UpdateAsync(device, ct);
+        if (transaction != null) await transaction.CommitAsync(ct);
     }
 
     [Authorize(Roles = "Device")]
@@ -308,85 +328,112 @@ public class AgentHub : Hub, IAgentHubServer
             return Reply(false, "UNAUTHORIZED");
         }
 
-        if (await GetAuthorizedDeviceAsync(deviceId) is null)
+        var receivedAt = DateTime.UtcNow;
+        var ct = Context.ConnectionAborted;
+        await using var transaction = await DeviceWriteTransaction.BeginAsync(_db, deviceId.ToString(), ct);
+        var device = await GetAuthorizedDeviceAsync(deviceId);
+        if (device is null)
         {
             Context.Abort();
             return Reply(false, "UNAUTHORIZED");
         }
 
+        if (!DeviceObservationValidation.IsValid(heartbeat))
+            return Reply(false, "INVALID");
         if (heartbeat.ConnectionId != Context.ConnectionId || heartbeat.SequenceNumber <= 0 ||
             !Context.Items.TryGetValue(HeartbeatStateKey, out var value) || value is not HeartbeatState state)
             return Reply(false, "INVALID_SEQUENCE");
-        await state.Gate.WaitAsync(Context.ConnectionAborted);
+
+        await state.Gate.WaitAsync(ct);
         try
         {
-        if (heartbeat.SequenceNumber <= state.LastSequence) return Reply(false, "STALE_SEQUENCE");
-        // Reserve before I/O so a failed partial write cannot be replayed as a new heartbeat.
-        state.LastSequence = heartbeat.SequenceNumber;
+            if ((_db != null && device.Status?.ObservationEpoch != Context.ConnectionId) ||
+                heartbeat.SequenceNumber <= state.LastSequence || device.Status?.LastSeenAt >= receivedAt)
+                return Reply(false, "STALE_SEQUENCE");
 
-        var remoteIp = Context.GetHttpContext()?.Connection.RemoteIpAddress?.ToString();
+            var remoteIp = Context.GetHttpContext()?.Connection.RemoteIpAddress?.ToString();
+            var timeout = _db == null ? null : await _db.SystemSettings
+                .Where(s => s.SettingKey == DeviceConnectivity.SettingKey)
+                .Select(s => s.SettingValue).SingleOrDefaultAsync(ct);
+            if (!DeviceConnectivity.IsOnline(device, DeviceConnectivity.Cutoff(receivedAt, timeout)))
+                DeviceNotifications.EnqueueStatus(_db, device, true, receivedAt);
 
-        // 1. Record in device_heartbeats
-        await _deviceRepo.AddHeartbeatAsync(new DeviceHeartbeat
-        {
-            DeviceId = deviceId,
-            ReceivedAt = DateTime.UtcNow,
-            AgentVersion = heartbeat.AgentVersion,
-            SourceIp = remoteIp
-        });
-
-        var now = DateTimeOffset.UtcNow;
-        var maintenanceExpiry = heartbeat.MaintenanceExpiresAtUtc;
-        if (maintenanceExpiry <= now || maintenanceExpiry > now.AddHours(4).AddMinutes(5))
-            maintenanceExpiry = null;
-
-        // 2. Update device_status
-        await _deviceRepo.UpdateDeviceStatusAsync(new DeviceStatus
-        {
-            DeviceId = deviceId,
-            LastSeenAt = DateTime.UtcNow,
-            LastIpAddress = remoteIp,
-            ReportedPowerState = heartbeat.PowerState,
-            MaintenanceExpiresAtUtc = maintenanceExpiry,
-            LastStatusChangeAt = DateTime.UtcNow
-        });
-
-        // 3. Update network interfaces if provided
-        if (heartbeat.NetworkInterfaces != null && heartbeat.NetworkInterfaces.Count > 0)
-        {
-            var nics = heartbeat.NetworkInterfaces.Select(n => new DeviceNetworkInterface
+            await _deviceRepo.AddHeartbeatAsync(new DeviceHeartbeat
             {
                 DeviceId = deviceId,
-                InterfaceName = n.InterfaceName,
-                MacAddress = n.MacAddress,
-                IpAddress = n.IpAddress,
-                SubnetCidr = n.SubnetCidr,
-                IsPrimary = n.IsPrimary,
-                WolEnabled = n.WolEnabled,
-                WolSupported = n.WolSupported,
-                LastReportedAt = DateTime.UtcNow
-            });
-            await _deviceRepo.AddNetworkInterfacesAsync(nics);
-        }
+                ReceivedAt = receivedAt,
+                AgentVersion = heartbeat.AgentVersion,
+                SourceIp = remoteIp
+            }, ct);
 
-        // 4. Forward real-time telemetry to Admin Dashboard
-        await Clients.Group("AdminDashboard").SendAsync("HeartbeatReceived", new
-        {
-            deviceId,
-            timestamp = DateTime.UtcNow,
-            heartbeat.PowerState,
-            MaintenanceExpiresAtUtc = maintenanceExpiry,
-            heartbeat.CpuUsagePercent,
-            heartbeat.RamUsagePercent,
-            heartbeat.DiskUsagePercent,
-            heartbeat.GpuName,
-            heartbeat.GpuUsagePercent,
-            heartbeat.ActiveWindowsUser,
-            ipAddress = remoteIp
-        });
-        return Reply(true, "ACCEPTED");
+            var receiptTime = new DateTimeOffset(receivedAt);
+            var maintenanceExpiry = heartbeat.MaintenanceExpiresAtUtc;
+            if (maintenanceExpiry <= receiptTime || maintenanceExpiry > receiptTime.AddHours(4).AddMinutes(5))
+                maintenanceExpiry = null;
+
+            await _deviceRepo.UpdateDeviceStatusAsync(new DeviceStatus
+            {
+                DeviceId = deviceId,
+                LastSeenAt = receivedAt,
+                LastIpAddress = remoteIp,
+                ReportedPowerState = heartbeat.PowerState,
+                MaintenanceExpiresAtUtc = maintenanceExpiry,
+                LastStatusChangeAt = receivedAt
+            }, ct);
+
+            if (heartbeat.NetworkInterfaces.Count > 0)
+            {
+                var nics = heartbeat.NetworkInterfaces.Select(n => new DeviceNetworkInterface
+                {
+                    DeviceId = deviceId,
+                    InterfaceName = n.InterfaceName,
+                    MacAddress = n.MacAddress,
+                    IpAddress = n.IpAddress,
+                    SubnetCidr = n.SubnetCidr,
+                    IsPrimary = n.IsPrimary,
+                    WolEnabled = n.WolEnabled,
+                    WolSupported = n.WolSupported,
+                    LastReportedAt = receivedAt
+                });
+                await _deviceRepo.AddNetworkInterfacesAsync(nics, ct);
+            }
+
+            var telemetry = new
+            {
+                deviceId,
+                timestamp = receivedAt,
+                heartbeat.PowerState,
+                MaintenanceExpiresAtUtc = maintenanceExpiry,
+                heartbeat.CpuUsagePercent,
+                heartbeat.RamUsagePercent,
+                heartbeat.DiskUsagePercent,
+                heartbeat.GpuName,
+                heartbeat.GpuUsagePercent,
+                heartbeat.ActiveWindowsUser,
+                ipAddress = remoteIp
+            };
+            if (_db != null)
+            {
+                var latest = await _db.Set<DeviceTelemetry>().FindAsync([deviceId], ct);
+                if (latest == null)
+                {
+                    latest = new DeviceTelemetry { DeviceId = deviceId };
+                    _db.Add(latest);
+                }
+                latest.ReceivedAtUtc = receivedAt;
+                latest.Payload = JsonSerializer.Serialize(telemetry, JsonSerializerOptions.Web);
+                await _db.SaveChangesAsync(ct);
+            }
+            if (transaction != null) await transaction.CommitAsync(ct);
+            state.LastSequence = heartbeat.SequenceNumber;
+
+            await Clients.Group("AdminDashboard").SendAsync("HeartbeatReceived", telemetry, ct);
+            return Reply(true, "ACCEPTED");
         }
-        finally { state.Gate.Release(); }
+        finally
+        {
+            state.Gate.Release();
+        }
     }
 
     [Authorize(Roles = "Device")]

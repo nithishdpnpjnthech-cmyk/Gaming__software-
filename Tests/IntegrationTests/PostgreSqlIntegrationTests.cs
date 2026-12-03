@@ -11,6 +11,7 @@ using System.Threading.Tasks;
 using FluentAssertions;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.AspNetCore.Http.Connections;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.AspNetCore.SignalR.Client;
@@ -91,11 +92,28 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
             await agent.InvokeAsync("SendHeartbeat", new HeartbeatDto
             {
                 DeviceId = deviceId,
+                ConnectionId = agent.ConnectionId!,
+                SequenceNumber = 1,
                 MaintenanceExpiresAtUtc = DateTimeOffset.UtcNow.AddMinutes(5)
             }, timeout.Token);
             var dashboard = scope.ServiceProvider.GetRequiredService<IDashboardService>();
             (await dashboard.GetDashboardSummaryAsync(timeout.Token)).Devices
                 .Should().Contain(d => d.Id == deviceId && d.IsInMaintenance);
+
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                UPDATE device_status SET maintenance_expires_at_utc = now() - interval '1 second',
+                    last_seen_at = now() - interval '2 minutes' WHERE device_id = {deviceId}
+                """, timeout.Token);
+            var expiryDeadline = DateTime.UtcNow.AddSeconds(6);
+            while (DateTime.UtcNow < expiryDeadline && !await db.AuditLogs.AnyAsync(a =>
+                a.TargetId == deviceId && a.Action == "DEVICE_MAINTENANCE_EXPIRED", timeout.Token))
+                await Task.Delay(200, timeout.Token);
+            (await db.AuditLogs.AnyAsync(a => a.TargetId == deviceId &&
+                a.Action == "DEVICE_MAINTENANCE_EXPIRED", timeout.Token)).Should().BeTrue();
+            using var refreshed = _factory.Services.CreateScope();
+            (await refreshed.ServiceProvider.GetRequiredService<IDashboardService>()
+                .GetDashboardSummaryAsync(timeout.Token)).Devices
+                .Should().Contain(d => d.Id == deviceId && !d.IsInMaintenance && !d.IsOnline);
         }
         finally
         {
@@ -339,11 +357,25 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
         using var scope = _factory.Services.CreateScope();
         var jwtService = scope.ServiceProvider.GetRequiredService<GamingCafe.Api.Authentication.IJwtTokenService>();
 
-        var deviceToken = jwtService.GenerateDeviceToken(new Device
+        var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+        await using var setup = await db.Database.BeginTransactionAsync();
+        var thumbprint = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+        var device = new Device
         {
-            Id = Guid.NewGuid(),
-            DeviceCode = "PC-ROGUE"
-        }, "THUMB-ROGUE");
+            DeviceCode = $"RBAC-{Guid.NewGuid():N}",
+            DisplayName = "Authorized test device",
+            RegistrationStatus = "APPROVED"
+        };
+        device.Credentials.Add(new DeviceCredential
+        {
+            CertificateThumbprint = thumbprint,
+            CredentialStatus = "ACTIVE"
+        });
+        db.Devices.Add(device);
+        await db.SaveChangesAsync();
+        await setup.CommitAsync();
+
+        var deviceToken = jwtService.GenerateDeviceToken(device, thumbprint);
 
         client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", deviceToken);
         var resp = await client.PostAsJsonAsync("/api/sessions/start", new StartSessionRequestDto
@@ -394,6 +426,49 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
 
             succeeded.Should().Be(1);
             rejected.Should().Be(1);
+
+            // Concurrent partial payments on an already PARTIALLY_PAID invoice must also serialize via UpdatedAtUtc concurrency token.
+            var partialDeviceId = Guid.NewGuid();
+            var partialSessionId = Guid.NewGuid();
+            var partialInvoiceId = Guid.NewGuid();
+            db1.ChangeTracker.Clear();
+            db2.ChangeTracker.Clear();
+            db1.Devices.Add(new Device { Id = partialDeviceId, DeviceCode = $"PG-PART-{Guid.NewGuid().ToString()[..6].ToUpper()}", DisplayName = "Partial Conc Test", RegistrationStatus = "APPROVED" });
+            db1.GamingSessions.Add(new GamingSession { Id = partialSessionId, DeviceId = partialDeviceId, CustomerName = "Partial Conc", SessionStatus = "ACTIVE", PaymentStatus = "PENDING", AllocatedDurationMinutes = 60, TotalAmount = 100m });
+            db1.SessionInvoices.Add(new SessionInvoice { Id = partialInvoiceId, SessionId = partialSessionId, InvoiceNumber = $"INV-PART-{Guid.NewGuid().ToString()[..6]}", TotalAmount = 100m, InvoiceStatus = "ISSUED" });
+            await db1.SaveChangesAsync();
+
+            await svc1.ConfirmCashAsync(partialInvoiceId, 40m, $"part-init-{Guid.NewGuid():N}", staff, default, allowPartial: true);
+            db1.ChangeTracker.Clear();
+            db2.ChangeTracker.Clear();
+            var p1 = svc1.ConfirmCashAsync(partialInvoiceId, 40m, $"part-a-{Guid.NewGuid():N}", staff, default, allowPartial: true);
+            var p2 = svc2.ConfirmCashAsync(partialInvoiceId, 40m, $"part-b-{Guid.NewGuid():N}", staff, default, allowPartial: true);
+            int partOk = 0, partRejected = 0;
+            foreach (var t in new[] { p1, p2 })
+            {
+                try { await t; partOk++; }
+                catch (InvalidOperationException) { partRejected++; }
+            }
+            partOk.Should().Be(1);
+            partRejected.Should().Be(1);
+
+            // Concurrent cash refunds with distinct idempotency keys must allow at most one refund.
+            db1.ChangeTracker.Clear();
+            db2.ChangeTracker.Clear();
+            var r1 = svc1.ConfirmCashRefundAsync(invoiceId, 50m, $"ref-a-{Guid.NewGuid():N}", staff, default);
+            var r2 = svc2.ConfirmCashRefundAsync(invoiceId, 50m, $"ref-b-{Guid.NewGuid():N}", staff, default);
+            int refOk = 0, refRejected = 0;
+            foreach (var t in new[] { r1, r2 })
+            {
+                try { await t; refOk++; }
+                catch (InvalidOperationException) { refRejected++; }
+            }
+            refOk.Should().Be(1);
+            refRejected.Should().Be(1);
+
+            var pattern2 = $"%{partialInvoiceId}%";
+            await db1.Database.ExecuteSqlInterpolatedAsync($"DELETE FROM notification_outbox WHERE payload_json::text LIKE {pattern2}");
+            await db1.AuditLogs.Where(a => a.TargetId == partialInvoiceId).ExecuteDeleteAsync();
         }
         finally
         {

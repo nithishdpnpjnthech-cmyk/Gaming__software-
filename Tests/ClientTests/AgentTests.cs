@@ -9,10 +9,7 @@ using FluentAssertions;
 using Microsoft.Extensions.Logging.Abstractions;
 using GamingCafe.ClientAgent.Commands;
 using GamingCafe.ClientAgent.Agent;
-<<<<<<< Updated upstream
-=======
 using GamingCafe.ClientAgent.Communication;
->>>>>>> Stashed changes
 using GamingCafe.ClientAgent.Configuration;
 using GamingCafe.ClientAgent.Hardware;
 using GamingCafe.ClientAgent.LockScreen;
@@ -27,7 +24,6 @@ namespace GamingCafe.Agent.Tests;
 public class AgentTests
 {
     [Fact]
-<<<<<<< Updated upstream
     public void SessionRecovery_OnlyUnlocksForActiveSessionWithTimeRemaining()
     {
         AgentWorkerService.GetRecoveryAction(null).Should().Be("LOCK");
@@ -35,7 +31,9 @@ public class AgentTests
         AgentWorkerService.GetRecoveryAction(new ClientSessionNotificationDto { SessionStatus = "ACTIVE", RemainingSeconds = 0 }).Should().Be("LOCK");
         AgentWorkerService.GetRecoveryAction(new ClientSessionNotificationDto { SessionStatus = "PAUSED", RemainingSeconds = 100 }).Should().Be("PAUSE");
         AgentWorkerService.GetRecoveryAction(new ClientSessionNotificationDto { SessionStatus = "CREATED", RemainingSeconds = 100 }).Should().Be("LOCK");
-=======
+    }
+
+    [Fact]
     public void RecoveryActivationRequiresATestedReadableCurrentCredential()
     {
         var verifier = new byte[49];
@@ -104,7 +102,7 @@ public class AgentTests
         var maintenance = new MaintenanceAccess(config.Object, identity.Object, NullLogger<MaintenanceAccess>.Instance);
         using var worker = new AgentWorkerService(config.Object, identity.Object, api.Object,
             Mock.Of<IHardwareMonitor>(), Mock.Of<ICommandExecutor>(), ipc.Object,
-            NullLogger<AgentWorkerService>.Instance, launcher.Object, maintenance);
+            NullLogger<AgentWorkerService>.Instance, launcher.Object, maintenance: maintenance);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
 
         await worker.StartAsync(timeout.Token);
@@ -131,7 +129,6 @@ public class AgentTests
         {
             directory.Delete();
         }
->>>>>>> Stashed changes
     }
 
     [Fact]

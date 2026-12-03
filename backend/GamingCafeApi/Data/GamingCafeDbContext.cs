@@ -5,6 +5,7 @@ using System.Net.NetworkInformation;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
 using GamingCafe.Api.Models;
+using GamingCafe.Api.Services;
 
 namespace GamingCafe.Api.Data;
 
@@ -47,6 +48,7 @@ public class GamingCafeDbContext : DbContext
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         base.OnModelCreating(modelBuilder);
+        modelBuilder.ConfigureK01();
 
         bool isNpgsql = Database.ProviderName?.Contains("Npgsql", StringComparison.OrdinalIgnoreCase) == true;
 
@@ -59,7 +61,7 @@ public class GamingCafeDbContext : DbContext
             v => string.Join(":", v.GetAddressBytes().Select(b => b.ToString("X2"))));
 
         var cidrConverter = new ValueConverter<string?, IPNetwork?>(
-            v => string.IsNullOrWhiteSpace(v) ? null : IPNetwork.Parse(v),
+            v => string.IsNullOrWhiteSpace(v) ? null : DeviceObservationValidation.ParseRequiredSubnet(v),
             v => v == null ? null : v.ToString());
 
         // 1. Roles
@@ -768,7 +770,7 @@ public class GamingCafeDbContext : DbContext
             entity.Property(e => e.Currency).HasColumnName("currency").HasMaxLength(10).HasDefaultValue("INR");
             entity.Property(e => e.InvoiceStatus).HasColumnName("invoice_status").HasMaxLength(50).IsRequired().IsConcurrencyToken();
             entity.Property(e => e.CreatedAtUtc).HasColumnName("created_at_utc");
-            entity.Property(e => e.UpdatedAtUtc).HasColumnName("updated_at_utc");
+            entity.Property(e => e.UpdatedAtUtc).HasColumnName("updated_at_utc").IsConcurrencyToken();
 
             if (isNpgsql)
             {

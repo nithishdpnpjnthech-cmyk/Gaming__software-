@@ -45,23 +45,32 @@ public interface IAgentConfigurationStore
 
 public class AgentConfigurationStore : IAgentConfigurationStore
 {
-    private static readonly string ConfigDir = Path.Combine(
+    private static readonly string DefaultDirectory = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "GamingCafe");
-    private static readonly string ConfigPath = Path.Combine(ConfigDir, "agent_config.json");
+    private readonly string _configPath;
+    private readonly string _configDirectory;
+
+    public AgentConfigurationStore() : this(Path.Combine(DefaultDirectory, "agent_config.json")) { }
+
+    internal AgentConfigurationStore(string path)
+    {
+        _configPath = Path.GetFullPath(path);
+        _configDirectory = Path.GetDirectoryName(_configPath)!;
+    }
 
     private AgentConfig _config = new();
     public AgentConfig Config => _config;
 
-    public bool IsConfigured => File.Exists(ConfigPath);
+    public bool IsConfigured => File.Exists(_configPath);
 
     public async Task LoadAsync()
     {
-        if (!File.Exists(ConfigPath))
+        if (!File.Exists(_configPath))
             return;
 
         try
         {
-            var json = await File.ReadAllTextAsync(ConfigPath);
+            var json = await File.ReadAllTextAsync(_configPath);
             _config = JsonSerializer.Deserialize<AgentConfig>(json)
                 ?? throw new JsonException();
             _ = _config.ServerBaseUrl;
@@ -74,13 +83,14 @@ public class AgentConfigurationStore : IAgentConfigurationStore
 
     public async Task SaveAsync(AgentConfig newConfig)
     {
-        Directory.CreateDirectory(ConfigDir);
+        _ = newConfig.ServerBaseUrl;
+        Directory.CreateDirectory(_configDirectory);
         var json = JsonSerializer.Serialize(newConfig, new JsonSerializerOptions { WriteIndented = true });
-        var temporary = Path.Combine(ConfigDir, $"agent-config-{Guid.NewGuid():N}.tmp");
+        var temporary = Path.Combine(_configDirectory, $"agent-config-{Guid.NewGuid():N}.tmp");
         try
         {
             await File.WriteAllTextAsync(temporary, json);
-            File.Move(temporary, ConfigPath, overwrite: true);
+            File.Move(temporary, _configPath, overwrite: true);
             _config = newConfig;
         }
         finally

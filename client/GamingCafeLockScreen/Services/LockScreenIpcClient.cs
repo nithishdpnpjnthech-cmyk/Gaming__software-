@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.IO;
 using System.IO.Pipes;
 using System.Security.Principal;
@@ -19,11 +19,7 @@ public class LockScreenIpcClient : IDisposable
     public const int MaxMessageBytes = 16 * 1024;
     private readonly string _pipeName;
     private readonly object _writeLock = new();
-<<<<<<< Updated upstream
     private readonly SemaphoreSlim _sendGate = new(1, 1);
-=======
-    private readonly SemaphoreSlim _sendGate = new(1);
->>>>>>> Stashed changes
     private CancellationTokenSource? _cts;
     private NamedPipeClientStream? _pipe;
     private StreamWriter? _writer;
@@ -72,7 +68,9 @@ public class LockScreenIpcClient : IDisposable
 
     public async Task<bool> SendMessageAsync(LockScreenIpcMessage message)
     {
-        await _sendGate.WaitAsync();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        try { await _sendGate.WaitAsync(timeout.Token); }
+        catch (OperationCanceledException) { return false; }
         try
         {
             StreamWriter? writer;
@@ -83,14 +81,8 @@ public class LockScreenIpcClient : IDisposable
 
             if (writer == null) return false;
             string json = JsonSerializer.Serialize(message);
-<<<<<<< Updated upstream
-            await _sendGate.WaitAsync();
-            try { await writer.WriteLineAsync(json); await writer.FlushAsync(); }
-            finally { _sendGate.Release(); }
-=======
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
             await writer.WriteLineAsync(json.AsMemory(), timeout.Token);
->>>>>>> Stashed changes
+            await writer.FlushAsync(timeout.Token);
             return true;
         }
         catch

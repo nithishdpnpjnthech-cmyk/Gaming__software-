@@ -188,6 +188,37 @@ public class BillingServiceTests
         hubStub.SendCount.Should().Be(sendCallsBeforeFailedRetry);
     }
 
+    [Fact]
+    public async Task PaymentFailure_OnPaidOrCancelledInvoice_IsRejected_AndRefundUpdatesSessionStatus()
+    {
+        var options = new DbContextOptionsBuilder<GamingCafeDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options;
+        await using var db = new GamingCafeDbContext(options);
+        var session = new GamingSession { Id = Guid.NewGuid(), DeviceId = Guid.NewGuid(), SessionStatus = "ACTIVE", PaymentStatus = "PENDING" };
+        var inv1 = new SessionInvoice { Id = Guid.NewGuid(), SessionId = session.Id, InvoiceNumber = "INV-1", TotalAmount = 60m, InvoiceStatus = "ISSUED" };
+        var inv2 = new SessionInvoice { Id = Guid.NewGuid(), SessionId = session.Id, InvoiceNumber = "INV-2", TotalAmount = 30m, InvoiceStatus = "ISSUED" };
+        db.GamingSessions.Add(session);
+        db.SessionInvoices.AddRange(inv1, inv2);
+        await db.SaveChangesAsync();
+
+        var service = new BillingService(db);
+        var staff = Guid.NewGuid();
+        await service.ConfirmCashAsync(inv1.Id, 60m, "pay-1", staff, default);
+
+        await FluentActions.Invoking(() => service.RecordPaymentFailureAsync(inv1.Id, 60m, "fail-paid", "Already paid", staff, default))
+            .Should().ThrowAsync<InvalidOperationException>();
+        await FluentActions.Invoking(() => service.ConfirmCashRefundAsync(inv1.Id, 30m, "partial-ref", staff, default))
+            .Should().ThrowAsync<InvalidOperationException>();
+
+        var refund = await service.ConfirmCashRefundAsync(inv1.Id, 60m, "full-ref", staff, default);
+        refund.Amount.Should().Be(-60m);
+        refund.PaymentStatus.Should().Be("REFUNDED");
+        (await db.SessionInvoices.FindAsync(inv1.Id))!.InvoiceStatus.Should().Be("REFUNDED");
+        (await db.GamingSessions.FindAsync(session.Id))!.PaymentStatus.Should().Be("PENDING");
+
+        await FluentActions.Invoking(() => service.ConfirmCashRefundAsync(inv1.Id, 60m, "dup-ref", staff, default))
+            .Should().ThrowAsync<InvalidOperationException>();
+    }
+
     private sealed class StubHubContext : IHubContext<AgentHub>
     {
         public bool ShouldThrow { get; set; }

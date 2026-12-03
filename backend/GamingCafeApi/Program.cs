@@ -6,6 +6,7 @@ using System.Threading.RateLimiting;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging;
@@ -26,6 +27,7 @@ using GamingCafe.Api.Interfaces;
 using GamingCafe.Api.Middleware;
 using GamingCafe.Api.Repositories;
 using GamingCafe.Api.Services;
+using GamingCafe.Shared.Constants;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -139,6 +141,8 @@ builder.Services.AddScoped<ISessionRepository, SessionRepository>();
 builder.Services.AddSingleton<IJwtTokenService, JwtTokenService>();
 builder.Services.AddScoped<IAuthService, AuthService>();
 builder.Services.AddScoped<IDeviceService, DeviceService>();
+builder.Services.AddScoped<LayoutRepository>();
+builder.Services.AddScoped<LayoutService>();
 builder.Services.AddScoped<IDeviceCommandService, DeviceCommandService>();
 builder.Services.AddScoped<IDashboardService, DashboardService>();
 builder.Services.AddScoped<IPricingEngine, PricingEngine>();
@@ -212,6 +216,29 @@ builder.Services.AddAuthentication(options =>
                 context.Token = accessToken;
             }
             return Task.CompletedTask;
+        },
+        OnTokenValidated = async context =>
+        {
+            var principal = context.Principal;
+            if (principal == null || (principal.FindFirst("token_type")?.Value != "device" &&
+                !principal.IsInRole("Device")))
+                return;
+
+            var thumbprint = principal.FindFirst("thumbprint")?.Value;
+            if (!principal.IsInRole("Device") || !Guid.TryParse(principal.FindFirst("device_id")?.Value, out var deviceId) ||
+                thumbprint is not { Length: 64 })
+            {
+                context.Fail("Invalid device identity.");
+                return;
+            }
+
+            var db = context.HttpContext.RequestServices.GetRequiredService<GamingCafeDbContext>();
+            var now = DateTime.UtcNow;
+            if (!await db.DeviceCredentials.AnyAsync(c => c.DeviceId == deviceId &&
+                c.Device != null && c.Device.RegistrationStatus == RegistrationStatuses.Approved &&
+                c.CertificateThumbprint == thumbprint && c.CredentialStatus == CredentialStatuses.Active &&
+                (c.ExpiresAt == null || c.ExpiresAt > now), context.HttpContext.RequestAborted))
+                context.Fail("Device credential is unavailable.");
         }
     };
 });
@@ -252,6 +279,15 @@ builder.Services.AddRateLimiter(options =>
         QueueLimit = 0
     }));
 });
+
+if (builder.Configuration["DataProtection:KeyRingPath"] is { Length: > 0 } keyRingPath)
+{
+    if (!OperatingSystem.IsWindows() || !System.IO.Path.IsPathFullyQualified(keyRingPath))
+        throw new InvalidOperationException("Configure an absolute Windows Data Protection key ring path for DPAPI protection.");
+
+    var directory = System.IO.Directory.CreateDirectory(keyRingPath);
+    builder.Services.AddDataProtection().PersistKeysToFileSystem(directory).ProtectKeysWithDpapi();
+}
 
 builder.Services.AddControllers();
 builder.Services.AddEndpointsApiExplorer();

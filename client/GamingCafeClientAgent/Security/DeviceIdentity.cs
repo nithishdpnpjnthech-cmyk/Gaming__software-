@@ -28,12 +28,8 @@ public class DeviceIdentityData
 public interface IDeviceIdentityManager
 {
     DeviceIdentityData Identity { get; }
-<<<<<<< Updated upstream
-    Task InitializeAsync();
-    Task SaveBackendRegistrationAsync(Guid deviceId, string serverUrl);
-=======
     Task InitializeAsync(bool allowNewIdentity = true);
->>>>>>> Stashed changes
+    Task SaveBackendRegistrationAsync(Guid deviceId, string serverUrl);
     string SignChallenge(string challenge);
 }
 
@@ -89,15 +85,11 @@ public class DeviceIdentityManager : IDeviceIdentityManager
             return;
         }
 
-<<<<<<< Updated upstream
-        _identity = GenerateNewIdentity();
-        await PersistIdentityAsync(false);
-=======
         if (!allowNewIdentity)
             throw new InvalidDataException("The identity file is missing for an enrolled Agent. Restore the original identity or use supervised administrator re-enrollment.");
 
         var generated = GenerateNewIdentity();
-        await PersistIdentityAsync(generated);
+        await PersistIdentityAsync(generated, false);
         _identity = generated;
     }
 
@@ -181,7 +173,6 @@ public class DeviceIdentityManager : IDeviceIdentityManager
         {
             if (key != null) CryptographicOperations.ZeroMemory(key);
         }
->>>>>>> Stashed changes
     }
 
     private static DeviceIdentityData GenerateNewIdentity()
@@ -225,7 +216,6 @@ public class DeviceIdentityManager : IDeviceIdentityManager
         };
     }
 
-<<<<<<< Updated upstream
     public async Task SaveBackendRegistrationAsync(Guid deviceId, string serverUrl)
     {
         if (deviceId == Guid.Empty || !Uri.TryCreate(serverUrl, UriKind.Absolute, out var server) || server.Scheme != Uri.UriSchemeHttps)
@@ -238,40 +228,19 @@ public class DeviceIdentityManager : IDeviceIdentityManager
         var oldServer = _identity.BackendServerUrl;
         _identity.BackendDeviceId = deviceId;
         _identity.BackendServerUrl = authority;
-        try { await PersistIdentityAsync(true); }
+        try { await PersistIdentityAsync(_identity, true); }
         catch { _identity.BackendDeviceId = oldId; _identity.BackendServerUrl = oldServer; throw; }
     }
 
-    private async Task PersistIdentityAsync(bool replace)
-=======
-    private async Task PersistIdentityAsync(DeviceIdentityData identity)
->>>>>>> Stashed changes
+    private async Task PersistIdentityAsync(DeviceIdentityData identity, bool replace)
     {
         byte[] rawBytes = JsonSerializer.SerializeToUtf8Bytes(identity);
         string temporary = Path.Combine(_storageDirectory, $"identity-{Guid.NewGuid():N}.tmp");
         try
         {
             byte[] encryptedBytes = ProtectedData.Protect(rawBytes, null, DataProtectionScope.LocalMachine);
-<<<<<<< Updated upstream
-            if (!replace)
-            {
-                await using var stream = new FileStream(_identityPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-                await stream.WriteAsync(encryptedBytes);
-            }
-            else
-            {
-                var temporaryPath = Path.Combine(_storageDirectory, $"identity.{Guid.NewGuid():N}.tmp");
-                try
-                {
-                    await File.WriteAllBytesAsync(temporaryPath, encryptedBytes);
-                    File.Move(temporaryPath, _identityPath, true);
-                }
-                finally { if (File.Exists(temporaryPath)) File.Delete(temporaryPath); }
-            }
-=======
             await File.WriteAllBytesAsync(temporary, encryptedBytes);
-            File.Move(temporary, _identityPath);
->>>>>>> Stashed changes
+            File.Move(temporary, _identityPath, replace);
         }
         finally
         {

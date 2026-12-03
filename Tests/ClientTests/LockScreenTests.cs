@@ -153,7 +153,7 @@ public class LockScreenTests
     public async Task NamedPipeIpc_Roundtrip_ExtensionRequest_And_ReconnectReplay()
     {
         string pipeName = $"GamingCafe_IPC_Test_{Guid.NewGuid():N}";
-        using var server = new LockScreenIpcServer(NullLogger<LockScreenIpcServer>.Instance, pipeName);
+        using var server = new LockScreenIpcServer(NullLogger<LockScreenIpcServer>.Instance, pipeName, serviceSession: false);
         using var client = new LockScreenIpcClient(pipeName);
 
         int? receivedMinutes = null;
@@ -249,7 +249,7 @@ public class LockScreenTests
     public async Task CommandRequest_RequiresCorrelatedLockScreenResult()
     {
         var pipeName = $"GamingCafe_IPC_Test_{Guid.NewGuid():N}";
-        using var server = new LockScreenIpcServer(NullLogger<LockScreenIpcServer>.Instance, pipeName);
+        using var server = new LockScreenIpcServer(NullLogger<LockScreenIpcServer>.Instance, pipeName, serviceSession: false);
         using var client = new LockScreenIpcClient(pipeName);
         var connected = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         client.OnConnectionChanged += value => { if (value) connected.TrySetResult(true); };

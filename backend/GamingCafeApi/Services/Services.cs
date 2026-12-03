@@ -12,6 +12,7 @@ using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using GamingCafe.Api.Authentication;
+using GamingCafe.Api.Data;
 using GamingCafe.Api.Hubs;
 using GamingCafe.Api.Interfaces;
 using GamingCafe.Api.Models;
@@ -111,14 +112,15 @@ public class AuthService : IAuthService
         }
 
         var credential = await _deviceRepo.GetCredentialByThumbprintAsync(request.CertificateThumbprint, ct);
-        if (credential == null || credential.DeviceId != device.Id || credential.CredentialStatus != CredentialStatuses.Active)
+        if (credential == null || credential.DeviceId != device.Id || credential.CredentialStatus != CredentialStatuses.Active ||
+            credential.ExpiresAt <= _clock.GetUtcNow().UtcDateTime)
         {
             await _logRepo.AddSecurityEventAsync(new SecurityEvent
             {
                 DeviceId = request.DeviceId,
                 EventType = "DEVICE_CHALLENGE_INVALID_CREDENTIAL",
                 Outcome = "DENIED",
-                Details = $"Credential for thumbprint {request.CertificateThumbprint} not active or mismatched"
+                Details = "The credential is inactive, expired, or bound to a different device."
             }, ct);
             return null;
         }
@@ -275,7 +277,7 @@ public interface IDeviceService
     Task<List<Device>> GetAllDevicesAsync(string? status = null, CancellationToken ct = default);
     Task<Device?> GetDeviceByIdAsync(Guid deviceId, CancellationToken ct = default);
     Task<bool> UpdateDisplayNameAsync(Guid deviceId, string displayName, CancellationToken ct = default);
-    Task<bool> SetMaintenanceModeAsync(Guid deviceId, bool isMaintenance, string? reason, Guid adminUserId, CancellationToken ct = default);
+    Task<bool> SetMaintenanceModeAsync(Guid deviceId, bool isMaintenance, string? reason, Guid adminUserId, CancellationToken ct = default, int? durationMinutes = null);
 }
 
 public class DeviceService : IDeviceService
@@ -283,15 +285,28 @@ public class DeviceService : IDeviceService
     private readonly IDeviceRepository _deviceRepo;
     private readonly ILogRepository _logRepo;
 
-    public DeviceService(IDeviceRepository deviceRepo, ILogRepository logRepo)
+    private readonly GamingCafeDbContext? _db;
+
+    public DeviceService(IDeviceRepository deviceRepo, ILogRepository logRepo, GamingCafeDbContext? db = null)
     {
         _deviceRepo = deviceRepo;
         _logRepo = logRepo;
+        _db = db;
     }
 
     public async Task<DeviceRegistrationResponseDto> RegisterDeviceAsync(DeviceRegistrationRequestDto request, CancellationToken ct = default)
     {
-        var existing = await _deviceRepo.GetByCodeAsync(request.DeviceCode, ct);
+        var code = request.DeviceCode.ToUpperInvariant();
+        await using var transaction = await DeviceWriteTransaction.BeginAsync(_db, $"registration:{code}", ct);
+        if (_db?.Database.CurrentTransaction != null)
+        {
+            var existingId = await _db.Devices.Where(d => d.DeviceCode.ToUpper() == code)
+                .Select(d => (Guid?)d.Id).SingleOrDefaultAsync(ct);
+            if (existingId.HasValue)
+                await DeviceWriteTransaction.LockAsync(_db, existingId.Value.ToString(), ct);
+        }
+
+        var existing = await _deviceRepo.GetByCodeAsync(code, ct);
         if (existing != null)
         {
             var credentialMatches = existing.Credentials.Count == 1 &&
@@ -322,11 +337,13 @@ public class DeviceService : IDeviceService
                 var rejectedCredential = existing.Credentials.First();
                 rejectedCredential.CredentialStatus = CredentialStatuses.Pending;
                 rejectedCredential.RevokedAt = null;
+                existing.RegistrationStatus = RegistrationStatuses.Pending;
+                DeviceNotifications.EnqueueStatus(_db, existing, false, existing.Status?.LastSeenAt);
             }
-            existing.RegistrationStatus = RegistrationStatuses.Pending;
             existing.UpdatedAt = DateTime.UtcNow;
 
             await _deviceRepo.UpdateAsync(existing, ct);
+            if (transaction != null) await transaction.CommitAsync(ct);
 
             return new DeviceRegistrationResponseDto
             {
@@ -341,7 +358,7 @@ public class DeviceService : IDeviceService
         var newDevice = new Device
         {
             Id = Guid.NewGuid(),
-            DeviceCode = request.DeviceCode.ToUpper(),
+            DeviceCode = code,
             DisplayName = request.DisplayName,
             Hostname = request.Hostname,
             HardwareFingerprintHash = request.HardwareFingerprintHash,
@@ -356,6 +373,7 @@ public class DeviceService : IDeviceService
             }
         };
 
+        DeviceNotifications.EnqueueStatus(_db, newDevice, false, null);
         await _deviceRepo.AddAsync(newDevice, ct);
 
         // Add Credentials
@@ -396,6 +414,8 @@ public class DeviceService : IDeviceService
             Details = $"New device enrollment requested: {newDevice.DeviceCode} ({newDevice.DisplayName})"
         }, ct);
 
+        if (transaction != null) await transaction.CommitAsync(ct);
+
         return new DeviceRegistrationResponseDto
         {
             BackendDeviceId = newDevice.Id,
@@ -435,6 +455,7 @@ public class DeviceService : IDeviceService
 
     public async Task<bool> ApproveDeviceAsync(Guid deviceId, Guid adminUserId, CancellationToken ct = default)
     {
+        await using var transaction = await DeviceWriteTransaction.BeginAsync(_db, deviceId.ToString(), ct);
         var device = await _deviceRepo.GetByIdAsync(deviceId, ct);
         if (device == null) return false;
         if (device.RegistrationStatus == RegistrationStatuses.Approved)
@@ -453,6 +474,7 @@ public class DeviceService : IDeviceService
         credential.CredentialStatus = CredentialStatuses.Active;
         credential.IssuedAt = DateTime.UtcNow;
         credential.ExpiresAt = DateTime.UtcNow.AddYears(1);
+        DeviceNotifications.EnqueueStatus(_db, device, false, device.Status?.LastSeenAt);
         await _deviceRepo.UpdateAsync(device, ct);
 
         await _logRepo.AddAuditLogAsync(new AuditLog
@@ -473,16 +495,21 @@ public class DeviceService : IDeviceService
             Details = $"Device {device.DeviceCode} approved by admin {adminUserId}. Credential activated."
         }, ct);
 
+        if (transaction != null) await transaction.CommitAsync(ct);
         return true;
     }
 
     public async Task<bool> RejectDeviceAsync(Guid deviceId, Guid adminUserId, CancellationToken ct = default)
     {
+        await using var transaction = await DeviceWriteTransaction.BeginAsync(_db, deviceId.ToString(), ct);
         var device = await _deviceRepo.GetByIdAsync(deviceId, ct);
         if (device == null) return false;
+        if (device.RegistrationStatus == RegistrationStatuses.Rejected) return true;
+        if (device.RegistrationStatus != RegistrationStatuses.Pending) return false;
 
         device.RegistrationStatus = RegistrationStatuses.Rejected;
         device.UpdatedAt = DateTime.UtcNow;
+        DeviceNotifications.EnqueueStatus(_db, device, false, device.Status?.LastSeenAt);
         await _deviceRepo.UpdateAsync(device, ct);
 
         foreach (var cred in device.Credentials)
@@ -502,16 +529,20 @@ public class DeviceService : IDeviceService
             OccurredAt = DateTime.UtcNow
         }, ct);
 
+        if (transaction != null) await transaction.CommitAsync(ct);
         return true;
     }
 
     public async Task<bool> RevokeDeviceAsync(Guid deviceId, Guid adminUserId, CancellationToken ct = default)
     {
+        await using var transaction = await DeviceWriteTransaction.BeginAsync(_db, deviceId.ToString(), ct);
         var device = await _deviceRepo.GetByIdAsync(deviceId, ct);
         if (device == null) return false;
+        if (device.RegistrationStatus == RegistrationStatuses.Revoked) return true;
 
         device.RegistrationStatus = RegistrationStatuses.Revoked;
         device.UpdatedAt = DateTime.UtcNow;
+        DeviceNotifications.EnqueueStatus(_db, device, false, device.Status?.LastSeenAt);
         await _deviceRepo.UpdateAsync(device, ct);
 
         foreach (var cred in device.Credentials)
@@ -539,6 +570,7 @@ public class DeviceService : IDeviceService
             Details = $"Device {device.DeviceCode} credentials revoked by admin {adminUserId}"
         }, ct);
 
+        if (transaction != null) await transaction.CommitAsync(ct);
         return true;
     }
 
@@ -559,15 +591,27 @@ public class DeviceService : IDeviceService
         return true;
     }
 
-    public async Task<bool> SetMaintenanceModeAsync(Guid deviceId, bool isMaintenance, string? reason, Guid adminUserId, CancellationToken ct = default)
+    public async Task<bool> SetMaintenanceModeAsync(Guid deviceId, bool isMaintenance, string? reason, Guid adminUserId, CancellationToken ct = default, int? durationMinutes = null)
     {
+        await using var transaction = await DeviceWriteTransaction.BeginAsync(_db, deviceId.ToString(), ct);
         var device = await _deviceRepo.GetByIdAsync(deviceId, ct);
         if (device == null) return false;
 
         var now = DateTime.UtcNow;
+        var maintenanceReason = isMaintenance
+            ? (string.IsNullOrWhiteSpace(reason) ? "Marked for maintenance by administrator" : reason.Trim())
+            : null;
+        DateTime? expiresAt = isMaintenance && durationMinutes.HasValue ? now.AddMinutes(durationMinutes.Value) : null;
+        if (device.IsMaintenance == isMaintenance && device.MaintenanceReason == maintenanceReason && device.MaintenanceUntilUtc == expiresAt)
+            return true;
+
         device.IsMaintenance = isMaintenance;
-        device.MaintenanceReason = isMaintenance ? (string.IsNullOrWhiteSpace(reason) ? "Marked for maintenance by administrator" : reason.Trim()) : null;
+        device.MaintenanceReason = maintenanceReason;
+        device.MaintenanceUntilUtc = expiresAt;
         device.UpdatedAt = now;
+        var payload = new { deviceId, isMaintenance, reason = maintenanceReason, expiresAtUtc = expiresAt, timestamp = now };
+        DeviceNotifications.Enqueue(_db, "DEVICE_MAINTENANCE_CHANGED", "AdminDashboard", "DeviceMaintenanceChanged", payload);
+        DeviceNotifications.Enqueue(_db, "DEVICE_MAINTENANCE_CHANGED", $"device_{deviceId}", "DeviceMaintenanceChanged", payload);
         await _deviceRepo.UpdateAsync(device, ct);
 
         await _logRepo.AddAuditLogAsync(new AuditLog
@@ -580,6 +624,7 @@ public class DeviceService : IDeviceService
             OccurredAt = now
         }, ct);
 
+        if (transaction != null) await transaction.CommitAsync(ct);
         return true;
     }
 }
@@ -763,21 +808,12 @@ public class DashboardService : IDashboardService
     {
         var devices = await _deviceRepo.GetAllAsync(null, ct);
 
-        int timeoutSeconds = 15;
-        var timeoutSetting = await _settingsRepo.GetSettingValueAsync("heartbeat_timeout_seconds", ct);
-        if (!string.IsNullOrEmpty(timeoutSetting))
-        {
-            if (int.TryParse(timeoutSetting.Trim('"', ' '), out var s))
-                timeoutSeconds = s;
-        }
-
-        var cutoff = DateTime.UtcNow.AddSeconds(-timeoutSeconds);
+        var timeoutSetting = await _settingsRepo.GetSettingValueAsync(DeviceConnectivity.SettingKey, ct);
+        var cutoff = DeviceConnectivity.Cutoff(DateTime.UtcNow, timeoutSetting);
 
         var deviceSummaries = devices.Select(d =>
         {
-            bool isOnline = d.RegistrationStatus == RegistrationStatuses.Approved &&
-                            d.Status?.LastSeenAt.HasValue == true &&
-                            d.Status.LastSeenAt.Value >= cutoff;
+            bool isOnline = DeviceConnectivity.IsOnline(d, cutoff);
 
             return new DeviceTelemetrySummaryDto
             {
@@ -786,7 +822,7 @@ public class DashboardService : IDashboardService
                 DisplayName = d.DisplayName,
                 RegistrationStatus = d.RegistrationStatus,
                 IsOnline = isOnline,
-                IsInMaintenance = isOnline && d.Status?.MaintenanceExpiresAtUtc > DateTimeOffset.UtcNow,
+                IsInMaintenance = DeviceState.IsInMaintenance(d, DateTime.UtcNow),
                 LastSeenAt = d.Status?.LastSeenAt,
                 LastIpAddress = d.Status?.LastIpAddress,
                 ReportedPowerState = d.Status?.ReportedPowerState,
@@ -1023,7 +1059,7 @@ public class GamingSessionService : IGamingSessionService
         var device = await _deviceRepo.GetByIdAsync(request.DeviceId, ct);
         if (device == null || device.RegistrationStatus != RegistrationStatuses.Approved)
             throw new InvalidOperationException("Session can only be started on an approved PC.");
-        if (device.IsMaintenance)
+        if (DeviceState.IsInMaintenance(device, DateTime.UtcNow))
             throw new InvalidOperationException($"PC {device.DeviceCode} is under maintenance and cannot start a new session.");
 
         // Check if there is already an active session on this PC

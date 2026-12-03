@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Pipes;
@@ -31,6 +31,7 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
     private readonly ILogger<LockScreenIpcServer> _logger;
     private readonly string _pipeName;
     private readonly MaintenanceAccess? _maintenance;
+    private readonly bool _serviceSession;
     private readonly SemaphoreSlim _transitions = new(1);
     private bool _customerAuthorized;
     private long? _customerDeadline;
@@ -47,10 +48,17 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
 
     public LockScreenIpcServer(ILogger<LockScreenIpcServer> logger, string pipeName = "GamingCafe_IPC",
         MaintenanceAccess? maintenance = null)
+        : this(logger, pipeName, Process.GetCurrentProcess().SessionId == 0, maintenance)
+    {
+    }
+
+    internal LockScreenIpcServer(ILogger<LockScreenIpcServer> logger, string pipeName, bool serviceSession,
+        MaintenanceAccess? maintenance = null)
     {
         _logger = logger;
         _pipeName = pipeName;
         _maintenance = maintenance;
+        _serviceSession = serviceSession;
     }
 
     public void Start()
@@ -140,23 +148,13 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
             StreamWriter? writer;
             lock (_lockObj)
             {
-<<<<<<< Updated upstream
-                if (messageType != "EXTENSION_RESULT") _lastStateMessage = msg;
-=======
->>>>>>> Stashed changes
                 writer = _writer;
             }
 
             if (writer != null)
             {
-<<<<<<< Updated upstream
-                string json = JsonSerializer.Serialize(msg);
-                await WriteAsync(writer, json, CancellationToken.None);
-                _logger.LogDebug("Dispatched IPC message '{Type}' to LockScreen Companion.", messageType);
-=======
                 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-                await writer.WriteLineAsync(JsonSerializer.Serialize(message).AsMemory(), timeout.Token);
->>>>>>> Stashed changes
+                await WriteAsync(writer, JsonSerializer.Serialize(message), timeout.Token);
             }
         }
         catch
@@ -167,7 +165,6 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
         }
     }
 
-<<<<<<< Updated upstream
     public async Task<bool> RequestCommandAsync(string messageType, object? payload, TimeSpan timeout, CancellationToken ct = default)
     {
         StreamWriter? writer;
@@ -187,7 +184,18 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
             deadline.CancelAfter(timeout);
             var message = new LockScreenIpcMessage { MessageType = messageType, CorrelationId = id,
                 PayloadJson = payload == null ? null : JsonSerializer.Serialize(payload) };
-            await WriteAsync(writer, JsonSerializer.Serialize(message), deadline.Token);
+            await _transitions.WaitAsync(deadline.Token);
+            try
+            {
+                if (_maintenance?.ExpiresAtUtc != null)
+                {
+                    if (messageType != "LOCK") return false;
+                    _maintenance.End("ADMIN_RELOCK");
+                }
+                if (messageType == "LOCK") _customerAuthorized = false;
+                await WriteAsync(writer, JsonSerializer.Serialize(message), deadline.Token);
+            }
+            finally { _transitions.Release(); }
             return await completion.Task.WaitAsync(deadline.Token);
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return false; }
@@ -209,7 +217,8 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
     private void FailPending()
     {
         foreach (var entry in _pending) entry.Value.TrySetResult(false);
-=======
+    }
+
     private async Task MonitorMaintenanceAsync(CancellationToken ct)
     {
         using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
@@ -249,7 +258,6 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
         _customerAuthorized = false;
         _customerDeadline = null;
         await PublishStateAsync("LOCK");
->>>>>>> Stashed changes
     }
 
     private async Task ServerLoopAsync(CancellationToken ct)
@@ -274,7 +282,7 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
                 pipeSecurity.AddAccessRule(new PipeAccessRule(
                     new SecurityIdentifier(WellKnownSidType.NetworkSid, null),
                     PipeAccessRights.FullControl, AccessControlType.Deny));
-                var serviceSession = Process.GetCurrentProcess().SessionId == 0;
+                var serviceSession = _serviceSession;
                 if (serviceSession)
                     pipeSecurity.SetOwner(new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null));
                 var consoleSession = serviceSession ? WTSGetActiveConsoleSessionId() : 0;
@@ -324,18 +332,6 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
                 await _transitions.WaitAsync(ct);
                 try
                 {
-<<<<<<< Updated upstream
-                    _currentPipe = pipeServer;
-                    connectedWriter = new StreamWriter(pipeServer, new UTF8Encoding(false), 4096, leaveOpen: true) { AutoFlush = true };
-                    _writer = connectedWriter;
-                    replayMsg = _lastStateMessage;
-                }
-
-                // Replay latest state immediately on connect/reconnect
-                if (replayMsg != null)
-                {
-                    await WriteAsync(connectedWriter, JsonSerializer.Serialize(replayMsg), ct);
-=======
                     lock (_lockObj)
                     {
                         _currentPipe = pipeServer;
@@ -347,7 +343,6 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
                         await SendAsync(replayMessage);
                     if (_maintenance is { } maintenance)
                         await SendAsync(CreateMessage("ADMIN_LINK", maintenance.AdminLinkConnected));
->>>>>>> Stashed changes
                 }
                 finally { _transitions.Release(); }
 
@@ -364,11 +359,7 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
                         var incoming = JsonSerializer.Deserialize<LockScreenIpcMessage>(line);
                         if (incoming != null)
                         {
-<<<<<<< Updated upstream
-                            await HandleIncomingMessageAsync(incoming);
-=======
                             await HandleIncomingMessageAsync(incoming, serviceSession);
->>>>>>> Stashed changes
                         }
                     }
                     catch
@@ -452,8 +443,7 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
     [DllImport("kernel32.dll")]
     private static extern bool CloseHandle(IntPtr token);
 
-<<<<<<< Updated upstream
-    private async Task HandleIncomingMessageAsync(LockScreenIpcMessage msg)
+    private async Task HandleIncomingMessageAsync(LockScreenIpcMessage msg, bool trustedServiceSession)
     {
         if (msg.MessageType == "COMMAND_RESULT" && msg.CorrelationId is Guid id && msg.Succeeded.HasValue)
         {
@@ -461,9 +451,6 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
             return;
         }
         _logger.LogInformation("Received IPC message from LockScreen Companion: '{Type}'", msg.MessageType);
-=======
-    private async Task HandleIncomingMessageAsync(LockScreenIpcMessage msg, bool trustedServiceSession)
-    {
         if (trustedServiceSession && _maintenance is { } maintenance &&
             msg.MessageType is "MAINTENANCE_AUTH" or "MAINTENANCE_RELOCK")
         {
@@ -491,7 +478,6 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
             finally { _transitions.Release(); }
             return;
         }
->>>>>>> Stashed changes
 
         if (msg.MessageType.Equals("EXTENSION_REQUEST", StringComparison.OrdinalIgnoreCase))
         {

@@ -30,6 +30,7 @@ public class AgentWorkerService : BackgroundService
 
     private HubConnection? _hubConnection;
     private string? _currentJwtToken;
+    private DateTimeOffset? _lastMaintenanceNotificationAt;
     private DateTime _tokenExpiresAtUtc = DateTime.MinValue;
     private Guid _activeSessionId = Guid.Empty;
     private readonly SemaphoreSlim _sessionGate = new(1, 1);
@@ -49,11 +50,7 @@ public class AgentWorkerService : BackgroundService
         LockScreen.ILockScreenIpcServer ipcServer,
         ILogger<AgentWorkerService> logger,
         LockScreen.IInteractiveSessionLauncher? sessionLauncher = null,
-<<<<<<< Updated upstream
-        CommandJournal? commandJournal = null)
-=======
-        MaintenanceAccess? maintenance = null)
->>>>>>> Stashed changes
+        CommandJournal? commandJournal = null, MaintenanceAccess? maintenance = null)
     {
         _configStore = configStore;
         _identityManager = identityManager;
@@ -222,23 +219,9 @@ public class AgentWorkerService : BackgroundService
         var response = await _apiClient.RegisterDeviceAsync(regDto, ct);
         if (response != null && response.BackendDeviceId != Guid.Empty)
         {
-<<<<<<< Updated upstream
             await _identityManager.SaveBackendRegistrationAsync(response.BackendDeviceId, _configStore.Config.ServerBaseUrl);
             _configStore.Config.BackendDeviceId = response.BackendDeviceId;
             await _configStore.SaveAsync(_configStore.Config);
-=======
-            var config = _configStore.Config;
-            config.BackendDeviceId = response.BackendDeviceId;
-            try
-            {
-                await _configStore.SaveAsync(config);
-            }
-            catch
-            {
-                config.BackendDeviceId = null;
-                throw;
-            }
->>>>>>> Stashed changes
 
             _logger.LogInformation("Registration completed! Backend DeviceId: {Id}, Status: {Status}",
                 response.BackendDeviceId, response.RegistrationStatus);
@@ -252,6 +235,7 @@ public class AgentWorkerService : BackgroundService
     private async Task<bool> EnsureApprovedAsync(Guid backendDeviceId, CancellationToken ct)
     {
         int backoffSeconds = 5;
+        bool revocationLockSent = false;
         while (!ct.IsCancellationRequested)
         {
             var status = await _apiClient.PollApprovalStatusAsync(
@@ -269,6 +253,12 @@ public class AgentWorkerService : BackgroundService
                 if (status.RegistrationStatus == RegistrationStatuses.Rejected ||
                     status.RegistrationStatus == RegistrationStatuses.Revoked)
                 {
+                    if (status.RegistrationStatus == RegistrationStatuses.Revoked && !revocationLockSent)
+                    {
+                        _currentJwtToken = null;
+                        await _ipcServer.BroadcastMessageAsync("LOCK", new { reason = "Device credential revoked" });
+                        revocationLockSent = true;
+                    }
                     _logger.LogWarning("Device enrollment was {Status}. Polling paused.", status.RegistrationStatus);
                     await Task.Delay(30000, ct);
                     continue;
@@ -486,6 +476,15 @@ public class AgentWorkerService : BackgroundService
 
         _hubConnection.On<System.Text.Json.JsonElement>("DeviceMaintenanceChanged", payload => HandleSessionEventAsync(async () =>
         {
+            if (payload.TryGetProperty("timestamp", out var timestamp) &&
+                timestamp.ValueKind == System.Text.Json.JsonValueKind.String &&
+                timestamp.TryGetDateTimeOffset(out var receivedAt))
+            {
+                if (receivedAt <= _lastMaintenanceNotificationAt)
+                    return;
+                _lastMaintenanceNotificationAt = receivedAt;
+            }
+
             bool isMaintenance = payload.TryGetProperty("isMaintenance", out var maintProp) && maintProp.ValueKind == System.Text.Json.JsonValueKind.True;
             string reason = payload.TryGetProperty("reason", out var reasonProp) ? (reasonProp.GetString() ?? "Station under maintenance") : "Station under maintenance";
             _logger.LogInformation("DeviceMaintenanceChanged received: isMaintenance={IsMaintenance}, reason={Reason}", isMaintenance, reason);
@@ -508,11 +507,6 @@ public class AgentWorkerService : BackgroundService
         {
             if (_configStore.Config.BackendDeviceId.HasValue)
             {
-<<<<<<< Updated upstream
-=======
-                var heartbeat = _hardwareMonitor.CollectTelemetry(_configStore.Config.BackendDeviceId.Value, AgentVersion);
-                heartbeat.MaintenanceExpiresAtUtc = _maintenance?.ExpiresAtUtc;
->>>>>>> Stashed changes
                 if (_hubConnection.State == HubConnectionState.Connected)
                 {
                     if (!await SendHeartbeatAsync(_hubConnection, _configStore.Config.BackendDeviceId.Value, CancellationToken.None))
@@ -621,12 +615,6 @@ public class AgentWorkerService : BackgroundService
                 break;
             }
 
-<<<<<<< Updated upstream
-=======
-            var heartbeat = _hardwareMonitor.CollectTelemetry(backendDeviceId, AgentVersion);
-            heartbeat.MaintenanceExpiresAtUtc = _maintenance?.ExpiresAtUtc;
-
->>>>>>> Stashed changes
             try
             {
                 if (!await SendHeartbeatAsync(_hubConnection, backendDeviceId, ct))
@@ -684,15 +672,19 @@ public class AgentWorkerService : BackgroundService
                 _heartbeatSequence = 0;
             }
             var heartbeat = _hardwareMonitor.CollectTelemetry(deviceId, AgentVersion);
+            heartbeat.MaintenanceExpiresAtUtc = _maintenance?.ExpiresAtUtc;
             heartbeat.ConnectionId = connectionId;
             heartbeat.SequenceNumber = checked(++_heartbeatSequence);
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(TimeSpan.FromSeconds(10));
             var ack = await connection.InvokeAsync<HeartbeatAckDto>("SendHeartbeat", heartbeat, timeout.Token);
-            return ack.Accepted && ack.SequenceNumber == heartbeat.SequenceNumber;
+            return IsAcceptedHeartbeat(heartbeat.SequenceNumber, ack);
         }
         finally { _heartbeatGate.Release(); }
     }
+
+    internal static bool IsAcceptedHeartbeat(long sequence, HeartbeatAckDto? ack) =>
+        ack is { Accepted: true } && ack.SequenceNumber == sequence;
 
     private async Task RunCompanionWatchdogAsync(CancellationToken ct)
     {
