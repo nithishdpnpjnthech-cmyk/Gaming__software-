@@ -19,9 +19,9 @@ describe("since", () => {
 
 describe("Connection", () => {
   it("shows the last heartbeat and connection details for a live station", () => {
-    render(<Connection now={now} item={station({ online: true, lastHeartbeat: now - 12_000, ipAddress: "192.168.1.21", powerState: "ON", agentVersion: "1.4.2" })} />);
+    render(<Connection now={now} item={station({ online: true, lastHeartbeat: now - 4_000, ipAddress: "192.168.1.21", powerState: "ON", agentVersion: "1.4.2" })} />);
     expect(screen.getByText("Agent connected")).toBeTruthy();
-    expect(screen.getByText(/12 s ago/)).toBeTruthy();
+    expect(screen.getByText(/4 s ago/)).toBeTruthy();
     expect(screen.getByText("192.168.1.21")).toBeTruthy();
     expect(screen.getByText("1.4.2")).toBeTruthy();
   });

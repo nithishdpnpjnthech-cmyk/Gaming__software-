@@ -1,7 +1,7 @@
 import { hourly, usage, minute } from "../../../services/session-billing";
 import { useState } from "react";
 import { motion } from "framer-motion";
-import { Activity, CalendarDays, Wifi, WifiOff, X } from "lucide-react";
+import { Activity, CalendarDays, Wifi, WifiLow, WifiOff, X } from "lucide-react";
 import {
   EmptyState,
   FormField,
@@ -13,6 +13,8 @@ import { StationIcon } from "./ArenaPlan";
 import {
   bookingTime,
   durations,
+  HEARTBEAT_LATE_MS,
+  heartbeatLate,
   initials,
   specs,
   stationLabel,
@@ -271,12 +273,14 @@ const stamp = (time: number) =>
 export function Connection({ item, now }: { item: ArenaStation; now: number }) {
   const link = item.connection;
   if (!link) return null;
+  const late = heartbeatLate(item, now);
   return (
-    <section className="stack" aria-label="Connection information">
-      <h3 className="row">
-        {link.online ? <Wifi size={17} /> : <WifiOff size={17} />}
-        {link.online ? "Agent connected" : "Agent disconnected"}
+    <section className="stack arena-connection" aria-label="Connection information" data-late={late || undefined}>
+      <h3 className="row" role="status">
+        {late ? <WifiLow size={17} /> : link.online ? <Wifi size={17} /> : <WifiOff size={17} />}
+        {late ? "Heartbeat late" : link.online ? "Agent connected" : "Agent disconnected"}
       </h3>
+      {late && <small>No heartbeat for over {HEARTBEAT_LATE_MS / 1000} s. The PC will show as offline if none arrives soon.</small>}
       <dl className="arena-facts">
         <div>
           <dt>Last heartbeat</dt>
