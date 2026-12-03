@@ -10,9 +10,16 @@
         ShowInTaskbar="False"
         Background="#090D16"
         Closing="Window_Closing"
-        KeyDown="Window_KeyDown">
+        PreviewKeyDown="Window_KeyDown">
 
     <Grid>
+        <Border x:Name="MaintenancePanel" Visibility="Collapsed" Background="#0F172A"
+                BorderBrush="#334155" BorderThickness="1" Padding="12">
+            <DockPanel>
+                <Button DockPanel.Dock="Right" Content="Re-lock" Click="Relock_Click" Padding="10,4" />
+                <TextBlock Text="Maintenance mode" Foreground="#E2E8F0" VerticalAlignment="Center" />
+            </DockPanel>
+        </Border>
         <!-- Fullscreen Lock / Paused / Expired Presentation -->
         <Grid x:Name="LockOverlayPanel" Visibility="Visible">
             <Grid.Background>
@@ -43,7 +50,7 @@
                                 <TextBlock x:Name="TxtConnectionStatus" Text="Agent IPC: Connecting..." FontSize="12" FontWeight="SemiBold" Foreground="#E2E8F0" />
                             </StackPanel>
                         </Border>
-                        <Button Content="Admin Recovery" Click="BtnAdminRecovery_Click" Background="#1E293B" Foreground="#94A3B8" BorderBrush="#334155" BorderThickness="1" Padding="12,6" FontSize="11" Cursor="Hand" />
+                        <Button Content="Windows Admin Recovery" Click="BtnAdminRecovery_Click" Background="#1E293B" Foreground="#94A3B8" BorderBrush="#334155" BorderThickness="1" Padding="12,6" FontSize="11" Cursor="Hand" />
                     </StackPanel>
                 </Grid>
             </Border>
@@ -78,7 +85,7 @@
 
             <!-- Footer -->
             <TextBlock VerticalAlignment="Bottom" HorizontalAlignment="Center" Margin="0,0,0,20"
-                       Text="Protected by GamingCafe Client Agent  |  Authorized Admin Recovery: Ctrl+Shift+Alt+F12"
+                       Text="Emergency Maintenance Access: Right Ctrl + Right Alt + F12"
                        FontSize="11" Foreground="#475569" />
         </Grid>
 

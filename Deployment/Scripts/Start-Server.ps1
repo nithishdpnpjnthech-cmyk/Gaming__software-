@@ -30,9 +30,14 @@ if ($existing) {
 
 if ($Foreground) {
     Push-Location $serverDir
-    try { & $serverExe } finally { Pop-Location }
+    try { & $serverExe; $code = $LASTEXITCODE } finally { Pop-Location }
+    exit $code
 } else {
     $proc = Start-Process -FilePath $serverExe -WorkingDirectory $serverDir -WindowStyle Hidden -PassThru
+    if ($proc.WaitForExit(2000)) {
+        Write-Error "The backend exited during startup. Run Start-Server.ps1 -Foreground to read the failure."
+        exit 1
+    }
     Write-Host "[OK] GamingCafe.Api started (PID: $($proc.Id))." -ForegroundColor Green
     Write-Host "Check /api/health over HTTPS using the DNS name on the configured server certificate."
 }

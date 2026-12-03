@@ -13,8 +13,7 @@ param(
     [string]$ServerHost,
     [int]$ServerPort = 5022,
     [switch]$UseHttps = $true,
-    [switch]$ForceOverwriteConfig,
-    [switch]$ApplyHardening
+    [switch]$ForceOverwriteConfig
 )
 
 Set-StrictMode -Version Latest
@@ -37,9 +36,18 @@ if (-not (Test-Path $agentSourceExe)) {
     Write-Error "Client Agent binary not found: $agentSourceExe"
     exit 1
 }
-if (-not (Test-Path $lockSourceExe)) {
-    Write-Error "LockScreen companion binary not found: $lockSourceExe"
+if (-not (Test-Path $lockSourceExe) -or -not (Test-Path (Join-Path $lockSourceDir 'GamingCafe.LockScreen.dll'))) {
+    Write-Error "LockScreen companion executable and assembly are required in $lockSourceDir."
     exit 1
+}
+
+$identityCheck = & {
+    $PSNativeCommandUseErrorActionPreference = $false
+    & $agentSourceExe --check-identity | Out-Host
+    $LASTEXITCODE
+}
+if ($identityCheck -notin @(0, 2, 3)) {
+    throw "Agent identity preflight failed with exit code $identityCheck. Existing installation was left in place."
 }
 
 $baseInstallDir = Join-Path $env:ProgramFiles "GamingCafe"
@@ -52,7 +60,10 @@ $serviceName = "GamingCafeClientAgent"
 
 # 1. Stop existing service and LockScreen process before updating binaries
 $svc = Get-Service -Name $serviceName -ErrorAction SilentlyContinue
-if ($svc -and $svc.Status -eq "Running") {
+if ($svc) {
+    Set-Service -Name $serviceName -StartupType Disabled
+}
+if ($svc -and $svc.Status -ne "Stopped") {
     Write-Host "Stopping existing $serviceName service..." -ForegroundColor Yellow
     Stop-Service -Name $serviceName -Force
     $svc.WaitForStatus("Stopped", [TimeSpan]::FromSeconds(15))
@@ -60,14 +71,33 @@ if ($svc -and $svc.Status -eq "Running") {
 
 Get-Process -Name "GamingCafe.LockScreen" -ErrorAction SilentlyContinue | ForEach-Object {
     Write-Host "Stopping running GamingCafe.LockScreen (PID $($_.Id))..." -ForegroundColor Yellow
-    Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+    Stop-Process -InputObject $_ -Force
+    if (-not $_.WaitForExit(15000)) { throw "Lock Screen process did not exit." }
 }
-Start-Sleep -Milliseconds 500
 
 # 2. Create target directories and copy binaries
 New-Item -ItemType Directory -Path $agentInstallDir -Force | Out-Null
 New-Item -ItemType Directory -Path $lockInstallDir -Force | Out-Null
 New-Item -ItemType Directory -Path $dataDir -Force | Out-Null
+if ((Get-Item -LiteralPath $dataDir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+    throw "The GamingCafe data directory must be a local directory."
+}
+
+# The service trusts maintenance data only under a directory owned and writable by SYSTEM or Administrators.
+$systemSid = [Security.Principal.SecurityIdentifier]::new("S-1-5-18")
+$adminSid = [Security.Principal.SecurityIdentifier]::new("S-1-5-32-544")
+$dataAcl = [Security.AccessControl.DirectorySecurity]::new()
+$dataAcl.SetOwner($adminSid)
+$dataAcl.SetAccessRuleProtection($true, $false)
+foreach ($sid in @($systemSid, $adminSid)) {
+    $rule = [Security.AccessControl.FileSystemAccessRule]::new(
+        $sid, "FullControl", "ContainerInherit, ObjectInherit", "None", "Allow")
+    $dataAcl.AddAccessRule($rule)
+}
+Set-Acl -LiteralPath $dataDir -AclObject $dataAcl
+
+& $agentSourceExe --stage-lockscreen
+if ($LASTEXITCODE -ne 0) { throw 'Could not prepare staged Lock Screen installation.' }
 
 Get-ChildItem -Path $agentSourceDir -File | ForEach-Object {
     Copy-Item -Path $_.FullName -Destination (Join-Path $agentInstallDir $_.Name) -Force
@@ -87,6 +117,7 @@ if ((Test-Path $configPath) -and -not $ForceOverwriteConfig) {
         ServerPort = $ServerPort
         UseHttps = [bool]$UseHttps
         HeartbeatIntervalSeconds = 5
+        MaintenanceTimeoutMinutes = 30
         TokenRefreshMarginSeconds = 180
         BackendDeviceId = $null
     }
@@ -95,17 +126,19 @@ if ((Test-Path $configPath) -and -not $ForceOverwriteConfig) {
 }
 
 # 4. Harden directory ACLs (Users: ReadAndExecute on LockScreen, no Write; Admins/SYSTEM: FullControl)
-& icacls.exe $agentInstallDir /inheritance:r /grant "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" | Out-Null
-& icacls.exe $lockInstallDir /inheritance:r /grant "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" "Users:(OI)(CI)RX" | Out-Null
-& icacls.exe $dataDir /inheritance:r /grant "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" | Out-Null
+& icacls.exe $agentInstallDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "Could not secure $agentInstallDir." }
+& icacls.exe $lockInstallDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "Could not secure $lockInstallDir." }
 Write-Host "[OK] Applied restrictive NTFS ACLs on install and data directories." -ForegroundColor Green
 
 # 5. Create/update Windows Service with automatic failure recovery
 if (-not $svc) {
-    & sc.exe create $serviceName binPath= "`"$targetAgentExe`"" start= auto DisplayName= "Gaming Cafe Client Agent" | Out-Null
+    & sc.exe create $serviceName binPath= "`"$targetAgentExe`"" start= demand DisplayName= "Gaming Cafe Client Agent" | Out-Null
 } else {
-    & sc.exe config $serviceName binPath= "`"$targetAgentExe`"" start= auto | Out-Null
+    & sc.exe config $serviceName binPath= "`"$targetAgentExe`"" start= demand | Out-Null
 }
+if ($LASTEXITCODE -ne 0) { throw "Could not configure Windows service '$serviceName'." }
 & sc.exe failure $serviceName reset= 86400 actions= restart/5000/restart/10000/restart/30000 | Out-Null
 & sc.exe failureflag $serviceName 1 | Out-Null
 
@@ -115,14 +148,20 @@ $fwExisting = Get-NetFirewallRule -DisplayName $fwName -ErrorAction SilentlyCont
 if ($fwExisting) { Remove-NetFirewallRule -DisplayName $fwName | Out-Null }
 New-NetFirewallRule -DisplayName $fwName -Direction Outbound -Action Allow -Program $targetAgentExe -Profile @("Domain", "Private") -Enabled True | Out-Null
 
-# 7. Optional Windows Kiosk / LockScreen Hardening
-if ($ApplyHardening) {
-    $hardenScript = Join-Path $PSScriptRoot "Apply-LockScreenHardening.ps1"
-    if (Test-Path $hardenScript) {
-        & $hardenScript
-    }
-}
-
-# 8. Start service (watchdog will launch LockScreen in active interactive console session)
+# 7. Start the service with persistent Lock Screen enforcement staged off.
 Start-Service -Name $serviceName
-Write-Host "[OK] Service '$serviceName' installed and started. LockScreen watchdog is active." -ForegroundColor Green
+$service = Get-Service -Name $serviceName
+$service.WaitForStatus('Running', [TimeSpan]::FromSeconds(15))
+Start-Sleep -Seconds 6
+$service.Refresh()
+if ($service.Status -ne 'Running') {
+    & sc.exe queryex $serviceName
+    throw "Service '$serviceName' did not stay running. Check the Application event log and ProgramData GamingCafe logs."
+}
+Set-Service -Name $serviceName -StartupType Automatic
+if ($identityCheck -eq 2) {
+    Write-Warning "Service is running in RE_ENROLLMENT_REQUIRED. Preserve the stored identity and complete supervised administrator recovery."
+} else {
+    Write-Host "[OK] Service '$serviceName' installed and remained running during the startup check." -ForegroundColor Green
+}
+Write-Host 'Lock Screen enforcement is staged off. Complete the recovery verification before running --enable-lockscreen.'

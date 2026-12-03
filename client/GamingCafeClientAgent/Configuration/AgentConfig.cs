@@ -12,8 +12,11 @@ public class AgentConfig
     public bool UseHttps { get; set; } = true;
     public string? DisplayName { get; set; }
     public int HeartbeatIntervalSeconds { get; set; } = 5;
+    public int MaintenanceTimeoutMinutes { get; set; } = 30;
     public int TokenRefreshMarginSeconds { get; set; } = 180;
     public Guid? BackendDeviceId { get; set; }
+    [System.Text.Json.Serialization.JsonExtensionData]
+    public System.Collections.Generic.Dictionary<string, JsonElement>? AdditionalSettings { get; set; }
 
     [System.Text.Json.Serialization.JsonIgnore]
     public string ServerBaseUrl
@@ -72,8 +75,17 @@ public class AgentConfigurationStore : IAgentConfigurationStore
     public async Task SaveAsync(AgentConfig newConfig)
     {
         Directory.CreateDirectory(ConfigDir);
-        _config = newConfig;
-        var json = JsonSerializer.Serialize(_config, new JsonSerializerOptions { WriteIndented = true });
-        await File.WriteAllTextAsync(ConfigPath, json);
+        var json = JsonSerializer.Serialize(newConfig, new JsonSerializerOptions { WriteIndented = true });
+        var temporary = Path.Combine(ConfigDir, $"agent-config-{Guid.NewGuid():N}.tmp");
+        try
+        {
+            await File.WriteAllTextAsync(temporary, json);
+            File.Move(temporary, ConfigPath, overwrite: true);
+            _config = newConfig;
+        }
+        finally
+        {
+            File.Delete(temporary);
+        }
     }
 }

@@ -11,7 +11,9 @@ using System.Threading.Tasks;
 using FluentAssertions;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.EntityFrameworkCore.Storage;
+using Microsoft.AspNetCore.Http.Connections;
+using Microsoft.AspNetCore.SignalR;
+using Microsoft.AspNetCore.SignalR.Client;
 using Microsoft.Extensions.DependencyInjection;
 using GamingCafe.Api.Data;
 using GamingCafe.Api.Models;
@@ -21,6 +23,7 @@ using GamingCafe.Api.Controllers;
 using GamingCafe.Api.Repositories;
 using GamingCafe.Api.Services;
 using GamingCafe.Shared.DTOs;
+using GamingCafe.Shared.Constants;
 using Xunit;
 
 namespace GamingCafe.IntegrationTests;
@@ -32,6 +35,75 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
     public PostgreSqlIntegrationTests(WebApplicationFactory<Program> factory)
     {
         _factory = factory;
+    }
+
+    [Fact]
+    public async Task MaintenanceAudit_RetryIsIdempotent_AndUsesAuthenticatedDevice()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+        var jwt = scope.ServiceProvider.GetRequiredService<IJwtTokenService>();
+        var deviceId = Guid.NewGuid();
+        var thumbprint = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+        var device = new Device
+        {
+            Id = deviceId,
+            DeviceCode = $"MAINT-{deviceId:N}"[..14],
+            DisplayName = "Maintenance Integration Station",
+            RegistrationStatus = RegistrationStatuses.Approved,
+            Credentials = [new() { CertificateThumbprint = thumbprint, CredentialStatus = CredentialStatuses.Active }]
+        };
+        var audit = new MaintenanceAuditEvent(Guid.NewGuid(), Guid.NewGuid(), "REPORTED-CODE",
+            Guid.NewGuid(), DateTimeOffset.UtcNow, "AUTH_FAILURE", false);
+        db.Devices.Add(device);
+        await db.SaveChangesAsync(timeout.Token);
+
+        HubConnection Connect(string token) => new HubConnectionBuilder()
+            .WithUrl("https://localhost/hubs/agent", options =>
+            {
+                options.Transports = HttpTransportType.LongPolling;
+                options.HttpMessageHandlerFactory = _ => _factory.Server.CreateHandler();
+                options.AccessTokenProvider = () => Task.FromResult<string?>(token);
+            })
+            .Build();
+
+        try
+        {
+            var adminUser = new User { Id = Guid.NewGuid(), Username = "maintenance-test" };
+            await using var admin = Connect(jwt.GenerateUserToken(adminUser, ["ADMIN"], []));
+            await using var agent = Connect(jwt.GenerateDeviceToken(device, thumbprint));
+            await admin.StartAsync(timeout.Token);
+            await FluentActions.Awaiting(() => admin.InvokeAsync<bool>("SyncMaintenanceAudit",
+                new[] { audit }, timeout.Token)).Should().ThrowAsync<HubException>();
+            await agent.StartAsync(timeout.Token);
+            (await agent.InvokeAsync<bool>("SyncMaintenanceAudit", new[] { audit }, timeout.Token)).Should().BeTrue();
+            (await agent.InvokeAsync<bool>("SyncMaintenanceAudit", new[] { audit }, timeout.Token)).Should().BeTrue();
+
+            var stored = await db.Database.SqlQuery<string>($"""
+                SELECT payload::text AS "Value" FROM maintenance_audit_events
+                WHERE device_id = {deviceId} AND event_id = {audit.EventId}
+                """).ToListAsync(timeout.Token);
+            var entry = JsonSerializer.Deserialize<MaintenanceAuditEvent>(stored.Should().ContainSingle().Which);
+            entry!.DeviceId.Should().Be(deviceId);
+            entry.DeviceCode.Should().Be(device.DeviceCode);
+
+            await agent.InvokeAsync("SendHeartbeat", new HeartbeatDto
+            {
+                DeviceId = deviceId,
+                MaintenanceExpiresAtUtc = DateTimeOffset.UtcNow.AddMinutes(5)
+            }, timeout.Token);
+            var dashboard = scope.ServiceProvider.GetRequiredService<IDashboardService>();
+            (await dashboard.GetDashboardSummaryAsync(timeout.Token)).Devices
+                .Should().Contain(d => d.Id == deviceId && d.IsInMaintenance);
+        }
+        finally
+        {
+            await db.Database.ExecuteSqlInterpolatedAsync(
+                $"DELETE FROM maintenance_audit_events WHERE device_id = {deviceId}");
+            db.Devices.Remove(device);
+            await db.SaveChangesAsync();
+        }
     }
 
     [Fact]

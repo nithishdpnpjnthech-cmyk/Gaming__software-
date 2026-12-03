@@ -26,6 +26,7 @@ public class AgentWorkerService : BackgroundService
     private readonly LockScreen.ILockScreenIpcServer _ipcServer;
     private readonly LockScreen.IInteractiveSessionLauncher? _sessionLauncher;
     private readonly ILogger<AgentWorkerService> _logger;
+    private readonly MaintenanceAccess? _maintenance;
 
     private HubConnection? _hubConnection;
     private string? _currentJwtToken;
@@ -48,7 +49,11 @@ public class AgentWorkerService : BackgroundService
         LockScreen.ILockScreenIpcServer ipcServer,
         ILogger<AgentWorkerService> logger,
         LockScreen.IInteractiveSessionLauncher? sessionLauncher = null,
+<<<<<<< Updated upstream
         CommandJournal? commandJournal = null)
+=======
+        MaintenanceAccess? maintenance = null)
+>>>>>>> Stashed changes
     {
         _configStore = configStore;
         _identityManager = identityManager;
@@ -59,6 +64,7 @@ public class AgentWorkerService : BackgroundService
         _ipcServer = ipcServer;
         _logger = logger;
         _sessionLauncher = sessionLauncher;
+        _maintenance = maintenance;
 
         _ipcServer.OnExtensionRequested += HandleExtensionRequestAsync;
     }
@@ -87,14 +93,22 @@ public class AgentWorkerService : BackgroundService
     {
         _logger.LogInformation("Gaming Cafe Client Agent Service starting (v{Version})...", AgentVersion);
 
-        // 1. Initialize configuration, identity, LockScreen IPC, and interactive session watchdog
         await _configStore.LoadAsync();
-        await _identityManager.InitializeAsync();
-        _ipcServer.Start();
-        if (_sessionLauncher != null)
+        try
         {
-            _ = Task.Run(() => RunCompanionWatchdogAsync(stoppingToken), stoppingToken);
+            await _identityManager.InitializeAsync(allowNewIdentity: !_configStore.Config.BackendDeviceId.HasValue);
         }
+        catch (InvalidDataException ex)
+        {
+            _logger.LogError("RE_ENROLLMENT_REQUIRED: {Reason} Preserve the existing identity, follow supervised re-enrollment, then restart the service.",
+                ex.Message);
+            try { await Task.Delay(Timeout.Infinite, stoppingToken); }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
+            return;
+        }
+        _ipcServer.Start();
+        if (_sessionLauncher != null && _maintenance != null)
+            _ = Task.Run(() => RunCompanionWatchdogAsync(stoppingToken), stoppingToken);
 
         _logger.LogInformation("Local Device Identity initialized: Code = {DeviceCode}, Thumbprint = {Thumbprint}",
             _identityManager.Identity.DeviceCode, _identityManager.Identity.CertificateThumbprint);
@@ -208,9 +222,23 @@ public class AgentWorkerService : BackgroundService
         var response = await _apiClient.RegisterDeviceAsync(regDto, ct);
         if (response != null && response.BackendDeviceId != Guid.Empty)
         {
+<<<<<<< Updated upstream
             await _identityManager.SaveBackendRegistrationAsync(response.BackendDeviceId, _configStore.Config.ServerBaseUrl);
             _configStore.Config.BackendDeviceId = response.BackendDeviceId;
             await _configStore.SaveAsync(_configStore.Config);
+=======
+            var config = _configStore.Config;
+            config.BackendDeviceId = response.BackendDeviceId;
+            try
+            {
+                await _configStore.SaveAsync(config);
+            }
+            catch
+            {
+                config.BackendDeviceId = null;
+                throw;
+            }
+>>>>>>> Stashed changes
 
             _logger.LogInformation("Registration completed! Backend DeviceId: {Id}, Status: {Status}",
                 response.BackendDeviceId, response.RegistrationStatus);
@@ -480,6 +508,11 @@ public class AgentWorkerService : BackgroundService
         {
             if (_configStore.Config.BackendDeviceId.HasValue)
             {
+<<<<<<< Updated upstream
+=======
+                var heartbeat = _hardwareMonitor.CollectTelemetry(_configStore.Config.BackendDeviceId.Value, AgentVersion);
+                heartbeat.MaintenanceExpiresAtUtc = _maintenance?.ExpiresAtUtc;
+>>>>>>> Stashed changes
                 if (_hubConnection.State == HubConnectionState.Connected)
                 {
                     if (!await SendHeartbeatAsync(_hubConnection, _configStore.Config.BackendDeviceId.Value, CancellationToken.None))
@@ -490,8 +523,14 @@ public class AgentWorkerService : BackgroundService
 
         _hubConnection.Closed += async error =>
         {
+            if (_maintenance is { } maintenance) maintenance.AdminLinkConnected = false;
             _logger.LogWarning("SignalR connection closed: {Error}", error?.Message);
             await Task.CompletedTask;
+        };
+        _hubConnection.Reconnecting += _ =>
+        {
+            if (_maintenance is { } maintenance) maintenance.AdminLinkConnected = false;
+            return Task.CompletedTask;
         };
 
         await _hubConnection.StartAsync(ct);
@@ -582,6 +621,12 @@ public class AgentWorkerService : BackgroundService
                 break;
             }
 
+<<<<<<< Updated upstream
+=======
+            var heartbeat = _hardwareMonitor.CollectTelemetry(backendDeviceId, AgentVersion);
+            heartbeat.MaintenanceExpiresAtUtc = _maintenance?.ExpiresAtUtc;
+
+>>>>>>> Stashed changes
             try
             {
                 if (!await SendHeartbeatAsync(_hubConnection, backendDeviceId, ct))
@@ -597,12 +642,33 @@ public class AgentWorkerService : BackgroundService
                 break; // Break to reconnect
             }
 
+            if (_maintenance is { } maintenance)
+            {
+                try
+                {
+                    var pending = maintenance.PendingEvents().Take(12).ToArray();
+                    using var sync = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    sync.CancelAfter(TimeSpan.FromSeconds(4));
+                    maintenance.AdminLinkConnected = await _hubConnection.InvokeAsync<bool>(
+                        "SyncMaintenanceAudit", pending, sync.Token);
+                    foreach (var entry in pending)
+                        maintenance.Acknowledge(entry.EventId);
+                }
+                catch (Exception) when (!ct.IsCancellationRequested)
+                {
+                    maintenance.AdminLinkConnected = false;
+                    _logger.LogDebug("Maintenance audit synchronization will retry.");
+                }
+            }
+
             int baseIntervalMs = Math.Max(1000, _configStore.Config.HeartbeatIntervalSeconds * 1000);
             // Introduce jitter (+/- 500ms) to prevent LAN-wide micro-thundering-herd synchronization
             int jitterMs = Random.Shared.Next(-500, 501);
             int intervalMs = Math.Max(1000, baseIntervalMs + jitterMs);
             await Task.Delay(intervalMs, ct);
         }
+        if (_maintenance is { } disconnected)
+            disconnected.AdminLinkConnected = false;
     }
 
     private async Task<bool> SendHeartbeatAsync(HubConnection connection, Guid deviceId, CancellationToken ct)
@@ -634,7 +700,8 @@ public class AgentWorkerService : BackgroundService
         {
             try
             {
-                _sessionLauncher?.EnsureCompanionRunning();
+                if (MaintenanceAccess.IsEnforcementEnabled())
+                    _sessionLauncher?.EnsureCompanionRunning();
             }
             catch (Exception ex)
             {

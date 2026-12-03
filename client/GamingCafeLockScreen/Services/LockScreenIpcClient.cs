@@ -19,7 +19,11 @@ public class LockScreenIpcClient : IDisposable
     public const int MaxMessageBytes = 16 * 1024;
     private readonly string _pipeName;
     private readonly object _writeLock = new();
+<<<<<<< Updated upstream
     private readonly SemaphoreSlim _sendGate = new(1, 1);
+=======
+    private readonly SemaphoreSlim _sendGate = new(1);
+>>>>>>> Stashed changes
     private CancellationTokenSource? _cts;
     private NamedPipeClientStream? _pipe;
     private StreamWriter? _writer;
@@ -48,6 +52,12 @@ public class LockScreenIpcClient : IDisposable
         _cts = null;
     }
 
+    public void Reconnect()
+    {
+        lock (_writeLock)
+            _pipe?.Dispose();
+    }
+
     public async Task<bool> SendExtensionRequestAsync(int additionalMinutes)
     {
         var msg = new LockScreenIpcMessage
@@ -62,6 +72,7 @@ public class LockScreenIpcClient : IDisposable
 
     public async Task<bool> SendMessageAsync(LockScreenIpcMessage message)
     {
+        await _sendGate.WaitAsync();
         try
         {
             StreamWriter? writer;
@@ -72,14 +83,23 @@ public class LockScreenIpcClient : IDisposable
 
             if (writer == null) return false;
             string json = JsonSerializer.Serialize(message);
+<<<<<<< Updated upstream
             await _sendGate.WaitAsync();
             try { await writer.WriteLineAsync(json); await writer.FlushAsync(); }
             finally { _sendGate.Release(); }
+=======
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            await writer.WriteLineAsync(json.AsMemory(), timeout.Token);
+>>>>>>> Stashed changes
             return true;
         }
         catch
         {
             return false;
+        }
+        finally
+        {
+            _sendGate.Release();
         }
     }
 
@@ -92,9 +112,14 @@ public class LockScreenIpcClient : IDisposable
             try
             {
                 using var pipe = new NamedPipeClientStream(".", _pipeName,
-                    PipeAccessRights.ReadWrite | PipeAccessRights.Synchronize, PipeOptions.Asynchronous,
+                    PipeAccessRights.ReadWrite | PipeAccessRights.Synchronize | PipeAccessRights.ReadPermissions,
+                    PipeOptions.Asynchronous,
                     TokenImpersonationLevel.Identification, HandleInheritability.None);
                 await pipe.ConnectAsync(3000, ct);
+                if (_pipeName == "GamingCafe_IPC" &&
+                    !(pipe.GetAccessControl().GetOwner(typeof(SecurityIdentifier)) is SecurityIdentifier owner &&
+                      owner.IsWellKnown(WellKnownSidType.LocalSystemSid)))
+                    throw new UnauthorizedAccessException();
 
                 lock (_writeLock)
                 {
@@ -193,10 +218,10 @@ public class LockScreenIpcClient : IDisposable
     {
         lock (_writeLock)
         {
-            try { _writer?.Dispose(); } catch { }
-            _writer = null;
             try { _pipe?.Dispose(); } catch { }
             _pipe = null;
+            try { _writer?.Dispose(); } catch { }
+            _writer = null;
         }
     }
 

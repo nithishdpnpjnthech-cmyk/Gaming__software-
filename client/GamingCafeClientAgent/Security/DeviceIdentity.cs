@@ -28,8 +28,12 @@ public class DeviceIdentityData
 public interface IDeviceIdentityManager
 {
     DeviceIdentityData Identity { get; }
+<<<<<<< Updated upstream
     Task InitializeAsync();
     Task SaveBackendRegistrationAsync(Guid deviceId, string serverUrl);
+=======
+    Task InitializeAsync(bool allowNewIdentity = true);
+>>>>>>> Stashed changes
     string SignChallenge(string challenge);
 }
 
@@ -54,7 +58,7 @@ public class DeviceIdentityManager : IDeviceIdentityManager
     private DeviceIdentityData _identity = new();
     public DeviceIdentityData Identity => _identity;
 
-    public async Task InitializeAsync()
+    public async Task InitializeAsync(bool allowNewIdentity = true)
     {
         if (_machineStorage)
         {
@@ -79,31 +83,105 @@ public class DeviceIdentityManager : IDeviceIdentityManager
 
         if (File.Exists(_identityPath))
         {
-            byte[] encryptedBytes = await File.ReadAllBytesAsync(_identityPath);
-            byte[] decryptedBytes = ProtectedData.Unprotect(encryptedBytes, null, DataProtectionScope.LocalMachine);
-            try
-            {
-                _identity = JsonSerializer.Deserialize<DeviceIdentityData>(decryptedBytes)
-                    ?? throw new InvalidDataException("Device identity is unreadable.");
-                if (string.IsNullOrWhiteSpace(_identity.DeviceCode))
-                    throw new InvalidDataException("Device identity has no device code.");
-
-                if (_identity.PrivateKeyBase64 is null)
-                {
-                    throw new InvalidDataException(
-                        "Legacy identity has no private key. Follow the administrator re-enrollment procedure.");
-                }
-
-                return;
-            }
-            finally
-            {
-                CryptographicOperations.ZeroMemory(decryptedBytes);
-            }
+            var stored = await ReadExistingAsync();
+            Validate(stored);
+            _identity = stored;
+            return;
         }
 
+<<<<<<< Updated upstream
         _identity = GenerateNewIdentity();
         await PersistIdentityAsync(false);
+=======
+        if (!allowNewIdentity)
+            throw new InvalidDataException("The identity file is missing for an enrolled Agent. Restore the original identity or use supervised administrator re-enrollment.");
+
+        var generated = GenerateNewIdentity();
+        await PersistIdentityAsync(generated);
+        _identity = generated;
+    }
+
+    internal async Task<int> InspectAsync()
+    {
+        try
+        {
+            var stored = await ReadExistingAsync();
+            if (System.Text.RegularExpressions.Regex.IsMatch(stored.DeviceCode ?? "", "^[A-Za-z0-9-]{1,50}$"))
+                Console.WriteLine($"Existing device code: {stored.DeviceCode}");
+            Validate(stored);
+            Console.WriteLine("Agent identity is valid.");
+            return 0;
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            Console.WriteLine("No Agent identity exists. Verify this is a fresh installation before enrolling.");
+            return 3;
+        }
+        catch (InvalidDataException ex)
+        {
+            Console.Error.WriteLine($"RE_ENROLLMENT_REQUIRED: {ex.Message}");
+            return 2;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Console.Error.WriteLine("Agent identity could not be read. Check the ProgramData directory permissions.");
+            return 1;
+        }
+    }
+
+    private async Task<DeviceIdentityData> ReadExistingAsync()
+    {
+        byte[]? decrypted = null;
+        try
+        {
+            var encrypted = await File.ReadAllBytesAsync(_identityPath);
+            decrypted = ProtectedData.Unprotect(encrypted, null, DataProtectionScope.LocalMachine);
+            return JsonSerializer.Deserialize<DeviceIdentityData>(decrypted)
+                ?? throw new InvalidDataException("Agent identity is unreadable.");
+        }
+        catch (Exception ex) when (ex is CryptographicException or JsonException)
+        {
+            throw new InvalidDataException("The stored Agent identity could not be decrypted or parsed.", ex);
+        }
+        finally
+        {
+            if (decrypted != null) CryptographicOperations.ZeroMemory(decrypted);
+        }
+    }
+
+    private static void Validate(DeviceIdentityData identity)
+    {
+        if (string.IsNullOrWhiteSpace(identity.DeviceCode))
+            throw new InvalidDataException("Agent identity has no device code.");
+        if (string.IsNullOrWhiteSpace(identity.PrivateKeyBase64))
+            throw new InvalidDataException("Stored Agent identity has no private key. Use supervised administrator re-enrollment.");
+        if (string.IsNullOrWhiteSpace(identity.CertificateBase64))
+            throw new InvalidDataException("Stored Agent identity has no certificate.");
+
+        byte[]? key = null;
+        try
+        {
+            using var cert = X509CertificateLoader.LoadCertificate(Convert.FromBase64String(identity.CertificateBase64));
+            using var publicKey = cert.GetRSAPublicKey();
+            using var privateKey = RSA.Create();
+            key = Convert.FromBase64String(identity.PrivateKeyBase64);
+            privateKey.ImportPkcs8PrivateKey(key, out int bytesRead);
+            if (bytesRead != key.Length || publicKey is not { KeySize: >= 2048 } ||
+                !publicKey.ExportSubjectPublicKeyInfo().AsSpan().SequenceEqual(privateKey.ExportSubjectPublicKeyInfo()) ||
+                !string.Equals(cert.GetCertHashString(HashAlgorithmName.SHA256), identity.CertificateThumbprint,
+                    StringComparison.OrdinalIgnoreCase) ||
+                DateTime.UtcNow < cert.NotBefore.ToUniversalTime() || DateTime.UtcNow >= cert.NotAfter.ToUniversalTime())
+                throw new InvalidDataException("The Agent certificate and private key do not form a valid current identity.");
+        }
+        catch (Exception ex) when (ex is FormatException or CryptographicException)
+        {
+            throw new InvalidDataException("The stored Agent certificate or private key is invalid.", ex);
+        }
+        finally
+        {
+            if (key != null) CryptographicOperations.ZeroMemory(key);
+        }
+>>>>>>> Stashed changes
     }
 
     private static DeviceIdentityData GenerateNewIdentity()
@@ -147,6 +225,7 @@ public class DeviceIdentityManager : IDeviceIdentityManager
         };
     }
 
+<<<<<<< Updated upstream
     public async Task SaveBackendRegistrationAsync(Guid deviceId, string serverUrl)
     {
         if (deviceId == Guid.Empty || !Uri.TryCreate(serverUrl, UriKind.Absolute, out var server) || server.Scheme != Uri.UriSchemeHttps)
@@ -164,11 +243,16 @@ public class DeviceIdentityManager : IDeviceIdentityManager
     }
 
     private async Task PersistIdentityAsync(bool replace)
+=======
+    private async Task PersistIdentityAsync(DeviceIdentityData identity)
+>>>>>>> Stashed changes
     {
-        byte[] rawBytes = JsonSerializer.SerializeToUtf8Bytes(_identity);
+        byte[] rawBytes = JsonSerializer.SerializeToUtf8Bytes(identity);
+        string temporary = Path.Combine(_storageDirectory, $"identity-{Guid.NewGuid():N}.tmp");
         try
         {
             byte[] encryptedBytes = ProtectedData.Protect(rawBytes, null, DataProtectionScope.LocalMachine);
+<<<<<<< Updated upstream
             if (!replace)
             {
                 await using var stream = new FileStream(_identityPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
@@ -184,10 +268,15 @@ public class DeviceIdentityManager : IDeviceIdentityManager
                 }
                 finally { if (File.Exists(temporaryPath)) File.Delete(temporaryPath); }
             }
+=======
+            await File.WriteAllBytesAsync(temporary, encryptedBytes);
+            File.Move(temporary, _identityPath);
+>>>>>>> Stashed changes
         }
         finally
         {
             CryptographicOperations.ZeroMemory(rawBytes);
+            File.Delete(temporary);
         }
     }
 

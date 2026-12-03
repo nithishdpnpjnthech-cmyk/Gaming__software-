@@ -9,6 +9,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="GamingCafe.Agent.Tests" />
     <ProjectReference Include="..\GamingCafeClientShared\GamingCafe.Shared.csproj" />
   </ItemGroup>
 

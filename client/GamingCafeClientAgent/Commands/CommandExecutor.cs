@@ -108,8 +108,10 @@ public class CommandExecutor : ICommandExecutor
 
                 case CommandTypes.Unlock:
                     // Station unlocked for authorized gaming session
-                    if (_ipcServer != null)
+                    var unlockPayload = new { reason = command.Reason ?? "Authorized unlock" };
+                    if (_ipcServer is LockScreenIpcServer server)
                     {
+<<<<<<< Updated upstream
                         bool applied = await _ipcServer.RequestCommandAsync("UNLOCK", new { reason = command.Reason ?? "Authorized unlock" }, TimeSpan.FromSeconds(5));
                         ack.Status = applied ? "SUCCEEDED" : "FAILED";
                         if (!applied) ack.ErrorMessage = "Lock screen did not confirm the unlock request.";
@@ -118,6 +120,18 @@ public class CommandExecutor : ICommandExecutor
                     {
                         ack.Status = "FAILED";
                         ack.ErrorMessage = "Lock screen communication is unavailable.";
+=======
+                        if (!await server.TryBroadcastMessageAsync("UNLOCK", unlockPayload))
+                        {
+                            ack.Status = "FAILED";
+                            ack.ErrorMessage = "Re-lock the station to end maintenance before unlocking for play.";
+                            break;
+                        }
+                    }
+                    else if (_ipcServer != null)
+                    {
+                        await _ipcServer.BroadcastMessageAsync("UNLOCK", unlockPayload);
+>>>>>>> Stashed changes
                     }
                     break;
 

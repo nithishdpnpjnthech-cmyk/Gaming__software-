@@ -2,16 +2,24 @@ using System;
 using System.IO;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using FluentAssertions;
 using Microsoft.Extensions.Logging.Abstractions;
 using GamingCafe.ClientAgent.Commands;
 using GamingCafe.ClientAgent.Agent;
+<<<<<<< Updated upstream
+=======
+using GamingCafe.ClientAgent.Communication;
+>>>>>>> Stashed changes
 using GamingCafe.ClientAgent.Configuration;
 using GamingCafe.ClientAgent.Hardware;
+using GamingCafe.ClientAgent.LockScreen;
 using GamingCafe.ClientAgent.Security;
 using GamingCafe.Shared.Constants;
 using GamingCafe.Shared.DTOs;
+using Moq;
 using Xunit;
 
 namespace GamingCafe.Agent.Tests;
@@ -19,6 +27,7 @@ namespace GamingCafe.Agent.Tests;
 public class AgentTests
 {
     [Fact]
+<<<<<<< Updated upstream
     public void SessionRecovery_OnlyUnlocksForActiveSessionWithTimeRemaining()
     {
         AgentWorkerService.GetRecoveryAction(null).Should().Be("LOCK");
@@ -26,6 +35,103 @@ public class AgentTests
         AgentWorkerService.GetRecoveryAction(new ClientSessionNotificationDto { SessionStatus = "ACTIVE", RemainingSeconds = 0 }).Should().Be("LOCK");
         AgentWorkerService.GetRecoveryAction(new ClientSessionNotificationDto { SessionStatus = "PAUSED", RemainingSeconds = 100 }).Should().Be("PAUSE");
         AgentWorkerService.GetRecoveryAction(new ClientSessionNotificationDto { SessionStatus = "CREATED", RemainingSeconds = 100 }).Should().Be("LOCK");
+=======
+    public void RecoveryActivationRequiresATestedReadableCurrentCredential()
+    {
+        var verifier = new byte[49];
+        verifier[0] = 1;
+        var credential = ProtectedData.Protect(verifier, null, DataProtectionScope.LocalMachine);
+        var proof = Convert.ToHexString(SHA256.HashData(credential));
+        verifier[1] = 1;
+        var rotated = ProtectedData.Protect(verifier, null, DataProtectionScope.LocalMachine);
+        var corrupt = new byte[49];
+
+        Assert.True(MaintenanceAccess.MatchesRecoveryTest(credential, proof));
+        Assert.False(MaintenanceAccess.MatchesRecoveryTest(credential, null));
+        Assert.False(MaintenanceAccess.MatchesRecoveryTest(null, proof));
+        Assert.False(MaintenanceAccess.MatchesRecoveryTest(rotated, proof));
+        Assert.False(MaintenanceAccess.MatchesRecoveryTest(corrupt, Convert.ToHexString(SHA256.HashData(corrupt))));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("invalid-base64")]
+    [InlineData("different-key")]
+    public async Task ExistingInvalidIdentityIsPreservedAndCannotSign(string? privateKey)
+    {
+        var directory = Directory.CreateTempSubdirectory("GamingCafeInvalidIdentity-");
+        var path = Path.Combine(directory.FullName, "identity.bin");
+        try
+        {
+            var manager = new DeviceIdentityManager(directory.FullName);
+            await manager.InitializeAsync();
+            using var other = RSA.Create(2048);
+            manager.Identity.PrivateKeyBase64 = privateKey == "different-key"
+                ? Convert.ToBase64String(other.ExportPkcs8PrivateKey()) : privateKey;
+            var bytes = ProtectedData.Protect(JsonSerializer.SerializeToUtf8Bytes(manager.Identity), null,
+                DataProtectionScope.LocalMachine);
+            await File.WriteAllBytesAsync(path, bytes);
+
+            var restarted = new DeviceIdentityManager(directory.FullName);
+            await Assert.ThrowsAsync<InvalidDataException>(() => restarted.InitializeAsync());
+            Assert.Equal(bytes, await File.ReadAllBytesAsync(path));
+            Assert.Throws<InvalidOperationException>(() => restarted.SignChallenge("test"));
+        }
+        finally
+        {
+            File.Delete(path);
+            directory.Delete();
+        }
+    }
+
+    [Fact]
+    public async Task InvalidIdentityKeepsWorkerRunningWithoutLaunchingLockScreenOrStartingIpc()
+    {
+        var config = new Mock<IAgentConfigurationStore>();
+        config.Setup(store => store.LoadAsync()).Returns(Task.CompletedTask);
+        config.SetupGet(store => store.Config).Returns(new AgentConfig());
+        var identity = new Mock<IDeviceIdentityManager>();
+        var attempted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        identity.Setup(manager => manager.InitializeAsync(true)).Returns(() =>
+        {
+            attempted.SetResult();
+            return Task.FromException(new InvalidDataException("Legacy identity"));
+        });
+        var api = new Mock<IApiClient>(MockBehavior.Strict);
+        var ipc = new Mock<ILockScreenIpcServer>();
+        var launcher = new Mock<IInteractiveSessionLauncher>();
+        var maintenance = new MaintenanceAccess(config.Object, identity.Object, NullLogger<MaintenanceAccess>.Instance);
+        using var worker = new AgentWorkerService(config.Object, identity.Object, api.Object,
+            Mock.Of<IHardwareMonitor>(), Mock.Of<ICommandExecutor>(), ipc.Object,
+            NullLogger<AgentWorkerService>.Instance, launcher.Object, maintenance);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+
+        await worker.StartAsync(timeout.Token);
+        await attempted.Task.WaitAsync(timeout.Token);
+        Assert.False(worker.ExecuteTask!.IsCompleted);
+        await worker.StopAsync(timeout.Token);
+        Assert.True(worker.ExecuteTask.IsCompletedSuccessfully);
+        ipc.Verify(server => server.Start(), Times.Never);
+        launcher.Verify(launch => launch.EnsureCompanionRunning(), Times.Never);
+        api.VerifyNoOtherCalls();
+    }
+
+    [Fact]
+    public async Task MissingIdentityForAnEnrolledAgentDoesNotCreateAReplacement()
+    {
+        var directory = Directory.CreateTempSubdirectory("GamingCafeMissingIdentity-");
+        try
+        {
+            var manager = new DeviceIdentityManager(directory.FullName);
+            await Assert.ThrowsAsync<InvalidDataException>(() => manager.InitializeAsync(allowNewIdentity: false));
+            Assert.Empty(directory.GetFiles());
+        }
+        finally
+        {
+            directory.Delete();
+        }
+>>>>>>> Stashed changes
     }
 
     [Fact]

@@ -66,6 +66,7 @@ export async function loadLiveCafe(data: Cafe): Promise<Cafe> {
     apiClient.get<{ time: string; amount: number }[]>("/dashboard/session-payments"),
   ]);
   const all = new Map([...sessions.data, ...active.data].map(session => [session.id, session]));
+  const maintenanceStations = new Set(summary.data.devices.filter(device => device.isInMaintenance).map(device => device.id));
   const records: Session[] = [...all.values()].map(session => ({
     id: session.id,
     station: session.deviceId,
@@ -81,7 +82,7 @@ export async function loadLiveCafe(data: Cafe): Promise<Cafe> {
     id: device.id,
     name: device.displayName || device.deviceCode,
     type: "PC",
-    status: device.isMaintenance ? "Maintenance" : !device.isOnline ? "Offline" : records.some(s => s.station === device.id && s.state !== "Ended") ? "In Use" : "Available",
+    status: (device.isMaintenance || maintenanceStations.has(device.id)) ? "Maintenance" : !device.isOnline ? "Offline" : records.some(s => s.station === device.id && s.state !== "Ended") ? "In Use" : "Available",
   }));
   const stationIds = new Set(stations.map(station => station.id));
   const saved = data.floorLayout ?? [];

@@ -11,6 +11,15 @@ using GamingCafe.ClientAgent.Configuration;
 using GamingCafe.ClientAgent.Hardware;
 using GamingCafe.ClientAgent.Security;
 
+if (args is ["--provision-maintenance"])
+    return MaintenanceAccess.Provision();
+if (args is ["--stage-lockscreen"])
+    return MaintenanceAccess.ConfigureEnforcement(enable: false);
+if (args is ["--enable-lockscreen"])
+    return MaintenanceAccess.ConfigureEnforcement(enable: true);
+if (args is ["--check-identity"])
+    return await new DeviceIdentityManager().InspectAsync();
+
 var logDir = Path.Combine(
     Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "GamingCafe", "logs");
 Directory.CreateDirectory(logDir);
@@ -27,6 +36,7 @@ try
     Log.Information("Starting Gaming Cafe Client Agent host...");
 
     var builder = Host.CreateApplicationBuilder(args);
+    builder.Services.AddSerilog(Log.Logger, dispose: false);
 
     builder.Services.AddWindowsService(options =>
     {
@@ -40,6 +50,7 @@ try
 
     builder.Services.AddSingleton<IAgentConfigurationStore, AgentConfigurationStore>();
     builder.Services.AddSingleton<IDeviceIdentityManager, DeviceIdentityManager>();
+    builder.Services.AddSingleton<MaintenanceAccess>();
     builder.Services.AddSingleton<IHardwareMonitor, HardwareMonitor>();
     builder.Services.AddSingleton<ICommandExecutor, CommandExecutor>();
     builder.Services.AddSingleton<CommandJournal>();
@@ -54,8 +65,11 @@ try
 catch (Exception ex)
 {
     Log.Fatal(ex, "Client Agent terminated unexpectedly.");
+    return 1;
 }
 finally
 {
     Log.CloseAndFlush();
 }
+
+return 0;

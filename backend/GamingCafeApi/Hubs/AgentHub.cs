@@ -29,6 +29,7 @@ public class AgentHub : Hub, IAgentHubServer
         public long LastSequence;
     }
     private const string HeartbeatStateKey = "heartbeat-sequence";
+    private static readonly ConcurrentDictionary<string, byte> AdminConnections = new();
     private readonly IDeviceRepository _deviceRepo;
     private readonly ICommandRepository _commandRepo;
     private readonly ILogRepository _logRepo;
@@ -154,6 +155,7 @@ public class AgentHub : Hub, IAgentHubServer
 
     public override async Task OnDisconnectedAsync(Exception? exception)
     {
+        AdminConnections.TryRemove(Context.ConnectionId, out _);
         var registered = _connections.Remove(Context.ConnectionId, out var trackedDeviceId);
         var user = Context.User;
         var tokenType = user?.FindFirstValue("token_type");
@@ -195,7 +197,6 @@ public class AgentHub : Hub, IAgentHubServer
     }
 
     [Authorize(Roles = "Device")]
-<<<<<<< HEAD
     public async Task<bool> SyncMaintenanceAudit(MaintenanceAuditEvent[] entries,
         [FromServices] GamingCafeDbContext db)
     {
@@ -229,10 +230,7 @@ public class AgentHub : Hub, IAgentHubServer
     }
 
     [Authorize(Roles = "Device")]
-    public async Task SendHeartbeat(HeartbeatDto heartbeat)
-=======
     public async Task ReportKioskState(string observedState)
->>>>>>> d85a30db8be4b9cbb58650817659fef81f065f9a
     {
         var claim = Context.User?.FindFirstValue("device_id") ?? Context.User?.FindFirstValue(ClaimTypes.NameIdentifier);
         if (!Guid.TryParse(claim, out var deviceId))

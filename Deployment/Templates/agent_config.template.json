@@ -3,6 +3,7 @@
   "ServerPort": 5022,
   "UseHttps": true,
   "HeartbeatIntervalSeconds": 5,
+  "MaintenanceTimeoutMinutes": 30,
   "TokenRefreshMarginSeconds": 180,
   "BackendDeviceId": null
 }
