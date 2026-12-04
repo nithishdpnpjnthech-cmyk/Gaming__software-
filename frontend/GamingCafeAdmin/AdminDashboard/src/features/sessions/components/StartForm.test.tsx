@@ -15,13 +15,13 @@ describe("session start pricing", () => {
     vi.mocked(apiClient.get).mockImplementation(async (path: string) => {
       if (path === "/sessions/packages") return { data: [] } as never;
       throw new axios.AxiosError("Conflict", "ERR_BAD_RESPONSE", undefined, undefined,
-        { status: 409, statusText: "Conflict", headers: {}, config: {} as never, data: { message: "Set billing.tax_percent before calculating prices." } });
+        { status: 409, statusText: "Conflict", headers: {}, config: {} as never, data: { message: "The GST rate is not set. An owner must set the tax rate in Settings before sessions can be priced (billing.tax_percent)." } });
     });
     const cafe = seed();
     cafe.stations = [{ id: "pc-1", name: "PC 1", type: "PC", status: "Available" }];
     cafe.sessions = [];
     render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><MemoryRouter><StartForm data={cafe} close={() => {}} /></MemoryRouter></QueryClientProvider>);
-    expect(await screen.findByRole("alert")).toHaveTextContent("Set billing.tax_percent before calculating prices.");
+    expect(await screen.findByRole("alert")).toHaveTextContent("The GST rate is not set. An owner must set the tax rate in Settings before sessions can be priced (billing.tax_percent).");
     await waitFor(() => expect(screen.getByRole("button", { name: "Start session" })).toBeDisabled());
     expect(vi.mocked(apiClient.get).mock.calls.filter(([path]) => path === "/sessions/calculate-price")).toHaveLength(1);
   });

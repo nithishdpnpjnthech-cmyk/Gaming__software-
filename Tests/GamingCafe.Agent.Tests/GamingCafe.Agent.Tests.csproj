@@ -22,8 +22,8 @@
   </ItemGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\..\src\GamingCafe.ClientAgent\GamingCafe.ClientAgent.csproj" />
-    <ProjectReference Include="..\..\src\GamingCafe.LockScreen\GamingCafe.LockScreen.csproj" />
+    <ProjectReference Include="..\..\client\GamingCafeClientAgent\GamingCafe.ClientAgent.csproj" />
+    <ProjectReference Include="..\..\client\GamingCafeLockScreen\GamingCafe.LockScreen.csproj" />
   </ItemGroup>
 
 </Project>

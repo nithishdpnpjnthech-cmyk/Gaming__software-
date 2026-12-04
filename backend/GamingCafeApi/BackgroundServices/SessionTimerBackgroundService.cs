@@ -13,19 +13,23 @@ namespace GamingCafe.Api.BackgroundServices;
 
 public class SessionTimerBackgroundService : BackgroundService
 {
-    private readonly IServiceProvider _serviceProvider;
+    private readonly IServiceScopeFactory _scopeFactory;
+    private readonly IHostApplicationLifetime _lifetime;
     private readonly ILogger<SessionTimerBackgroundService> _logger;
 
     public SessionTimerBackgroundService(
-        IServiceProvider serviceProvider,
+        IServiceScopeFactory scopeFactory,
+        IHostApplicationLifetime lifetime,
         ILogger<SessionTimerBackgroundService> logger)
     {
-        _serviceProvider = serviceProvider;
+        _scopeFactory = scopeFactory;
+        _lifetime = lifetime;
         _logger = logger;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        if (!await ServerStartup.WaitAsync(_lifetime, stoppingToken)) return;
         _logger.LogInformation("SessionTimerBackgroundService started. Monitoring active gaming session timers...");
         var sentEmptySnapshot = false;
 
@@ -33,7 +37,7 @@ public class SessionTimerBackgroundService : BackgroundService
         {
             try
             {
-                using var scope = _serviceProvider.CreateScope();
+                await using var scope = _scopeFactory.CreateAsyncScope();
                 var sessionService = scope.ServiceProvider.GetRequiredService<IGamingSessionService>();
                 var hubContext = scope.ServiceProvider.GetRequiredService<IHubContext<AgentHub>>();
 
@@ -68,6 +72,9 @@ public class SessionTimerBackgroundService : BackgroundService
                     await hubContext.Clients.Group("AdminDashboard").SendAsync("ActiveSessionsUpdated", activeSessions, stoppingToken);
                     sentEmptySnapshot = activeSessions.Count == 0;
                 }
+
+                // High-precision server evaluation every 2 seconds
+                await Task.Delay(2000, stoppingToken);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
@@ -76,10 +83,15 @@ public class SessionTimerBackgroundService : BackgroundService
             catch (Exception ex)
             {
                 _logger.LogError(ex, "Error in SessionTimerBackgroundService loop.");
+                try
+                {
+                    await Task.Delay(2000, stoppingToken);
+                }
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+                {
+                    break;
+                }
             }
-
-            // High-precision server evaluation every 2 seconds
-            await Task.Delay(2000, stoppingToken);
         }
 
         _logger.LogInformation("SessionTimerBackgroundService stopped.");

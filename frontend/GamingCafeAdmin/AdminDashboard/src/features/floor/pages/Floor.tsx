@@ -1,3 +1,6 @@
+import { commands } from "../../../../../src/services/commands";
+import { apiClient } from "../../../../../src/services/api";
+import { arenaApi } from "../../../services/modulesApi";
 import { useSessionAction } from "../../../services/live";
 import { useState, type MouseEvent } from "react";
 import { useNavigate, useParams } from "react-router-dom";
@@ -27,6 +30,10 @@ import {
   type FloorSelection,
 } from "../../../../../shared-ui/src/floor";
 import { LayoutEditor } from "../components/LayoutEditor";
+import { ServerLayoutEditor } from "../components/ServerLayoutEditor";
+import { ServerArenaPlan } from "../components/ServerArenaPlan";
+import { useQuery } from "@tanstack/react-query";
+import { layoutsApi, layoutRows } from "../../../services/layouts";
 import { GroupBooking, floorStatus } from "../components/GroupBooking";
 
 import { useToasts } from "../../../../../shared-ui/src/store";
@@ -35,8 +42,10 @@ import { ArenaSlot } from "../components/ArenaSlot";
 import { ArenaDetails } from "../components/ArenaDetails";
 import { ArenaViews } from "../components/ArenaViews";
 import { StartForm } from "../../sessions/components/StartForm";
+import { PendingPcReviewPanel } from "../../device-operations";
 import {
   bookingTime,
+  heartbeatLate,
   stationLabel,
   statuses,
   type ArenaStation,
@@ -46,9 +55,6 @@ const viewNames = ["Floor Plan", "Cards", "List"] as const;
 const stationTypes: ("All" | StationType)[] = [
   "All",
   "PC",
-  "PS5",
-  "Xbox",
-  "VIP room",
 ];
 export function Floor({ data }: { data: Cafe }) {
   const navigate = useNavigate();
@@ -57,6 +63,11 @@ export function Floor({ data }: { data: Cafe }) {
     navigate(value ? "/floor/" + value : "/floor");
   const [group, setGroup] = useState<FloorSelection | null>(null);
   const [editing, setEditing] = useState(false);
+  const [chosenLayout, setChosenLayoutState] = useState(() => localStorage.getItem("gcms-selected-layout") ?? "");
+  const setChosenLayout = (id: string) => { setChosenLayoutState(id); if (id) localStorage.setItem("gcms-selected-layout", id); else localStorage.removeItem("gcms-selected-layout"); };
+  const serverLayouts = useQuery({ queryKey: ["server-layouts"], queryFn: layoutsApi.list, enabled: !!data.liveSummary });
+  const selectedLayout = serverLayouts.data?.some(l => l.id === chosenLayout) ? chosenLayout : (serverLayouts.data?.length === 1 ? serverLayouts.data[0].id : "");
+  const serverLayout = useQuery({ queryKey: ["server-layout", selectedLayout], queryFn: () => layoutsApi.get(selectedLayout), enabled: !!data.liveSummary && !!selectedLayout });
   const [view, setView] = useState<(typeof viewNames)[number]>(() =>
     window.matchMedia("(max-width: 680px)").matches ? "Cards" : "Floor Plan",
   );
@@ -74,7 +85,7 @@ export function Floor({ data }: { data: Cafe }) {
   const openCheckout = useSessionCheckout((s) => s.open);
   const stop = (sessionId: string) => openCheckout([sessionId]);
   const { save, busy: localBusy } = useCafeUpdate();
-  const { act, busy: liveBusy } = useSessionAction();
+  const { act, run, busy: liveBusy } = useSessionAction();
   const busy = localBusy || liveBusy;
   const station = data.stations.find((s) => s.id === id);
   const session = activeFor(data, id);
@@ -82,16 +93,16 @@ export function Floor({ data }: { data: Cafe }) {
   function change(operation: "pause" | "lock") {
     if (!station || !session) return;
     if (operation === "lock") {
-      void act("/devices/commands/dispatch", {
+      void run(() => commands.dispatch({
         deviceId: station.id, commandType: station.locked ? "UNLOCK" : "LOCK",
         reason: "Floor operator action", expirySeconds: 300,
-      }, () => { notify("Command queued."); close(); });
+      }), () => { notify("Command dispatched."); close(); });
       return;
     }
     void act("/sessions/" + session.id + (session.state === "Paused" ? "/resume" : "/pause"), undefined, close);
   }
 
-  const zones = data.floorLayout ?? floorLayout(data.stations);
+  const zones = serverLayout.data ? layoutRows(serverLayout.data, data.stations.map(s => s.id)) : data.floorLayout ?? floorLayout(data.stations);
   const zoneByStation = new Map(
     zones.flatMap((zone) =>
       zone.rows.flatMap((row) => row.seats.map((id) => [id, zone] as const)),
@@ -133,6 +144,7 @@ export function Floor({ data }: { data: Cafe }) {
       reservation,
       remaining,
       progress,
+      late: heartbeatLate({ ...station, status: state }, now),
       game:
         session && games.length
           ? games[Math.abs(session.started) % games.length]?.name
@@ -203,6 +215,18 @@ export function Floor({ data }: { data: Cafe }) {
     setStarting(true);
   }
   function markAvailable() {
+    if (data.liveSummary) {
+      if (station?.status === "Offline") {
+        notify("Offline devices cannot be marked available manually.");
+        return;
+      }
+      if (session) {
+        notify("Cannot clear maintenance while a session is active.");
+        return;
+      }
+      void run(() => apiClient.patch(`/devices/${id}/maintenance`, { isMaintenance: false }), () => notify("Maintenance mode cleared."));
+      return;
+    }
     save((d) => {
       const target = d.stations.find((s) => s.id === id);
       if (!target || activeFor(d, id))
@@ -275,9 +299,15 @@ export function Floor({ data }: { data: Cafe }) {
         }
       />
       {editing ? (
-        <LayoutEditor data={data} close={() => setEditing(false)} />
+        data.liveSummary ? <ServerLayoutEditor selectedId={selectedLayout} onSelect={setChosenLayout} close={() => setEditing(false)} /> : <LayoutEditor data={data} close={() => setEditing(false)} />
       ) : (
         <>
+          {data.liveSummary && <div className="row">
+            {serverLayouts.isError ? <p role="alert">Server layouts could not be loaded; the displayed positions are local. <button onClick={() => void serverLayouts.refetch()}>Retry</button></p> : <label>Server layout <select value={selectedLayout} onChange={e => setChosenLayout(e.target.value)}><option value="">{serverLayouts.data?.length ? "Choose a layout" : "No server layout"}</option>{serverLayouts.data?.map(l => <option key={l.id} value={l.id}>{l.name}</option>)}</select></label>}
+            {serverLayout.isError && <p role="alert">The selected server layout could not be loaded; displayed positions are local.</p>}
+            {!selectedLayout && !serverLayouts.isError && <span>Showing local positions until a server layout is selected.</span>}
+          </div>}
+          <PendingPcReviewPanel />
           <section
             className="panel arena-toolbar stack"
             aria-label="Floor controls"
@@ -359,8 +389,9 @@ export function Floor({ data }: { data: Cafe }) {
             <div className="arena-primary stack">
               {view === "Floor Plan" ? (
                 visible.length ? (
-                  <ArenaPlan
+                  serverLayout.data ? <ServerArenaPlan layout={serverLayout.data} stations={visible} selected={selectedIds} onPick={pick} onStop={stop} /> : <ArenaPlan
                     zones={zones}
+                    showRates={!data.liveSummary}
                     stations={visible}
                     selected={selectedIds}
                     onPick={pick}
@@ -401,6 +432,10 @@ export function Floor({ data }: { data: Cafe }) {
               onClose={clear}
               onRemove={remove}
               onBook={() => {
+                if (data.liveSummary) {
+                  navigate(id ? `/bookings?deviceId=${id}` : "/bookings");
+                  return;
+                }
                 if (slot && Date.parse(slot) <= Date.now()) {
                   notify("Choose a future booking slot.");
                   return;
@@ -442,7 +477,18 @@ export function Floor({ data }: { data: Cafe }) {
           title="Transfer session"
           close={close}
           busy={busy}
-          submit={(v) =>
+          submit={(v) => {
+            if (data.liveSummary && session) {
+              void run(
+                () => arenaApi.transfer(session.id, String(v.station)),
+                () => {
+                  notify("Session transferred.");
+                  close();
+                  setId(String(v.station));
+                },
+              );
+              return;
+            }
             save(
               (d) => {
                 const from = d.stations.find((s) => s.id === id);
@@ -461,8 +507,8 @@ export function Floor({ data }: { data: Cafe }) {
                 close();
                 setId(String(v.station));
               },
-            )
-          }
+            );
+          }}
         >
           <FormField label="New station">
             <select name="station" required>
@@ -484,7 +530,14 @@ export function Floor({ data }: { data: Cafe }) {
           label="Send message"
           close={close}
           busy={busy}
-          submit={(v) =>
+          submit={(v) => {
+            if (data.liveSummary) {
+              void run(async () => {
+                const res = await arenaApi.sendMessage(id, String(v.message));
+                notify(res.deliveryStatus === "DELIVERED" ? "Message delivered to station." : `Delivery failed: ${res.failureReason ?? "Station offline"}`);
+              }, close);
+              return;
+            }
             save(
               (d) => {
                 d.notices.unshift({
@@ -496,8 +549,8 @@ export function Floor({ data }: { data: Cafe }) {
               },
               "Station message sent",
               close,
-            )
-          }
+            );
+          }}
         >
           <FormField label="Message">
             <textarea name="message" maxLength={240} required />

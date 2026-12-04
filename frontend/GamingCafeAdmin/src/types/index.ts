@@ -47,6 +47,7 @@ export interface Device {
 }
 
 export interface DeviceTelemetrySummary {
+  isInMaintenance?: boolean;
   id: string;
   deviceCode: string;
   displayName: string;

@@ -36,8 +36,7 @@ public class CommandExecutor : ICommandExecutor
         var ack = new CommandAckDto
         {
             CommandId = command.CommandId,
-            DeviceId = command.DeviceId,
-            ExecutedAtUtc = DateTime.UtcNow
+            DeviceId = command.DeviceId
         };
 
         if (command.ExpiresAtUtc < DateTime.UtcNow)
@@ -45,6 +44,7 @@ public class CommandExecutor : ICommandExecutor
             ack.Status = "EXPIRED";
             ack.ErrorMessage = "Command expired before execution.";
             _logger.LogWarning("Command {CommandId} ({Type}) expired.", command.CommandId, command.CommandType);
+            ack.ExecutedAtUtc = DateTime.UtcNow;
             return ack;
         }
 
@@ -108,9 +108,10 @@ public class CommandExecutor : ICommandExecutor
 
                 case CommandTypes.Unlock:
                     // Station unlocked for authorized gaming session
+                    var unlockPayload = new { reason = command.Reason ?? "Authorized unlock" };
                     if (_ipcServer != null)
                     {
-                        bool applied = await _ipcServer.RequestCommandAsync("UNLOCK", new { reason = command.Reason ?? "Authorized unlock" }, TimeSpan.FromSeconds(5));
+                        bool applied = await _ipcServer.RequestCommandAsync("UNLOCK", unlockPayload, TimeSpan.FromSeconds(5));
                         ack.Status = applied ? "SUCCEEDED" : "FAILED";
                         if (!applied) ack.ErrorMessage = "Lock screen did not confirm the unlock request.";
                     }
@@ -147,6 +148,7 @@ public class CommandExecutor : ICommandExecutor
             ack.ErrorMessage = ex.Message;
         }
 
-        return await Task.FromResult(ack);
+        ack.ExecutedAtUtc = DateTime.UtcNow;
+        return ack;
     }
 }

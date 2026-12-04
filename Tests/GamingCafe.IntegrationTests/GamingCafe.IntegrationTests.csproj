@@ -23,9 +23,9 @@
   </ItemGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\..\src\GamingCafe.Api\GamingCafe.Api.csproj" />
-    <ProjectReference Include="..\..\src\GamingCafe.ClientAgent\GamingCafe.ClientAgent.csproj" />
-    <ProjectReference Include="..\..\src\GamingCafe.Shared\GamingCafe.Shared.csproj" />
+    <ProjectReference Include="..\..\backend\GamingCafeApi\GamingCafe.Api.csproj" />
+    <ProjectReference Include="..\..\client\GamingCafeClientAgent\GamingCafe.ClientAgent.csproj" />
+    <ProjectReference Include="..\..\client\GamingCafeClientShared\GamingCafe.Shared.csproj" />
   </ItemGroup>
 
 </Project>

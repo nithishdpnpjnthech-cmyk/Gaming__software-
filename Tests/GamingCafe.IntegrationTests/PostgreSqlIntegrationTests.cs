@@ -58,7 +58,9 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
         var sessionRepo = new SessionRepository(db);
         var cmdRepo = new CommandRepository(db);
         var logRepo = new LogRepository(db);
-        var pricing = new PricingEngine(sessionRepo);
+        var settings = new SystemSettingsRepository(db);
+        await settings.SetSettingValueAsync("billing.tax_percent", "0");
+        var pricing = new PricingEngine(sessionRepo, settings);
         var cmdService = new DeviceCommandService(cmdRepo, deviceRepo, logRepo);
         var sessionService = new GamingSessionService(sessionRepo, deviceRepo, pricing, logRepo, cmdService);
 
@@ -88,8 +90,10 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
 
         reg.RegistrationStatus.Should().Be("PENDING");
 
-        // 2. Approve device (using seeded admin ID)
-        var adminId = Guid.Parse("00000000-0000-0000-0000-000000000100");
+        // 2. Approve device (seed isolated admin user inside the rollback-only transaction)
+        var adminId = Guid.NewGuid();
+        db.Users.Add(new User { Id = adminId, Username = $"pg-admin-{adminId:N}", PasswordHash = "test-only", IsActive = true });
+        await db.SaveChangesAsync();
         bool approved = await deviceService.ApproveDeviceAsync(reg.BackendDeviceId, adminId);
         approved.Should().BeTrue();
 
@@ -133,7 +137,13 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
         sessionDto.SessionStatus.Should().Be("ACTIVE");
         sessionDto.CustomerId.Should().Be(customer.Id);
 
-        // 5. Pause, Resume, Extend, Cancel (Refund)
+        // Approved billing contract (d85a30d): initial invoice starts ISSUED; payment requires explicit confirmation.
+        var initialInvoice = (await sessionRepo.GetInvoicesForSessionAsync(sessionDto.Id)).Single();
+        initialInvoice.InvoiceStatus.Should().Be("ISSUED");
+        var billing = new BillingService(db);
+        await billing.ConfirmCashAsync(initialInvoice.Id, initialInvoice.TotalAmount, $"PG-initial-{Guid.NewGuid():N}", adminId, default);
+
+        // 5. Pause, Resume, Extend, and verify explicit refund requirement before Cancel
         await sessionService.PauseSessionAsync(sessionDto.Id, adminId);
         await sessionService.ResumeSessionAsync(sessionDto.Id, adminId);
         await sessionService.ExtendSessionAsync(sessionDto.Id, new ExtendSessionRequestDto
@@ -141,15 +151,22 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
             AdditionalMinutes = 30,
             PaymentMethod = "CASH"
         }, adminId);
-        await sessionService.CancelSessionAsync(sessionDto.Id, adminId, "PG Integration Refund Test");
+        await FluentActions.Invoking(() => sessionService.CancelSessionAsync(sessionDto.Id, adminId, "PG Integration Refund Test"))
+            .Should().ThrowAsync<InvalidOperationException>().WithMessage("*outstanding refund*");
 
         // 6. Verify compatibility VIEW session_transactions reads from session_payments!
         var txRows = await sessionRepo.GetTransactionsForSessionAsync(sessionDto.Id);
-        txRows.Should().HaveCount(3); // INITIAL_PAYMENT, EXTENSION_PAYMENT, REFUND
-        txRows[0].TransactionType.Should().Be("INITIAL_PAYMENT");
-        txRows[1].TransactionType.Should().Be("EXTENSION_PAYMENT");
-        txRows[2].TransactionType.Should().Be("REFUND");
-        txRows[2].Amount.Should().BeNegative();
+        txRows.Should().ContainSingle();
+        txRows[0].TransactionType.Should().Be("ADJUSTMENT");
+        txRows[0].Amount.Should().Be(initialInvoice.TotalAmount);
+
+        var unpaid = (await sessionRepo.GetInvoicesForSessionAsync(sessionDto.Id)).Single(i => i.InvoiceStatus == "ISSUED");
+        var extKey = $"PG-ext-{Guid.NewGuid():N}";
+        var recorded = await billing.ConfirmCashAsync(unpaid.Id, unpaid.TotalAmount, extKey, adminId, default);
+        var repeated = await billing.ConfirmCashAsync(unpaid.Id, unpaid.TotalAmount, extKey, adminId, default);
+        repeated.Id.Should().Be(recorded.Id);
+        (await sessionRepo.GetPaymentsForSessionAsync(sessionDto.Id)).Should().HaveCount(2);
+        (await sessionRepo.GetInvoiceByIdAsync(unpaid.Id))!.InvoiceStatus.Should().Be("PAID");
 
         // Rollback transaction so test leaves zero test records in gamingcafe_gcms
         await tx.RollbackAsync();
@@ -162,21 +179,35 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
         using var scope = _factory.Services.CreateScope();
         var jwtService = scope.ServiceProvider.GetRequiredService<GamingCafe.Api.Authentication.IJwtTokenService>();
 
-        var deviceToken = jwtService.GenerateDeviceToken(new Device
+        var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+        var thumbprint = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+        var device = new Device
         {
-            Id = Guid.NewGuid(),
-            DeviceCode = "PC-ROGUE"
-        }, "THUMB-ROGUE");
-
-        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", deviceToken);
-        var resp = await client.PostAsJsonAsync("/api/sessions/start", new StartSessionRequestDto
+            DeviceCode = $"RBAC-{Guid.NewGuid():N}",
+            DisplayName = "Authorized test device",
+            RegistrationStatus = "APPROVED",
+            Credentials = [new() { CertificateThumbprint = thumbprint, CredentialStatus = "ACTIVE" }]
+        };
+        db.Devices.Add(device);
+        await db.SaveChangesAsync();
+        try
         {
-            DeviceId = Guid.NewGuid(),
-            CustomerName = "Attacker",
-            DurationMinutes = 60,
-            PricingType = "HOURLY"
-        });
+            var deviceToken = jwtService.GenerateDeviceToken(device, thumbprint);
 
-        resp.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", deviceToken);
+            var resp = await client.PostAsJsonAsync("/api/sessions/start", new StartSessionRequestDto
+            {
+                DeviceId = Guid.NewGuid(),
+                CustomerName = "Attacker",
+                DurationMinutes = 60,
+                PricingType = "HOURLY"
+            });
+
+            resp.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        }
+        finally
+        {
+            await db.Devices.Where(d => d.Id == device.Id).ExecuteDeleteAsync();
+        }
     }
 }

@@ -88,10 +88,12 @@ public class Device
     public string? HardwareFingerprintHash { get; set; }
     public string? AgentVersion { get; set; }
     public string RegistrationStatus { get; set; } = "PENDING"; // PENDING, APPROVED, REJECTED, REVOKED
+    public int EnrollmentRevision { get; set; } = 1;
     public Guid? ApprovedBy { get; set; }
     public User? ApprovedByUser { get; set; }
     public DateTime? ApprovedAt { get; set; }
-    public bool IsMaintenance { get; set; } = false;
+    public bool IsMaintenance { get; set; }
+    public DateTime? MaintenanceUntilUtc { get; set; }
     public string? MaintenanceReason { get; set; }
     public string DesiredKioskState { get; set; } = "LOCKED";
     public string ObservedKioskState { get; set; } = "UNKNOWN";
@@ -125,9 +127,11 @@ public class DeviceCredential
 
 public class DeviceStatus
 {
+    public DateTimeOffset? MaintenanceExpiresAtUtc { get; set; }
     public Guid DeviceId { get; set; }
     public Device? Device { get; set; }
     public DateTime? LastSeenAt { get; set; }
+    public string? ObservationEpoch { get; set; }
     public string? LastIpAddress { get; set; } // inet
     public string? ReportedPowerState { get; set; } // ON, SLEEP, HIBERNATE, SHUTDOWN, UNKNOWN
     public DateTime? LastStatusChangeAt { get; set; }
@@ -272,8 +276,23 @@ public class SessionPackage
     public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
 }
 
+public class Station
+{
+    public Guid Id { get; set; }
+    public Guid BranchId { get; set; }
+    public string Code { get; set; } = string.Empty;
+    public string DisplayName { get; set; } = string.Empty;
+    public string StationType { get; set; } = "PC_STANDARD";
+    public bool NeedsTypeReview { get; set; } = true;
+    public bool IsActive { get; set; } = true;
+    public Guid? DeviceId { get; set; }
+    public DateTime CreatedAt { get; set; }
+    public DateTime UpdatedAt { get; set; }
+}
+
 public class GamingSession
 {
+    public Guid? StationId { get; set; }
     public Guid Id { get; set; } = Guid.NewGuid();
     public Guid DeviceId { get; set; }
     public Device? Device { get; set; }

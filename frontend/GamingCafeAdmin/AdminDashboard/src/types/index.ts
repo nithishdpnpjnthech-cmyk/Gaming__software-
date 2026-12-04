@@ -18,6 +18,8 @@ import type { FloorZone } from "../../../shared-ui/src/floor";
 export interface Cafe {
   liveSummary?: import("../../../src/types").DashboardSummary;
   sessionPayments?: { time: number; amount: number }[];
+  /** Live mode: whether billing.tax_percent is set. Sessions cannot be priced without it. */
+  taxRateSet?: boolean;
   audit?: AuditEntry[];
   expenses?: Expense[];
   shifts?: Shift[];

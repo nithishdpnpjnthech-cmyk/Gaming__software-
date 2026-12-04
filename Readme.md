@@ -41,7 +41,6 @@ Gaming__software-/
     ClientTests/
     IntegrationTests/
     SecurityTests/
-  GamingCafe.sln
   GamingCafe.slnx
 ```
 
@@ -60,9 +59,10 @@ psql -U postgres -d gamingcafe_gcms -f Database/Scripts/04_business_session_sche
 psql -U postgres -d gamingcafe_gcms -f Database/Scripts/05_command_types_patch.sql
 psql -U postgres -d gamingcafe_gcms -f Database/Scripts/06_remove_tax_default.sql
 psql -U postgres -d gamingcafe_gcms -f Database/Scripts/07_invoice_tax_snapshot.sql
+psql -U postgres -d gamingcafe_gcms -f Database/Scripts/08_notification_outbox_and_maintenance.sql
 ```
 
-Scripts `06` and `07` require the table owner or a database administrator. Apply them before running the updated API against an existing database; they preserve existing invoice data, and earlier invoices have no recorded tax-rate snapshot. The cash workflow supports explicit confirmation of the full remaining amount only. Refunds, payment failures and durable notification delivery are not complete.
+Apply scripts `06` through `08` before running the updated API against an existing database. Run them as the table owner or a database administrator. Scripts `06` and `07` preserve existing invoice data, and earlier invoices have no recorded tax-rate snapshot. Script `08` adds the notification outbox and device maintenance and kiosk state fields. The cash workflow supports explicit confirmation of the full remaining amount only. Refunds and payment failures are not complete.
 
 ### 2. Backend Build & Tests
 ```powershell
@@ -71,7 +71,7 @@ dotnet build .\GamingCafe.slnx
 dotnet test .\GamingCafe.slnx --no-build
 ```
 
-The teammate dashboard opens at the site root. Backend Operations is available at `/operations.html`. See [Frontend integration](Documentation/Frontend-Integration.md) for routes, API coverage, and browser-only modules.
+The Gaming Floor dashboard at the site root is the single staff entry; all operational pages are in its sidebar. Old `/operations.html#/…` links redirect into it. See [Frontend integration](Documentation/Frontend-Integration.md) for routes, API coverage, and browser-only modules.
 
 ### 3. Frontend Build
 ```powershell
@@ -83,7 +83,7 @@ npm run build
 ### 4. Configuration
 Use `.env.example` as a reference for the backend PostgreSQL and JWT settings. Set those values in the API process environment or use `dotnet user-secrets`. For the dashboard API URL, copy `frontend/GamingCafeAdmin/.env.example` to `frontend/GamingCafeAdmin/.env.local`. See `Deployment/README.md` for server and client deployment scripts.
 
-Start the API with `dotnet run --project backend/GamingCafeApi` and the dashboard with `npm run dev` from `frontend/GamingCafeAdmin`. Use the dashboard URL printed by Vite and check `http://localhost:5022/api/health` when using the default API port.
+Start the API with `dotnet run --project backend/GamingCafeApi` and the dashboard with `npm run dev` from `frontend/GamingCafeAdmin`. Use the dashboard URL printed by Vite and check `http://localhost:5268/api/health` when using the default API port.
 
 ### Publish the Windows setup wizard
 

@@ -85,6 +85,7 @@ public class HeartbeatDto
     public long SequenceNumber { get; set; }
     public string? AgentVersion { get; set; }
     public string PowerState { get; set; } = "ON";
+    public DateTimeOffset? MaintenanceExpiresAtUtc { get; set; }
     public double? CpuUsagePercent { get; set; }
     public double? RamUsagePercent { get; set; }
     public double? DiskUsagePercent { get; set; }
@@ -147,6 +148,7 @@ public class ServerHealthResponseDto
 
 public class StartSessionRequestDto
 {
+    public Guid? StationId { get; set; }
     public Guid DeviceId { get; set; }
     public Guid? CustomerId { get; set; }
     public string CustomerName { get; set; } = string.Empty;

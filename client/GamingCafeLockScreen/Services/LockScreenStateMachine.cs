@@ -1,5 +1,6 @@
 using System;
 using System.Text.Json;
+using GamingCafe.Shared.Constants;
 using GamingCafe.Shared.DTOs;
 
 namespace GamingCafe.LockScreen.Services;
@@ -9,7 +10,8 @@ public enum CompanionUiState
     Locked,
     Active,
     Paused,
-    Expired
+    Expired,
+    Maintenance
 }
 
 /// <summary>
@@ -18,6 +20,14 @@ public enum CompanionUiState
 /// </summary>
 public class LockScreenStateMachine
 {
+    private DeviceEnrollmentSnapshot? _enrollment;
+
+    public string EnrollmentStatusText => !IsIpcConnected || _enrollment?.IsAvailable != true
+        ? "Unavailable"
+        : _enrollment.IsAuthorized || _enrollment.RegistrationStatus != "APPROVED"
+            ? _enrollment.RegistrationStatus ?? "Unavailable"
+            : "APPROVED ? Credential inactive";
+
     public string PcName { get; }
     public CompanionUiState UiState { get; private set; } = CompanionUiState.Locked;
     public Guid SessionId { get; private set; } = Guid.Empty;
@@ -26,6 +36,38 @@ public class LockScreenStateMachine
     public int RemainingSeconds { get; private set; }
     public int AllocatedDurationMinutes { get; private set; }
     public bool IsIpcConnected { get; private set; }
+    public DateTimeOffset? MaintenanceExpiresAtUtc { get; private set; }
+    public AgentBackendConnectionState BackendConnectionState { get; private set; } = AgentBackendConnectionState.Unavailable;
+    public string? ConnectionGuidance
+    {
+        get
+        {
+            if (_enrollment is { IsAuthorizationDenied: true } enrollment &&
+                enrollment.RegistrationStatus != RegistrationStatuses.Pending)
+            {
+                return enrollment.RegistrationStatus switch
+                {
+                    RegistrationStatuses.Rejected => "Device approval was rejected. Contact the counter.",
+                    RegistrationStatuses.Revoked => "Device approval was revoked. Contact the counter.",
+                    _ => "Device authorization needs attention. Contact the counter."
+                };
+            }
+
+            if (!IsIpcConnected) return "Local Agent connection lost. Retrying automatically.";
+            if (_enrollment is { IsAvailable: true, RegistrationStatus: RegistrationStatuses.Pending })
+                return "Waiting for device approval. Contact the counter.";
+
+            return BackendConnectionState switch
+            {
+                AgentBackendConnectionState.Connected => null,
+                AgentBackendConnectionState.Connecting => "Connecting to the server. Please wait.",
+                AgentBackendConnectionState.Reconnecting => "Server connection interrupted. Reconnecting automatically.",
+                AgentBackendConnectionState.Disconnected => "Server disconnected. The Agent will retry automatically.",
+                _ => "Server status unavailable. Please wait or contact the counter."
+            };
+        }
+    }
+
     public string NotificationMessage { get; private set; } = "Station Locked. Please contact the counter to start a session.";
 
     public LockScreenStateMachine(string? pcName = null)
@@ -36,6 +78,9 @@ public class LockScreenStateMachine
     public void SetConnectionState(bool connected)
     {
         IsIpcConnected = connected;
+        if (!connected && UiState == CompanionUiState.Maintenance)
+            ApplyIpcMessage(new LockScreenIpcMessage { MessageType = "LOCK" });
+        if (!connected) BackendConnectionState = AgentBackendConnectionState.Unavailable;
     }
 
     public bool ApplyIpcMessage(LockScreenIpcMessage message)
@@ -44,6 +89,15 @@ public class LockScreenStateMachine
             return false;
 
         var type = message.MessageType.Trim().ToUpperInvariant();
+        if (type == AgentBackendConnectionSnapshot.MessageType)
+            return ApplyBackendConnection(message.PayloadJson);
+
+        if (type == DeviceEnrollmentSnapshot.MessageType)
+            return ApplyEnrollment(message.PayloadJson);
+
+        if (_enrollment?.IsAuthorizationDenied == true && type is "UNLOCK" or "RESUME" or "TIMESYNC" or "PAUSE")
+            return false;
+
         LockScreenTimeSyncPayload? sync = null;
 
         if (!string.IsNullOrWhiteSpace(message.PayloadJson))
@@ -73,6 +127,7 @@ public class LockScreenStateMachine
                 catch (JsonException) { return false; }
 
             case "LOCK":
+                MaintenanceExpiresAtUtc = null;
                 bool isExpiry = !string.IsNullOrWhiteSpace(message.PayloadJson) &&
                                 message.PayloadJson.Contains("expired", StringComparison.OrdinalIgnoreCase);
                 UiState = isExpiry ? CompanionUiState.Expired : CompanionUiState.Locked;
@@ -84,6 +139,22 @@ public class LockScreenStateMachine
                     ? "Your gaming session has expired. Request an extension or contact the counter."
                     : "Station Locked. Please contact the counter to start a session.";
                 return true;
+
+            case "MAINTENANCE_MODE":
+                try
+                {
+                    var lease = JsonSerializer.Deserialize<MaintenanceState>(message.PayloadJson ?? "null");
+                    if (!IsIpcConnected || lease == null || lease.ExpiresAtUtc <= DateTimeOffset.UtcNow)
+                        return false;
+                    MaintenanceExpiresAtUtc = lease.ExpiresAtUtc;
+                    UiState = CompanionUiState.Maintenance;
+                    SessionStatusText = "MAINTENANCE_MODE";
+                    return true;
+                }
+                catch (JsonException)
+                {
+                    return false;
+                }
 
             case "UNLOCK":
                 UiState = CompanionUiState.Active;
@@ -126,8 +197,63 @@ public class LockScreenStateMachine
         }
     }
 
+    private bool ApplyBackendConnection(string? payload)
+    {
+        if (!IsIpcConnected || string.IsNullOrWhiteSpace(payload)) return false;
+        try
+        {
+            var snapshot = JsonSerializer.Deserialize<AgentBackendConnectionSnapshot>(payload);
+            if (snapshot is null || !Enum.IsDefined(snapshot.State)) return false;
+            BackendConnectionState = snapshot.State;
+            return true;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
+    private bool ApplyEnrollment(string? payload)
+    {
+        if (string.IsNullOrWhiteSpace(payload)) return false;
+
+        DeviceEnrollmentSnapshot? snapshot;
+        try
+        {
+            snapshot = JsonSerializer.Deserialize<DeviceEnrollmentSnapshot>(payload);
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+
+        if (snapshot is null) return false;
+        _enrollment = snapshot.RegistrationStatus is not null || _enrollment is null
+            ? snapshot
+            : _enrollment with { IsAvailable = false };
+        if (_enrollment.IsAuthorizationDenied)
+        {
+            UiState = CompanionUiState.Locked;
+            SessionStatusText = "LOCKED";
+            SessionId = Guid.Empty;
+            RemainingSeconds = 0;
+            AllocatedDurationMinutes = 0;
+            CustomerName = "No Active Session";
+            NotificationMessage = "Device enrollment requires attention. Please contact the counter.";
+        }
+        else if (UiState == CompanionUiState.Locked && _enrollment.IsAuthorized)
+        {
+            NotificationMessage = "Station Locked. Please contact the counter to start a session.";
+        }
+
+        return true;
+    }
+
     public void TickOneSecond()
     {
+        if (UiState == CompanionUiState.Maintenance && MaintenanceExpiresAtUtc <= DateTimeOffset.UtcNow)
+            ApplyIpcMessage(new LockScreenIpcMessage { MessageType = "LOCK" });
+
         if (UiState != CompanionUiState.Active)
             return;
 

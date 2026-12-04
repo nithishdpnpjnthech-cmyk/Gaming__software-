@@ -1,71 +1,196 @@
+import { deviceOperationsKeys } from "./device-operations";
+import { devices } from "../../../src/services/devices";
+import { routes } from "../../../src/services/routes";
 import { useToasts } from "../../../shared-ui/src/store";
 import { useEffect, useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
-import { getSignalRConnection, startSignalR, subscribeSignalRState } from "../../../src/services/signalr";
+import { useQueryClient, type QueryClient } from "@tanstack/react-query";
+import type { HubConnection } from "@microsoft/signalr";
+import { getSignalRConnection, paymentEvents, startSignalR, subscribeSignalRState } from "../../../src/services/signalr";
 import { apiClient } from "../../../src/services/api";
 import type { DashboardSummary, Device, GamingSession } from "../../../src/types";
 import type { Cafe, Session } from "../types";
 import { floorLayout } from "../../../shared-ui/src/floor";
 import axios from "axios";
 
-const events = [
+/** Events that change what the dashboard shows and need a reload of the live data. */
+export const refreshEvents = [
   "DeviceConnected",
   "DeviceDisconnected",
   "DeviceStatusChanged",
-  "HeartbeatReceived",
+  "DeviceMaintenanceChanged",
   "CommandAcknowledged",
   "ExtensionRequestReceived",
   "ExtensionReviewed",
-  "ActiveSessionsUpdated",
   "KioskStateUpdated",
+  ...paymentEvents,
 ];
+/** Reloads are at most this often, however many events arrive. */
+export const REFRESH_EVERY_MS = 3000;
 
-export function useLiveUpdates() {
-  const cache = useQueryClient();
-  const [state, setState] = useState("Connecting");
-  useEffect(() => {
+type HeartbeatEvent = { deviceId?: string; timestamp?: string };
+type ActiveSessionEvent = { id: string; sessionStatus?: string; endTimeUtc?: string | null };
+
+/**
+ * A heartbeat only moves the station's "last heartbeat" time, so patch it into the
+ * cached data instead of reloading six endpoints. Reload only when the heartbeat
+ * changes what the floor shows (unknown station, or an offline station came back).
+ */
+export function applyHeartbeat(cafe: Cafe, event: HeartbeatEvent): { cafe: Cafe; refresh: boolean } {
+  const station = cafe.stations.find(s => s.id === event.deviceId);
+  if (!station) return { cafe, refresh: true };
+  const time = event.timestamp ? Date.parse(event.timestamp) : Date.now();
+  const lastHeartbeat = Number.isNaN(time) ? Date.now() : time;
+  const refresh = station.status === "Offline" || station.connection?.online === false;
+  return {
+    refresh,
+    cafe: {
+      ...cafe,
+      stations: cafe.stations.map(s => s.id === station.id
+        ? { ...s, connection: { ...(s.connection ?? { online: true }), online: true, lastHeartbeat } }
+        : s),
+    },
+  };
+}
+
+/**
+ * The server re-sends every active session every 2 s for kiosk countdowns. The
+ * dashboard counts down locally, so reload only when a session started, ended,
+ * was paused/resumed or got a new end time.
+ */
+export function activeSessionsChanged(cafe: Cafe, active: ActiveSessionEvent[]) {
+  const cached = cafe.sessions.filter(s => s.state !== "Ended");
+  if (cached.length !== active.length) return true;
+  const byId = new Map(cached.map(s => [s.id, s]));
+  return active.some(next => {
+    const mine = byId.get(next.id);
+    if (!mine) return true;
+    if ((next.sessionStatus === "PAUSED") !== (mine.state === "Paused")) return true;
+    const ends = next.endTimeUtc ? Date.parse(next.endTimeUtc) : NaN;
+    return !Number.isNaN(ends) && Math.abs(ends - mine.ends) > 1000;
+  });
+}
+
+/** Runs `run` soon after the first call, then at most once per `wait` ms. */
+export function throttle(run: () => void, wait: number, lead = 300) {
+  let timer: number | undefined;
+  let last = -Infinity;
+  const schedule = () => {
+    if (timer !== undefined) return;
+    timer = window.setTimeout(() => {
+      timer = undefined;
+      last = Date.now();
+      run();
+    }, Math.max(lead, last + wait - Date.now()));
+  };
+  schedule.cancel = () => window.clearTimeout(timer);
+  return schedule;
+}
+
+type SharedLifecycle = { subscribe: (listener: (state: string) => void) => () => void; start: () => Promise<void> };
+export function subscribeToLiveUpdates(hub: HubConnection, cache: QueryClient, setState: (state: string) => void, lifecycle?: SharedLifecycle) {
     let disposed = false;
-    let refresh: number | undefined;
-    const hub = getSignalRConnection();
+    let refreshTimer: number | undefined;
+    let refreshInventory = false;
+    let refreshLayout = false;
     const invalidate = () => {
-      if (disposed || refresh !== undefined) return;
-      refresh = window.setTimeout(() => {
-        refresh = undefined;
+      if (disposed || refreshTimer !== undefined) return;
+      refreshTimer = window.setTimeout(() => {
+        refreshTimer = undefined;
+        if (disposed) return;
+        if (refreshInventory) { refreshInventory = false; void cache.invalidateQueries({ queryKey: deviceOperationsKeys.devices }); }
+        if (refreshLayout) {
+          refreshLayout = false;
+          void cache.invalidateQueries({ queryKey: ["server-layouts"] });
+          void cache.invalidateQueries({ queryKey: ["server-layout"] });
+        }
         void cache.invalidateQueries({ queryKey: ["cafe"] });
       }, 1000);
     };
+    const invalidateDevices = () => { if (!disposed) { refreshInventory = true; invalidate(); } };
+    const invalidateLayout = () => { if (!disposed) { refreshLayout = true; invalidate(); } };
+    const invalidateEnrollment = () => {
+      if (disposed) return;
+      void cache.invalidateQueries({ queryKey: deviceOperationsKeys.pending });
+      void cache.invalidateQueries({ queryKey: deviceOperationsKeys.devices });
+      invalidate();
+    };
+    const onHeartbeat = (event: HeartbeatEvent) => {
+      let reload = false;
+      if (typeof cache.setQueriesData !== "function") { invalidateDevices(); return; }
+      cache.setQueriesData<Cafe>({ queryKey: ["cafe"] }, data => {
+        if (!data) return data;
+        const result = applyHeartbeat(data, event ?? {});
+        reload ||= result.refresh;
+        return result.cafe;
+      });
+      if (reload) invalidateDevices();
+    };
+    const onActiveSessions = (active: ActiveSessionEvent[]) => {
+      const changed = cache.getQueriesData<Cafe>({ queryKey: ["cafe"] })
+        .some(([, data]) => data && activeSessionsChanged(data, Array.isArray(active) ? active : []));
+      if (changed) invalidate();
+    };
     const change = (value: string) => { if (!disposed) setState(value); };
-    events.forEach(event => hub.on(event, invalidate));
-    const unsubscribe = subscribeSignalRState(value => { change(value); if (value === "Connected") invalidate(); });
+    const presence = ["DeviceConnected", "DeviceDisconnected", "DeviceStatusChanged"];
+    refreshEvents.filter(event => !presence.includes(event)).forEach(event => hub.on(event, invalidate));
+    presence.forEach(event => hub.on(event, invalidateDevices));
+    hub.on("DeviceEnrollmentChanged", invalidateEnrollment);
+    hub.on("LayoutChanged", invalidateLayout);
+    hub.on("HeartbeatReceived", onHeartbeat);
+    hub.on("ActiveSessionsUpdated", onActiveSessions);
+    const stateChanged = (value: string) => { change(value); if (value === "Connected") invalidateEnrollment(); };
+    let unsubscribe: (() => void) | undefined;
+    if (lifecycle) unsubscribe = lifecycle.subscribe(stateChanged);
+    else {
+      hub.onreconnecting(() => change("Reconnecting"));
+      hub.onreconnected(() => stateChanged("Connected"));
+      hub.onclose(() => change("Offline"));
+    }
     const start = async () => {
       if (disposed) return;
-      await startSignalR(() => change("Connected"));
+      if (lifecycle) { await lifecycle.start(); return; }
+      if (hub.state !== "Disconnected") return;
+      try { await hub.start(); stateChanged("Connected"); } catch { change("Offline"); }
     };
     void start();
     const retry = window.setInterval(() => void start(), 15000);
     return () => {
       disposed = true;
       window.clearInterval(retry);
-      window.clearTimeout(refresh);
-      events.forEach(event => hub.off(event, invalidate));
-      unsubscribe();
+      if (refreshTimer !== undefined) window.clearTimeout(refreshTimer);
+      refreshEvents.filter(event => !presence.includes(event)).forEach(event => hub.off(event, invalidate));
+      presence.forEach(event => hub.off(event, invalidateDevices));
+      hub.off("DeviceEnrollmentChanged", invalidateEnrollment);
+      hub.off("LayoutChanged", invalidateLayout);
+      hub.off("HeartbeatReceived", onHeartbeat);
+      hub.off("ActiveSessionsUpdated", onActiveSessions);
+      unsubscribe?.();
     };
-  }, [cache]);
+}
+export function useLiveUpdates() {
+  const cache = useQueryClient();
+  const [state, setState] = useState("Connecting");
+  useEffect(() => subscribeToLiveUpdates(getSignalRConnection(), cache, setState,
+    { subscribe: subscribeSignalRState, start: () => startSignalR() }), [cache]);
   return state;
 }
 
 type Customer = { id: string; name: string; phone: string | null; isActive: boolean; createdAtUtc: string };
+const epoch = (iso?: string) => { const ms = iso ? Date.parse(iso) : NaN; return Number.isNaN(ms) ? undefined : ms; };
 
 export async function loadLiveCafe(data: Cafe): Promise<Cafe> {
-  const [devices, sessions, active, customers, summary, payments] = await Promise.all([
+  const [devices, sessions, active, customers, summary, payments, settings] = await Promise.all([
     apiClient.get<Device[]>("/devices"),
     apiClient.get<GamingSession[]>("/sessions", { params: { limit: 100 } }),
     apiClient.get<GamingSession[]>("/sessions/active"),
     apiClient.get<Customer[]>("/customers", { params: { limit: 100 } }),
     apiClient.get<DashboardSummary>("/dashboard"),
     apiClient.get<{ time: string; amount: number }[]>("/dashboard/session-payments"),
+    // Only used to warn when the GST rate is missing; a failure here must not hide the dashboard.
+    apiClient.get<Record<string, string>>("/settings").catch(() => ({ data: undefined })),
   ]);
   const all = new Map([...sessions.data, ...active.data].map(session => [session.id, session]));
+  const maintenanceStations = new Set((summary.data.devices ?? []).filter(device => device.isInMaintenance).map(device => device.id));
   const records: Session[] = [...all.values()].map(session => ({
     id: session.id,
     station: session.deviceId,
@@ -81,7 +206,15 @@ export async function loadLiveCafe(data: Cafe): Promise<Cafe> {
     id: device.id,
     name: device.displayName || device.deviceCode,
     type: "PC",
-    status: device.isMaintenance ? "Maintenance" : !device.isOnline ? "Offline" : records.some(s => s.station === device.id && s.state !== "Ended") ? "In Use" : "Available",
+    status: (device.isMaintenance || maintenanceStations.has(device.id)) ? "Maintenance" : !device.isOnline ? "Offline" : records.some(s => s.station === device.id && s.state !== "Ended") ? "In Use" : "Available",
+    connection: {
+      online: device.isOnline === true,
+      lastHeartbeat: epoch(device.status?.lastSeenAt),
+      ipAddress: device.status?.lastIpAddress || undefined,
+      powerState: device.status?.reportedPowerState || undefined,
+      powerStateSince: epoch(device.status?.lastStatusChangeAt),
+      agentVersion: device.agentVersion || undefined,
+    },
   }));
   const stationIds = new Set(stations.map(station => station.id));
   const saved = data.floorLayout ?? [];
@@ -91,7 +224,32 @@ export async function loadLiveCafe(data: Cafe): Promise<Cafe> {
   return {
     ...data,
     liveSummary: summary.data,
+    // undefined = unknown (settings could not be read); false = no rate, sessions cannot be priced.
+    taxRateSet: settings.data && typeof settings.data === "object" && !Array.isArray(settings.data)
+      ? !!settings.data["billing.tax_percent"]?.trim()
+      : undefined,
     sessionPayments: payments.data.map(payment => ({ time: Date.parse(payment.time), amount: payment.amount })),
+    // The server currently supplies neither a games library nor cafe notices.
+    // Never mix browser-local demo records into a live snapshot.
+    games: [],
+    notices: [],
+    bookings: [],
+    menu: [],
+    orders: [],
+    staff: [],
+    tournaments: [],
+    plans: [],
+    invoices: [],
+    expenses: [],
+    shifts: [],
+    audit: [],
+    activity: [],
+    activityTimes: [],
+    lastBackup: undefined,
+    settings: {
+      business: typeof settings.data?.cafe_name === "string" ? settings.data.cafe_name.replace(/^"|"$/g, "") : "",
+      hours: "", tax: 0, coupon: "", discount: 0, stationGroups: "", alerts: false,
+    },
     stations,
     floorLayout: [...layout, ...floorLayout(unassigned).filter(zone => zone.rows.length > 0).map(zone => ({ ...zone, id: `live-${zone.id}` }))],
     sessions: records,
@@ -113,9 +271,12 @@ export function useSessionAction() {
   const notify = useToasts(s => s.notify);
   const [busy, setBusy] = useState(false);
   async function act(path: string, payload?: object, onSuccess?: () => void) {
+    return run(() => apiClient.post(path, payload), onSuccess);
+  }
+  async function run(request: () => Promise<unknown>, onSuccess?: () => void) {
     setBusy(true);
     try {
-      await apiClient.post(path, payload);
+      await request();
       void cache.invalidateQueries({ queryKey: ["cafe"] });
       onSuccess?.();
     } catch (error) {
@@ -127,5 +288,5 @@ export function useSessionAction() {
       setBusy(false);
     }
   }
-  return { busy, act };
+  return { busy, act, run };
 }
