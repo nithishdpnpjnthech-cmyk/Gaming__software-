@@ -57,6 +57,11 @@ public sealed class LayoutService(GamingCafeDbContext db, LayoutRepository repos
                 d.Status != null && d.Status.LastSeenAt > cutoff)).ToListAsync(ct);
     }
 
+     public Task<List<LayoutSummary>> ListAsync(CancellationToken ct) =>
+        repository.Layouts.AsNoTracking().OrderBy(l => l.Name).ThenBy(l => l.Id)
+            .Select(l => new LayoutSummary(l.Id, l.Name, l.Revision, l.UpdatedAtUtc)).ToListAsync(ct);
+
+
     public async Task<LayoutMutationResult> CreateAsync(string name, Guid actor, CancellationToken ct)
     {
         var layout = new PcLayout { Name = name };
