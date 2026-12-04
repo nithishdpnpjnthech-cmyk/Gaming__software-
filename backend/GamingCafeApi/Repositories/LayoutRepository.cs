@@ -10,5 +10,4 @@ public sealed class LayoutRepository(GamingCafeDbContext db)
     public IQueryable<PcStation> Stations => db.Set<PcStation>();
     public void Add(PcLayout layout) => db.Add(layout);
     public void Remove(PcLayout layout) => db.Remove(layout);
-    public void Remove(PcStation station) => db.Remove(station);
 }

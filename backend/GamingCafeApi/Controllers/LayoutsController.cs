@@ -32,11 +32,6 @@ public sealed class LayoutsController(LayoutService service) : ControllerBase
         await service.AvailableAsync(id, ct) is { } devices ? Ok(devices) : NotFound();
 
     [Authorize(Roles = "SUPER_ADMIN,ADMIN")]
-    [HttpPost]
-    public Task<IActionResult> Create(CreateLayoutRequest request, CancellationToken ct) =>
-        Write(actor => service.CreateAsync(request.Name.Trim(), actor, ct));
-
-    [Authorize(Roles = "SUPER_ADMIN,ADMIN")]
     [HttpPut("{id:guid}")]
     public Task<IActionResult> Update(Guid id, UpdateLayoutRequest request, CancellationToken ct) =>
         Write(actor => service.RenameAsync(id, request.Revision, request.Name.Trim(), actor, ct));
