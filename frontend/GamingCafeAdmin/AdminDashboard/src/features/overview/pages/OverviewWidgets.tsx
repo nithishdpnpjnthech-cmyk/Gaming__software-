@@ -86,35 +86,7 @@ export function liveAttention(data: Cafe, now: Date, role?: Role): AttentionItem
 
 export function NeedsAttention({ data, now }: { data: Cafe; now: Date }) {
   const role = useAuth((state) => state.user?.role);
-  const demo = [
-    {
-      label: "Low-stock items",
-      path: "/food",
-      total: data.menu.filter((item) => item.stock < 5).length,
-    },
-    {
-      label: "Offline PCs",
-      path: "/floor",
-      total: data.stations.filter(
-        (station) => station.type === "PC" && station.status === "Offline",
-      ).length,
-    },
-    {
-      label: "Pending orders",
-      path: "/food",
-      total: data.orders.filter((order) => order.state === "Pending").length,
-    },
-    {
-      label: "Overdue bookings",
-      path: "/bookings",
-      total: data.bookings.filter(
-        (booking) =>
-          booking.state === "Confirmed" &&
-          new Date(booking.date + "T" + booking.time) < now,
-      ).length,
-    },
-  ].filter((item) => item.total > 0);
-  const items = data.liveSummary ? liveAttention(data, now, role) : demo;
+  const items = liveAttention(data, now, role);
   return (
     <ChartCard title="Needs attention">
       {items.length ? (

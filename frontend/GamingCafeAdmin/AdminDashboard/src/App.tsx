@@ -75,7 +75,7 @@ import { Expenses } from "./features/operations/Expenses";
 import { CashDrawer } from "./features/operations/CashDrawer";
 import { AuditBackup } from "./features/operations/AuditBackup";
 import { Help } from "./features/operations/Help";
-import { branches, useBranch, type Branch } from "./services/branches";
+import { useBranch } from "./services/branches";
 import { Display } from "./features/operations/Display";
 import { AuthProvider, useAuth as useAccount } from "../../src/contexts/AuthContext";
 import { SessionsPage } from "../../src/pages/SessionsPage";
@@ -283,7 +283,6 @@ const modules: Module[] = [
 modules.push(
   { label: "Session manager", path: "/sessions/manage", icon: <Timer size={17} />, Screen: SessionsPage },
   { label: "Customers", path: "/customers", icon: <Users size={17} />, Screen: CustomerPage },
-  { label: "Devices", path: "/devices", icon: <Monitor size={17} />, Screen: DevicesPage },
   { label: "Pending approvals", path: "/approvals", icon: <ClipboardList size={17} />, Screen: PendingApprovalsPage },
   { label: "Remote commands", path: "/commands", icon: <Monitor size={17} />, Screen: CommandsPage, allowed: ["Owner", "Manager"] },
   { label: "Users", path: "/users", icon: <Users size={17} />, Screen: UsersPage, allowed: ["Owner", "Manager"] },
@@ -300,18 +299,31 @@ const deviceModules = [
 ];
 const deviceReadRoles: Role[] = ["Owner", "Manager", "Cashier"];
 
+// These pages have no backend API yet. They stay out of the menu and show a
+// "not connected" message instead of sample data.
+const notConnectedPaths = new Set([
+  "/bookings",
+  "/cash-drawer",
+  "/food",
+  "/members",
+  "/staff",
+  "/games",
+  "/tournaments",
+  "/settings/offers",
+  "/expenses",
+  "/audit",
+]);
 const navigation = [
   {
     label: "Operations",
-    paths: ["/", "/floor", "/sessions", "/bookings", "/cash-drawer", ...deviceModules.map(module => module.path)],
+    paths: ["/", "/floor", "/sessions", ...deviceModules.map(module => module.path)],
   },
-  { label: "Sales", paths: ["/billing", "/food"] },
-  { label: "People", paths: ["/customers", "/members", "/staff", "/users", "/roles"] },
-  { label: "Content", paths: ["/games", "/tournaments", "/settings/offers"] },
-  { label: "Business", paths: ["/reports", "/expenses"] },
+  { label: "Sales", paths: ["/billing"] },
+  { label: "People", paths: ["/customers", "/users", "/roles"] },
+  { label: "Business", paths: ["/reports"] },
   {
     label: "System",
-    paths: ["/devices", "/approvals", "/commands", "/security-policies", "/security-events", "/audit-logs", "/settings", "/notifications", "/audit", "/help"],
+    paths: ["/approvals", "/commands", "/security-policies", "/security-events", "/audit-logs", "/settings", "/notifications", "/help"],
   },
 ];
 const designModule = {
@@ -321,10 +333,8 @@ const designModule = {
   Screen: DesignSystem,
 };
 const quickActions = [
-  { label: "New booking", path: "/bookings?new=1" },
-  { label: "Add member", path: "/members?new=1" },
-  { label: "Take order", path: "/food?new=1" },
-  { label: "Add expense", path: "/expenses?new=1" },
+  { label: "Add customer", path: "/customers" },
+  { label: "Session manager", path: "/sessions/manage" },
 ];
 
 function Expiration({
@@ -400,12 +410,11 @@ function Dashboard() {
   const canReadDevices = !!user && deviceReadRoles.includes(user.role);
   const pending = usePendingDevices({ enabled: canReadDevices, announce: true });
   const [starting, setStarting] = useState(false);
-  const { branch, selectBranch } = useBranch();
+  const branch = useBranch((s) => s.branch);
   const closeCheckout = useSessionCheckout((s) => s.close);
   const query = useCafe();
   const data = query.data;
   const loadError = query.isError ? readApiError(query.error) : undefined;
-  const shift = data?.shifts?.[0];
   const permitted = (module: Module) =>
     !module.allowed || (!!user && module.allowed.includes(user.role));
   const groups = navigation.map(({ label, paths }) => ({
@@ -429,8 +438,8 @@ function Dashboard() {
   const searchItems = data
     ? [
         ...data.members.map((m) => ({
-          label: m.name + " · " + m.id,
-          path: "/members/" + m.id,
+          label: m.name + (m.phone ? " · " + m.phone : ""),
+          path: "/customers",
         })),
         ...data.stations.map((s) => ({
           label: s.name + " · " + s.status,
@@ -446,38 +455,7 @@ function Dashboard() {
     <AppShell
       key={branch}
       groups={groups}
-      branchPicker={
-        <select
-          aria-label="Branch"
-          className="branch-picker"
-          value={branch}
-          onChange={(event) => {
-            closeCheckout();
-            setStarting(false);
-            const params = new URLSearchParams(search);
-            if (params.has("new")) {
-              params.delete("new");
-              navigate(
-                { pathname, search: params.toString() },
-                { replace: true },
-              );
-            }
-            selectBranch(event.target.value as Branch);
-          }}
-        >
-          {Object.entries(branches).map(([id, name]) => (
-            <option key={id} value={id}>
-              {name}
-            </option>
-          ))}
-        </select>
-      }
       unread={data?.notices.filter((notice) => !notice.read).length ?? 0}
-      shiftLabel={
-        shift && !shift.closed
-          ? "Shift open - Cashier: " + shift.cashier
-          : "Shift closed"
-      }
       onQuickStart={data ? () => setStarting(true) : undefined}
       quickActions={quickActions}
       searchItems={searchItems}
@@ -490,7 +468,7 @@ function Dashboard() {
         signOut();
       }}
     >
-      <div className="muted" role="status">Admin browser SignalR feed: {connection} · <a href="/operations.html">Backend operations</a> · Unconnected modules use local demo data.</div>
+      <div className="muted" role="status">Admin browser SignalR feed: {connection}</div>
       {data && !query.isError && connection !== "Connected" && (
         <p role="status">Live updates are unavailable. Dashboard data still refreshes through the API.</p>
       )}
@@ -520,7 +498,12 @@ function Dashboard() {
                 key={module.path}
                 path={module.path}
                 element={
-                  permitted({ ...module, Screen }) ? (
+                  notConnectedPaths.has(module.path) ? (
+                    <EmptyState
+                      title="Not connected yet"
+                      detail="This module has no server API yet, so it is turned off. No sample data is shown."
+                    />
+                  ) : permitted({ ...module, Screen }) ? (
                     <Screen data={data} />
                   ) : (
                     <EmptyState
@@ -533,7 +516,7 @@ function Dashboard() {
             ))}
             <Route path="/dashboard" element={<Overview data={data} />} />
             <Route path="/login" element={<Navigate to="/" replace />} />
-            <Route path="/members/:id" element={<Members data={data} />} />
+            <Route path="/members/:id" element={<Navigate to="/customers" replace />} />
             <Route path="/floor/:stationId" element={<Floor data={data} />} />
             <Route path="*" element={<EmptyState title="Page not found" detail="Choose a page from the navigation." />} />
           </>

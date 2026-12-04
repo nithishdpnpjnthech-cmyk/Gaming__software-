@@ -268,15 +268,7 @@ export function Floor({ data }: { data: Cafe }) {
     <div className="arena-page stack">
       <PageHeading
         title="Live floor map"
-        description="Arena layout, live sessions and reservations."
-        actions={
-          (role === "Owner" || role === "Manager") &&
-          !editing && (
-            <button className="secondary" onClick={() => setEditing(true)}>
-              Floor layout editor
-            </button>
-          )
-        }
+        description="Live stations and sessions from the server."
       />
       {editing ? (
         <LayoutEditor data={data} close={() => setEditing(false)} />
@@ -330,16 +322,6 @@ export function Floor({ data }: { data: Cafe }) {
                     {value === "VIP room" ? "VIP" : value}
                   </button>
                 ))}
-              </div>
-              <div className="row">
-                <button
-                  className="secondary"
-                  aria-pressed={groupMode}
-                  onClick={() => setGroupMode(!groupMode)}
-                >
-                  Group select
-                </button>
-                <ArenaSlot value={slot} onChange={setSlot} />
               </div>
             </div>
             <div className="row arena-chips" aria-label="Station status filter">

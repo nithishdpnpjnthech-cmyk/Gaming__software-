@@ -212,8 +212,20 @@ export async function loadLiveCafe(data: Cafe): Promise<Cafe> {
   const assigned = new Set(saved.flatMap(zone => zone.rows.flatMap(row => row.seats.filter((id): id is string => id !== null && stationIds.has(id)))));
   const layout = saved.map(zone => ({ ...zone, rows: zone.rows.map(row => ({ ...row, seats: row.seats.map(id => id && stationIds.has(id) ? id : null) })) }));
   const unassigned = stations.filter(station => !assigned.has(station.id));
+  const serverSettings = settings.data && typeof settings.data === "object" && !Array.isArray(settings.data)
+    ? settings.data
+    : undefined;
+  // Settings values are stored JSON encoded ("\"Cafe\"", "\"18\"").
+  const setting = (key: string) => serverSettings?.[key]?.replace(/"/g, "").trim();
+  const taxText = setting("billing.tax_percent");
+  const taxPercent = taxText ? Number(taxText) : NaN;
   return {
     ...data,
+    settings: {
+      ...data.settings,
+      business: setting("cafe_name") || data.settings.business,
+      tax: Number.isFinite(taxPercent) ? taxPercent : data.settings.tax,
+    },
     liveSummary: summary.data,
     // undefined = unknown (settings could not be read); false = no rate, sessions cannot be priced.
     taxRateSet: settings.data && typeof settings.data === "object" && !Array.isArray(settings.data)
