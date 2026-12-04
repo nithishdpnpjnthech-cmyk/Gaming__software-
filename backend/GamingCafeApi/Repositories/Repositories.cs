@@ -482,6 +482,7 @@ public class SessionRepository : ISessionRepository
 
     public async Task<GamingSession?> GetActiveSessionForDeviceAsync(Guid deviceId, CancellationToken ct = default)
         => await _db.GamingSessions
+            .AsNoTracking()
             .Include(s => s.Device)
             .Include(s => s.Package)
             .Include(s => s.CreatedByUser)
@@ -530,7 +531,7 @@ public class SessionRepository : ISessionRepository
             ConstraintName: "uq_single_active_session_per_device" or "uq_single_active_session_per_station"
         })
         {
-            throw new InvalidOperationException("This PC or station already has an active or paused session.", ex);
+            throw new SessionConflictException("This PC or station already has an active or paused session.", ex);
         }
         catch (DbUpdateException ex) when (ex.InnerException is PostgresException
         {
@@ -548,6 +549,22 @@ public class SessionRepository : ISessionRepository
         await _db.SaveChangesAsync(ct);
     }
 
+    public async Task SaveLifecycleAsync(GamingSession session, SessionEvent sessionEvent, AuditLog? audit, CancellationToken ct = default)
+    {
+        _db.SessionEvents.Add(sessionEvent);
+        if (audit != null) _db.AuditLogs.Add(audit);
+
+        try { await _db.SaveChangesAsync(ct); }
+        catch (DbUpdateConcurrencyException ex)
+        {
+            // Remove this failed write so a timer batch can continue with other sessions.
+            _db.Entry(sessionEvent).State = EntityState.Detached;
+            if (audit != null) _db.Entry(audit).State = EntityState.Detached;
+            _db.Entry(session).State = EntityState.Detached;
+            throw new SessionConflictException("The session changed. Refresh its state and retry.", ex);
+        }
+    }
+
     public async Task SaveExtensionAsync(GamingSession session, SessionExtensionRequest? request, SessionInvoice invoice, SessionEvent sessionEvent, AuditLog audit, CancellationToken ct = default)
     {
         _db.Entry(session).State = EntityState.Modified;
@@ -557,7 +574,7 @@ public class SessionRepository : ISessionRepository
         _db.AuditLogs.Add(audit);
         // EF Core wraps one SaveChanges in a transaction on relational providers.
         try { await _db.SaveChangesAsync(ct); }
-        catch (DbUpdateConcurrencyException ex) { throw new InvalidOperationException("The session or extension request changed; refresh and retry.", ex); }
+        catch (DbUpdateConcurrencyException ex) { throw new SessionConflictException("The session or extension request changed; refresh and retry.", ex); }
     }
 
     public async Task SaveCancellationAsync(GamingSession session, IReadOnlyCollection<SessionInvoice> invoices, SessionEvent sessionEvent, AuditLog audit, CancellationToken ct = default)
@@ -567,7 +584,7 @@ public class SessionRepository : ISessionRepository
         _db.SessionEvents.Add(sessionEvent);
         _db.AuditLogs.Add(audit);
         try { await _db.SaveChangesAsync(ct); }
-        catch (DbUpdateConcurrencyException ex) { throw new InvalidOperationException("Session or billing changed; refresh and retry cancellation.", ex); }
+        catch (DbUpdateConcurrencyException ex) { throw new SessionConflictException("Session or billing changed; refresh and retry cancellation.", ex); }
     }
 
     public async Task<List<SessionPackage>> GetActivePackagesAsync(CancellationToken ct = default)
@@ -600,10 +617,13 @@ public class SessionRepository : ISessionRepository
             .OrderByDescending(e => e.RequestedAt)
             .ToListAsync(ct);
 
-    public async Task AddExtensionRequestAsync(SessionExtensionRequest request, CancellationToken ct = default)
+    public async Task AddExtensionRequestAsync(GamingSession session, SessionExtensionRequest request, CancellationToken ct = default)
     {
-        await _db.SessionExtensionRequests.AddAsync(request, ct);
-        await _db.SaveChangesAsync(ct);
+        // Persist the request with the session's optimistic concurrency check.
+        _db.Entry(session).Property(s => s.UpdatedAt).IsModified = true;
+        _db.SessionExtensionRequests.Add(request);
+        try { await _db.SaveChangesAsync(ct); }
+        catch (DbUpdateConcurrencyException ex) { throw new SessionConflictException("The session changed before the extension was requested.", ex); }
     }
 
     public async Task UpdateExtensionRequestAsync(SessionExtensionRequest request, CancellationToken ct = default)
@@ -617,7 +637,7 @@ public class SessionRepository : ISessionRepository
         _db.Entry(request).State = EntityState.Modified;
         _db.AuditLogs.Add(audit);
         try { await _db.SaveChangesAsync(ct); }
-        catch (DbUpdateConcurrencyException ex) { throw new InvalidOperationException("The extension request was already reviewed.", ex); }
+        catch (DbUpdateConcurrencyException ex) { throw new SessionConflictException("The extension request was already reviewed.", ex); }
     }
 
     public async Task AddTransactionAsync(SessionTransaction transaction, CancellationToken ct = default)
