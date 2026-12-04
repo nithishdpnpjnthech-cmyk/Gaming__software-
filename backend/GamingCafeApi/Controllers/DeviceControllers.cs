@@ -623,8 +623,9 @@ public class HealthController : ControllerBase
 {
     private readonly GamingCafeDbContext _db;
     private readonly GamingCafe.Api.Hubs.DeviceConnectionTracker _connections;
-    public HealthController(GamingCafeDbContext db, GamingCafe.Api.Hubs.DeviceConnectionTracker connections)
-    { _db = db; _connections = connections; }
+    private readonly DatabaseSchemaCompatibility _schema;
+    public HealthController(GamingCafeDbContext db, GamingCafe.Api.Hubs.DeviceConnectionTracker connections, DatabaseSchemaCompatibility schema)
+    { _db = db; _connections = connections; _schema = schema; }
 
     [HttpGet]
     public async Task<IActionResult> GetHealth()
@@ -639,9 +640,10 @@ public class HealthController : ControllerBase
             dbOk = false;
         }
 
+        var schemaOk = dbOk && (await _schema.CheckAsync()).Compatible;
         return Ok(new ServerHealthResponseDto
         {
-            Status = dbOk ? "Healthy" : "Degraded",
+            Status = schemaOk ? "Healthy" : "Degraded",
             ServerTimeUtc = DateTime.UtcNow.ToString("o"),
             Version = "1.0.0",
             DatabaseConnected = dbOk,
@@ -654,23 +656,8 @@ public class HealthController : ControllerBase
     {
         try
         {
-            if (!await _db.Database.CanConnectAsync())
-                return StatusCode(503, new { status = "NotReady" });
-
-            // A reachable database may be empty, out of date, or missing essential
-            // objects even when its migration history claims success.
-            if (!_db.Database.IsNpgsql() || (await _db.Database.GetPendingMigrationsAsync()).Any())
-                return StatusCode(503, new { status = "NotReady" });
-            var connection = _db.Database.GetDbConnection();
-            await _db.Database.OpenConnectionAsync();
-            try
-            {
-                await using var command = connection.CreateCommand();
-                command.CommandText = "SELECT d.is_maintenance, d.maintenance_reason, d.desired_kiosk_state, d.observed_kiosk_state, d.kiosk_state_updated_at_utc, o.status, o.next_attempt_at_utc, d.maintenance_until_utc, ds.observation_epoch, p.revision, t.payload FROM devices d CROSS JOIN notification_outbox o CROSS JOIN device_status ds CROSS JOIN pc_layouts p CROSS JOIN pc_stations s CROSS JOIN device_telemetry t LIMIT 0";
-                await using var reader = await command.ExecuteReaderAsync();
-            }
-            finally { await _db.Database.CloseConnectionAsync(); }
-            return Ok(new { status = "Ready" });
+            var result = await _schema.CheckAsync();
+            return result.Compatible ? Ok(new { status = "Ready" }) : StatusCode(503, new { status = "NotReady", reason = result.Message });
         }
         catch { /* The readiness response must not expose connection details. */ }
         return StatusCode(503, new { status = "NotReady" });

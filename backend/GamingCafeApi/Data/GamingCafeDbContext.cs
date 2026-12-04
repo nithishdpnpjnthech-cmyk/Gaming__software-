@@ -45,6 +45,24 @@ public class GamingCafeDbContext : DbContext
     public DbSet<SessionTransaction> SessionTransactions => Set<SessionTransaction>();
     public DbSet<SessionEvent> SessionEvents => Set<SessionEvent>();
     public DbSet<NotificationOutbox> NotificationOutbox => Set<NotificationOutbox>();
+    public DbSet<CashDrawerShift> CashDrawerShifts => Set<CashDrawerShift>();
+    public DbSet<CashDrawerMovement> CashDrawerMovements => Set<CashDrawerMovement>();
+    public DbSet<ExpenseCategory> ExpenseCategories => Set<ExpenseCategory>();
+    public DbSet<Expense> Expenses => Set<Expense>();
+    public DbSet<Offer> Offers => Set<Offer>();
+    public DbSet<OfferApplication> OfferApplications => Set<OfferApplication>();
+    public DbSet<PosCategory> PosCategories => Set<PosCategory>();
+    public DbSet<PosProduct> PosProducts => Set<PosProduct>();
+    public DbSet<PosOrder> PosOrders => Set<PosOrder>();
+    public DbSet<PosOrderItem> PosOrderItems => Set<PosOrderItem>();
+    public DbSet<PosStockMovement> PosStockMovements => Set<PosStockMovement>();
+    public DbSet<StationBooking> StationBookings => Set<StationBooking>();
+    public DbSet<Game> Games => Set<Game>();
+    public DbSet<GameDevice> GameDevices => Set<GameDevice>();
+    public DbSet<Tournament> Tournaments => Set<Tournament>();
+    public DbSet<TournamentParticipant> TournamentParticipants => Set<TournamentParticipant>();
+    public DbSet<SessionTransfer> SessionTransfers => Set<SessionTransfer>();
+    public DbSet<PlayerMessage> PlayerMessages => Set<PlayerMessage>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -52,6 +70,7 @@ public class GamingCafeDbContext : DbContext
         modelBuilder.ConfigureK01();
 
         bool isNpgsql = Database.ProviderName?.Contains("Npgsql", StringComparison.OrdinalIgnoreCase) == true;
+        modelBuilder.ConfigureBusinessModules(isNpgsql);
 
         var inetConverter = new ValueConverter<string?, IPAddress?>(
             v => string.IsNullOrWhiteSpace(v) ? null : IPAddress.Parse(v),

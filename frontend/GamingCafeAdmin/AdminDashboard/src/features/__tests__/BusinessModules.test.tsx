@@ -1,0 +1,107 @@
+import { describe, it, expect, vi, beforeEach } from "vitest";
+import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter } from "react-router-dom";
+import { CashDrawer } from "../operations/CashDrawer";
+import { Expenses } from "../operations/Expenses";
+import { OffersPage } from "../settings/pages/OffersPage";
+import { Food } from "../food/pages/Food";
+import { Bookings } from "../bookings/pages/Bookings";
+import { Games } from "../games/pages/Games";
+import { Tournaments } from "../tournaments/pages/Tournaments";
+import {
+  cashDrawerApi,
+  expensesApi,
+  offersApi,
+  posApi,
+  bookingsApi,
+  gamesApi,
+  tournamentsApi,
+} from "../../services/modulesApi";
+
+vi.mock("../../services/modulesApi", () => ({
+  cashDrawerApi: { current: vi.fn(), shifts: vi.fn(), open: vi.fn(), move: vi.fn(), close: vi.fn() },
+  expensesApi: { categories: vi.fn(), createCategory: vi.fn(), list: vi.fn(), create: vi.fn(), reverse: vi.fn() },
+  offersApi: { list: vi.fn(), create: vi.fn(), toggle: vi.fn(), applyToInvoice: vi.fn() },
+  posApi: { categories: vi.fn(), createCategory: vi.fn(), products: vi.fn(), createProduct: vi.fn(), updateProduct: vi.fn(), orders: vi.fn(), movements: vi.fn(), createOrder: vi.fn(), cancelOrder: vi.fn() },
+  bookingsApi: { list: vi.fn(), create: vi.fn(), confirm: vi.fn(), cancel: vi.fn(), convertToSession: vi.fn() },
+  gamesApi: { list: vi.fn(), create: vi.fn(), update: vi.fn() },
+  tournamentsApi: { list: vi.fn(), create: vi.fn(), registerParticipant: vi.fn(), removeParticipant: vi.fn(), updateStatus: vi.fn(), recordResult: vi.fn() },
+}));
+
+vi.mock("../../../../src/services/api", () => ({
+  apiClient: { get: vi.fn().mockResolvedValue({ data: [] }) },
+}));
+
+function wrap(ui: React.ReactElement) {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return render(
+    <MemoryRouter>
+      <QueryClientProvider client={client}>{ui}</QueryClientProvider>
+    </MemoryRouter>,
+  );
+}
+
+describe("Server-backed business modules", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("CashDrawer opens a shift via API", async () => {
+    vi.mocked(cashDrawerApi.current).mockResolvedValue(null);
+    vi.mocked(cashDrawerApi.shifts).mockResolvedValue([]);
+    vi.mocked(cashDrawerApi.open).mockResolvedValue({
+      id: "s1", openingBalance: 500, expectedClosingCash: 500, actualClosingCash: null, discrepancy: null,
+      status: "OPEN", notes: null, openedAtUtc: new Date().toISOString(), closedAtUtc: null, movements: [],
+    });
+
+    wrap(<CashDrawer />);
+    fireEvent.click(await screen.findByRole("button", { name: "Open shift" }));
+    await waitFor(() => expect(cashDrawerApi.open).toHaveBeenCalledWith(500, undefined));
+  });
+
+  it("Expenses renders server data and filters", async () => {
+    vi.mocked(expensesApi.categories).mockResolvedValue([{ id: "c1", name: "Power", isActive: true }]);
+    vi.mocked(expensesApi.list).mockResolvedValue([
+      { id: "e1", categoryId: "c1", category: { name: "Power" }, amount: 1500, description: "UPS", expenseDateUtc: new Date().toISOString(), status: "RECORDED" },
+    ]);
+
+    wrap(<Expenses />);
+    expect(await screen.findByText("UPS")).toBeInTheDocument();
+  });
+
+  it("OffersPage toggles active status via API", async () => {
+    vi.mocked(offersApi.list).mockResolvedValue([
+      { id: "o1", name: "Weekend", code: "WKND", discountType: "PERCENTAGE", discountValue: 10, validFromUtc: new Date().toISOString(), validToUtc: new Date().toISOString(), isActive: true },
+    ]);
+    vi.mocked(offersApi.toggle).mockResolvedValue({
+      id: "o1", name: "Weekend", code: "WKND", discountType: "PERCENTAGE", discountValue: 10, validFromUtc: new Date().toISOString(), validToUtc: new Date().toISOString(), isActive: false,
+    });
+
+    wrap(<OffersPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Disable" }));
+    await waitFor(() => expect(offersApi.toggle).toHaveBeenCalledWith("o1", false));
+  });
+
+  it("Food, Bookings, Games, and Tournaments render server records cleanly", async () => {
+    vi.mocked(posApi.categories).mockResolvedValue([]);
+    vi.mocked(posApi.products).mockResolvedValue([]);
+    vi.mocked(posApi.orders).mockResolvedValue([]);
+    vi.mocked(posApi.movements).mockResolvedValue([]);
+    vi.mocked(bookingsApi.list).mockResolvedValue([]);
+    vi.mocked(gamesApi.list).mockResolvedValue([{ id: "g1", title: "Valorant", category: "FPS", publisher: "Riot", isAvailable: true, supportedDevices: [] }]);
+    vi.mocked(tournamentsApi.list).mockResolvedValue([{ id: "t1", name: "Lan Cup", gameId: "g1", game: { title: "Valorant" }, scheduledAtUtc: new Date().toISOString(), maxParticipants: 16, status: "OPEN", participants: [] }]);
+
+    wrap(<Food />);
+    expect(await screen.findByText("Food & POS")).toBeInTheDocument();
+
+    wrap(<Bookings />);
+    expect(await screen.findByText("Bookings")).toBeInTheDocument();
+
+    wrap(<Games />);
+    expect(await screen.findByText("Valorant")).toBeInTheDocument();
+
+    wrap(<Tournaments />);
+    expect(await screen.findByText("Lan Cup")).toBeInTheDocument();
+  });
+});

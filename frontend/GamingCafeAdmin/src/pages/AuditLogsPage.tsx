@@ -7,6 +7,7 @@ import { ListPager, ListToolbar, useList } from '../components/ListControls';
 export const AuditLogsPage: React.FC = () => {
   const [logs, setLogs] = useState<AuditLog[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [loadError, setLoadError] = useState(false);
   const list = useList(logs, {
     text: log => [log.username, log.action, log.targetType, log.targetId, log.details],
     filters: [
@@ -20,8 +21,9 @@ export const AuditLogsPage: React.FC = () => {
     try {
       const res = await deviceService.auditLog(100);
       setLogs(res);
+      setLoadError(false);
     } catch (err) {
-      console.error(err);
+      setLoadError(true);
     } finally {
       setIsLoading(false);
     }
@@ -37,7 +39,7 @@ export const AuditLogsPage: React.FC = () => {
         <div>
           <h1 className="text-2xl font-bold text-white tracking-tight">Administrative Audit Logs</h1>
           <p className="text-sm text-slate-400 mt-1">
-            Tamper-evident record of all administrative approvals, modifications, and command dispatches.
+            Administrative events recorded by the server.
           </p>
         </div>
         <button
@@ -48,6 +50,8 @@ export const AuditLogsPage: React.FC = () => {
           Refresh
         </button>
       </div>
+
+      {loadError && <p role="alert">Unable to refresh audit logs. Previously loaded entries may be stale.</p>}
 
       <ListToolbar list={list} placeholder="Search administrator, action, target or details" />
 
@@ -83,7 +87,7 @@ export const AuditLogsPage: React.FC = () => {
             ) : (
               <tr>
                 <td colSpan={5} className="py-12 text-center text-slate-500 font-sans">
-                  {logs.length ? 'No audit logs match your search or filters.' : 'No audit logs recorded yet.'}
+                  {loadError ? 'Audit logs are unavailable.' : isLoading ? 'Loading audit logs…' : logs.length ? 'No audit logs match your search or filters.' : 'No audit logs recorded yet.'}
                 </td>
               </tr>
             )}

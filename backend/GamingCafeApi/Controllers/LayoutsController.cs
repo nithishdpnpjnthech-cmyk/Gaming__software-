@@ -89,7 +89,7 @@ public sealed class LayoutsController(LayoutService service) : ControllerBase
             200 => Ok(new { result.Id }),
             204 => NoContent(),
             404 => NotFound(),
-            _ => Conflict(new { message = "The layout revision, station name or device assignment conflicts with current state." })
+            _ => Conflict(new { message = "The layout revision, station name, position or device assignment conflicts with current state." })
         };
     }
 }

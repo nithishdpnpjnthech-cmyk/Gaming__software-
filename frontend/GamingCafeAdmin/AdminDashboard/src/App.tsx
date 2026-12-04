@@ -46,13 +46,12 @@ import { useCafe } from "./services/cafe";
 import { QueryState } from "../../shared-ui/src/ui";
 import { readApiError, readLoginError } from "../../src/services/api-error";
 import { Food } from "./features/food/pages/Food";
-import { Members } from "./features/members/pages/Members";
 import { Bookings } from "./features/bookings/pages/Bookings";
 import { Games } from "./features/games/pages/Games";
 import { Tournaments } from "./features/tournaments/pages/Tournaments";
-import { StaffPage } from "./features/staff/pages/StaffPage";
 import { Reports } from "./features/reports/pages/Reports";
 import { SettingsPage } from "./features/settings/pages/SettingsPage";
+import { OffersPage } from "./features/settings/pages/OffersPage";
 import { Notifications } from "./features/notifications/pages/Notifications";
 import type { ComponentType, ReactNode } from "react";
 import type { Cafe } from "./types";
@@ -191,7 +190,7 @@ const modules: Module[] = [
     label: "Offers",
     path: "/settings/offers",
     icon: <Megaphone size={17} />,
-    Screen: ({ data }) => <SettingsPage data={data} offersOnly />,
+    Screen: OffersPage,
     allowed: ["Owner"],
   },
   {
@@ -228,7 +227,7 @@ const modules: Module[] = [
     label: "Members",
     path: "/members",
     icon: <Users size={17} />,
-    Screen: Members,
+    Screen: CustomerPage,
   },
   {
     label: "Bookings",
@@ -254,7 +253,7 @@ const modules: Module[] = [
     label: "Staff",
     path: "/staff",
     icon: <UserRoundCog size={17} />,
-    Screen: StaffPage,
+    Screen: UsersPage,
     allowed: ["Owner", "Manager"],
   },
   {
@@ -303,32 +302,21 @@ const deviceModules = [
   { label: "Remote commands", path: "/remote-commands", icon: <Terminal size={17} />, Screen: RemoteCommands },
 ];
 const deviceReadRoles: Role[] = ["Owner", "Manager", "Cashier"];
+const unavailableDemoPaths = new Set<string>();
 
-// These pages have no backend API yet. They stay out of the menu and show a
-// "not connected" message instead of sample data.
-const notConnectedPaths = new Set([
-  "/bookings",
-  "/cash-drawer",
-  "/food",
-  "/members",
-  "/staff",
-  "/games",
-  "/tournaments",
-  "/settings/offers",
-  "/expenses",
-  "/audit",
-]);
 const navigation = [
   {
     label: "Operations",
-    paths: ["/", "/floor", "/sessions", ...deviceModules.map(module => module.path)],
+    paths: ["/", "/floor", "/sessions", "/bookings", "/cash-drawer", ...deviceModules.map(module => module.path)],
   },
-  { label: "Sales", paths: ["/billing"] },
+  { label: "Sales", paths: ["/billing", "/food"] },
+  // /members and /staff open the same screens as /customers and /users, so only one of each is listed.
   { label: "People", paths: ["/customers", "/users", "/roles"] },
-  { label: "Business", paths: ["/reports"] },
+  { label: "Content", paths: ["/games", "/tournaments", "/settings/offers"] },
+  { label: "Business", paths: ["/reports", "/expenses"] },
   {
     label: "System",
-    paths: ["/security-policies", "/security-events", "/audit-logs", "/settings", "/notifications", "/help"],
+    paths: ["/security-policies", "/security-events", "/audit-logs", "/settings", "/notifications", "/audit", "/help"],
   },
 ];
 const designModule = {
@@ -338,7 +326,10 @@ const designModule = {
   Screen: DesignSystem,
 };
 const quickActions = [
+  { label: "New booking", path: "/bookings?new=1" },
   { label: "Add customer", path: "/customers" },
+  { label: "Take order", path: "/food?new=1" },
+  { label: "Add expense", path: "/expenses?new=1" },
   { label: "Session manager", path: "/sessions/manage" },
 ];
 
@@ -475,7 +466,7 @@ function Dashboard() {
         signOut();
       }}
     >
-      <div className="muted" role="status">Admin browser SignalR feed: {connection}</div>
+      <div className="muted" role="status">Admin browser SignalR feed: {connection} · <a href="/operations.html">Backend operations</a></div>
       {data && !query.isError && connection !== "Connected" && (
         <p role="status">Live updates are unavailable. Dashboard data still refreshes through the API.</p>
       )}
@@ -508,13 +499,10 @@ function Dashboard() {
                 key={module.path}
                 path={module.path}
                 element={
-                  notConnectedPaths.has(module.path) ? (
-                    <EmptyState
-                      title="Not connected yet"
-                      detail="This module has no server API yet, so it is turned off. No sample data is shown."
-                    />
-                  ) : permitted({ ...module, Screen }) ? (
-                    <Screen data={data} />
+                  permitted({ ...module, Screen }) ? (
+                    unavailableDemoPaths.has(module.path) ? (
+                      <EmptyState title={module.label + " unavailable"} detail="This feature is not connected to the server." />
+                    ) : <Screen data={data} />
                   ) : (
                     <EmptyState
                       title="Access restricted"

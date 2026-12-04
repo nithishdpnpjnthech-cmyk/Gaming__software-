@@ -6,6 +6,21 @@ import { apiClient } from "../../../src/services/api";
 vi.mock("../../../src/services/api", () => ({ apiClient: { get: vi.fn() }, API_BASE: "https://test.invalid" }));
 
 describe("live floor mapping", () => {
+  it("does not expose locally seeded games, bookings and notices as live server data", async () => {
+    vi.mocked(apiClient.get).mockImplementation(async (path: string) => ({ data: path === "/dashboard" ? {} : [] }) as never);
+    const local = seed();
+    expect(local.games.length).toBeGreaterThan(0);
+    expect(local.notices.length).toBeGreaterThan(0);
+    const live = await loadLiveCafe(local);
+    expect(live.games).toEqual([]);
+    expect(live.notices).toEqual([]);
+    expect(live.bookings).toEqual([]);
+    expect(live.menu).toEqual([]);
+    expect(live.invoices).toEqual([]);
+    expect(live.orders).toEqual([]);
+    expect(live.settings.business).not.toBe(local.settings.business);
+    expect(local.games.length).toBeGreaterThan(0);
+  });
   it("adds real approved stations to the layout and respects maintenance", async () => {
     vi.mocked(apiClient.get).mockImplementation(async (path: string) => ({ data: path === "/devices" ? [
       { id: "pc-1", displayName: "Station 1", registrationStatus: "APPROVED", isOnline: true, isMaintenance: true },

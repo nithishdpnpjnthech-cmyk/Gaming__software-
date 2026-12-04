@@ -53,14 +53,8 @@ export const initials = (name: string) =>
     .map((part) => part[0])
     .join("")
     .toUpperCase();
-export const specs = (station: ArenaStation) =>
-  station.type === "VIP room"
-    ? "RTX 4080 · 240 Hz"
-    : station.type !== "PC"
-      ? "4K display · 120 Hz"
-      : station.zone?.id === "premium"
-        ? "RTX 4070 · 240 Hz"
-        : "RTX 3060 · 144 Hz";
+// Hardware specifications are not provided by the device API.
+export const specs = (_station: ArenaStation) => "Equipment details unavailable";
 export const roomSpan = (zone: FloorZone) =>
   zone.arenaWidth ?? (["vip", "ps5", "xbox"].includes(zone.id) ? 4 : 6);
 export const bookingTime = (booking: Booking) =>
