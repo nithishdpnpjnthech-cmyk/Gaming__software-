@@ -8,14 +8,10 @@ param(
     [string]$DbPassword,
     [string]$DbRootCertificate,
     [int]$ServerPort = 5022,
-<<<<<<< Updated upstream
     [string]$CertificateThumbprint,
-    [string]$RemoteAddress = "LocalSubnet",
-=======
     [string[]]$RemoteAddress,
     [string]$InterfaceAlias,
     [switch]$ApproveFirewallChange,
->>>>>>> Stashed changes
     [switch]$ForceOverwriteConfig
 )
 
@@ -96,7 +92,7 @@ if ($hasDatabaseConfig -and -not $ForceOverwriteConfig) {
 
 if ($ApproveFirewallChange) {
     if (-not $RemoteAddress -or -not $InterfaceAlias) { throw 'Firewall setup requires -RemoteAddress and -InterfaceAlias.' }
-    & (Join-Path $rc1Root 'Firewall/Configure-Firewall.ps1') -Port $ServerPort -ServerBinaryPath $serverExe `
+    & (Join-Path $serverDir 'Firewall/Configure-Firewall.ps1') -Port $ServerPort -ServerBinaryPath $serverExe `
         -InterfaceAlias $InterfaceAlias -RemoteAddress $RemoteAddress -ApproveFirewallChange
 }
 Write-Host "[NOTICE] Database migrations are NOT executed automatically in RC1." -ForegroundColor Yellow

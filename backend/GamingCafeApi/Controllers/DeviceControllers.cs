@@ -451,6 +451,7 @@ public class DeviceCommandsController : ControllerBase
             c.DispatchedAt,
             c.CompletedAt,
             c.ErrorMessage,
+            c.ResultPayload,
             RequestedByUsername = c.RequestedByUser?.Username
         }));
     }

@@ -188,7 +188,7 @@ test('presence events refresh inventory after one debounce and recover on reconn
       handlers.get(event)();
       assert.deepEqual(invalidated, []);
       flush();
-      assert.deepEqual(invalidated.splice(0), ['device-operations/devices', 'cafe']);
+      assert.deepEqual(invalidated.splice(0), ['device-operations/devices', 'device-operations/history', 'cafe']);
     }
 
     callbacks.reconnecting();

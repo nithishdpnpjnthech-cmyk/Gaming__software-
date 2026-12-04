@@ -673,6 +673,7 @@ public interface IDeviceCommandService
 
 public class DeviceCommandService : IDeviceCommandService
 {
+    private readonly ISessionRepository? _sessions;
     private readonly ICommandRepository _commandRepo;
     private readonly IDeviceRepository _deviceRepo;
     private readonly ILogRepository _logRepo;
@@ -683,31 +684,40 @@ public class DeviceCommandService : IDeviceCommandService
         ICommandRepository commandRepo,
         IDeviceRepository deviceRepo,
         ILogRepository logRepo,
-        IHubContext<AgentHub>? hubContext = null, AgentConnections? connections = null)
+        IHubContext<AgentHub>? hubContext = null, AgentConnections? connections = null,
+        ISessionRepository? sessions = null)
     {
         _commandRepo = commandRepo;
         _deviceRepo = deviceRepo;
         _logRepo = logRepo;
         _hubContext = hubContext;
         _connections = connections;
+        _sessions = sessions;
     }
 
     public async Task<DeviceCommand?> DispatchCommandAsync(
         Guid deviceId, Guid requestedBy, string commandType, string? reason, int expirySeconds = 300, CancellationToken ct = default)
     {
-        if (!CommandTypes.AllowedCommands.Contains(commandType.ToUpper()))
+        if (requestedBy == Guid.Empty)
+            throw new ArgumentException("A valid authenticated administrator is required.");
+        if (expirySeconds is < 1 or > 3600)
+            throw new ArgumentException("Command expiry must be between 1 and 3600 seconds.");
+        if (string.IsNullOrWhiteSpace(commandType) || !CommandTypes.AllowedCommands.Contains(commandType.ToUpperInvariant()))
             throw new ArgumentException($"Command '{commandType}' is not in the allowed command allowlist.");
 
         var device = await _deviceRepo.GetByIdAsync(deviceId, ct);
         if (device == null || device.RegistrationStatus != RegistrationStatuses.Approved)
             throw new InvalidOperationException("Commands can only be dispatched to approved devices.");
 
+        var disruptivePower = commandType.ToUpperInvariant() is "SHUTDOWN" or "RESTART" or "SLEEP" or "HIBERNATE";
+        if (disruptivePower && _sessions == null)
+            throw new InvalidOperationException("Session state is unavailable; power commands are disabled.");
+
         var wake = string.Equals(commandType, CommandTypes.Wake, StringComparison.OrdinalIgnoreCase);
         var connectionId = _connections?.Find(deviceId);
         var offline = !wake && (connectionId is null || _hubContext is null);
-        var error = wake ? await SendWakeAsync(device, ct) : offline ? "Device offline" : null;
+        var error = wake ? await SendWakeAsync(device, ct) : offline ? "Device offline; command is queued until the agent reconnects." : null;
         var dispatched = !offline && (!wake || error is null);
-        var completed = offline || wake;
         var now = DateTime.UtcNow;
         var command = new DeviceCommand
         {
@@ -715,34 +725,43 @@ public class DeviceCommandService : IDeviceCommandService
             DeviceId = deviceId,
             RequestedBy = requestedBy,
             CommandType = commandType.ToUpper(),
-            CommandStatus = error is not null ? "FAILED" : wake ? "SUCCEEDED" : "DISPATCHED",
+            // UDP delivery proves only that this server emitted a magic packet;
+            // it cannot prove the target PC powered on. Keep it non-terminal
+            // until a later device observation/reconnection can be evaluated.
+            CommandStatus = wake && error is not null ? "FAILED" : offline ? "PENDING" : "DISPATCHED",
             Reason = reason,
             RequestedAt = now,
             ExpiresAt = now.AddSeconds(expirySeconds),
             DispatchedAt = dispatched ? now : null,
-            CompletedAt = completed ? now : null,
-            ErrorMessage = error
+            CompletedAt = wake && error is not null ? now : null,
+            ErrorMessage = error ?? (wake ? "Wake-on-LAN magic packet transmitted; awaiting device reconnection." : null)
         };
-
-        await _commandRepo.AddCommandAsync(command, ct);
-
-        await _commandRepo.AddCommandLogAsync(new DeviceCommandLog
+        var commandLog = new DeviceCommandLog
         {
             CommandId = command.Id,
-            EventType = command.CommandStatus,
+            // PENDING is a command state, while CREATED is the audited log
+            // event for an offline command that has been durably queued.
+            EventType = command.CommandStatus == "PENDING" ? "CREATED" : command.CommandStatus,
             Details = command.ErrorMessage ?? $"Dispatched command {command.CommandType} to device {device.DeviceCode}",
             EventTime = DateTime.UtcNow
-        }, ct);
-
-        await _logRepo.AddAuditLogAsync(new AuditLog
+        };
+        var audit = new AuditLog
         {
             UserId = requestedBy,
-            Action = error is null ? "COMMAND_DISPATCHED" : "COMMAND_DISPATCH_FAILED",
+            Action = command.CommandStatus == "FAILED" ? "COMMAND_DISPATCH_FAILED" : "COMMAND_DISPATCHED",
             TargetType = "DeviceCommand",
             TargetId = command.Id,
             Details = JsonSerializer.Serialize(new { deviceId, commandType, reason }),
             OccurredAt = DateTime.UtcNow
-        }, ct);
+        };
+        if (disruptivePower)
+            await _commandRepo.AddPowerCommandReservationAsync(command, commandLog, audit, ct);
+        else
+        {
+            await _commandRepo.AddCommandAsync(command, ct);
+            await _commandRepo.AddCommandLogAsync(commandLog, ct);
+            await _logRepo.AddAuditLogAsync(audit, ct);
+        }
 
         if (!wake && connectionId != null && _hubContext != null)
         {
@@ -777,7 +796,9 @@ public class DeviceCommandService : IDeviceCommandService
         try
         {
             using var udp = new UdpClient { EnableBroadcast = true };
-            await udp.SendAsync(packet, new IPEndPoint(IPAddress.Broadcast, 9), ct);
+            // A configured CIDR gives a directed broadcast on routed LANs;
+            // fall back to limited broadcast only when it is unavailable.
+            await udp.SendAsync(packet, new IPEndPoint(GetWakeBroadcastAddress(nic), 9), ct);
             return null;
         }
         catch (SocketException)
@@ -786,26 +807,46 @@ public class DeviceCommandService : IDeviceCommandService
         }
     }
 
+    private static IPAddress GetWakeBroadcastAddress(DeviceNetworkInterface nic)
+    {
+        if (!IPAddress.TryParse(nic.IpAddress, out var ip) || ip.AddressFamily != AddressFamily.InterNetwork)
+            return IPAddress.Broadcast;
+        var prefix = ParseCidrPrefix(nic.SubnetCidr);
+        if (prefix is not int validPrefix || validPrefix is < 0 or > 30) return IPAddress.Broadcast;
+        var bytes = ip.GetAddressBytes();
+        uint value = ((uint)bytes[0] << 24) | ((uint)bytes[1] << 16) | ((uint)bytes[2] << 8) | bytes[3];
+        var mask = uint.MaxValue << (32 - validPrefix);
+        var broadcast = (value & mask) | ~mask;
+        return new IPAddress(new[] { (byte)(broadcast >> 24), (byte)(broadcast >> 16), (byte)(broadcast >> 8), (byte)broadcast });
+    }
+
+    private static int? ParseCidrPrefix(string? cidr)
+    {
+        var separator = cidr?.LastIndexOf('/') ?? -1;
+        return separator >= 0 && int.TryParse(cidr![(separator + 1)..], out var prefix) ? prefix : null;
+    }
+
     public async Task<bool> AcknowledgeCommandAsync(CommandAckDto ack, CancellationToken ct = default)
     {
         var status = ack.Status?.ToUpperInvariant();
-        // Older agents report EXPIRED when execution never starts.
-        if (status == "EXPIRED") status = "FAILED";
-        if (status is not ("SUCCEEDED" or "FAILED")) return false;
+        if (status is not ("SUCCEEDED" or "FAILED" or "EXPIRED" or "SCHEDULED" or "REJECTED" or "UNSUPPORTED" or "UNKNOWN")) return false;
         var command = await _commandRepo.GetByIdAsync(ack.CommandId, ct);
         if (command == null || command.DeviceId != ack.DeviceId) return false;
+        if (status == "SCHEDULED" && command.CommandType is not ("SHUTDOWN" or "RESTART")) return false;
+        if (command.CommandType == "WAKE") return false;
         if (command.CommandStatus == status && command.DispatchedAt.HasValue) return true;
         if (command.CommandStatus != "DISPATCHED") return false;
 
         command.CommandStatus = status;
         command.CompletedAt = DateTime.UtcNow;
-        command.ErrorMessage = ack.ErrorMessage;
+        command.ErrorMessage = ack.ErrorMessage is { Length: > 1000 } ? ack.ErrorMessage[..1000] : ack.ErrorMessage;
+        command.ResultPayload = ack.ResultPayload is { Length: > 16_000 } ? ack.ResultPayload[..16_000] : ack.ResultPayload;
 
         var applied = await _commandRepo.CompleteCommandAsync(command, new DeviceCommandLog
         {
             CommandId = command.Id,
             EventType = status,
-            Details = ack.ErrorMessage ?? "Command acknowledged by agent",
+            Details = command.ErrorMessage ?? "Command acknowledged by agent",
             EventTime = DateTime.UtcNow
         }, ct);
         if (!applied)
@@ -1261,7 +1302,7 @@ public class GamingSessionService : IGamingSessionService
         });
 
         // Audit Log
-        await _sessionRepo.CreateSessionAsync(session, new AuditLog
+        await _sessionRepo.CreateSessionWithPowerCommandGuardAsync(session, new AuditLog
         {
             UserId = adminUserId,
             Action = "SESSION_STARTED",

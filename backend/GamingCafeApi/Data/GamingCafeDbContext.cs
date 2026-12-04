@@ -443,6 +443,7 @@ public class GamingCafeDbContext : DbContext
             entity.Property(e => e.DispatchedAt).HasColumnName("dispatched_at");
             entity.Property(e => e.CompletedAt).HasColumnName("completed_at");
             entity.Property(e => e.ErrorMessage).HasColumnName("error_message");
+            entity.Property(e => e.ResultPayload).HasColumnName("result_payload").HasColumnType("jsonb");
             if (isNpgsql)
             {
                 entity.Property(e => e.RequestedAt).HasColumnType("timestamptz");

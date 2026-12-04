@@ -248,8 +248,8 @@ public class IntegrationWorkflowTests : IDisposable
         // 8. Admin Dispatches Remote Command
         var cmd = await cmdService.DispatchCommandAsync(backendDeviceId, adminId, CommandTypes.Lock, "Lock station");
         cmd.Should().NotBeNull();
-        cmd!.CommandStatus.Should().Be("FAILED");
-        cmd.ErrorMessage.Should().Be("Device offline");
+        cmd!.CommandStatus.Should().Be("PENDING");
+        cmd.ErrorMessage.Should().Be("Device offline; command is queued until the agent reconnects.");
 
         // 9. Agent Acknowledges Command
         bool ackResult = await cmdService.AcknowledgeCommandAsync(new CommandAckDto
@@ -261,7 +261,7 @@ public class IntegrationWorkflowTests : IDisposable
         ackResult.Should().BeFalse();
 
         var history = await cmdService.GetCommandsForDeviceAsync(backendDeviceId);
-        history.First(c => c.Id == cmd.Id).CommandStatus.Should().Be("FAILED");
+        history.First(c => c.Id == cmd.Id).CommandStatus.Should().Be("PENDING");
 
         // 10. Admin Revokes Device
         bool revoked = await deviceService.RevokeDeviceAsync(backendDeviceId, adminId);

@@ -140,6 +140,78 @@ public class JwtAndAuthTests
     }
 
     [Fact]
+    public async Task CommandAcknowledgement_PreservesExpiredStatus()
+    {
+        var options = new DbContextOptionsBuilder<GamingCafeDbContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options;
+        await using var db = new GamingCafeDbContext(options);
+        var commandId = Guid.NewGuid();
+        var deviceId = Guid.NewGuid();
+        db.Devices.Add(new Device { Id = deviceId, DeviceCode = "TEST", DisplayName = "Test" });
+        db.Users.Add(new User { Id = Guid.NewGuid(), Username = "admin", PasswordHash = "test" });
+        db.DeviceCommands.Add(new DeviceCommand
+        {
+            Id = commandId, DeviceId = deviceId, RequestedBy = db.Users.Local.Single().Id,
+            CommandType = "LOCK", CommandStatus = "DISPATCHED", DispatchedAt = DateTime.UtcNow,
+            ExpiresAt = DateTime.UtcNow.AddMinutes(-1)
+        });
+        await db.SaveChangesAsync();
+
+        var service = new DeviceCommandService(new CommandRepository(db), new DeviceRepository(db), new LogRepository(db));
+        (await service.AcknowledgeCommandAsync(new CommandAckDto
+        {
+            CommandId = commandId, DeviceId = deviceId, Status = "EXPIRED", ErrorMessage = "Command expired before execution."
+        })).Should().BeTrue();
+        (await db.DeviceCommands.FindAsync(commandId))!.CommandStatus.Should().Be("EXPIRED");
+    }
+
+    [Fact]
+    public async Task ScheduledPowerAcknowledgement_IsBoundToDeviceAndCannotOverwriteTerminalResult()
+    {
+        var options = new DbContextOptionsBuilder<GamingCafeDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options;
+        await using var db = new GamingCafeDbContext(options);
+        var deviceId = Guid.NewGuid();
+        var commandId = Guid.NewGuid();
+        var requesterId = Guid.NewGuid();
+        db.Devices.Add(new Device { Id = deviceId, DeviceCode = "POWER-TEST", DisplayName = "Power test" });
+        db.Users.Add(new User { Id = requesterId, Username = "power-test", PasswordHash = "test" });
+        db.DeviceCommands.Add(new DeviceCommand { Id = commandId, DeviceId = deviceId, RequestedBy = requesterId,
+            CommandType = "RESTART", CommandStatus = "DISPATCHED", DispatchedAt = DateTime.UtcNow, ExpiresAt = DateTime.UtcNow.AddMinutes(1) });
+        await db.SaveChangesAsync();
+        var service = new DeviceCommandService(new CommandRepository(db), new DeviceRepository(db), new LogRepository(db));
+        (await service.AcknowledgeCommandAsync(new CommandAckDto { CommandId = commandId, DeviceId = Guid.NewGuid(), Status = "SCHEDULED" })).Should().BeFalse();
+        (await service.AcknowledgeCommandAsync(new CommandAckDto { CommandId = commandId, DeviceId = deviceId, Status = "SCHEDULED" })).Should().BeTrue();
+        (await service.AcknowledgeCommandAsync(new CommandAckDto { CommandId = commandId, DeviceId = deviceId, Status = "SUCCEEDED" })).Should().BeFalse();
+        (await db.DeviceCommands.FindAsync(commandId))!.CommandStatus.Should().Be("SCHEDULED");
+    }
+
+    [Theory]
+    [InlineData("SHUTDOWN")]
+    [InlineData("RESTART")]
+    [InlineData("SLEEP")]
+    [InlineData("HIBERNATE")]
+    public async Task PowerCommands_RejectUnavailableOrActiveSessionState(string type)
+    {
+        var options = new DbContextOptionsBuilder<GamingCafeDbContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options;
+        await using var db = new GamingCafeDbContext(options);
+        var deviceId = Guid.NewGuid();
+        db.Devices.Add(new Device { Id = deviceId, DeviceCode = "TEST", DisplayName = "Test", RegistrationStatus = "APPROVED" });
+        db.GamingSessions.Add(new GamingSession { Id = Guid.NewGuid(), DeviceId = deviceId, SessionStatus = "ACTIVE", CustomerName = "Test" });
+        await db.SaveChangesAsync();
+        var commandRepo = new CommandRepository(db);
+        var deviceRepo = new DeviceRepository(db);
+        var logRepo = new LogRepository(db);
+        var missing = new DeviceCommandService(commandRepo, deviceRepo, logRepo);
+        await FluentActions.Invoking(() => missing.DispatchCommandAsync(deviceId, Guid.NewGuid(), type, null))
+            .Should().ThrowAsync<InvalidOperationException>().WithMessage("*unavailable*");
+        var protectedService = new DeviceCommandService(commandRepo, deviceRepo, logRepo, sessions: new SessionRepository(db));
+        await FluentActions.Invoking(() => protectedService.DispatchCommandAsync(deviceId, Guid.NewGuid(), type, null))
+            .Should().ThrowAsync<InvalidOperationException>().WithMessage("*session*");
+        db.DeviceCommands.Should().BeEmpty();
+    }
+
+    [Fact]
     public async Task DispatchCommand_WithDisallowedCommand_ThrowsArgumentException()
     {
         // Arrange

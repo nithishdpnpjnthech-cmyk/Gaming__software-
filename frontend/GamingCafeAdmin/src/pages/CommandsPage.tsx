@@ -256,7 +256,7 @@ export const CommandsPage: React.FC = () => {
                           {new Date(cmd.requestedAt).toLocaleTimeString()}
                         </td>
                         <td className="px-4 py-3.5 text-slate-400 max-w-xs truncate">
-                          {cmd.errorMessage || (cmd.completedAt ? 'Completed successfully' : 'Dispatched over SignalR')}
+                          {cmd.errorMessage || (cmd.resultPayload ? 'Device observation recorded' : cmd.commandStatus === 'SUCCEEDED' ? 'Agent reported success' : cmd.commandStatus === 'PENDING' ? 'Queued' : cmd.commandStatus === 'DISPATCHED' ? 'Awaiting acknowledgement' : 'Result unavailable')}
                         </td>
                       </tr>
                     ))

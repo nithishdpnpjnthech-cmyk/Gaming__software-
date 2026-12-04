@@ -118,6 +118,7 @@ public class CommandAckDto
     public Guid DeviceId { get; set; }
     public string Status { get; set; } = string.Empty; // ACKNOWLEDGED, SUCCEEDED, FAILED
     public string? ErrorMessage { get; set; }
+    public string? ResultPayload { get; set; }
     public DateTime ExecutedAtUtc { get; set; } = DateTime.UtcNow;
 }
 

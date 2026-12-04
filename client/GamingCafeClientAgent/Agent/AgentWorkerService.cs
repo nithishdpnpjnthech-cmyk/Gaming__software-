@@ -36,6 +36,8 @@ public class AgentWorkerService : BackgroundService
     private DateTime _tokenExpiresAtUtc = DateTime.MinValue;
     private DeviceEnrollmentSnapshot _enrollment = new(null, null, false);
     private Guid _activeSessionId = Guid.Empty;
+    private string _activeSessionStatus = "NONE";
+    private DateTime? _activeSessionEndUtc;
     private readonly SemaphoreSlim _sessionGate = new(1, 1);
     private long _sessionEventVersion;
     private readonly SemaphoreSlim _heartbeatGate = new(1, 1);
@@ -393,7 +395,8 @@ public class AgentWorkerService : BackgroundService
                 {
                 if (!string.Equals(cmd.CommandType, CommandTypes.GetStatus, StringComparison.OrdinalIgnoreCase))
                     return await _commandExecutor.ExecuteCommandAsync(cmd);
-                var result = new CommandAckDto { CommandId = cmd.CommandId, DeviceId = cmd.DeviceId, ExecutedAtUtc = DateTime.UtcNow };
+                var result = new CommandAckDto { CommandId = cmd.CommandId, DeviceId = cmd.DeviceId, ExecutedAtUtc = DateTime.UtcNow,
+                    ResultPayload = BuildStatusObservation(cmd.DeviceId, connection) };
                 try
                 {
                     bool accepted = await SendHeartbeatAsync(connection, cmd.DeviceId, ct);
@@ -444,6 +447,7 @@ public class AgentWorkerService : BackgroundService
         connection.On<ClientSessionNotificationDto>("SessionCreated", session => HandleSessionEventAsync(async () =>
         {
             _activeSessionId = session.SessionId;
+            UpdateSessionObservation(session);
             _logger.LogInformation("Gaming Session Created for {Customer}.", session.CustomerName);
             await _ipcServer.BroadcastMessageAsync("LOCK", new LockScreenTimeSyncPayload
             {
@@ -458,6 +462,7 @@ public class AgentWorkerService : BackgroundService
         connection.On<ClientSessionNotificationDto>("SessionStarted", session => HandleSessionEventAsync(async () =>
         {
             _activeSessionId = session.SessionId;
+            UpdateSessionObservation(session);
             _logger.LogInformation("Gaming Session Started! Customer: {Customer}, Duration: {Minutes}m",
                 session.CustomerName, session.AllocatedDurationMinutes);
             await _ipcServer.BroadcastMessageAsync("UNLOCK", new LockScreenTimeSyncPayload
@@ -466,13 +471,15 @@ public class AgentWorkerService : BackgroundService
                 CustomerName = session.CustomerName,
                 RemainingSeconds = session.RemainingSeconds,
                 AllocatedDurationMinutes = session.AllocatedDurationMinutes,
-                SessionStatus = session.SessionStatus
+                SessionStatus = session.SessionStatus,
+                MayClearAdministrativeLock = true
             });
         }));
 
         connection.On<ClientSessionNotificationDto>("SessionUpdated", session => HandleSessionEventAsync(async () =>
         {
             _activeSessionId = session.SessionId;
+            UpdateSessionObservation(session);
             _logger.LogDebug("Session timer update: {Remaining}s remaining.", session.RemainingSeconds);
             await _ipcServer.BroadcastMessageAsync("TIMESYNC", new LockScreenTimeSyncPayload
             {
@@ -486,6 +493,7 @@ public class AgentWorkerService : BackgroundService
 
         connection.On<ClientSessionNotificationDto>("SessionPaused", session => HandleSessionEventAsync(async () =>
         {
+            UpdateSessionObservation(session);
             _logger.LogInformation("Gaming Session Paused.");
             await _ipcServer.BroadcastMessageAsync("PAUSE", new LockScreenTimeSyncPayload
             {
@@ -493,12 +501,14 @@ public class AgentWorkerService : BackgroundService
                 CustomerName = session.CustomerName,
                 RemainingSeconds = session.RemainingSeconds,
                 AllocatedDurationMinutes = session.AllocatedDurationMinutes,
-                SessionStatus = session.SessionStatus
+                SessionStatus = session.SessionStatus,
+                MayClearAdministrativeLock = true
             });
         }));
 
         connection.On<ClientSessionNotificationDto>("SessionResumed", session => HandleSessionEventAsync(async () =>
         {
+            UpdateSessionObservation(session);
             _logger.LogInformation("Gaming Session Resumed.");
             await _ipcServer.BroadcastMessageAsync("RESUME", new LockScreenTimeSyncPayload
             {
@@ -506,13 +516,16 @@ public class AgentWorkerService : BackgroundService
                 CustomerName = session.CustomerName,
                 RemainingSeconds = session.RemainingSeconds,
                 AllocatedDurationMinutes = session.AllocatedDurationMinutes,
-                SessionStatus = session.SessionStatus
+                SessionStatus = session.SessionStatus,
+                MayClearAdministrativeLock = true
             });
         }));
 
         connection.On<ClientSessionEndedNotificationDto>("SessionExpired", session => HandleSessionEventAsync(async () =>
         {
             _activeSessionId = Guid.Empty;
+            _activeSessionStatus = "EXPIRED";
+            _activeSessionEndUtc = null;
             _logger.LogInformation("Gaming Session Expired! Locking station.");
             await _ipcServer.BroadcastMessageAsync("LOCK", new { reason = session.Reason });
         }));
@@ -520,6 +533,8 @@ public class AgentWorkerService : BackgroundService
         connection.On<ClientSessionEndedNotificationDto>("SessionEnded", session => HandleSessionEventAsync(async () =>
         {
             _activeSessionId = Guid.Empty;
+            _activeSessionStatus = "ENDED";
+            _activeSessionEndUtc = null;
             _logger.LogInformation("Gaming Session Completed! Reason: {Reason}", session.Reason);
             await _ipcServer.BroadcastMessageAsync("LOCK", new { reason = session.Reason });
         }));
@@ -651,7 +666,8 @@ public class AgentWorkerService : BackgroundService
             {
                 SessionId = session.SessionId, CustomerName = session.CustomerName,
                 RemainingSeconds = session.RemainingSeconds, AllocatedDurationMinutes = session.AllocatedDurationMinutes,
-                SessionStatus = session.SessionStatus
+                SessionStatus = session.SessionStatus,
+                MayClearAdministrativeLock = action is "UNLOCK" or "RESUME"
             });
             }
             finally { _sessionGate.Release(); }
@@ -818,6 +834,31 @@ public class AgentWorkerService : BackgroundService
 
     internal static bool IsAcceptedHeartbeat(long sequence, HeartbeatAckDto? ack) =>
         ack is { Accepted: true } && ack.SequenceNumber == sequence;
+
+    private void UpdateSessionObservation(ClientSessionNotificationDto session)
+    {
+        _activeSessionStatus = string.IsNullOrWhiteSpace(session.SessionStatus) ? "UNKNOWN" : session.SessionStatus;
+        _activeSessionEndUtc = session.EndTimeUtc;
+    }
+
+    private string BuildStatusObservation(Guid deviceId, HubConnection connection)
+    {
+        var lockScreen = _ipcServer.GetObservation();
+        var remaining = _activeSessionEndUtc is DateTime end && _activeSessionStatus == "ACTIVE"
+            ? Math.Max(0, (int)(end - DateTime.UtcNow).TotalSeconds) : 0;
+        var capabilities = _commandExecutor.GetPowerCapabilities();
+        return System.Text.Json.JsonSerializer.Serialize(new
+        {
+            deviceId,
+            observationTimestampUtc = DateTime.UtcNow,
+            observationState = "CURRENT",
+            lockScreen = new { state = lockScreen.State, lockScreen.AdministrativeLock, lockScreen.CompanionConnected, lockScreen.ObservedAtUtc },
+            session = new { sessionId = _activeSessionId == Guid.Empty ? (Guid?)null : _activeSessionId, state = _activeSessionStatus,
+                remainingEntitlementSeconds = remaining },
+            connection = new { state = connection.State.ToString(), connected = connection.State == HubConnectionState.Connected },
+            windowsPowerCapabilities = new { capabilities.SleepAvailable, capabilities.HibernateAvailable }
+        });
+    }
 
     private async Task RunCompanionWatchdogAsync(CancellationToken ct)
     {

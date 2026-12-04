@@ -12,23 +12,66 @@ namespace GamingCafe.ClientAgent.Commands;
 public interface ICommandExecutor
 {
     Task<CommandAckDto> ExecuteCommandAsync(DeviceCommandDto command);
+    PowerCapabilities GetPowerCapabilities();
+}
+
+public sealed record PowerCapabilities(bool SleepAvailable, bool HibernateAvailable);
+
+public static class PowerProcessObserver
+{
+    public static async Task<(string Status, string Detail)> ObserveAsync(Func<CancellationToken, Task<int>> operation, TimeSpan timeout)
+    {
+        using var deadline = new CancellationTokenSource(timeout);
+        try
+        {
+            var exitCode = await operation(deadline.Token).WaitAsync(deadline.Token);
+            return exitCode == 0
+                ? ("SCHEDULED", "Windows accepted the power request; physical completion is unconfirmed.")
+                : ("FAILED", $"Windows rejected the power request (exit code {exitCode}).");
+        }
+        catch (OperationCanceledException)
+        { return ("UNKNOWN", "Power request outcome is unknown: process observation timed out."); }
+        catch (Exception)
+        { return ("UNKNOWN", "Power request could not be observed; physical outcome is unknown."); }
+    }
+}
+
+public interface IWindowsSuspend
+{
+    bool IsAllowed(bool hibernate);
+    (bool Accepted, int Error) Suspend(bool hibernate);
+}
+
+public sealed class WindowsSuspend : IWindowsSuspend
+{
+    [DllImport("PowrProf.dll")]
+    private static extern bool IsPwrSuspendAllowed();
+    [DllImport("PowrProf.dll")]
+    private static extern bool IsPwrHibernateAllowed();
+    [DllImport("PowrProf.dll", SetLastError = true)]
+    private static extern bool SetSuspendState(bool hibernate, bool forceCritical, bool disableWakeEvent);
+    public bool IsAllowed(bool hibernate) => hibernate ? IsPwrHibernateAllowed() : IsPwrSuspendAllowed();
+    public (bool Accepted, int Error) Suspend(bool hibernate)
+    {
+        var accepted = SetSuspendState(hibernate, false, false);
+        return (accepted, accepted ? 0 : Marshal.GetLastWin32Error());
+    }
 }
 
 public class CommandExecutor : ICommandExecutor
 {
     private readonly ILogger<CommandExecutor> _logger;
     private readonly ILockScreenIpcServer? _ipcServer;
+    private readonly IWindowsSuspend _suspend;
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool LockWorkStation();
 
-    [DllImport("PowrProf.dll", SetLastError = true)]
-    private static extern bool SetSuspendState(bool hibernate, bool forceCritical, bool disableWakeEvent);
-
-    public CommandExecutor(ILogger<CommandExecutor> logger, ILockScreenIpcServer? ipcServer = null)
+    public CommandExecutor(ILogger<CommandExecutor> logger, ILockScreenIpcServer? ipcServer = null, IWindowsSuspend? suspend = null)
     {
         _logger = logger;
         _ipcServer = ipcServer;
+        _suspend = suspend ?? new WindowsSuspend();
     }
 
     public async Task<CommandAckDto> ExecuteCommandAsync(DeviceCommandDto command)
@@ -39,7 +82,7 @@ public class CommandExecutor : ICommandExecutor
             DeviceId = command.DeviceId
         };
 
-        if (command.ExpiresAtUtc < DateTime.UtcNow)
+        if (command.ExpiresAtUtc <= DateTime.UtcNow)
         {
             ack.Status = "EXPIRED";
             ack.ErrorMessage = "Command expired before execution.";
@@ -75,35 +118,43 @@ public class CommandExecutor : ICommandExecutor
                     break;
 
                 case CommandTypes.Restart:
-                    Process.Start(new ProcessStartInfo
-                    {
-                        FileName = "shutdown.exe",
-                        Arguments = "/r /t 5 /c \"Restart requested by Cafe Admin\"",
-                        CreateNoWindow = true,
-                        UseShellExecute = false
-                    });
-                    ack.Status = "SUCCEEDED";
-                    break;
-
                 case CommandTypes.Shutdown:
-                    Process.Start(new ProcessStartInfo
+                    (ack.Status, ack.ErrorMessage) = await PowerProcessObserver.ObserveAsync(async token =>
                     {
-                        FileName = "shutdown.exe",
-                        Arguments = "/s /t 5 /c \"Shutdown requested by Cafe Admin\"",
-                        CreateNoWindow = true,
-                        UseShellExecute = false
-                    });
-                    ack.Status = "SUCCEEDED";
+                        using var process = Process.Start(new ProcessStartInfo
+                        {
+                            FileName = "shutdown.exe",
+                            Arguments = command.CommandType.Equals(CommandTypes.Restart, StringComparison.OrdinalIgnoreCase)
+                                ? "/r /t 5 /c \"Restart requested by Cafe Admin\""
+                                : "/s /t 5 /c \"Shutdown requested by Cafe Admin\"",
+                            CreateNoWindow = true,
+                            UseShellExecute = false
+                        }) ?? throw new InvalidOperationException("Power process did not start.");
+                        await process.WaitForExitAsync(token);
+                        return process.ExitCode;
+                    }, TimeSpan.FromSeconds(3));
                     break;
 
                 case CommandTypes.Sleep:
-                    bool slept = SetSuspendState(false, true, false);
-                    ack.Status = slept ? "SUCCEEDED" : "FAILED";
-                    break;
-
                 case CommandTypes.Hibernate:
-                    bool hibernated = SetSuspendState(true, true, false);
-                    ack.Status = hibernated ? "SUCCEEDED" : "FAILED";
+                    bool hibernate = command.CommandType.Equals(CommandTypes.Hibernate, StringComparison.OrdinalIgnoreCase);
+                    if (!_suspend.IsAllowed(hibernate))
+                    {
+                        ack.Status = "UNSUPPORTED";
+                        ack.ErrorMessage = "The requested power state is unavailable in the current Windows configuration.";
+                        break;
+                    }
+                    if (command.ExpiresAtUtc <= DateTime.UtcNow)
+                    {
+                        ack.Status = "EXPIRED";
+                        ack.ErrorMessage = "Command expired before execution.";
+                        break;
+                    }
+                    var power = _suspend.Suspend(hibernate);
+                    ack.Status = power.Accepted ? "UNKNOWN" : "FAILED";
+                    ack.ErrorMessage = power.Accepted
+                        ? "Windows returned from the power request; the physical power transition is unconfirmed."
+                        : $"Windows rejected the power request (error {power.Error}). Check power configuration and service privileges.";
                     break;
 
                 case CommandTypes.Unlock:
@@ -145,10 +196,16 @@ public class CommandExecutor : ICommandExecutor
         {
             _logger.LogError(ex, "Error executing command {CommandId}", command.CommandId);
             ack.Status = "FAILED";
-            ack.ErrorMessage = ex.Message;
+            ack.ErrorMessage = "Command failed; inspect the Agent logs for details.";
         }
 
         ack.ExecutedAtUtc = DateTime.UtcNow;
         return ack;
+    }
+
+    public PowerCapabilities GetPowerCapabilities()
+    {
+        try { return new PowerCapabilities(_suspend.IsAllowed(false), _suspend.IsAllowed(true)); }
+        catch { return new PowerCapabilities(false, false); }
     }
 }

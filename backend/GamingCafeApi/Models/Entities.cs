@@ -203,6 +203,10 @@ public class DeviceCommand
     public DateTime? DispatchedAt { get; set; }
     public DateTime? CompletedAt { get; set; }
     public string? ErrorMessage { get; set; }
+    // Sanitised structured observation returned by GET_STATUS.  This is kept
+    // separately from ErrorMessage so an acknowledgement can be both useful
+    // and truthful without overloading a failure field.
+    public string? ResultPayload { get; set; }
 
     public ICollection<DeviceCommandLog> CommandLogs { get; set; } = new List<DeviceCommandLog>();
 }
