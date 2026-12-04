@@ -12,8 +12,9 @@ Set-Location C:\Deployment\GamingCafe
 $ServerName = Read-Host 'DNS name from the server certificate'
 $LanAddress = Read-Host 'Static IPv4 address on the admin PC'
 $LanSubnet = Read-Host 'Gaming LAN subnet in CIDR notation'
+$LanInterface = Read-Host 'Authorized Windows LAN interface alias'
 $ServerExe = (Resolve-Path .\Server\GamingCafe.Api.exe).Path
-.\Firewall\Configure-Firewall.ps1 -Port 5022 -ServerBinaryPath $ServerExe -RemoteAddress $LanSubnet
+.\Firewall\Configure-Firewall.ps1 -Port 5022 -ServerBinaryPath $ServerExe -InterfaceAlias $LanInterface -RemoteAddress $LanSubnet -ApproveFirewallChange
 ~~~
 
 The scoped rule requires Private or Domain Windows network profiles. Review existing inbound rules so an older unscoped rule cannot also admit traffic. PostgreSQL should listen on loopback only. Do not add a PostgreSQL or UDP firewall exception for the gaming LAN.

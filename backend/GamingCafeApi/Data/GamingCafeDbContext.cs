@@ -5,6 +5,7 @@ using System.Net.NetworkInformation;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
 using GamingCafe.Api.Models;
+using GamingCafe.Api.Services;
 
 namespace GamingCafe.Api.Data;
 
@@ -44,12 +45,32 @@ public class GamingCafeDbContext : DbContext
     public DbSet<SessionTransaction> SessionTransactions => Set<SessionTransaction>();
     public DbSet<SessionEvent> SessionEvents => Set<SessionEvent>();
     public DbSet<NotificationOutbox> NotificationOutbox => Set<NotificationOutbox>();
+    public DbSet<CashDrawerShift> CashDrawerShifts => Set<CashDrawerShift>();
+    public DbSet<CashDrawerMovement> CashDrawerMovements => Set<CashDrawerMovement>();
+    public DbSet<ExpenseCategory> ExpenseCategories => Set<ExpenseCategory>();
+    public DbSet<Expense> Expenses => Set<Expense>();
+    public DbSet<Offer> Offers => Set<Offer>();
+    public DbSet<OfferApplication> OfferApplications => Set<OfferApplication>();
+    public DbSet<PosCategory> PosCategories => Set<PosCategory>();
+    public DbSet<PosProduct> PosProducts => Set<PosProduct>();
+    public DbSet<PosOrder> PosOrders => Set<PosOrder>();
+    public DbSet<PosOrderItem> PosOrderItems => Set<PosOrderItem>();
+    public DbSet<PosStockMovement> PosStockMovements => Set<PosStockMovement>();
+    public DbSet<StationBooking> StationBookings => Set<StationBooking>();
+    public DbSet<Game> Games => Set<Game>();
+    public DbSet<GameDevice> GameDevices => Set<GameDevice>();
+    public DbSet<Tournament> Tournaments => Set<Tournament>();
+    public DbSet<TournamentParticipant> TournamentParticipants => Set<TournamentParticipant>();
+    public DbSet<SessionTransfer> SessionTransfers => Set<SessionTransfer>();
+    public DbSet<PlayerMessage> PlayerMessages => Set<PlayerMessage>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         base.OnModelCreating(modelBuilder);
+        modelBuilder.ConfigureK01();
 
         bool isNpgsql = Database.ProviderName?.Contains("Npgsql", StringComparison.OrdinalIgnoreCase) == true;
+        modelBuilder.ConfigureBusinessModules(isNpgsql);
 
         var inetConverter = new ValueConverter<string?, IPAddress?>(
             v => string.IsNullOrWhiteSpace(v) ? null : IPAddress.Parse(v),
@@ -60,7 +81,7 @@ public class GamingCafeDbContext : DbContext
             v => string.Join(":", v.GetAddressBytes().Select(b => b.ToString("X2"))));
 
         var cidrConverter = new ValueConverter<string?, IPNetwork?>(
-            v => string.IsNullOrWhiteSpace(v) ? null : IPNetwork.Parse(v),
+            v => string.IsNullOrWhiteSpace(v) ? null : DeviceObservationValidation.ParseRequiredSubnet(v),
             v => v == null ? null : v.ToString());
 
         // 1. Roles
@@ -273,6 +294,7 @@ public class GamingCafeDbContext : DbContext
         modelBuilder.Entity<DeviceStatus>(entity =>
         {
             entity.ToTable("device_status");
+            entity.Property(e => e.MaintenanceExpiresAtUtc).HasColumnName("maintenance_expires_at_utc");
             entity.HasKey(e => e.DeviceId);
             entity.Property(e => e.DeviceId).HasColumnName("device_id");
             entity.Property(e => e.LastSeenAt).HasColumnName("last_seen_at");
@@ -787,7 +809,7 @@ public class GamingCafeDbContext : DbContext
             entity.Property(e => e.Currency).HasColumnName("currency").HasMaxLength(10).HasDefaultValue("INR");
             entity.Property(e => e.InvoiceStatus).HasColumnName("invoice_status").HasMaxLength(50).IsRequired().IsConcurrencyToken();
             entity.Property(e => e.CreatedAtUtc).HasColumnName("created_at_utc");
-            entity.Property(e => e.UpdatedAtUtc).HasColumnName("updated_at_utc");
+            entity.Property(e => e.UpdatedAtUtc).HasColumnName("updated_at_utc").IsConcurrencyToken();
 
             if (isNpgsql)
             {

@@ -8,6 +8,7 @@ using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging;
@@ -23,10 +24,12 @@ using GamingCafe.Api.Authentication;
 using GamingCafe.Api.BackgroundServices;
 using GamingCafe.Api.Data;
 using GamingCafe.Api.Hubs;
+using GamingCafe.Api.Hosting;
 using GamingCafe.Api.Interfaces;
 using GamingCafe.Api.Middleware;
 using GamingCafe.Api.Repositories;
 using GamingCafe.Api.Services;
+using GamingCafe.Shared.Constants;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -66,7 +69,7 @@ if (args.Contains("--provision-first-admin", StringComparer.Ordinal))
 if (builder.Environment.IsProduction())
 {
     var endpoints = builder.Configuration.GetSection("Kestrel:Endpoints").GetChildren().ToArray();
-    if (endpoints.Length == 0 || endpoints.Any(endpoint =>
+    if ((!builder.Configuration.GetValue<bool>("LanTls:Enabled") && endpoints.Length == 0) || endpoints.Any(endpoint =>
         !Uri.TryCreate(endpoint["Url"], UriKind.Absolute, out var url) || url.Scheme != Uri.UriSchemeHttps))
         throw new InvalidOperationException("Production requires explicitly configured HTTPS-only Kestrel endpoints.");
 
@@ -98,18 +101,21 @@ if (builder.Environment.IsProduction() && useInMemory)
 var connectionString = builder.Configuration.GetConnectionString("DefaultConnection");
 if (!useInMemory && string.IsNullOrWhiteSpace(connectionString))
 {
-    throw new InvalidOperationException("Database ConnectionStrings:DefaultConnection must be configured via User Secrets or Environment Variables.");
+    Console.Error.WriteLine("Database ConnectionStrings:DefaultConnection must be configured via User Secrets or Environment Variables.");
+    Environment.ExitCode = 1;
+    return;
 }
-if (builder.Environment.IsProduction())
+if (!useInMemory)
 {
     try
     {
-        if (new NpgsqlConnectionStringBuilder(connectionString).SslMode != SslMode.VerifyFull)
+        var databaseSettings = new NpgsqlConnectionStringBuilder(connectionString);
+        if (builder.Environment.IsProduction() && databaseSettings.SslMode != SslMode.VerifyFull)
             throw new InvalidOperationException("Production PostgreSQL connections require SSL Mode=VerifyFull.");
     }
     catch (ArgumentException)
     {
-        throw new InvalidOperationException("Production PostgreSQL connection settings are invalid.");
+        throw new InvalidOperationException("PostgreSQL connection settings are invalid. Check ConnectionStrings:DefaultConnection.");
     }
 }
 
@@ -137,14 +143,26 @@ builder.Services.AddScoped<ISessionRepository, SessionRepository>();
 builder.Services.AddSingleton<IJwtTokenService, JwtTokenService>();
 builder.Services.AddScoped<IAuthService, AuthService>();
 builder.Services.AddScoped<IDeviceService, DeviceService>();
+builder.Services.AddScoped<LayoutRepository>();
+builder.Services.AddScoped<LayoutService>();
 builder.Services.AddScoped<IDeviceCommandService, DeviceCommandService>();
 builder.Services.AddScoped<IDashboardService, DashboardService>();
 builder.Services.AddScoped<IPricingEngine, PricingEngine>();
 builder.Services.AddScoped<IGamingSessionService, GamingSessionService>();
 builder.Services.AddScoped<BillingService>();
 builder.Services.AddScoped<CustomerService>();
+builder.Services.AddScoped<CashDrawerService>();
+builder.Services.AddScoped<ExpenseService>();
+builder.Services.AddScoped<OfferService>();
+builder.Services.AddScoped<PosService>();
+builder.Services.AddScoped<BookingService>();
+builder.Services.AddScoped<GameLibraryService>();
+builder.Services.AddScoped<TournamentService>();
+builder.Services.AddScoped<ArenaActionsService>();
 
 // Hosted Services
+builder.Services.AddScoped<DatabaseSchemaCompatibility>();
+builder.Services.AddHostedService<DatabaseSchemaStartupGuard>();
 builder.Services.AddHostedService<DeviceTimeoutBackgroundService>();
 builder.Services.AddHostedService<GamingCafe.Api.BackgroundServices.SessionTimerBackgroundService>();
 builder.Services.AddHostedService<NotificationOutboxDispatcher>();
@@ -167,7 +185,11 @@ var jwtSecret = builder.Configuration["Jwt:SecretKey"];
 if (string.IsNullOrWhiteSpace(jwtSecret) || jwtSecret.Contains("ReplaceInProduction", StringComparison.OrdinalIgnoreCase))
 {
     if (!useInMemory)
-        throw new InvalidOperationException("Jwt:SecretKey must be configured via User Secrets or Environment Variables.");
+    {
+        Console.Error.WriteLine("Jwt:SecretKey must be configured via User Secrets or Environment Variables.");
+        Environment.ExitCode = 1;
+        return;
+    }
     jwtSecret = "GamingCafeTestOnlySecretKey_DoNotUseInProduction_32Bytes!";
 }
 if (builder.Environment.IsProduction() && Encoding.UTF8.GetByteCount(jwtSecret) < 32)
@@ -199,17 +221,6 @@ builder.Services.AddAuthentication(options =>
     // Extract JWT from SignalR query string
     options.Events = new JwtBearerEvents
     {
-        OnTokenValidated = async context =>
-        {
-            if (DeviceEnrollment.IsDevice(context.Principal) &&
-                !await DeviceEnrollment.IsCurrentAsync(context.Principal,
-                    context.HttpContext.RequestServices.GetRequiredService<IDeviceRepository>(),
-                    context.HttpContext.RequestAborted))
-            {
-                context.HttpContext.Items[typeof(DeviceEnrollment)] = true;
-                context.Fail("Device enrollment or credential is inactive.");
-            }
-        },
         OnMessageReceived = context =>
         {
             var accessToken = context.Request.Query["access_token"];
@@ -219,6 +230,38 @@ builder.Services.AddAuthentication(options =>
                 context.Token = accessToken;
             }
             return Task.CompletedTask;
+        },
+        OnTokenValidated = async context =>
+        {
+            var principal = context.Principal;
+            if (DeviceEnrollment.IsDevice(principal) &&
+                !await DeviceEnrollment.IsCurrentAsync(principal,
+                    context.HttpContext.RequestServices.GetRequiredService<IDeviceRepository>(),
+                    context.HttpContext.RequestAborted))
+            {
+                context.HttpContext.Items[typeof(DeviceEnrollment)] = true;
+                context.Fail("Device enrollment or credential is inactive.");
+                return;
+            }
+            if (principal == null || (principal.FindFirst("token_type")?.Value != "device" &&
+                !principal.IsInRole("Device")))
+                return;
+
+            var thumbprint = principal.FindFirst("thumbprint")?.Value;
+            if (!principal.IsInRole("Device") || !Guid.TryParse(principal.FindFirst("device_id")?.Value, out var deviceId) ||
+                thumbprint is not { Length: 64 })
+            {
+                context.Fail("Invalid device identity.");
+                return;
+            }
+
+            var db = context.HttpContext.RequestServices.GetRequiredService<GamingCafeDbContext>();
+            var now = DateTime.UtcNow;
+            if (!await db.DeviceCredentials.AnyAsync(c => c.DeviceId == deviceId &&
+                c.Device != null && c.Device.RegistrationStatus == RegistrationStatuses.Approved &&
+                c.CertificateThumbprint == thumbprint && c.CredentialStatus == CredentialStatuses.Active &&
+                (c.ExpiresAt == null || c.ExpiresAt > now), context.HttpContext.RequestAborted))
+                context.Fail("Device credential is unavailable.");
         }
     };
 });
@@ -260,10 +303,30 @@ builder.Services.AddRateLimiter(options =>
     }));
 });
 
-builder.Services.AddControllers();
+if (builder.Configuration["DataProtection:KeyRingPath"] is { Length: > 0 } keyRingPath)
+{
+    if (!OperatingSystem.IsWindows() || !System.IO.Path.IsPathFullyQualified(keyRingPath))
+        throw new InvalidOperationException("Configure an absolute Windows Data Protection key ring path for DPAPI protection.");
+
+    var directory = System.IO.Directory.CreateDirectory(keyRingPath);
+    builder.Services.AddDataProtection().PersistKeysToFileSystem(directory).ProtectKeysWithDpapi();
+}
+
+builder.Services.AddControllers()
+    .AddJsonOptions(o => o.JsonSerializerOptions.ReferenceHandler = System.Text.Json.Serialization.ReferenceHandler.IgnoreCycles);
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddOpenApi();
 
+try
+{
+    LanTls.Configure(builder);
+}
+catch (InvalidOperationException ex)
+{
+    Console.Error.WriteLine($"HTTPS startup configuration rejected: {ex.Message}");
+    Environment.ExitCode = 1;
+    return;
+}
 var app = builder.Build();
 
 app.UseMiddleware<ExceptionHandlingMiddleware>();
@@ -333,7 +396,15 @@ if (!System.IO.File.Exists(System.IO.Path.Combine(app.Environment.WebRootPath ??
     openapi = app.Environment.IsDevelopment() ? "/openapi/v1.json" : null
 }));
 
-app.Run();
+try
+{
+    app.Run();
+}
+catch (IOException ex) when (ex.InnerException is Microsoft.AspNetCore.Connections.AddressInUseException)
+{
+    Console.Error.WriteLine("Kestrel could not bind the configured endpoint because its address and port are already in use.");
+    Environment.ExitCode = 1;
+}
 
 // For integration testing WebApplicationFactory
 public partial class Program { }

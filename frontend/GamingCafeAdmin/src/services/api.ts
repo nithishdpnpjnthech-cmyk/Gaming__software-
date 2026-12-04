@@ -29,11 +29,10 @@ apiClient.interceptors.response.use(
     if (error.response?.status === 401 && error.config?.url !== '/auth/login') {
       localStorage.removeItem('gcms_token');
       localStorage.removeItem('gcms_user');
-      const login = '/login';
-      if (String(error.config?.url) !== '/auth/login' &&
-          window.location.pathname !== login) {
-        window.location.href = login;
-      }
+      const operations = window.location.pathname.endsWith('/operations.html');
+      const login = operations ? `${window.location.pathname}#/login` : '/login?reason=session';
+      const alreadyLogin = operations ? window.location.hash.startsWith('#/login') : window.location.pathname === '/login';
+      if (!alreadyLogin) window.location.href = login;
     }
     return Promise.reject(error);
   }

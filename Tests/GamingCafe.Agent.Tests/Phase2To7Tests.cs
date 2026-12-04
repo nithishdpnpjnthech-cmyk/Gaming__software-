@@ -49,7 +49,7 @@ public class Phase2To7Tests
 
     // --- Phase 2: AgentWorkerService safe extension handler ---
     [Fact]
-    public async Task Worker_HandleExtensionRequested_SafelyHandlesInvalidSessionDisconnectedAndCancelled()
+    public async Task Worker_ExtensionEventSafelyHandlesDisconnectedSession()
     {
         var ipcMock = new Mock<ILockScreenIpcServer>();
         var worker = new AgentWorkerService(
@@ -61,12 +61,11 @@ public class Phase2To7Tests
             ipcMock.Object,
             NullLogger<AgentWorkerService>.Instance);
 
-        (await worker.HandleExtensionRequestedAsync(0)).Should().BeFalse();
-        (await worker.HandleExtensionRequestedAsync(30)).Should().BeFalse();
-
-        using var cts = new CancellationTokenSource();
-        cts.Cancel();
-        (await worker.HandleExtensionRequestedAsync(30, cts.Token)).Should().BeFalse();
+        var handler = (Func<int, Task>)Delegate.CreateDelegate(typeof(Func<int, Task>), worker,
+            typeof(AgentWorkerService).GetMethod("HandleExtensionRequestAsync",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!);
+        await handler(0);
+        await handler(30);
     }
 
     // --- Phase 3: ApiClient HTTP status codes, timeout, network error, cancellation ---
@@ -89,7 +88,7 @@ public class Phase2To7Tests
     }
 
     [Fact]
-    public async Task ApiClient_RetriesTransient500OnGetAndReturns200OnRecovery()
+    public async Task ApiClient_ReturnsNullOnTransientHealthFailureAndReadsOnNextProbe()
     {
         int calls = 0;
         var handler = new StubHttpHandler((_, _) =>
@@ -106,7 +105,8 @@ public class Phase2To7Tests
         });
 
         var client = new ApiClient(new HttpClient(handler), CreateMemoryConfigStore(), NullLogger<ApiClient>.Instance);
-        var res = await client.TestConnectionAsync("http://127.0.0.1:5022");
+        (await client.TestConnectionAsync("https://127.0.0.1:5022")).Should().BeNull();
+        var res = await client.TestConnectionAsync("https://127.0.0.1:5022");
 
         res.Should().NotBeNull();
         res!.Status.Should().Be("Healthy");
@@ -130,40 +130,17 @@ public class Phase2To7Tests
             netClient.TestConnectionAsync("http://127.0.0.1:5022", cts.Token));
     }
 
-    // --- Phase 4: SessionStateStore ---
+    // Session recovery uses an authenticated server response.
     [Fact]
-    public async Task SessionStateStore_PersistsActiveClearsExpiredAndHandlesCorrupt()
+    public void SessionRecovery_UnlocksOnlyForActiveSessionsWithRemainingTime()
     {
-        var path = Path.Combine(Path.GetTempPath(), $"gcms_sess_{Guid.NewGuid():N}.json");
-        try
-        {
-            var store = new SessionStateStore(NullLogger<SessionStateStore>.Instance, path);
-            (await store.LoadValidAsync()).Should().BeNull();
-
-            var sid = Guid.NewGuid();
-            await store.SaveAsync(new PersistedSessionState
-            {
-                SessionId = sid,
-                SessionStatus = "ACTIVE",
-                ExpiresAtUtc = DateTime.UtcNow.AddMinutes(30)
-            });
-
-            var loaded = await store.LoadValidAsync();
-            loaded.Should().NotBeNull();
-            loaded!.SessionId.Should().Be(sid);
-
-            // Expired session must be cleared
-            (await store.LoadValidAsync(DateTime.UtcNow.AddHours(2))).Should().BeNull();
-            File.Exists(path).Should().BeFalse();
-
-            // Corrupt JSON must be cleared safely
-            await File.WriteAllTextAsync(path, "{corrupt_json");
-            (await store.LoadValidAsync()).Should().BeNull();
-        }
-        finally
-        {
-            if (File.Exists(path)) File.Delete(path);
-        }
+        AgentWorkerService.GetRecoveryAction(null).Should().Be("LOCK");
+        AgentWorkerService.GetRecoveryAction(new ClientSessionNotificationDto
+            { SessionStatus = "ACTIVE", RemainingSeconds = 60 }).Should().Be("UNLOCK");
+        AgentWorkerService.GetRecoveryAction(new ClientSessionNotificationDto
+            { SessionStatus = "ACTIVE", RemainingSeconds = 0 }).Should().Be("LOCK");
+        AgentWorkerService.GetRecoveryAction(new ClientSessionNotificationDto
+            { SessionStatus = "PAUSED", RemainingSeconds = 60 }).Should().Be("PAUSE");
     }
 
     // --- Phase 5: AgentConfigurationStore ---
@@ -173,22 +150,21 @@ public class Phase2To7Tests
         var path = Path.Combine(Path.GetTempPath(), $"gcms_cfg_{Guid.NewGuid():N}.json");
         try
         {
-            var store = new AgentConfigurationStore(NullLogger<AgentConfigurationStore>.Instance, path);
+            var store = new AgentConfigurationStore(path);
             await store.LoadAsync();
             store.Config.ServerPort.Should().Be(5022);
 
-            await Assert.ThrowsAsync<ArgumentException>(() =>
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
                 store.SaveAsync(new AgentConfig { ServerHost = "", ServerPort = 99999 }));
 
             await store.SaveAsync(new AgentConfig { ServerHost = "10.0.0.5", ServerPort = 5055, HeartbeatIntervalSeconds = 10 });
-            var store2 = new AgentConfigurationStore(NullLogger<AgentConfigurationStore>.Instance, path);
+            var store2 = new AgentConfigurationStore(path);
             await store2.LoadAsync();
             store2.Config.ServerHost.Should().Be("10.0.0.5");
             store2.Config.ServerPort.Should().Be(5055);
 
             await File.WriteAllTextAsync(path, "{bad");
-            await store2.LoadAsync();
-            store2.Config.ServerPort.Should().Be(5022);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => store2.LoadAsync());
         }
         finally
         {
@@ -198,11 +174,9 @@ public class Phase2To7Tests
 
     // --- Phase 6: HardwareMonitor ---
     [Fact]
-    public void HardwareMonitor_DoesNotFabricateGpuOrSystemUser_AndHandlesResolverErrors()
+    public void HardwareMonitor_LeavesUnsupportedMeasurementsUnavailable()
     {
-        var monitor = new HardwareMonitor(
-            activeUserResolver: () => null,
-            systemCpuResolver: () => throw new InvalidOperationException("Counter unavailable"));
+        var monitor = new HardwareMonitor();
 
         var hb = monitor.CollectTelemetry(Guid.NewGuid(), "1.0.0");
         hb.GpuName.Should().BeNull();
@@ -215,22 +189,9 @@ public class Phase2To7Tests
     [Fact]
     public void Worker_ValidateHeartbeatAck_RejectsNullMismatchedAndRejected()
     {
-        var worker = new AgentWorkerService(
-            CreateMemoryConfigStore(),
-            new Mock<IDeviceIdentityManager>().Object,
-            new Mock<IApiClient>().Object,
-            new Mock<IHardwareMonitor>().Object,
-            new Mock<ICommandExecutor>().Object,
-            new Mock<ILockScreenIpcServer>().Object,
-            NullLogger<AgentWorkerService>.Instance);
-
-        var devId = Guid.NewGuid();
-        var sent = new HeartbeatDto { DeviceId = devId, SequenceNumber = 5 };
-
-        worker.ValidateHeartbeatAck(sent, null).Should().BeFalse();
-        worker.ValidateHeartbeatAck(sent, new HeartbeatAckDto { DeviceId = Guid.NewGuid(), SequenceNumber = 5, Accepted = true }).Should().BeFalse();
-        worker.ValidateHeartbeatAck(sent, new HeartbeatAckDto { DeviceId = devId, SequenceNumber = 4, Accepted = true }).Should().BeFalse();
-        worker.ValidateHeartbeatAck(sent, new HeartbeatAckDto { DeviceId = devId, SequenceNumber = 5, Accepted = false, Status = "DUPLICATE" }).Should().BeFalse();
-        worker.ValidateHeartbeatAck(sent, new HeartbeatAckDto { DeviceId = devId, SequenceNumber = 5, Accepted = true, Status = "ACCEPTED" }).Should().BeTrue();
+        AgentWorkerService.IsAcceptedHeartbeat(5, null).Should().BeFalse();
+        AgentWorkerService.IsAcceptedHeartbeat(5, new HeartbeatAckDto { SequenceNumber = 4, Accepted = true }).Should().BeFalse();
+        AgentWorkerService.IsAcceptedHeartbeat(5, new HeartbeatAckDto { SequenceNumber = 5, Accepted = false }).Should().BeFalse();
+        AgentWorkerService.IsAcceptedHeartbeat(5, new HeartbeatAckDto { SequenceNumber = 5, Accepted = true }).Should().BeTrue();
     }
 }

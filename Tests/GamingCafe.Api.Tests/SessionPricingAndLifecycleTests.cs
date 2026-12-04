@@ -12,18 +12,21 @@ namespace GamingCafe.Api.Tests;
 
 public class SessionPricingAndLifecycleTests
 {
-    private (GamingCafeDbContext, PricingEngine, SessionRepository, DeviceRepository, CommandRepository, LogRepository) CreateContext()
+    private (GamingCafeDbContext, PricingEngine, SessionRepository, DeviceRepository, CommandRepository, LogRepository) CreateContext(bool seedRate = true)
     {
         var options = new DbContextOptionsBuilder<GamingCafeDbContext>()
             .UseInMemoryDatabase(Guid.NewGuid().ToString())
             .Options;
         var db = new GamingCafeDbContext(options);
+        db.SystemSettings.Add(new SystemSetting { SettingKey = "billing.tax_percent", SettingValue = "0" });
+        if (seedRate) db.SessionRates.Add(new SessionRate { Name = "Default", HourlyRate = 60, IsDefault = true, IsActive = true });
+        db.SaveChanges();
 
         var sessionRepo = new SessionRepository(db);
         var deviceRepo = new DeviceRepository(db);
         var cmdRepo = new CommandRepository(db);
         var logRepo = new LogRepository(db);
-        var pricingEngine = new PricingEngine(sessionRepo);
+        var pricingEngine = new PricingEngine(sessionRepo, new SystemSettingsRepository(db));
 
         return (db, pricingEngine, sessionRepo, deviceRepo, cmdRepo, logRepo);
     }
@@ -31,7 +34,7 @@ public class SessionPricingAndLifecycleTests
     [Fact]
     public async Task StandardHourlyPricing_CalculatesCorrectAmountInINR()
     {
-        var (db, pricingEngine, sessionRepo, _, _, _) = CreateContext();
+        var (db, pricingEngine, sessionRepo, _, _, _) = CreateContext(seedRate: false);
 
         // Seed rate (60 INR/hr)
         await db.SessionRates.AddAsync(new SessionRate
@@ -55,7 +58,7 @@ public class SessionPricingAndLifecycleTests
     [Fact]
     public async Task WeekendPricing_AppliesWhenSessionIsOnWeekend()
     {
-        var (db, pricingEngine, sessionRepo, _, _, _) = CreateContext();
+        var (db, pricingEngine, sessionRepo, _, _, _) = CreateContext(seedRate: false);
 
         await db.SessionRates.AddAsync(new SessionRate
         {
@@ -78,7 +81,7 @@ public class SessionPricingAndLifecycleTests
     [Fact]
     public async Task PrepaidPackage_AppliesFixedPackageRate()
     {
-        var (db, pricingEngine, sessionRepo, _, _, _) = CreateContext();
+        var (db, pricingEngine, sessionRepo, _, _, _) = CreateContext(seedRate: false);
 
         var pkgId = Guid.NewGuid();
         await db.SessionPackages.AddAsync(new SessionPackage
@@ -249,7 +252,7 @@ public class SessionPricingAndLifecycleTests
     [Fact]
     public async Task RateSnapshotting_PreservesHistoricalBillingWhenAdminChangesRate()
     {
-        var (db, pricingEngine, sessionRepo, deviceRepo, cmdRepo, logRepo) = CreateContext();
+        var (db, pricingEngine, sessionRepo, deviceRepo, cmdRepo, logRepo) = CreateContext(seedRate: false);
         var cmdService = new DeviceCommandService(cmdRepo, deviceRepo, logRepo);
         var sessionService = new GamingSessionService(sessionRepo, deviceRepo, pricingEngine, logRepo, cmdService);
 
@@ -331,7 +334,17 @@ public class SessionPricingAndLifecycleTests
             PricingType = "HOURLY"
         }, adminId);
 
-        // Cancel session and trigger refund
+        // Approved billing contract (d85a30d): payments and refunds require explicit confirmation via BillingService.
+        var invoice = (await sessionRepo.GetInvoicesForSessionAsync(session.Id)).Single();
+        var billing = new BillingService(db);
+        (await sessionRepo.GetPaymentsForSessionAsync(session.Id)).Should().BeEmpty();
+        await billing.ConfirmCashAsync(invoice.Id, invoice.TotalAmount, "cash-confirm", adminId, default);
+        await FluentActions.Invoking(() => sessionService.CancelSessionAsync(session.Id, adminId, "Customer changed mind"))
+            .Should().ThrowAsync<InvalidOperationException>();
+        var refund = await billing.ConfirmCashRefundAsync(invoice.Id, invoice.TotalAmount, "cash-refund", adminId, default);
+        (await billing.ConfirmCashRefundAsync(invoice.Id, invoice.TotalAmount, "cash-refund", adminId, default)).Id.Should().Be(refund.Id);
+
+        // Cancel session after refund is explicitly confirmed
         await sessionService.CancelSessionAsync(session.Id, adminId, "Customer changed mind");
 
         // Inspect transactions
@@ -339,7 +352,7 @@ public class SessionPricingAndLifecycleTests
         transactions.Should().HaveCount(2);
 
         var initialTx = transactions[0];
-        initialTx.TransactionType.Should().Be("INITIAL_PAYMENT");
+        initialTx.TransactionType.Should().Be("ADJUSTMENT");
         initialTx.Amount.Should().BePositive();
         initialTx.IdempotencyKey.Should().NotBeNullOrWhiteSpace();
 
@@ -383,13 +396,12 @@ public class SessionPricingAndLifecycleTests
         await sessionService.EndSessionAsync(session.Id, adminId, "Playtime completed");
 
         var events = await sessionService.GetSessionEventsAsync(session.Id);
-        events.Should().HaveCount(6); // CREATED, PAID, STARTED, PAUSED, RESUMED, TERMINATED
+        events.Should().HaveCount(5); // CREATED, STARTED, PAUSED, RESUMED, TERMINATED (payment requires explicit confirmation)
         events[0].EventType.Should().Be("SESSION_CREATED");
-        events[1].EventType.Should().Be("SESSION_PAID");
-        events[2].EventType.Should().Be("SESSION_STARTED");
-        events[3].EventType.Should().Be("SESSION_PAUSED");
-        events[4].EventType.Should().Be("SESSION_RESUMED");
-        events[5].EventType.Should().Be("SESSION_TERMINATED");
+        events[1].EventType.Should().Be("SESSION_STARTED");
+        events[2].EventType.Should().Be("SESSION_PAUSED");
+        events[3].EventType.Should().Be("SESSION_RESUMED");
+        events[4].EventType.Should().Be("SESSION_TERMINATED");
     }
 
     [Fact]
@@ -422,21 +434,21 @@ public class SessionPricingAndLifecycleTests
             PricingType = "HOURLY"
         }, adminId);
 
-        // Verify Invoices and Payments for Session
+        // Verify Invoices and explicit cash confirmation for Session
         var invoices = await sessionRepo.GetInvoicesForSessionAsync(session.Id);
         invoices.Should().HaveCount(1);
         var inv1 = invoices[0];
         inv1.InvoiceNumber.Should().StartWith("INV-");
-        inv1.InvoiceStatus.Should().Be("PAID");
+        inv1.InvoiceStatus.Should().Be("ISSUED");
         inv1.TotalAmount.Should().Be(session.TotalAmount);
         inv1.Subtotal.Should().Be(session.BaseAmount);
         inv1.TaxAmount.Should().Be(session.TaxAmount);
 
         var payments = await sessionRepo.GetPaymentsForSessionAsync(session.Id);
-        payments.Should().HaveCount(1);
-        var p1 = payments[0];
+        payments.Should().BeEmpty();
+        var p1 = await new BillingService(db).ConfirmCashAsync(inv1.Id, inv1.TotalAmount, "initial-cash", adminId, default);
         p1.InvoiceId.Should().Be(inv1.Id);
-        p1.PaymentType.Should().Be("INITIAL_PAYMENT");
+        p1.PaymentType.Should().Be("ADJUSTMENT");
         p1.Amount.Should().Be(session.TotalAmount);
         p1.PaymentStatus.Should().Be("PAID");
         p1.IdempotencyKey.Should().NotBeNullOrWhiteSpace();
@@ -449,7 +461,7 @@ public class SessionPricingAndLifecycleTests
             PaymentMethod = "UPI"
         }, adminId);
 
-        // Verify second invoice & payment created
+        // Approval creates an unpaid extension invoice without fabricating payment receipt.
         var updatedInvoices = await sessionRepo.GetInvoicesForSessionAsync(session.Id);
         updatedInvoices.Should().HaveCount(2);
 
@@ -457,17 +469,11 @@ public class SessionPricingAndLifecycleTests
         extInvoice.Should().NotBeNull();
         extInvoice!.InvoiceNumber.Should().StartWith("INV-");
         extInvoice.InvoiceNumber.Should().NotBe(inv1.InvoiceNumber);
+        extInvoice.InvoiceStatus.Should().Be("ISSUED");
 
         var updatedPayments = await sessionRepo.GetPaymentsForSessionAsync(session.Id);
-        updatedPayments.Should().HaveCount(2);
-
-        var extPayment = updatedPayments.Find(p => p.Id != p1.Id);
-        extPayment.Should().NotBeNull();
-        extPayment!.InvoiceId.Should().Be(extInvoice.Id);
-        extPayment.PaymentType.Should().Be("EXTENSION_PAYMENT");
-        extPayment.Amount.Should().BePositive();
-        extPayment.PaymentMethod.Should().Be("UPI");
-        extPayment.IdempotencyKey.Should().NotBe(p1.IdempotencyKey);
+        updatedPayments.Should().ContainSingle().Which.Id.Should().Be(p1.Id);
+        (await sessionService.GetSessionByIdAsync(session.Id))!.PaymentStatus.Should().Be("PARTIALLY_PAID");
     }
 
     [Fact]
@@ -550,22 +556,13 @@ public class SessionPricingAndLifecycleTests
             PricingType = "HOURLY"
         }, adminId);
 
-        // Cancel
+        // Cancel unpaid session: cancels ISSUED invoice without fabricating a credit note or refund entry.
         await sessionService.CancelSessionAsync(session.Id, adminId, "Immediate refund requested");
 
         var invoices = await sessionRepo.GetInvoicesForSessionAsync(session.Id);
-        invoices.Should().HaveCount(2); // Initial invoice + Credit Note invoice
-        var creditNote = invoices.Find(i => i.InvoiceNumber.StartsWith("CN-"));
-        creditNote.Should().NotBeNull();
-        creditNote!.InvoiceStatus.Should().Be("REFUNDED");
-        creditNote.TotalAmount.Should().Be(session.TotalAmount);
+        invoices.Should().ContainSingle().Which.InvoiceStatus.Should().Be("CANCELLED");
 
         var payments = await sessionRepo.GetPaymentsForSessionAsync(session.Id);
-        payments.Should().HaveCount(2); // Initial payment + Refund payment
-        var refundPayment = payments.Find(p => p.PaymentType == "REFUND");
-        refundPayment.Should().NotBeNull();
-        refundPayment!.Amount.Should().Be(-session.TotalAmount);
-        refundPayment.PaymentStatus.Should().Be("REFUNDED");
-        refundPayment.InvoiceId.Should().Be(creditNote.Id);
+        payments.Should().BeEmpty();
     }
 }

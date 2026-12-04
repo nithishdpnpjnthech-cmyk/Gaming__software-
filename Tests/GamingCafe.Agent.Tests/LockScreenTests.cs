@@ -104,7 +104,7 @@ public class LockScreenTests
     public async Task NamedPipeIpc_Roundtrip_ExtensionRequest_And_ReconnectReplay()
     {
         string pipeName = $"GamingCafe_IPC_Test_{Guid.NewGuid():N}";
-        using var server = new LockScreenIpcServer(NullLogger<LockScreenIpcServer>.Instance, pipeName);
+        using var server = new LockScreenIpcServer(NullLogger<LockScreenIpcServer>.Instance, pipeName, serviceSession: false);
         using var client = new LockScreenIpcClient(pipeName);
 
         int? receivedMinutes = null;
@@ -113,6 +113,7 @@ public class LockScreenTests
         {
             receivedMinutes = mins;
             extTcs.TrySetResult(mins);
+            return Task.CompletedTask;
         };
 
         var msgTcs = new TaskCompletionSource<LockScreenIpcMessage>();
@@ -171,6 +172,7 @@ public class LockScreenTests
     public async Task CommandExecutor_ForwardsLockAndUnlockToIpcServer()
     {
         var mockIpc = new Mock<ILockScreenIpcServer>();
+        mockIpc.Setup(s => s.RequestCommandAsync(It.IsAny<string>(), It.IsAny<object>(), It.IsAny<TimeSpan>(), It.IsAny<System.Threading.CancellationToken>())).ReturnsAsync(true);
         var executor = new CommandExecutor(NullLogger<CommandExecutor>.Instance, mockIpc.Object);
 
         var lockAck = await executor.ExecuteCommandAsync(new DeviceCommandDto
@@ -181,7 +183,7 @@ public class LockScreenTests
             ExpiresAtUtc = DateTime.UtcNow.AddMinutes(5)
         });
         lockAck.Status.Should().Be("SUCCEEDED");
-        mockIpc.Verify(s => s.BroadcastMessageAsync("LOCK", It.IsAny<object>()), Times.Once);
+        mockIpc.Verify(s => s.RequestCommandAsync("LOCK", It.IsAny<object>(), It.IsAny<TimeSpan>(), It.IsAny<System.Threading.CancellationToken>()), Times.Once);
 
         var unlockAck = await executor.ExecuteCommandAsync(new DeviceCommandDto
         {
@@ -191,6 +193,6 @@ public class LockScreenTests
             ExpiresAtUtc = DateTime.UtcNow.AddMinutes(5)
         });
         unlockAck.Status.Should().Be("SUCCEEDED");
-        mockIpc.Verify(s => s.BroadcastMessageAsync("UNLOCK", It.IsAny<object>()), Times.Once);
+        mockIpc.Verify(s => s.RequestCommandAsync("UNLOCK", It.IsAny<object>(), It.IsAny<TimeSpan>(), It.IsAny<System.Threading.CancellationToken>()), Times.Once);
     }
 }

@@ -43,6 +43,7 @@ public sealed class BillingService(GamingCafeDbContext db)
             throw new InvalidOperationException("Cash confirmation must match the remaining invoice balance.");
 
         var now = DateTime.UtcNow;
+        if (now <= invoice.UpdatedAtUtc) now = invoice.UpdatedAtUtc.AddTicks(10);
         bool isFullPayment = (confirmed + amount) >= invoice.TotalAmount;
         var payment = new SessionPayment
         {
@@ -109,6 +110,8 @@ public sealed class BillingService(GamingCafeDbContext db)
 
         var invoice = await db.SessionInvoices.Include(x => x.Session)
             .FirstOrDefaultAsync(x => x.Id == invoiceId, ct) ?? throw new KeyNotFoundException("Invoice not found.");
+        if (invoice.InvoiceStatus is not ("ISSUED" or "PARTIALLY_PAID") || invoice.Session == null || invoice.Session.SessionStatus == "CANCELLED")
+            throw new InvalidOperationException("Payment failure cannot be recorded for an invoice in its current state.");
 
         var now = DateTime.UtcNow;
         var failedPayment = new SessionPayment
@@ -171,6 +174,7 @@ public sealed class BillingService(GamingCafeDbContext db)
         if (confirmed.Any(x => x.PaymentMethod != "CASH") || amount != confirmed.Sum(x => x.Amount))
             throw new InvalidOperationException("Confirm the full recorded cash balance; non-cash and partial refunds are not supported.");
         var now = DateTime.UtcNow;
+        if (now <= invoice.UpdatedAtUtc) now = invoice.UpdatedAtUtc.AddTicks(10);
         var refund = new SessionPayment
         {
             Id = Guid.NewGuid(),

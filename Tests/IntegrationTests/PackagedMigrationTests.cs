@@ -13,12 +13,14 @@ public sealed class PackagedMigrationTests
     private const string Branch = "20261203120000_BranchFoundation";
     private const string Station = "20261203121000_StationFoundation";
     private const string Revision = "20261203122000_EnrollmentRevision";
+    private const string K01 = "20261203170000_K01LayoutsAndTelemetry";
+    private const string BusinessModules = "20261203202951_BusinessModulesAndArenaActions";
 
     [BranchFoundationFact]
     public Task FreshInstall_UsesPackagedSchemaAndApprovalTrigger() => InScratchSchemaAsync(async db =>
     {
         await db.Database.MigrateAsync();
-        Assert.Equal(new[] { Initial, Branch, Station, Revision }, await db.Database.GetAppliedMigrationsAsync());
+        Assert.Equal(new[] { Initial, Branch, Station, Revision, K01, BusinessModules }, await db.Database.GetAppliedMigrationsAsync());
         await AssertApprovalTriggerAsync(db);
         Assert.Empty(await db.Database.GetPendingMigrationsAsync());
     });
@@ -78,7 +80,7 @@ public sealed class PackagedMigrationTests
         await db.Database.MigrateAsync();
         await db.Database.MigrateAsync();
 
-        Assert.Equal(new[] { Initial, Branch, Station, Revision }, await db.Database.GetAppliedMigrationsAsync());
+        Assert.Equal(new[] { Initial, Branch, Station, Revision, K01, BusinessModules }, await db.Database.GetAppliedMigrationsAsync());
         var session = await db.GamingSessions.SingleAsync(row => row.DeviceId == historical);
         Assert.Equal(42.50m, session.TotalAmount);
         Assert.Equal(historical, session.StationId);

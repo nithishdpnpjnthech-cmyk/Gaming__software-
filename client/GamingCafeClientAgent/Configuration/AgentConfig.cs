@@ -12,8 +12,11 @@ public class AgentConfig
     public bool UseHttps { get; set; } = true;
     public string? DisplayName { get; set; }
     public int HeartbeatIntervalSeconds { get; set; } = 5;
+    public int MaintenanceTimeoutMinutes { get; set; } = 30;
     public int TokenRefreshMarginSeconds { get; set; } = 180;
     public Guid? BackendDeviceId { get; set; }
+    [System.Text.Json.Serialization.JsonExtensionData]
+    public System.Collections.Generic.Dictionary<string, JsonElement>? AdditionalSettings { get; set; }
 
     [System.Text.Json.Serialization.JsonIgnore]
     public string ServerBaseUrl
@@ -42,23 +45,32 @@ public interface IAgentConfigurationStore
 
 public class AgentConfigurationStore : IAgentConfigurationStore
 {
-    private static readonly string ConfigDir = Path.Combine(
+    private static readonly string DefaultDirectory = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "GamingCafe");
-    private static readonly string ConfigPath = Path.Combine(ConfigDir, "agent_config.json");
+    private readonly string _configPath;
+    private readonly string _configDirectory;
+
+    public AgentConfigurationStore() : this(Path.Combine(DefaultDirectory, "agent_config.json")) { }
+
+    internal AgentConfigurationStore(string path)
+    {
+        _configPath = Path.GetFullPath(path);
+        _configDirectory = Path.GetDirectoryName(_configPath)!;
+    }
 
     private AgentConfig _config = new();
     public AgentConfig Config => _config;
 
-    public bool IsConfigured => File.Exists(ConfigPath);
+    public bool IsConfigured => File.Exists(_configPath);
 
     public async Task LoadAsync()
     {
-        if (!File.Exists(ConfigPath))
+        if (!File.Exists(_configPath))
             return;
 
         try
         {
-            var json = await File.ReadAllTextAsync(ConfigPath);
+            var json = await File.ReadAllTextAsync(_configPath);
             _config = JsonSerializer.Deserialize<AgentConfig>(json)
                 ?? throw new JsonException();
             _ = _config.ServerBaseUrl;
@@ -71,9 +83,19 @@ public class AgentConfigurationStore : IAgentConfigurationStore
 
     public async Task SaveAsync(AgentConfig newConfig)
     {
-        Directory.CreateDirectory(ConfigDir);
-        _config = newConfig;
-        var json = JsonSerializer.Serialize(_config, new JsonSerializerOptions { WriteIndented = true });
-        await File.WriteAllTextAsync(ConfigPath, json);
+        _ = newConfig.ServerBaseUrl;
+        Directory.CreateDirectory(_configDirectory);
+        var json = JsonSerializer.Serialize(newConfig, new JsonSerializerOptions { WriteIndented = true });
+        var temporary = Path.Combine(_configDirectory, $"agent-config-{Guid.NewGuid():N}.tmp");
+        try
+        {
+            await File.WriteAllTextAsync(temporary, json);
+            File.Move(temporary, _configPath, overwrite: true);
+            _config = newConfig;
+        }
+        finally
+        {
+            File.Delete(temporary);
+        }
     }
 }

@@ -130,7 +130,8 @@ public class DeviceRepository : IDeviceRepository
     public async Task UpdateAsync(Device device, CancellationToken ct = default)
     {
         device.UpdatedAt = DateTime.UtcNow;
-        _db.Devices.Update(device);
+        if (_db.Entry(device).State == EntityState.Detached)
+            _db.Devices.Update(device);
         await _db.SaveChangesAsync(ct);
     }
 
@@ -182,6 +183,7 @@ public class DeviceRepository : IDeviceRepository
             existing.LastSeenAt = status.LastSeenAt;
             existing.LastIpAddress = status.LastIpAddress;
             existing.ReportedPowerState = status.ReportedPowerState;
+            existing.MaintenanceExpiresAtUtc = status.MaintenanceExpiresAtUtc;
             // A heartbeat refreshes liveness, not the time at which the device's power
             // state changed. Rewriting this on every heartbeat makes the dashboard imply
             // that a device changed state every few seconds.
@@ -229,6 +231,28 @@ public class DeviceRepository : IDeviceRepository
             .GroupBy(n => (n.DeviceId, MacAddressFormat.Normalize(n.MacAddress) ?? n.MacAddress), new DeviceNicKeyComparer())
             .ToDictionary(group => group.Key, group => group.First(), new DeviceNicKeyComparer());
 
+        var primaryChanged = false;
+        foreach (var deviceNics in reported.GroupBy(n => n.DeviceId))
+        {
+            var primary = deviceNics.FirstOrDefault(n => n.IsPrimary);
+            if (primary == null)
+                continue;
+
+            foreach (var nic in deviceNics)
+                nic.IsPrimary = nic == primary;
+
+            var previous = existingByKey.Values.FirstOrDefault(n => n.DeviceId == primary.DeviceId && n.IsPrimary);
+            if (previous != null && !string.Equals(previous.MacAddress, primary.MacAddress, StringComparison.OrdinalIgnoreCase))
+            {
+                previous.IsPrimary = false;
+                primaryChanged = true;
+            }
+        }
+
+        // PostgreSQL checks the partial unique index at each statement.
+        if (primaryChanged)
+            await _db.SaveChangesAsync(ct);
+
         foreach (var nic in reported)
         {
             existingByKey.TryGetValue((nic.DeviceId, nic.MacAddress), out var existing);
@@ -241,7 +265,7 @@ public class DeviceRepository : IDeviceRepository
                 existing.IsPrimary = nic.IsPrimary;
                 existing.WolEnabled = nic.WolEnabled;
                 existing.WolSupported = nic.WolSupported;
-                existing.LastReportedAt = DateTime.UtcNow;
+                existing.LastReportedAt = nic.LastReportedAt ?? DateTime.UtcNow;
             }
             else
             {
@@ -250,6 +274,11 @@ public class DeviceRepository : IDeviceRepository
         }
         await _db.SaveChangesAsync(ct);
     }
+
+    private static string NormalizeMac(string value) =>
+        System.Net.NetworkInformation.PhysicalAddress.TryParse(value.Trim().ToUpperInvariant(), out var mac)
+            ? string.Join(":", mac.GetAddressBytes().Select(b => b.ToString("X2")))
+            : value.Trim();
 
     private sealed class DeviceNicKeyComparer : IEqualityComparer<(Guid DeviceId, string MacAddress)>
     {

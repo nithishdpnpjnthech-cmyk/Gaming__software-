@@ -5,6 +5,8 @@ using System.Text.Json;
 using GamingCafe.Api.Authentication;
 using GamingCafe.Api.Hubs;
 using GamingCafe.Api.Models;
+using GamingCafe.Api.Data.Migrations;
+using Microsoft.EntityFrameworkCore.Migrations.Operations;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.SignalR;
@@ -48,6 +50,10 @@ public sealed class StationMigrationTests : IAsyncLifetime
         {
             await ApplyAsync(file);
         }
+        // Controller integration cases use the current model, including K01 fields.
+        // Apply the actual migration SQL to this disposable scratch schema.
+        foreach (var operation in new K01LayoutsAndTelemetry().UpOperations.OfType<SqlOperation>())
+            await ExecuteAsync(_db, operation.Sql);
     }
 
     public async Task DisposeAsync()
