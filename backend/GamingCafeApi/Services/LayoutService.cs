@@ -17,10 +17,7 @@ public sealed record LayoutMutationResult(int Status, Guid? Id = null);
 
 public sealed class LayoutService(GamingCafeDbContext db, LayoutRepository repository)
 {
-    public Task<List<LayoutSummary>> ListAsync(CancellationToken ct) =>
-        repository.Layouts.AsNoTracking().OrderBy(l => l.Name).ThenBy(l => l.Id)
-            .Select(l => new LayoutSummary(l.Id, l.Name, l.Revision, l.UpdatedAtUtc)).ToListAsync(ct);
-
+   
     public async Task<LayoutDetails?> GetAsync(Guid id, CancellationToken ct)
     {
         var layout = await repository.Layouts.AsNoTracking()
@@ -59,6 +56,11 @@ public sealed class LayoutService(GamingCafeDbContext db, LayoutRepository repos
             .Select(d => new AvailableLayoutDevice(d.Id, d.DeviceCode, d.DisplayName,
                 d.Status != null && d.Status.LastSeenAt > cutoff)).ToListAsync(ct);
     }
+
+     public Task<List<LayoutSummary>> ListAsync(CancellationToken ct) =>
+        repository.Layouts.AsNoTracking().OrderBy(l => l.Name).ThenBy(l => l.Id)
+            .Select(l => new LayoutSummary(l.Id, l.Name, l.Revision, l.UpdatedAtUtc)).ToListAsync(ct);
+
 
     public async Task<LayoutMutationResult> CreateAsync(string name, Guid actor, CancellationToken ct)
     {

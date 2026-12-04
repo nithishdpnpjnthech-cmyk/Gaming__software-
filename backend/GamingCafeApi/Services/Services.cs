@@ -1163,7 +1163,6 @@ public class GamingSessionService : IGamingSessionService
     private readonly ISessionRepository _sessionRepo;
     private readonly IDeviceRepository _deviceRepo;
     private readonly IPricingEngine _pricingEngine;
-    private readonly ILogRepository _logRepo;
     private readonly IDeviceCommandService _cmdService;
     private readonly IHubContext<AgentHub>? _hubContext;
     private readonly ILogger<GamingSessionService>? _logger;
@@ -1180,7 +1179,6 @@ public class GamingSessionService : IGamingSessionService
         _sessionRepo = sessionRepo;
         _deviceRepo = deviceRepo;
         _pricingEngine = pricingEngine;
-        _logRepo = logRepo;
         _cmdService = cmdService;
         _hubContext = hubContext;
         _logger = logger;
@@ -1207,7 +1205,7 @@ public class GamingSessionService : IGamingSessionService
         // Check if there is already an active session on this PC
         var existingActive = await _sessionRepo.GetActiveSessionForDeviceAsync(deviceId, ct);
         if (existingActive != null)
-            throw new InvalidOperationException($"PC {device.DeviceCode} already has an active or paused session ({existingActive.Id}).");
+            throw new SessionConflictException($"PC {device.DeviceCode} already has an active or paused session ({existingActive.Id}).");
 
         var customer = request.CustomerId is Guid customerId
             ? await _sessionRepo.GetCustomerByIdAsync(customerId, ct)
@@ -1215,10 +1213,16 @@ public class GamingSessionService : IGamingSessionService
         if (request.CustomerId.HasValue && customer?.IsActive != true)
             throw new InvalidOperationException("Select an active customer profile.");
 
+        var paymentMethod = request.PaymentMethod.ToUpperInvariant();
+        if (paymentMethod is not ("CASH" or "UPI" or "CARD" or "WALLET" or "SPLIT"))
+            throw new ArgumentException("Select a supported payment method.");
+
         var pricing = await _pricingEngine.CalculateSessionPriceAsync(
             request.PricingType, request.DurationMinutes, request.PackageId, request.DiscountAmount, DateTime.UtcNow, ct);
 
         int durationMinutes = pricing.DurationMinutes;
+        if (durationMinutes < 1 || durationMinutes > int.MaxValue / 60)
+            throw new ArgumentException("The session duration is outside the supported range.");
         var nowUtc = DateTime.UtcNow;
         var endUtc = nowUtc.AddMinutes(durationMinutes);
 
@@ -1249,7 +1253,7 @@ public class GamingSessionService : IGamingSessionService
             TaxAmount = pricing.TaxAmount,
             TotalAmount = pricing.TotalAmount,
             PaymentStatus = "PENDING",
-            PaymentMethod = request.PaymentMethod.ToUpper(),
+            PaymentMethod = paymentMethod,
             CreatedByUserId = adminUserId,
             Notes = request.Notes,
             CreatedAt = nowUtc,
@@ -1347,8 +1351,10 @@ public class GamingSessionService : IGamingSessionService
     public async Task<GamingSessionDto?> GetActiveSessionForDeviceAsync(Guid deviceId, CancellationToken ct = default)
     {
         var session = await _sessionRepo.GetActiveSessionForDeviceAsync(deviceId, ct);
-        if (session == null) return null;
-        return MapToDto(session, session.Device?.DeviceCode ?? "", session.Device?.DisplayName ?? "");
+        var now = DateTime.UtcNow;
+        return session != null && HasPlayableTime(session, now)
+            ? MapToDto(session, session.Device?.DeviceCode ?? "", session.Device?.DisplayName ?? "", now)
+            : null;
     }
 
     public async Task<List<GamingSessionDto>> GetAllSessionsAsync(string? status = null, int limit = 100, CancellationToken ct = default)
@@ -1368,31 +1374,29 @@ public class GamingSessionService : IGamingSessionService
         var session = await _sessionRepo.GetByIdAsync(sessionId, ct);
         if (session == null) throw new KeyNotFoundException("Session not found.");
         if (session.SessionStatus != SessionStatuses.Active)
-            throw new InvalidOperationException($"Cannot pause session in {session.SessionStatus} state.");
+            throw new SessionConflictException($"Cannot pause session in {session.SessionStatus} state.");
 
         var now = DateTime.UtcNow;
+        EnsurePlayable(session, now, "pause");
         session.SessionStatus = SessionStatuses.Paused;
         session.PausedAtUtc = now;
         session.UpdatedAt = now;
+        var remaining = RemainingSeconds(session, now);
+        session.ElapsedSeconds = AllocatedSeconds(session) - remaining;
 
-        await _sessionRepo.UpdateSessionAsync(session, ct);
-
-        // Record Lifecycle Event
-        await _sessionRepo.RecordSessionEventAsync(new SessionEvent
+        var sessionEvent = new SessionEvent
         {
             SessionId = session.Id,
             DeviceId = session.DeviceId,
             EventType = "SESSION_PAUSED",
             ElapsedSecondsAtEvent = session.ElapsedSeconds,
-            RemainingSecondsAtEvent = Math.Max(0, (int)((session.EndTimeUtc ?? now) - now).TotalSeconds),
+            RemainingSecondsAtEvent = remaining,
             TriggeredByUserId = adminUserId,
             ActorType = "ADMIN",
             EventData = JsonSerializer.Serialize(new { pausedAt = now }),
             OccurredAt = now
-        }, ct);
-
-        // Audit Log
-        await _logRepo.AddAuditLogAsync(new AuditLog
+        };
+        var audit = new AuditLog
         {
             UserId = adminUserId,
             Action = "SESSION_PAUSED",
@@ -1400,7 +1404,8 @@ public class GamingSessionService : IGamingSessionService
             TargetId = session.Id,
             Details = JsonSerializer.Serialize(new { pausedAt = now }),
             OccurredAt = now
-        }, ct);
+        };
+        await _sessionRepo.SaveLifecycleAsync(session, sessionEvent, audit, ct);
 
         // Lock Workstation on Pause & notify Agent
         try
@@ -1416,7 +1421,7 @@ public class GamingSessionService : IGamingSessionService
                     SessionStatus = session.SessionStatus,
                     AllocatedDurationMinutes = session.AllocatedDurationMinutes,
                     ElapsedSeconds = session.ElapsedSeconds,
-                    RemainingSeconds = Math.Max(0, (int)((session.EndTimeUtc ?? now) - now).TotalSeconds),
+                    RemainingSeconds = remaining,
                     StartTimeUtc = session.StartTimeUtc,
                     EndTimeUtc = session.EndTimeUtc,
                     PausedAtUtc = session.PausedAtUtc
@@ -1433,39 +1438,34 @@ public class GamingSessionService : IGamingSessionService
         var session = await _sessionRepo.GetByIdAsync(sessionId, ct);
         if (session == null) throw new KeyNotFoundException("Session not found.");
         if (session.SessionStatus != SessionStatuses.Paused)
-            throw new InvalidOperationException($"Cannot resume session in {session.SessionStatus} state.");
+            throw new SessionConflictException($"Cannot resume session in {session.SessionStatus} state.");
 
         var now = DateTime.UtcNow;
-        int pauseDurationSeconds = session.PausedAtUtc.HasValue ? (int)(now - session.PausedAtUtc.Value).TotalSeconds : 0;
+        EnsurePlayable(session, now, "resume");
+        var pauseDuration = now - session.PausedAtUtc!.Value;
+        int pauseDurationSeconds = (int)pauseDuration.TotalSeconds;
         session.TotalPausedSeconds += pauseDurationSeconds;
         session.PausedAtUtc = null;
         session.SessionStatus = SessionStatuses.Active;
         
-        // Extend EndTimeUtc by the paused duration so customer doesn't lose paid time!
-        if (session.EndTimeUtc.HasValue)
-        {
-            session.EndTimeUtc = session.EndTimeUtc.Value.AddSeconds(pauseDurationSeconds);
-        }
+        session.EndTimeUtc = session.EndTimeUtc!.Value.Add(pauseDuration);
         session.UpdatedAt = now;
+        var remaining = RemainingSeconds(session, now);
+        session.ElapsedSeconds = AllocatedSeconds(session) - remaining;
 
-        await _sessionRepo.UpdateSessionAsync(session, ct);
-
-        // Record Lifecycle Event
-        await _sessionRepo.RecordSessionEventAsync(new SessionEvent
+        var sessionEvent = new SessionEvent
         {
             SessionId = session.Id,
             DeviceId = session.DeviceId,
             EventType = "SESSION_RESUMED",
             ElapsedSecondsAtEvent = session.ElapsedSeconds,
-            RemainingSecondsAtEvent = Math.Max(0, (int)((session.EndTimeUtc ?? now) - now).TotalSeconds),
+            RemainingSecondsAtEvent = remaining,
             TriggeredByUserId = adminUserId,
             ActorType = "ADMIN",
             EventData = JsonSerializer.Serialize(new { resumedAt = now, pauseDurationSeconds }),
             OccurredAt = now
-        }, ct);
-
-        // Audit Log
-        await _logRepo.AddAuditLogAsync(new AuditLog
+        };
+        var audit = new AuditLog
         {
             UserId = adminUserId,
             Action = "SESSION_RESUMED",
@@ -1473,7 +1473,8 @@ public class GamingSessionService : IGamingSessionService
             TargetId = session.Id,
             Details = JsonSerializer.Serialize(new { resumedAt = now, totalPausedSeconds = session.TotalPausedSeconds }),
             OccurredAt = now
-        }, ct);
+        };
+        await _sessionRepo.SaveLifecycleAsync(session, sessionEvent, audit, ct);
 
         // Unlock Workstation & notify Agent
         try
@@ -1489,7 +1490,7 @@ public class GamingSessionService : IGamingSessionService
                     SessionStatus = session.SessionStatus,
                     AllocatedDurationMinutes = session.AllocatedDurationMinutes,
                     ElapsedSeconds = session.ElapsedSeconds,
-                    RemainingSeconds = Math.Max(0, (int)((session.EndTimeUtc ?? now) - now).TotalSeconds),
+                    RemainingSeconds = remaining,
                     StartTimeUtc = session.StartTimeUtc,
                     EndTimeUtc = session.EndTimeUtc
                 }, ct);
@@ -1507,8 +1508,6 @@ public class GamingSessionService : IGamingSessionService
     {
         var session = await _sessionRepo.GetByIdAsync(sessionId, ct);
         if (session == null) throw new KeyNotFoundException("Session not found.");
-        if (session.SessionStatus != SessionStatuses.Active && session.SessionStatus != SessionStatuses.Paused)
-            throw new InvalidOperationException("Can only extend active or paused sessions.");
         if (extensionRequest != null && (extensionRequest.SessionId != session.Id || extensionRequest.DeviceId != session.DeviceId || extensionRequest.RequestStatus != ExtensionRequestStatuses.Pending))
             throw new InvalidOperationException("Extension request is not pending for this device and session.");
         if (request.AdditionalMinutes < 1 || request.AdditionalMinutes > 480)
@@ -1517,18 +1516,21 @@ public class GamingSessionService : IGamingSessionService
             throw new InvalidOperationException("Custom extension prices are not supported; configure the hourly rate.");
 
         var now = DateTime.UtcNow;
-        if (session.SessionStatus == SessionStatuses.Active && (!session.EndTimeUtc.HasValue || session.EndTimeUtc.Value <= now))
-            throw new InvalidOperationException("An expired session cannot be extended.");
+        EnsurePlayable(session, now, "extend");
         var pricing = await _pricingEngine.CalculateSessionPriceAsync("HOURLY", request.AdditionalMinutes, null, 0, now, ct);
         decimal price = pricing.TotalAmount;
         if (extensionRequest != null && extensionRequest.CalculatedAmount != price)
             throw new InvalidOperationException("The configured price has changed since the request; obtain a new quote before approval.");
 
+        now = DateTime.UtcNow;
+        EnsurePlayable(session, now, "extend");
+        if ((long)session.AllocatedDurationMinutes + request.AdditionalMinutes > int.MaxValue / 60)
+            throw new ArgumentException("The total session duration is too large.");
+
         session.AllocatedDurationMinutes += request.AdditionalMinutes;
-        if (session.EndTimeUtc.HasValue)
-        {
-            session.EndTimeUtc = session.EndTimeUtc.Value.AddMinutes(request.AdditionalMinutes);
-        }
+        session.EndTimeUtc = session.EndTimeUtc!.Value.AddMinutes(request.AdditionalMinutes);
+        var remaining = RemainingSeconds(session, now);
+        session.ElapsedSeconds = AllocatedSeconds(session) - remaining;
         session.BaseAmount += price;
         session.TotalAmount += price;
         session.TaxAmount += pricing.TaxAmount;
@@ -1557,7 +1559,7 @@ public class GamingSessionService : IGamingSessionService
             DeviceId = session.DeviceId,
             EventType = "EXTENSION_APPROVED",
             ElapsedSecondsAtEvent = session.ElapsedSeconds,
-            RemainingSecondsAtEvent = Math.Max(0, (int)((session.EndTimeUtc ?? now) - now).TotalSeconds),
+            RemainingSecondsAtEvent = remaining,
             TriggeredByUserId = adminUserId,
             ActorType = "ADMIN",
             EventData = JsonSerializer.Serialize(new { additionalMinutes = request.AdditionalMinutes, price }),
@@ -1592,18 +1594,15 @@ public class GamingSessionService : IGamingSessionService
     {
         var session = await _sessionRepo.GetByIdAsync(sessionId, ct);
         if (session == null) throw new KeyNotFoundException("Session not found.");
-        if (session.SessionStatus == SessionStatuses.Completed || session.SessionStatus == SessionStatuses.Cancelled)
+        if (session.SessionStatus == SessionStatuses.Completed)
             return MapToDto(session, session.Device?.DeviceCode ?? "", session.Device?.DisplayName ?? "");
 
         var now = DateTime.UtcNow;
-        session.SessionStatus = SessionStatuses.Completed;
-        session.ActualEndTimeUtc = now;
-        session.UpdatedAt = now;
+        if (session.SessionStatus is not (SessionStatuses.Active or SessionStatuses.Paused))
+            throw new SessionConflictException($"Cannot end a session in {session.SessionStatus} state.");
+        CloseSession(session, SessionStatuses.Completed, now);
 
-        await _sessionRepo.UpdateSessionAsync(session, ct);
-
-        // Record Lifecycle Event
-        await _sessionRepo.RecordSessionEventAsync(new SessionEvent
+        var sessionEvent = new SessionEvent
         {
             SessionId = session.Id,
             DeviceId = session.DeviceId,
@@ -1614,10 +1613,8 @@ public class GamingSessionService : IGamingSessionService
             ActorType = "ADMIN",
             EventData = JsonSerializer.Serialize(new { reason }),
             OccurredAt = now
-        }, ct);
-
-        // Audit Log
-        await _logRepo.AddAuditLogAsync(new AuditLog
+        };
+        var audit = new AuditLog
         {
             UserId = adminUserId,
             Action = "SESSION_COMPLETED",
@@ -1625,7 +1622,8 @@ public class GamingSessionService : IGamingSessionService
             TargetId = session.Id,
             Details = JsonSerializer.Serialize(new { reason }),
             OccurredAt = now
-        }, ct);
+        };
+        await _sessionRepo.SaveLifecycleAsync(session, sessionEvent, audit, ct);
 
         // Lock station upon completion & notify Agent
         try
@@ -1651,17 +1649,15 @@ public class GamingSessionService : IGamingSessionService
     {
         var session = await _sessionRepo.GetByIdAsync(sessionId, ct);
         if (session == null) throw new KeyNotFoundException("Session not found.");
-        if (session.SessionStatus == SessionStatuses.Cancelled)
-            throw new InvalidOperationException("Session is already cancelled.");
+        if (session.SessionStatus is not (SessionStatuses.Created or SessionStatuses.Active or SessionStatuses.Paused))
+            throw new SessionConflictException($"Cannot cancel a session in {session.SessionStatus} state.");
         var netPaid = session.Payments.Where(p => p.PaymentStatus is "PAID" or "REFUNDED").Sum(p => p.Amount);
         if (netPaid != 0)
-            throw new InvalidOperationException("Confirm any outstanding refund before cancelling this session.");
+            throw new SessionConflictException("Confirm any outstanding refund before cancelling this session.");
 
         var now = DateTime.UtcNow;
-        session.SessionStatus = SessionStatuses.Cancelled;
-        session.ActualEndTimeUtc = now;
+        CloseSession(session, SessionStatuses.Cancelled, now);
         session.PaymentStatus = session.Payments.Any(p => p.PaymentStatus == "REFUNDED") ? PaymentStatuses.Refunded : "PENDING";
-        session.UpdatedAt = now;
         var cancelledInvoices = session.Invoices.Where(i => i.InvoiceStatus is "ISSUED" or "PARTIALLY_PAID").ToList();
         foreach (var invoice in cancelledInvoices) { invoice.InvoiceStatus = "CANCELLED"; invoice.UpdatedAtUtc = now; }
 
@@ -1764,11 +1760,13 @@ public class GamingSessionService : IGamingSessionService
             throw new ArgumentException("Extension duration must be between 1 and 480 minutes.");
         var session = await _sessionRepo.GetByIdAsync(sessionId, ct);
         if (session == null) throw new KeyNotFoundException("Session not found.");
-        if (session.SessionStatus != SessionStatuses.Active && session.SessionStatus != SessionStatuses.Paused)
-            throw new InvalidOperationException("Can only request extension for active or paused sessions.");
+        EnsurePlayable(session, DateTime.UtcNow, "request an extension for");
 
         var pricing = await _pricingEngine.CalculateSessionPriceAsync("HOURLY", additionalMinutes, null, 0, DateTime.UtcNow, ct);
 
+        var now = DateTime.UtcNow;
+        EnsurePlayable(session, now, "request an extension for");
+        session.UpdatedAt = now;
         var extReq = new SessionExtensionRequest
         {
             Id = Guid.NewGuid(),
@@ -1777,10 +1775,10 @@ public class GamingSessionService : IGamingSessionService
             RequestedDurationMinutes = additionalMinutes,
             CalculatedAmount = pricing.TotalAmount,
             RequestStatus = ExtensionRequestStatuses.Pending,
-            RequestedAt = DateTime.UtcNow
+            RequestedAt = now
         };
 
-        await _sessionRepo.AddExtensionRequestAsync(extReq, ct);
+        await _sessionRepo.AddExtensionRequestAsync(session, extReq, ct);
 
         return new SessionExtensionRequestDto
         {
@@ -1820,7 +1818,7 @@ public class GamingSessionService : IGamingSessionService
         var req = await _sessionRepo.GetExtensionRequestByIdAsync(requestId, ct);
         if (req == null) throw new KeyNotFoundException("Extension request not found.");
         if (req.RequestStatus != ExtensionRequestStatuses.Pending)
-            throw new InvalidOperationException("Extension request already reviewed.");
+            throw new SessionConflictException("Extension request already reviewed.");
 
         var now = DateTime.UtcNow;
 
@@ -1881,48 +1879,49 @@ public class GamingSessionService : IGamingSessionService
 
         foreach (var session in activeSessions)
         {
-            if (session.SessionStatus == SessionStatuses.Active && session.EndTimeUtc.HasValue)
-            {
-                if (now >= session.EndTimeUtc.Value)
-                {
-                    // Session Expired! Automatically end and lock PC
-                    session.SessionStatus = SessionStatuses.Completed;
-                    session.ActualEndTimeUtc = now;
-                    session.UpdatedAt = now;
-                    await _sessionRepo.UpdateSessionAsync(session, ct);
+            if (session.SessionStatus != SessionStatuses.Active || session.EndTimeUtc is not DateTime deadline || deadline > now)
+                continue;
 
-                    // Record Lifecycle Event
-                    await _sessionRepo.RecordSessionEventAsync(new SessionEvent
+            CloseSession(session, SessionStatuses.Completed, deadline);
+            session.UpdatedAt = now;
+            var sessionEvent = new SessionEvent
+            {
+                SessionId = session.Id,
+                DeviceId = session.DeviceId,
+                EventType = "SESSION_EXPIRED",
+                ElapsedSecondsAtEvent = session.ElapsedSeconds,
+                RemainingSecondsAtEvent = 0,
+                ActorType = "SYSTEM",
+                EventData = JsonSerializer.Serialize(new { expiredAt = deadline }),
+                OccurredAt = now
+            };
+
+            try
+            {
+                await _sessionRepo.SaveLifecycleAsync(session, sessionEvent, null, ct);
+            }
+            catch (SessionConflictException)
+            {
+                // A concurrent operation changed the session. The next poll reads the committed state.
+                continue;
+            }
+
+            try
+            {
+                await _cmdService.DispatchCommandAsync(session.DeviceId, session.CreatedByUserId ?? Guid.Empty,
+                    CommandTypes.Lock, "Session duration expired", 300, ct);
+                if (_hubContext != null)
+                {
+                    await _hubContext.Clients.Group($"device_{session.DeviceId}").SendAsync("SessionExpired", new ClientSessionEndedNotificationDto
                     {
                         SessionId = session.Id,
                         DeviceId = session.DeviceId,
-                        EventType = "SESSION_EXPIRED",
-                        ElapsedSecondsAtEvent = session.AllocatedDurationMinutes * 60,
-                        RemainingSecondsAtEvent = 0,
-                        ActorType = "SYSTEM",
-                        EventData = JsonSerializer.Serialize(new { expiredAt = now }),
-                        OccurredAt = now
+                        Reason = "Session duration expired",
+                        EndedAtUtc = deadline
                     }, ct);
-
-                    // Issue Lock command & SessionExpired to client PC
-                    try
-                    {
-                        var systemAdminId = session.CreatedByUserId ?? Guid.Empty;
-                        await _cmdService.DispatchCommandAsync(session.DeviceId, systemAdminId, CommandTypes.Lock, "Session duration expired", 300, ct);
-                        if (_hubContext != null)
-                        {
-                            await _hubContext.Clients.Group($"device_{session.DeviceId}").SendAsync("SessionExpired", new ClientSessionEndedNotificationDto
-                            {
-                                SessionId = session.Id,
-                                DeviceId = session.DeviceId,
-                                Reason = "Session duration expired",
-                                EndedAtUtc = now
-                            }, ct);
-                        }
-                    }
-                    catch { }
                 }
             }
+            catch { }
         }
     }
 
@@ -1959,13 +1958,57 @@ public class GamingSessionService : IGamingSessionService
         }).ToList();
     }
 
-    private static GamingSessionDto MapToDto(GamingSession s, string deviceCode, string deviceDisplayName)
-    {
-        int remaining = 0;
-        if (s.EndTimeUtc.HasValue && s.SessionStatus == SessionStatuses.Active)
+    private static DateTime? TimerReference(GamingSession session, DateTime now) =>
+        session.SessionStatus switch
         {
-            remaining = Math.Max(0, (int)(s.EndTimeUtc.Value - DateTime.UtcNow).TotalSeconds);
-        }
+            SessionStatuses.Active => now,
+            SessionStatuses.Paused when session.PausedAtUtc <= now => session.PausedAtUtc,
+            _ => null
+        };
+
+    private static bool HasPlayableTime(GamingSession session, DateTime now) =>
+        session.ActualEndTimeUtc == null && TimerReference(session, now) is DateTime reference &&
+        session.EndTimeUtc > reference;
+
+    private static void EnsurePlayable(GamingSession session, DateTime now, string operation)
+    {
+        if (session.SessionStatus is not (SessionStatuses.Active or SessionStatuses.Paused))
+            throw new SessionConflictException($"Cannot {operation} a session in {session.SessionStatus} state.");
+        if (!HasPlayableTime(session, now))
+            throw new SessionConflictException($"Cannot {operation} this session because it has no recoverable play time.");
+    }
+
+    private static int AllocatedSeconds(GamingSession session) =>
+        (int)Math.Min(int.MaxValue, (long)session.AllocatedDurationMinutes * 60);
+
+    private static int RemainingSeconds(GamingSession session, DateTime now) =>
+        TimerReference(session, now) is DateTime reference && session.EndTimeUtc is DateTime deadline
+            ? (int)Math.Clamp(Math.Ceiling((deadline - reference).TotalSeconds), 0, AllocatedSeconds(session))
+            : 0;
+
+    private static void CloseSession(GamingSession session, string status, DateTime endedAt)
+    {
+        if (HasPlayableTime(session, endedAt))
+            session.ElapsedSeconds = AllocatedSeconds(session) - RemainingSeconds(session, endedAt);
+        else if (session.SessionStatus == SessionStatuses.Active && session.EndTimeUtc <= endedAt)
+            session.ElapsedSeconds = AllocatedSeconds(session);
+
+        if (session.SessionStatus == SessionStatuses.Paused && session.PausedAtUtc is DateTime pausedAt && pausedAt <= endedAt)
+            session.TotalPausedSeconds += (int)(endedAt - pausedAt).TotalSeconds;
+
+        session.PausedAtUtc = null;
+        session.SessionStatus = status;
+        session.ActualEndTimeUtc = endedAt;
+        session.UpdatedAt = endedAt;
+    }
+
+    private static GamingSessionDto MapToDto(GamingSession s, string deviceCode, string deviceDisplayName, DateTime? evaluatedAt = null)
+    {
+        var now = evaluatedAt ?? DateTime.UtcNow;
+        var remaining = RemainingSeconds(s, now);
+        var elapsed = TimerReference(s, now).HasValue && s.EndTimeUtc.HasValue
+            ? AllocatedSeconds(s) - remaining
+            : s.ElapsedSeconds;
 
         return new GamingSessionDto
         {
@@ -1984,7 +2027,7 @@ public class GamingSessionService : IGamingSessionService
             PackageId = s.PackageId,
             PackageName = s.PackageNameSnapshot ?? s.Package?.Name,
             AllocatedDurationMinutes = s.AllocatedDurationMinutes,
-            ElapsedSeconds = s.ElapsedSeconds,
+            ElapsedSeconds = elapsed,
             RemainingSeconds = remaining,
             StartTimeUtc = s.StartTimeUtc,
             EndTimeUtc = s.EndTimeUtc,

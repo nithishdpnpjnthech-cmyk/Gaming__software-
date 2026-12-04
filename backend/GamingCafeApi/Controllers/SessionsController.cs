@@ -4,6 +4,7 @@ using System.Security.Claims;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using GamingCafe.Api.Interfaces;
 using GamingCafe.Api.Services;
 using GamingCafe.Shared.DTOs;
 
@@ -36,6 +37,10 @@ public class SessionsController : ControllerBase
             var adminId = GetCurrentUserId();
             var session = await _sessionService.StartSessionAsync(request, adminId);
             return Ok(session);
+        }
+        catch (SessionConflictException ex)
+        {
+            return Conflict(new { message = ex.Message });
         }
         catch (InvalidOperationException ex)
         {
@@ -90,6 +95,10 @@ public class SessionsController : ControllerBase
         {
             return NotFound(new { message = ex.Message });
         }
+        catch (SessionConflictException ex)
+        {
+            return Conflict(new { message = ex.Message });
+        }
         catch (InvalidOperationException ex)
         {
             return BadRequest(new { message = ex.Message });
@@ -108,6 +117,10 @@ public class SessionsController : ControllerBase
         catch (KeyNotFoundException ex)
         {
             return NotFound(new { message = ex.Message });
+        }
+        catch (SessionConflictException ex)
+        {
+            return Conflict(new { message = ex.Message });
         }
         catch (InvalidOperationException ex)
         {
@@ -128,6 +141,14 @@ public class SessionsController : ControllerBase
         {
             return NotFound(new { message = ex.Message });
         }
+        catch (SessionConflictException ex)
+        {
+            return Conflict(new { message = ex.Message });
+        }
+        catch (ArgumentException ex)
+        {
+            return BadRequest(new { message = ex.Message });
+        }
         catch (InvalidOperationException ex)
         {
             return BadRequest(new { message = ex.Message });
@@ -147,6 +168,10 @@ public class SessionsController : ControllerBase
         {
             return NotFound(new { message = ex.Message });
         }
+        catch (SessionConflictException ex)
+        {
+            return Conflict(new { message = ex.Message });
+        }
     }
 
     [Authorize(Roles = "SUPER_ADMIN,ADMIN")]
@@ -162,6 +187,10 @@ public class SessionsController : ControllerBase
         catch (KeyNotFoundException ex)
         {
             return NotFound(new { message = ex.Message });
+        }
+        catch (SessionConflictException ex)
+        {
+            return Conflict(new { message = ex.Message });
         }
         catch (InvalidOperationException ex)
         {
@@ -242,7 +271,19 @@ public class SessionsController : ControllerBase
             var result = await _sessionService.RequestExtensionAsync(id, request.AdditionalMinutes);
             return Ok(result);
         }
-        catch (Exception ex)
+        catch (KeyNotFoundException ex)
+        {
+            return NotFound(new { message = ex.Message });
+        }
+        catch (SessionConflictException ex)
+        {
+            return Conflict(new { message = ex.Message });
+        }
+        catch (ArgumentException ex)
+        {
+            return BadRequest(new { message = ex.Message });
+        }
+        catch (InvalidOperationException ex)
         {
             return BadRequest(new { message = ex.Message });
         }
@@ -265,7 +306,19 @@ public class SessionsController : ControllerBase
             var result = await _sessionService.ReviewExtensionRequestAsync(requestId, review, adminId);
             return Ok(result);
         }
-        catch (Exception ex)
+        catch (KeyNotFoundException ex)
+        {
+            return NotFound(new { message = ex.Message });
+        }
+        catch (SessionConflictException ex)
+        {
+            return Conflict(new { message = ex.Message });
+        }
+        catch (ArgumentException ex)
+        {
+            return BadRequest(new { message = ex.Message });
+        }
+        catch (InvalidOperationException ex)
         {
             return BadRequest(new { message = ex.Message });
         }
