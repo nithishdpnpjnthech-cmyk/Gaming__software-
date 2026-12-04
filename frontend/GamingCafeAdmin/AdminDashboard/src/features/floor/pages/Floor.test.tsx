@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, getNodeText, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { AxiosError } from "axios";
 import { MemoryRouter } from "react-router-dom";
@@ -68,6 +68,21 @@ describe("Live floor pending PC reviews", () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it.each([
+    { hostname: null, expected: "Unavailable" },
+    { hostname: "", expected: "Unavailable" },
+    { hostname: "  ", expected: "Unavailable" },
+    { hostname: "  waiting-host  ", expected: "waiting-host" },
+  ])("renders Hostname for $hostname", async ({ hostname, expected }) => {
+    vi.mocked(devices.pending).mockResolvedValue([{ ...pending[0], hostname }]);
+    show();
+
+    const table = within(await screen.findByRole("table"));
+    const hostnameColumn = table.getAllByRole("columnheader").indexOf(table.getByRole("columnheader", { name: "Hostname" }));
+    const row = within(await table.findByRole("row", { name: /Waiting PC/ }));
+    expect(getNodeText(row.getAllByRole("cell")[hostnameColumn])).toBe(expected);
   });
 
   it("shows Loading... until inventory arrives", async () => {

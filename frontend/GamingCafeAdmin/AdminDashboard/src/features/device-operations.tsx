@@ -220,7 +220,7 @@ export function PendingPcReviewPanel() {
     {pending.data && pending.data.length > 0 && <DataTable rows={pending.data} columns={[
       { label: "Device name", value: device => device.displayName },
       { label: "Device code", value: device => device.deviceCode },
-      { label: "Hostname", value: device => device.hostname ?? "Unavailable" },
+      { label: "Hostname", value: device => device.hostname?.trim() || "Unavailable" },
       { label: "Last seen", value: device => {
         if (inventory.isFetching && inventory.data === undefined) return "Loading...";
         const inventoryDevice = byId.get(device.id);

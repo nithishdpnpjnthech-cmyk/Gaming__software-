@@ -37,7 +37,7 @@ public class DeviceRegistrationTests
         {
             DeviceCode = "PC-TEST01",
             DisplayName = "Gaming Station 01",
-            Hostname = "DESKTOP-TEST",
+            Hostname = "  DESKTOP-TEST  ",
             AgentVersion = "1.0.0",
             CertificateThumbprint = "A1B2C3D4E5F67890",
             CertificateSerialNumber = "12345",
@@ -56,8 +56,60 @@ public class DeviceRegistrationTests
         var saved = await db.Devices.Include(d => d.Credentials).FirstOrDefaultAsync(d => d.Id == result.BackendDeviceId);
         saved.Should().NotBeNull();
         saved!.RegistrationStatus.Should().Be("PENDING");
+        saved.Hostname.Should().Be("DESKTOP-TEST");
         saved.Credentials.Should().HaveCount(1);
         saved.Credentials.First().CredentialStatus.Should().Be("PENDING");
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData(" \t ")]
+    public async Task RegisterDevice_WithoutUsableHostname_SavesNull(string? hostname)
+    {
+        using var db = CreateInMemoryDbContext();
+        var service = new DeviceService(new DeviceRepository(db), new LogRepository(db));
+
+        var result = await service.RegisterDeviceAsync(new DeviceRegistrationRequestDto
+        {
+            DeviceCode = "PC-TEST02",
+            DisplayName = "Gaming Station 02",
+            CertificateThumbprint = "A1B2C3D4E5F67890",
+            Hostname = hostname
+        });
+
+        result.RegistrationStatus.Should().Be(RegistrationStatuses.Pending);
+        var saved = await db.Devices.AsNoTracking().SingleAsync(d => d.Id == result.BackendDeviceId);
+        saved.Hostname.Should().BeNull();
+    }
+
+    [Theory]
+    [InlineData(null, "DESKTOP-TEST")]
+    [InlineData("", "DESKTOP-TEST")]
+    [InlineData(" \t ", "DESKTOP-TEST")]
+    [InlineData("  DESKTOP-RENAMED  ", "DESKTOP-RENAMED")]
+    public async Task RegisterDevice_WithExistingPendingIdentity_UpdatesOnlyUsableHostname(string? hostname, string expected)
+    {
+        using var db = CreateInMemoryDbContext();
+        var service = new DeviceService(new DeviceRepository(db), new LogRepository(db));
+        var request = new DeviceRegistrationRequestDto
+        {
+            DeviceCode = "PC-TEST03",
+            DisplayName = "Gaming Station 03",
+            CertificateThumbprint = "A1B2C3D4E5F67890",
+            Hostname = "DESKTOP-TEST"
+        };
+        var first = await service.RegisterDeviceAsync(request);
+
+        request.Hostname = hostname;
+        var repeated = await service.RegisterDeviceAsync(request);
+
+        repeated.BackendDeviceId.Should().Be(first.BackendDeviceId);
+        repeated.RegistrationStatus.Should().Be(RegistrationStatuses.Pending);
+        var saved = await db.Devices.AsNoTracking().Include(d => d.Credentials).SingleAsync(d => d.Id == first.BackendDeviceId);
+        saved.Hostname.Should().Be(expected);
+        saved.EnrollmentRevision.Should().Be(1);
+        saved.Credentials.Should().ContainSingle().Which.CertificateThumbprint.Should().Be(request.CertificateThumbprint);
     }
 
     [Fact]

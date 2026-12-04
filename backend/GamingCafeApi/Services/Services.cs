@@ -302,6 +302,7 @@ public class DeviceService : IDeviceService
 
     public async Task<DeviceRegistrationResponseDto> RegisterDeviceAsync(DeviceRegistrationRequestDto request, CancellationToken ct = default)
     {
+        var hostname = string.IsNullOrWhiteSpace(request.Hostname) ? null : request.Hostname.Trim();
         var existing = await _deviceRepo.GetByCodeAsync(request.DeviceCode, ct);
         if (existing != null)
         {
@@ -325,7 +326,7 @@ public class DeviceService : IDeviceService
 
             // Update registration details if pending or rejected
             existing.DisplayName = request.DisplayName;
-            existing.Hostname = request.Hostname;
+            existing.Hostname = hostname ?? existing.Hostname;
             existing.HardwareFingerprintHash = request.HardwareFingerprintHash;
             existing.AgentVersion = request.AgentVersion;
             var resubmitted = existing.RegistrationStatus == RegistrationStatuses.Rejected;
@@ -357,7 +358,7 @@ public class DeviceService : IDeviceService
             Id = Guid.NewGuid(),
             DeviceCode = request.DeviceCode.ToUpper(),
             DisplayName = request.DisplayName,
-            Hostname = request.Hostname,
+            Hostname = hostname,
             HardwareFingerprintHash = request.HardwareFingerprintHash,
             AgentVersion = request.AgentVersion,
             RegistrationStatus = RegistrationStatuses.Pending,
