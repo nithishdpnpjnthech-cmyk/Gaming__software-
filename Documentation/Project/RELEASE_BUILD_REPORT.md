@@ -8,6 +8,34 @@ Production configuration is generated only by `Install-Server.ps1`, which requir
 
 The builder refuses to overwrite an existing release directory; requires a .NET 10 SDK before it creates output; passes the just-published Agent payload to the Setup Wizard; checks the real `GamingCafeAgentSetup-x64.exe` output; packages the Agent connection template; validates x64 PE artifacts; removes `appsettings.Development.json`; rejects development seed/settings/private-key patterns in production configuration; then generates and re-verifies `SHA256SUMS.txt`.
 
-Current status: **BLOCKED**. This workspace has no .NET SDK, so .NET source/tests cannot be rerun and a fresh executable release/checksum manifest cannot be produced. The builder preflight was run and correctly stopped without creating an output directory. The frontend tests (2) and production build passed. The existing candidate must not be installed because it predates these fixes and lacks release-gate evidence.
+## Release preflight and provenance
+
+The builder requires the .NET 10 SDK and EF CLI, Node/npm with the locked
+frontend dependencies, and the win-x64 runtime assets. It records the full
+Git base commit, whether the working tree is dirty, and a SHA-256 fingerprint
+of Git-tracked and unignored untracked source paths and their on-disk contents
+in `SOURCE-MANIFEST.json`. The builder compares source fingerprints before and
+after packaging. The fingerprint does not cover ignored files, external
+dependencies, or environment inputs. Review those inputs separately on the
+controlled build host. `SHA256SUMS.txt` covers every packaged file except
+itself, including the source manifest.
+
+The offline migration gate compares the embedded API resources for scripts
+06 (branch), 07 (stations), 08 (outbox and maintenance), and 09 (enrollment
+revision) against the packaged SQL files. It generates EF migration SQL with
+a non-routable placeholder database hostname and checks the migration history
+order and required DDL. This is a packaging check. An approved restore and a
+clean target are still needed to exercise the bundle executable.
+
+The recursive package scan rejects known development, identity and key files,
+loopback and in-memory database configuration, recognized plaintext secret
+assignments, connection strings, PEM private keys, and common token formats.
+Placeholder-only configuration templates are supported. Operational examples
+in documentation are excluded from the generic endpoint and connection
+patterns. Findings report relative paths and categories without printing
+matched content. Pattern matching cannot establish that a release is
+secret-free. Unrecognized names, encoded or split values, generated secrets,
+unusual file encodings, and contents of binaries, archives, images or Office
+documents require separate review or scanning on the release host.
 
 Verification labels are finalized only after the build command, test suite, package inspection, isolated PostgreSQL migration, and any local TLS/WSS run complete. Physical two-PC acceptance is deliberately reported separately and cannot be inferred from this build.
