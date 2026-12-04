@@ -1,0 +1,206 @@
+using FluentAssertions;
+using GamingCafe.Api.Data;
+using GamingCafe.Api.Hubs;
+using GamingCafe.Api.Models;
+using GamingCafe.Api.Services;
+using GamingCafe.Shared.DTOs;
+using Microsoft.AspNetCore.SignalR;
+using Microsoft.EntityFrameworkCore;
+
+namespace GamingCafe.Api.Tests;
+
+public class BusinessModulesTests
+{
+    private static GamingCafeDbContext CreateDb()
+    {
+        var opts = new DbContextOptionsBuilder<GamingCafeDbContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString())
+            .Options;
+        return new GamingCafeDbContext(opts);
+    }
+
+    [Fact]
+    public async Task CashDrawer_OpenMoveClose_PreventsDuplicateAndTracksDiscrepancy()
+    {
+        await using var db = CreateDb();
+        var user = new User { Id = Guid.NewGuid(), Username = "cashier", Email = "c@test.local", PasswordHash = "x" };
+        db.Users.Add(user);
+        await db.SaveChangesAsync();
+
+        var svc = new CashDrawerService(db);
+        var shift = await svc.OpenShiftAsync(500m, "Morning shift", user.Id);
+        await FluentActions.Invoking(() => svc.OpenShiftAsync(100m, null, user.Id)).Should().ThrowAsync<InvalidOperationException>();
+
+        await svc.RecordMovementAsync(shift.Id, "ADDITION", 200m, "Float top-up", user.Id);
+        await svc.RecordMovementAsync(shift.Id, "WITHDRAWAL", 50m, "Courier tip", user.Id);
+
+        var closed = await svc.CloseShiftAsync(shift.Id, 640m, "End of shift", user.Id);
+        closed.Status.Should().Be("CLOSED");
+        closed.ExpectedClosingCash.Should().Be(650m);
+        closed.ActualClosingCash.Should().Be(640m);
+        closed.Discrepancy.Should().Be(-10m);
+
+        await FluentActions.Invoking(() => svc.RecordMovementAsync(shift.Id, "ADDITION", 10m, "Late", user.Id)).Should().ThrowAsync<InvalidOperationException>();
+    }
+
+    [Fact]
+    public async Task Expenses_And_Offers_EnforceValidationAndPreventNegativeTotals()
+    {
+        await using var db = CreateDb();
+        var staff = Guid.NewGuid();
+        var expSvc = new ExpenseService(db);
+        var cat = await expSvc.CreateCategoryAsync("Electricity", staff);
+        var exp = await expSvc.CreateExpenseAsync(cat.Id, 1200m, "Monthly bill", DateTime.UtcNow, staff);
+        var rev = await expSvc.ReverseExpenseAsync(exp.Id, "Duplicate entry", staff);
+        rev.Status.Should().Be("REVERSED");
+        await FluentActions.Invoking(() => expSvc.ReverseExpenseAsync(exp.Id, "Again", staff)).Should().ThrowAsync<InvalidOperationException>();
+
+        var session = new GamingSession { Id = Guid.NewGuid(), DeviceId = Guid.NewGuid(), SessionStatus = "ACTIVE", PaymentStatus = "PENDING" };
+        var invoice = new SessionInvoice { Id = Guid.NewGuid(), SessionId = session.Id, InvoiceNumber = "INV-OFF-1", Subtotal = 100m, TotalAmount = 100m, InvoiceStatus = "ISSUED" };
+        db.GamingSessions.Add(session);
+        db.SessionInvoices.Add(invoice);
+        await db.SaveChangesAsync();
+
+        var offerSvc = new OfferService(db);
+        var offer = await offerSvc.CreateOfferAsync("Flat 150", "FLAT150", "FIXED", 150m, DateTime.UtcNow.AddDays(-1), DateTime.UtcNow.AddDays(1), staff);
+        var app = await offerSvc.ApplyOfferToInvoiceAsync(invoice.Id, offer.Code, staff);
+        app.DiscountAmount.Should().Be(100m);
+        (await db.SessionInvoices.FindAsync(invoice.Id))!.TotalAmount.Should().Be(0m);
+        await FluentActions.Invoking(() => offerSvc.ApplyOfferToInvoiceAsync(invoice.Id, offer.Code, staff)).Should().ThrowAsync<InvalidOperationException>();
+    }
+
+    [Fact]
+    public async Task Pos_OrderAndCancel_UpdatesInventoryTransactionallyAndPreventsNegativeStock()
+    {
+        await using var db = CreateDb();
+        var staff = Guid.NewGuid();
+        var pos = new PosService(db);
+        var cat = await pos.CreateCategoryAsync("Snacks", staff);
+        var prod = await pos.CreateProductAsync(cat.Id, "Cold Brew", 110m, 5, true, staff);
+
+        await FluentActions.Invoking(() => pos.CreateOrderAsync([(prod.Id, 6)], "CASH", null, null, staff)).Should().ThrowAsync<InvalidOperationException>();
+
+        var order = await pos.CreateOrderAsync([(prod.Id, 2)], "CASH", null, null, staff);
+        order.TotalAmount.Should().Be(220m);
+        (await db.PosProducts.FindAsync(prod.Id))!.StockQuantity.Should().Be(3);
+
+        var cancelled = await pos.CancelOrderAsync(order.Id, "Customer changed mind", staff);
+        cancelled.PaymentStatus.Should().Be("CANCELLED");
+        (await db.PosProducts.FindAsync(prod.Id))!.StockQuantity.Should().Be(5);
+        (await db.PosStockMovements.CountAsync()).Should().Be(3); // RESTOCK + SALE + REVERSAL
+    }
+
+    [Fact]
+    public async Task Bookings_Games_And_Tournaments_EnforceOverlapAndLimits()
+    {
+        await using var db = CreateDb();
+        var staff = Guid.NewGuid();
+        var customer = new Customer { Id = Guid.NewGuid(), CustomerCode = "C-1", Name = "Player One", IsActive = true };
+        var device = new Device { Id = Guid.NewGuid(), DeviceCode = "PC-10", DisplayName = "PC 10", RegistrationStatus = "APPROVED" };
+        db.Customers.Add(customer);
+        db.Devices.Add(device);
+        await db.SaveChangesAsync();
+
+        var sessionSvc = new StubSessionService();
+        var bookingSvc = new BookingService(db, sessionSvc);
+        var start = DateTime.UtcNow.AddHours(2);
+        var booking = await bookingSvc.CreateBookingAsync(customer.Id, device.Id, start, 60, "VIP", staff);
+        await FluentActions.Invoking(() => bookingSvc.CreateBookingAsync(customer.Id, device.Id, start.AddMinutes(30), 60, null, staff))
+            .Should().ThrowAsync<InvalidOperationException>();
+
+        await bookingSvc.ConfirmBookingAsync(booking.Id, staff);
+        var (converted, session) = await bookingSvc.ConvertToSessionAsync(booking.Id, staff);
+        converted.Status.Should().Be("CONVERTED");
+        converted.ConvertedSessionId.Should().Be(session.Id);
+
+        var gameSvc = new GameLibraryService(db);
+        var game = await gameSvc.CreateGameAsync("Valorant", "FPS", "Riot Games", true, [device.Id], staff);
+        (await gameSvc.ListGamesAsync("val", "FPS", true)).Should().ContainSingle();
+
+        var tourSvc = new TournamentService(db);
+        var tour = await tourSvc.CreateTournamentAsync("Weekend Cup", game.Id, DateTime.UtcNow.AddDays(1), 1, staff);
+        var p1 = await tourSvc.RegisterParticipantAsync(tour.Id, customer.Id, "Player One", staff);
+        await FluentActions.Invoking(() => tourSvc.RegisterParticipantAsync(tour.Id, null, "Player Two", staff))
+            .Should().ThrowAsync<InvalidOperationException>();
+        var finished = await tourSvc.RecordResultAsync(tour.Id, p1.Id, "2-0 Finals", staff);
+        finished.Status.Should().Be("COMPLETED");
+        finished.WinnerParticipantId.Should().Be(p1.Id);
+    }
+
+    [Fact]
+    public async Task ArenaActions_TransferAndMessaging_ValidateConnectivityAndRecordTruthfully()
+    {
+        await using var db = CreateDb();
+        var staff = Guid.NewGuid();
+        var fromDevice = new Device { Id = Guid.NewGuid(), DeviceCode = "PC-A", DisplayName = "PC A", RegistrationStatus = "APPROVED" };
+        var toDevice = new Device { Id = Guid.NewGuid(), DeviceCode = "PC-B", DisplayName = "PC B", RegistrationStatus = "APPROVED" };
+        var session = new GamingSession { Id = Guid.NewGuid(), DeviceId = fromDevice.Id, CustomerName = "Gamer", SessionStatus = "ACTIVE", AllocatedDurationMinutes = 60, EndTimeUtc = DateTime.UtcNow.AddMinutes(45) };
+        db.Devices.AddRange(fromDevice, toDevice);
+        db.GamingSessions.Add(session);
+        await db.SaveChangesAsync();
+
+        var tracker = new DeviceConnectionTracker();
+        var arena = new ArenaActionsService(db, new NoopHubContext(), tracker);
+
+        // Offline destination fails transfer, and offline message records FAILED truthfully
+        await FluentActions.Invoking(() => arena.TransferSessionAsync(session.Id, toDevice.Id, "Mouse issue", staff))
+            .Should().ThrowAsync<InvalidOperationException>();
+        var failedMsg = await arena.SendPlayerMessageAsync(toDevice.Id, "Hello!", staff);
+        failedMsg.DeliveryStatus.Should().Be("FAILED");
+
+        // Connected destination succeeds transfer & message
+        tracker.Add("conn-b", toDevice.Id);
+        var transfer = await arena.TransferSessionAsync(session.Id, toDevice.Id, "Mouse issue", staff);
+        transfer.ToDeviceId.Should().Be(toDevice.Id);
+        (await db.GamingSessions.FindAsync(session.Id))!.DeviceId.Should().Be(toDevice.Id);
+
+        var okMsg = await arena.SendPlayerMessageAsync(toDevice.Id, "Enjoy PC B!", staff);
+        okMsg.DeliveryStatus.Should().Be("DELIVERED");
+    }
+
+    private sealed class StubSessionService : IGamingSessionService
+    {
+        public Task<GamingSessionDto> StartSessionAsync(StartSessionRequestDto request, Guid adminUserId, CancellationToken ct = default) =>
+            Task.FromResult(new GamingSessionDto { Id = Guid.NewGuid(), DeviceId = request.DeviceId, CustomerName = request.CustomerName, SessionStatus = "ACTIVE" });
+        public Task<GamingSessionDto?> GetSessionByIdAsync(Guid sessionId, CancellationToken ct = default) => throw new NotImplementedException();
+        public Task<GamingSessionDto?> GetActiveSessionForDeviceAsync(Guid deviceId, CancellationToken ct = default) => throw new NotImplementedException();
+        public Task<List<GamingSessionDto>> GetAllSessionsAsync(string? status = null, int limit = 100, CancellationToken ct = default) => throw new NotImplementedException();
+        public Task<List<GamingSessionDto>> GetActiveSessionsAsync(CancellationToken ct = default) => throw new NotImplementedException();
+        public Task<GamingSessionDto> PauseSessionAsync(Guid sessionId, Guid adminUserId, CancellationToken ct = default) => throw new NotImplementedException();
+        public Task<GamingSessionDto> ResumeSessionAsync(Guid sessionId, Guid adminUserId, CancellationToken ct = default) => throw new NotImplementedException();
+        public Task<GamingSessionDto> ExtendSessionAsync(Guid sessionId, ExtendSessionRequestDto request, Guid adminUserId, CancellationToken ct = default) => throw new NotImplementedException();
+        public Task<GamingSessionDto> EndSessionAsync(Guid sessionId, Guid adminUserId, string reason = "ADMIN_ENDED", CancellationToken ct = default) => throw new NotImplementedException();
+        public Task<GamingSessionDto> CancelSessionAsync(Guid sessionId, Guid adminUserId, string reason = "ADMIN_CANCELLED", CancellationToken ct = default) => throw new NotImplementedException();
+        public Task<GamingSessionDto> ApplyDiscountAsync(Guid sessionId, ApplyDiscountRequestDto request, Guid adminUserId, CancellationToken ct = default) => throw new NotImplementedException();
+        public Task<List<SessionPackageDto>> GetPackagesAsync(CancellationToken ct = default) => throw new NotImplementedException();
+        public Task<List<SessionRateDto>> GetRatesAsync(CancellationToken ct = default) => throw new NotImplementedException();
+        public Task<List<SessionEventDto>> GetSessionEventsAsync(Guid sessionId, CancellationToken ct = default) => throw new NotImplementedException();
+        public Task<PriceCalculationResultDto> CalculatePriceAsync(string pricingType, int durationMinutes, Guid? packageId = null, decimal discountAmount = 0, CancellationToken ct = default) => throw new NotImplementedException();
+        public Task<SessionExtensionRequestDto> RequestExtensionAsync(Guid deviceId, int additionalMinutes, CancellationToken ct = default) => throw new NotImplementedException();
+        public Task<List<SessionExtensionRequestDto>> GetPendingExtensionRequestsAsync(CancellationToken ct = default) => throw new NotImplementedException();
+        public Task<SessionExtensionRequestDto> ReviewExtensionRequestAsync(Guid requestId, ReviewExtensionRequestDto request, Guid adminUserId, CancellationToken ct = default) => throw new NotImplementedException();
+        public Task SyncSessionTimersAsync(CancellationToken ct = default) => throw new NotImplementedException();
+    }
+
+    private sealed class NoopHubContext : IHubContext<AgentHub>
+    {
+        public IHubClients Clients => new NoopClients();
+        public IGroupManager Groups => throw new NotImplementedException();
+        private sealed class NoopClients : IHubClients
+        {
+            public IClientProxy Group(string groupName) => new NoopProxy();
+            public IClientProxy All => new NoopProxy();
+            public IClientProxy AllExcept(IReadOnlyList<string> excludedConnectionIds) => new NoopProxy();
+            public IClientProxy Client(string connectionId) => new NoopProxy();
+            public IClientProxy Clients(IReadOnlyList<string> connectionIds) => new NoopProxy();
+            public IClientProxy GroupExcept(string groupName, IReadOnlyList<string> excludedConnectionIds) => new NoopProxy();
+            public IClientProxy Groups(IReadOnlyList<string> groupNames) => new NoopProxy();
+            public IClientProxy User(string userId) => new NoopProxy();
+            public IClientProxy Users(IReadOnlyList<string> userIds) => new NoopProxy();
+        }
+        private sealed class NoopProxy : IClientProxy
+        {
+            public Task SendCoreAsync(string method, object?[] args, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        }
+    }
+}

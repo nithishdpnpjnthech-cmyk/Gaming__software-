@@ -151,8 +151,18 @@ builder.Services.AddScoped<IPricingEngine, PricingEngine>();
 builder.Services.AddScoped<IGamingSessionService, GamingSessionService>();
 builder.Services.AddScoped<BillingService>();
 builder.Services.AddScoped<CustomerService>();
+builder.Services.AddScoped<CashDrawerService>();
+builder.Services.AddScoped<ExpenseService>();
+builder.Services.AddScoped<OfferService>();
+builder.Services.AddScoped<PosService>();
+builder.Services.AddScoped<BookingService>();
+builder.Services.AddScoped<GameLibraryService>();
+builder.Services.AddScoped<TournamentService>();
+builder.Services.AddScoped<ArenaActionsService>();
 
 // Hosted Services
+builder.Services.AddScoped<DatabaseSchemaCompatibility>();
+builder.Services.AddHostedService<DatabaseSchemaStartupGuard>();
 builder.Services.AddHostedService<DeviceTimeoutBackgroundService>();
 builder.Services.AddHostedService<GamingCafe.Api.BackgroundServices.SessionTimerBackgroundService>();
 builder.Services.AddHostedService<NotificationOutboxDispatcher>();
@@ -302,7 +312,8 @@ if (builder.Configuration["DataProtection:KeyRingPath"] is { Length: > 0 } keyRi
     builder.Services.AddDataProtection().PersistKeysToFileSystem(directory).ProtectKeysWithDpapi();
 }
 
-builder.Services.AddControllers();
+builder.Services.AddControllers()
+    .AddJsonOptions(o => o.JsonSerializerOptions.ReferenceHandler = System.Text.Json.Serialization.ReferenceHandler.IgnoreCycles);
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddOpenApi();
 

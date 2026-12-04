@@ -119,6 +119,8 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
         {
             await db.Database.ExecuteSqlInterpolatedAsync(
                 $"DELETE FROM maintenance_audit_events WHERE device_id = {deviceId}");
+            await db.Database.ExecuteSqlInterpolatedAsync(
+                $"DELETE FROM stations WHERE device_id = {deviceId}");
             db.Devices.Remove(device);
             await db.SaveChangesAsync();
         }
@@ -351,7 +353,22 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
     }
 
     [Fact]
-    public async Task UnknownDeviceJwt_IsRejectedFromAdminSessionsController()
+    public async Task UnknownDeviceJwt_IsUnauthorizedFromAdminSessionsController()
+    {
+        using var client = _factory.CreateClient();
+        var jwt = _factory.Services.GetRequiredService<IJwtTokenService>();
+        var unknown = new Device { Id = Guid.NewGuid(), DeviceCode = "UNKNOWN" };
+        var thumbprint = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+        client.DefaultRequestHeaders.Authorization = new("Bearer", jwt.GenerateDeviceToken(unknown, thumbprint));
+        var response = await client.PostAsJsonAsync("/api/sessions/start", new StartSessionRequestDto
+        {
+            DeviceId = Guid.NewGuid(), CustomerName = "Attacker", DurationMinutes = 60, PricingType = "HOURLY"
+        });
+        response.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+    }
+
+    [Fact]
+    public async Task ValidDeviceJwt_IsForbiddenFromAdminSessionsController()
     {
         var client = _factory.CreateClient();
         using var scope = _factory.Services.CreateScope();
@@ -386,7 +403,7 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
             PricingType = "HOURLY"
         });
 
-        resp.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        resp.StatusCode.Should().Be(HttpStatusCode.Forbidden);
     }
 
     [Fact]

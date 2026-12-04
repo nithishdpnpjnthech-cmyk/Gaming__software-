@@ -550,6 +550,16 @@ public class AgentWorkerService : BackgroundService
             }
         }));
 
+        connection.On<System.Text.Json.JsonElement>("PlayerMessage", payload => HandleSessionEventAsync(async () =>
+        {
+            string message = payload.TryGetProperty("message", out var msgProp) ? (msgProp.GetString() ?? string.Empty) : string.Empty;
+            if (!string.IsNullOrWhiteSpace(message))
+            {
+                _logger.LogInformation("Forwarding admin PlayerMessage to LockScreen companion.");
+                await _ipcServer.BroadcastMessageAsync("PLAYER_MESSAGE", new { message });
+            }
+        }));
+
         _hubConnection.On<System.Text.Json.JsonElement>("DeviceRevoked", async payload =>
         {
             _logger.LogWarning("The server revoked this device credential; closing the SignalR connection.");

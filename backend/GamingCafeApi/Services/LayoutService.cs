@@ -87,6 +87,10 @@ public sealed class LayoutService(GamingCafeDbContext db, LayoutRepository repos
         decimal x, decimal y, decimal width, decimal height, Guid actor, CancellationToken ct) =>
         MutateAsync(layoutId, revision, actor, "STATION_SAVED", stationId, null, (layout, station, _) =>
         {
+            if (layout.Stations.Any(other => other.Id != stationId &&
+                other.X < x + width && x < other.X + other.Width &&
+                other.Y < y + height && y < other.Y + other.Height))
+                return Task.FromResult(new LayoutMutationResult(409));
             if (station == null)
             {
                 station = new PcStation { LayoutId = layoutId };
@@ -105,6 +109,7 @@ public sealed class LayoutService(GamingCafeDbContext db, LayoutRepository repos
     public Task<LayoutMutationResult> DeleteStationAsync(Guid layoutId, Guid stationId, long revision, Guid actor, CancellationToken ct) =>
         MutateAsync(layoutId, revision, actor, "STATION_DELETED", stationId, null, (_, station, _) =>
         {
+            if (station!.DeviceId != null) return Task.FromResult(new LayoutMutationResult(409));
             repository.Remove(station!);
             return Task.FromResult(new LayoutMutationResult(204));
         }, ct);

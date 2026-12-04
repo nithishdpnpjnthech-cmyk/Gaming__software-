@@ -42,6 +42,9 @@ public sealed class K01LayoutTests(WebApplicationFactory<Program> factory) : ICl
         var second = await GetCreatedId(await admin.PostAsJsonAsync(path, create, ct), ct);
         var a = await AddStation(first, 1);
         var b = await AddStation(second, 1);
+        var overlap = await admin.PostAsJsonAsync($"{path}/{first}/stations",
+            new { name = "Overlap", x = 2, y = 3, width = 10, height = 10, revision = 2 }, ct);
+        Assert.Equal(HttpStatusCode.Conflict, overlap.StatusCode);
         var duplicate = await admin.PostAsJsonAsync($"{path}/{first}/stations",
             new { name = "PC-1", x = 1, y = 2, width = 10, height = 10, revision = 2 }, ct);
         Assert.Equal(HttpStatusCode.Conflict, duplicate.StatusCode);
@@ -83,6 +86,7 @@ public sealed class K01LayoutTests(WebApplicationFactory<Program> factory) : ICl
         Assert.Equal(device.Id, persisted.GetProperty("deviceId").GetGuid());
         Assert.False(persisted.GetProperty("isOnline").GetBoolean());
         Assert.Equal(12, persisted.GetProperty("width").GetDecimal());
+        Assert.Equal(HttpStatusCode.Conflict, (await admin.DeleteAsync($"{path}/{targetLayout}/stations/{targetStation}?revision=4", ct)).StatusCode);
 
         Assert.Equal(HttpStatusCode.OK, (await admin.PostAsync($"/api/devices/approvals/{device.Id}/revoke", null, ct)).StatusCode);
         var revoked = (await admin.GetFromJsonAsync<JsonElement>($"{path}/{targetLayout}/status", ct)).GetProperty("stations")[0];

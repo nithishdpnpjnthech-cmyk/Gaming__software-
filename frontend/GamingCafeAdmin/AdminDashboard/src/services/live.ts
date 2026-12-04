@@ -91,16 +91,23 @@ export function subscribeToLiveUpdates(hub: HubConnection, cache: QueryClient, s
     let disposed = false;
     let refreshTimer: number | undefined;
     let refreshInventory = false;
+    let refreshLayout = false;
     const invalidate = () => {
       if (disposed || refreshTimer !== undefined) return;
       refreshTimer = window.setTimeout(() => {
         refreshTimer = undefined;
         if (disposed) return;
         if (refreshInventory) { refreshInventory = false; void cache.invalidateQueries({ queryKey: deviceOperationsKeys.devices }); }
+        if (refreshLayout) {
+          refreshLayout = false;
+          void cache.invalidateQueries({ queryKey: ["server-layouts"] });
+          void cache.invalidateQueries({ queryKey: ["server-layout"] });
+        }
         void cache.invalidateQueries({ queryKey: ["cafe"] });
       }, 1000);
     };
     const invalidateDevices = () => { if (!disposed) { refreshInventory = true; invalidate(); } };
+    const invalidateLayout = () => { if (!disposed) { refreshLayout = true; invalidate(); } };
     const invalidateEnrollment = () => {
       if (disposed) return;
       void cache.invalidateQueries({ queryKey: deviceOperationsKeys.pending });
@@ -128,6 +135,7 @@ export function subscribeToLiveUpdates(hub: HubConnection, cache: QueryClient, s
     refreshEvents.filter(event => !presence.includes(event)).forEach(event => hub.on(event, invalidate));
     presence.forEach(event => hub.on(event, invalidateDevices));
     hub.on("DeviceEnrollmentChanged", invalidateEnrollment);
+    hub.on("LayoutChanged", invalidateLayout);
     hub.on("HeartbeatReceived", onHeartbeat);
     hub.on("ActiveSessionsUpdated", onActiveSessions);
     const stateChanged = (value: string) => { change(value); if (value === "Connected") invalidateEnrollment(); };
@@ -153,6 +161,7 @@ export function subscribeToLiveUpdates(hub: HubConnection, cache: QueryClient, s
       refreshEvents.filter(event => !presence.includes(event)).forEach(event => hub.off(event, invalidate));
       presence.forEach(event => hub.off(event, invalidateDevices));
       hub.off("DeviceEnrollmentChanged", invalidateEnrollment);
+      hub.off("LayoutChanged", invalidateLayout);
       hub.off("HeartbeatReceived", onHeartbeat);
       hub.off("ActiveSessionsUpdated", onActiveSessions);
       unsubscribe?.();
@@ -220,6 +229,27 @@ export async function loadLiveCafe(data: Cafe): Promise<Cafe> {
       ? !!settings.data["billing.tax_percent"]?.trim()
       : undefined,
     sessionPayments: payments.data.map(payment => ({ time: Date.parse(payment.time), amount: payment.amount })),
+    // The server currently supplies neither a games library nor cafe notices.
+    // Never mix browser-local demo records into a live snapshot.
+    games: [],
+    notices: [],
+    bookings: [],
+    menu: [],
+    orders: [],
+    staff: [],
+    tournaments: [],
+    plans: [],
+    invoices: [],
+    expenses: [],
+    shifts: [],
+    audit: [],
+    activity: [],
+    activityTimes: [],
+    lastBackup: undefined,
+    settings: {
+      business: typeof settings.data?.cafe_name === "string" ? settings.data.cafe_name.replace(/^"|"$/g, "") : "",
+      hours: "", tax: 0, coupon: "", discount: 0, stationGroups: "", alerts: false,
+    },
     stations,
     floorLayout: [...layout, ...floorLayout(unassigned).filter(zone => zone.rows.length > 0).map(zone => ({ ...zone, id: `live-${zone.id}` }))],
     sessions: records,

@@ -78,7 +78,7 @@ public class K01DeviceLifecycleTests(WebApplicationFactory<Program> factory)
             Assert.Equal(HttpStatusCode.Forbidden, (await staff.PostAsync($"{approval}/{action}", null, ct)).StatusCode);
         }
         Assert.Equal(HttpStatusCode.OK, (await admin.PostAsync($"{approval}/approve", null, ct)).StatusCode);
-        Assert.Equal(HttpStatusCode.NotFound, (await admin.PostAsync($"{approval}/reject", null, ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict, (await admin.PostAsync($"{approval}/reject", null, ct)).StatusCode);
 
         var token = jwt.GenerateDeviceToken(new Device { Id = id, DeviceCode = originalCode }, request.CertificateThumbprint);
         deviceClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
@@ -204,7 +204,7 @@ public class K01DeviceLifecycleTests(WebApplicationFactory<Program> factory)
         var results = await Task.WhenAll(admin.PostAsync($"{endpoint}/approve", null, ct),
             admin.PostAsync($"{endpoint}/reject", null, ct));
         Assert.Single(results, result => result.StatusCode == HttpStatusCode.OK);
-        Assert.Single(results, result => result.StatusCode == HttpStatusCode.NotFound);
+        Assert.Single(results, result => result.StatusCode == HttpStatusCode.Conflict);
 
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();

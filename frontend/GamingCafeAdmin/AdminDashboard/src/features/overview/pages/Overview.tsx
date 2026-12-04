@@ -346,7 +346,7 @@ export function Overview({ data }: { data: Cafe }) {
               </li>
             ))}
           </ol>
-          {!data.games.length && <EmptyState title="No games in the library" />}
+          {!data.games.length && <EmptyState title={data.liveSummary ? "Games library unavailable" : "No games in the library"} detail={data.liveSummary ? "The server does not provide game library data." : undefined} />}
         </ChartCard>
       </div>
       <div className="dashboard-grid">

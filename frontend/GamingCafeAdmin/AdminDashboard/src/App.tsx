@@ -46,13 +46,12 @@ import { useCafe } from "./services/cafe";
 import { QueryState } from "../../shared-ui/src/ui";
 import { readApiError, readLoginError } from "../../src/services/api-error";
 import { Food } from "./features/food/pages/Food";
-import { Members } from "./features/members/pages/Members";
 import { Bookings } from "./features/bookings/pages/Bookings";
 import { Games } from "./features/games/pages/Games";
 import { Tournaments } from "./features/tournaments/pages/Tournaments";
-import { StaffPage } from "./features/staff/pages/StaffPage";
 import { Reports } from "./features/reports/pages/Reports";
 import { SettingsPage } from "./features/settings/pages/SettingsPage";
+import { OffersPage } from "./features/settings/pages/OffersPage";
 import { Notifications } from "./features/notifications/pages/Notifications";
 import type { ComponentType, ReactNode } from "react";
 import type { Cafe } from "./types";
@@ -193,7 +192,7 @@ const modules: Module[] = [
     label: "Offers",
     path: "/settings/offers",
     icon: <Megaphone size={17} />,
-    Screen: ({ data }) => <SettingsPage data={data} offersOnly />,
+    Screen: OffersPage,
     allowed: ["Owner"],
   },
   {
@@ -230,7 +229,7 @@ const modules: Module[] = [
     label: "Members",
     path: "/members",
     icon: <Users size={17} />,
-    Screen: Members,
+    Screen: CustomerPage,
   },
   {
     label: "Bookings",
@@ -256,7 +255,7 @@ const modules: Module[] = [
     label: "Staff",
     path: "/staff",
     icon: <UserRoundCog size={17} />,
-    Screen: StaffPage,
+    Screen: UsersPage,
     allowed: ["Owner", "Manager"],
   },
   {
@@ -299,6 +298,7 @@ const deviceModules = [
   { label: "Remote commands", path: "/remote-commands", icon: <Terminal size={17} />, Screen: RemoteCommands },
 ];
 const deviceReadRoles: Role[] = ["Owner", "Manager", "Cashier"];
+const unavailableDemoPaths = new Set<string>();
 
 const navigation = [
   {
@@ -405,7 +405,6 @@ function Dashboard() {
   const query = useCafe();
   const data = query.data;
   const loadError = query.isError ? readApiError(query.error) : undefined;
-  const shift = data?.shifts?.[0];
   const permitted = (module: Module) =>
     !module.allowed || (!!user && module.allowed.includes(user.role));
   const groups = navigation.map(({ label, paths }) => ({
@@ -430,7 +429,7 @@ function Dashboard() {
     ? [
         ...data.members.map((m) => ({
           label: m.name + " · " + m.id,
-          path: "/members/" + m.id,
+          path: "/customers",
         })),
         ...data.stations.map((s) => ({
           label: s.name + " · " + s.status,
@@ -473,11 +472,7 @@ function Dashboard() {
         </select>
       }
       unread={data?.notices.filter((notice) => !notice.read).length ?? 0}
-      shiftLabel={
-        shift && !shift.closed
-          ? "Shift open - Cashier: " + shift.cashier
-          : "Shift closed"
-      }
+      shiftLabel="Shift status unavailable"
       onQuickStart={data ? () => setStarting(true) : undefined}
       quickActions={quickActions}
       searchItems={searchItems}
@@ -490,7 +485,7 @@ function Dashboard() {
         signOut();
       }}
     >
-      <div className="muted" role="status">Admin browser SignalR feed: {connection} · <a href="/operations.html">Backend operations</a> · Unconnected modules use local demo data.</div>
+      <div className="muted" role="status">Admin browser SignalR feed: {connection} · <a href="/operations.html">Backend operations</a></div>
       {data && !query.isError && connection !== "Connected" && (
         <p role="status">Live updates are unavailable. Dashboard data still refreshes through the API.</p>
       )}
@@ -521,7 +516,9 @@ function Dashboard() {
                 path={module.path}
                 element={
                   permitted({ ...module, Screen }) ? (
-                    <Screen data={data} />
+                    unavailableDemoPaths.has(module.path) ? (
+                      <EmptyState title={module.label + " unavailable"} detail="This feature is not connected to the server." />
+                    ) : <Screen data={data} />
                   ) : (
                     <EmptyState
                       title="Access restricted"
@@ -533,7 +530,7 @@ function Dashboard() {
             ))}
             <Route path="/dashboard" element={<Overview data={data} />} />
             <Route path="/login" element={<Navigate to="/" replace />} />
-            <Route path="/members/:id" element={<Members data={data} />} />
+            <Route path="/members/:id" element={<Navigate to="/customers" replace />} />
             <Route path="/floor/:stationId" element={<Floor data={data} />} />
             <Route path="*" element={<EmptyState title="Page not found" detail="Choose a page from the navigation." />} />
           </>

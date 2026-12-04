@@ -119,11 +119,13 @@ export function ArenaTile({
   selected,
   onPick,
   onStop,
+  showRate = true,
 }: {
   item: ArenaStation;
   selected: boolean;
   onPick: (event: MouseEvent) => void;
   onStop: (id: string) => void;
+  showRate?: boolean;
 }) {
   const reduced = useReducedMotion();
   return (
@@ -154,7 +156,7 @@ export function ArenaTile({
           </strong>
           {item.late && <span className="arena-late-note">Heartbeat late</span>}
           <span>{specs(item)}</span>
-          <span>{money(item.zone?.rate ?? 120)}/hr</span>
+          {showRate && <span>{money(item.zone?.rate ?? 120)}/hr</span>}
           {item.status === "In Use" && item.session && (
             <>
               <span>
@@ -193,12 +195,14 @@ export function ArenaPlan({
   selected,
   onPick,
   onStop,
+  showRates = true,
 }: {
   zones: FloorZone[];
   stations: ArenaStation[];
   selected: string[];
   onPick: (id: string, event: MouseEvent) => void;
   onStop: (id: string) => void;
+  showRates?: boolean;
 }) {
   const root = useRef<HTMLDivElement>(null);
   const [walkway, setWalkway] = useState({ width: 1, height: 1, path: "" });
@@ -313,7 +317,7 @@ export function ArenaPlan({
                     ? zone.title
                     : (roomNames[zone.id] ?? zone.title)}
                 </strong>
-                <small>{money(zone.rate)}/hr</small>
+                {showRates && <small>{money(zone.rate)}/hr</small>}
               </div>
               <div className="arena-furniture-grid">
                 {zone.rows
@@ -324,6 +328,7 @@ export function ArenaPlan({
                       <ArenaTile
                         key={item.id}
                         item={item}
+                        showRate={showRates}
                         selected={selected.includes(item.id)}
                         onPick={(event) => onPick(item.id, event)}
                         onStop={onStop}
