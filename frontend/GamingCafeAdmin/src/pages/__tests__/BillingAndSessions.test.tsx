@@ -16,9 +16,11 @@ vi.mock('../../contexts/AuthContext', () => ({
   useAuth: () => ({ user: { id: 'admin-1', username: 'admin', roles: ['ADMIN'] } }),
 }));
 
+const hubHandlers = new Map<string, () => void>();
 vi.mock('../../services/signalr', () => ({
-  getSignalRConnection: () => ({ on: vi.fn(), off: vi.fn() }),
+  getSignalRConnection: () => ({ on: vi.fn((event: string, handler: () => void) => hubHandlers.set(event, handler)), off: vi.fn() }),
   startSignalR: vi.fn().mockResolvedValue(undefined),
+  paymentEvents: ['PaymentConfirmed', 'PaymentFailed', 'RefundConfirmed'],
 }));
 
 describe('BillingPage & SessionsPage', () => {
@@ -26,6 +28,15 @@ describe('BillingPage & SessionsPage', () => {
     vi.clearAllMocks();
     vi.spyOn(window, 'confirm').mockReturnValue(true);
     vi.spyOn(window, 'prompt').mockReturnValue('Customer short on cash');
+  });
+
+  it('BillingPage reloads invoices when a payment event arrives', async () => {
+    (apiClient.get as any).mockResolvedValue({ data: [] });
+    render(<BillingPage />);
+    await waitFor(() => expect(apiClient.get).toHaveBeenCalledTimes(1));
+    expect([...hubHandlers.keys()]).toEqual(expect.arrayContaining(['PaymentConfirmed', 'PaymentFailed', 'RefundConfirmed']));
+    hubHandlers.get('PaymentConfirmed')!();
+    await waitFor(() => expect(apiClient.get).toHaveBeenCalledTimes(2), { timeout: 2000 });
   });
 
   it('BillingPage supports partial cash confirmation and payment failure recording', async () => {

@@ -935,13 +935,15 @@ public class PricingEngine : IPricingEngine
         if (discountAmount < 0) throw new ArgumentException("Discount cannot be negative.", nameof(discountAmount));
 
         var taxJson = await _settingsRepo.GetSettingValueAsync("billing.tax_percent", ct);
+        // There is deliberately no default rate (06_remove_tax_default.sql): the owner must set it.
+        // These messages reach staff in the start-session form, so say where to fix it.
         if (string.IsNullOrWhiteSpace(taxJson))
-            throw new InvalidOperationException("Set billing.tax_percent before calculating prices.");
+            throw new InvalidOperationException("The GST rate is not set. An owner must set the tax rate in Settings before sessions can be priced (billing.tax_percent).");
         decimal taxRate;
         try { taxRate = JsonSerializer.Deserialize<decimal>(taxJson); }
-        catch (JsonException ex) { throw new InvalidOperationException("billing.tax_percent must be a JSON number between 0 and 100.", ex); }
+        catch (JsonException ex) { throw new InvalidOperationException("The GST rate in Settings must be a number between 0 and 100 (billing.tax_percent).", ex); }
         if (taxRate < 0 || taxRate > 100 || decimal.Round(taxRate, 2) != taxRate)
-            throw new InvalidOperationException("billing.tax_percent must be between 0 and 100 with at most two decimal places.");
+            throw new InvalidOperationException("The GST rate in Settings must be between 0 and 100 with at most two decimal places (billing.tax_percent).");
 
         var calcTime = calculationTimeUtc ?? DateTime.UtcNow;
 

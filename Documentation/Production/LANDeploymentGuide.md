@@ -31,7 +31,7 @@ $env:Kestrel__Endpoints__Https__Certificate__AllowInvalid = 'false'
 .\Scripts\Start-Server.ps1 -Foreground
 ~~~
 
-The published dashboard starts with Kestrel at `https://<server>:5022/`. The operations console is at `https://<server>:5022/operations.html`. The default frontend API and hub origin is the same HTTPS origin. Leave `VITE_API_BASE_URL` unset when building this package. Separate hosting requires an HTTPS API origin at build time and the exact HTTPS dashboard origin under `AllowedCorsOrigins__0`.
+The published dashboard starts with Kestrel at `https://<server>:5022/`. Operational pages (approvals, devices, commands, users) are in the same dashboard; old `/operations.html` links redirect there. The default frontend API and hub origin is the same HTTPS origin. Leave `VITE_API_BASE_URL` unset when building this package. Separate hosting requires an HTTPS API origin at build time and the exact HTTPS dashboard origin under `AllowedCorsOrigins__0`.
 
 From each client, verify DNS, port, TLS and health:
 
