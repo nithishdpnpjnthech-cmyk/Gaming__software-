@@ -81,8 +81,6 @@ import { AuthProvider, useAuth as useAccount } from "../../src/contexts/AuthCont
 import { SessionsPage } from "../../src/pages/SessionsPage";
 import { stopSignalR } from "../../src/services/signalr";
 import { DevicesPage } from "../../src/pages/DevicesPage";
-import { PendingApprovalsPage } from "../../src/pages/PendingApprovalsPage";
-import { CommandsPage } from "../../src/pages/CommandsPage";
 import { UsersPage } from "../../src/pages/UsersPage";
 import { RolesPage } from "../../src/pages/RolesPage";
 import { AuditLogsPage } from "../../src/pages/AuditLogsPage";
@@ -283,8 +281,6 @@ const modules: Module[] = [
 modules.push(
   { label: "Session manager", path: "/sessions/manage", icon: <Timer size={17} />, Screen: SessionsPage },
   { label: "Customers", path: "/customers", icon: <Users size={17} />, Screen: CustomerPage },
-  { label: "Pending approvals", path: "/approvals", icon: <ClipboardList size={17} />, Screen: PendingApprovalsPage },
-  { label: "Remote commands", path: "/commands", icon: <Monitor size={17} />, Screen: CommandsPage, allowed: ["Owner", "Manager"] },
   { label: "Users", path: "/users", icon: <Users size={17} />, Screen: UsersPage, allowed: ["Owner", "Manager"] },
   { label: "Roles & permissions", path: "/roles", icon: <UserRoundCog size={17} />, Screen: RolesPage, allowed: ["Owner", "Manager"] },
   { label: "Audit logs", path: "/audit-logs", icon: <ClipboardList size={17} />, Screen: AuditLogsPage, allowed: ["Owner", "Manager"] },
@@ -292,6 +288,15 @@ modules.push(
   { label: "Security events", path: "/security-events", icon: <Monitor size={17} />, Screen: SecurityEventsPage }
 );
 
+// Old operations console paths. The device pages below replaced them and cover the same actions.
+const movedPaths: Record<string, string> = {
+  "/approvals": "/devices",
+  "/commands": "/remote-commands",
+};
+function Moved({ to }: { to: string }) {
+  const { search } = useLocation();
+  return <Navigate to={{ pathname: to, search }} replace />;
+}
 // These pages use the device API and can load independently of the cafe snapshot.
 const deviceModules = [
   { label: "Device approval", path: "/devices", icon: <ShieldCheck size={17} />, Screen: DeviceApproval },
@@ -323,7 +328,7 @@ const navigation = [
   { label: "Business", paths: ["/reports"] },
   {
     label: "System",
-    paths: ["/approvals", "/commands", "/security-policies", "/security-events", "/audit-logs", "/settings", "/notifications", "/help"],
+    paths: ["/security-policies", "/security-events", "/audit-logs", "/settings", "/notifications", "/help"],
   },
 ];
 const designModule = {
@@ -489,6 +494,9 @@ function Dashboard() {
             ? <Screen />
             : <EmptyState title="Access restricted" detail="This page is unavailable for your role." />}
           />
+        ))}
+        {Object.entries(movedPaths).map(([from, to]) => (
+          <Route key={from} path={from} element={<Moved to={to} />} />
         ))}
         {showDesignSystem && (
           <Route path="/design-system" element={<DesignSystem />} />

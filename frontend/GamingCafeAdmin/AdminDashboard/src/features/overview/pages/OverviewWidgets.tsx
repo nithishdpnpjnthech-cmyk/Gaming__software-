@@ -77,7 +77,7 @@ export function liveAttention(data: Cafe, now: Date, role?: Role): AttentionItem
   return [
     // Shown to everyone: staff can't start sessions until an owner sets the rate in Settings.
     { label: "GST rate not set: sessions can't start", path: "/settings", total: data.taxRateSet === false ? 1 : 0 },
-    { label: "Devices awaiting approval", path: "/approvals", total: summary.pendingApprovals },
+    { label: "Devices awaiting approval", path: "/devices", total: summary.pendingApprovals },
     { label: "Offline PCs", path: "/floor", total: summary.offlineDevices },
     { label: "Stations in maintenance", path: "/floor", total: data.stations.filter(s => s.status === "Maintenance").length },
     ...(canSeeSecurity ? [{ label: "Security failures (24 h)", path: "/security-events", total: failures }] : []),
