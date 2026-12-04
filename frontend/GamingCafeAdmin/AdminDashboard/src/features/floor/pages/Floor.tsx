@@ -161,7 +161,12 @@ export function Floor({ data }: { data: Cafe }) {
     slot,
     total: Math.round(subtotal * (100 + data.settings.tax)) / 100,
   };
-  const typed = items.filter((s) => type === "All" || s.type === type);
+  // Only offer types that exist on this floor; a type that disappears falls back to All.
+  const presentTypes = stationTypes.filter(
+    (value) => value === "All" || data.stations.some((s) => s.type === value),
+  );
+  const activeType = presentTypes.includes(type) ? type : "All";
+  const typed = items.filter((s) => activeType === "All" || s.type === activeType);
   const visible = typed.filter((s) => status === "All" || s.status === status);
   function clear() {
     setExtra([]);
@@ -312,14 +317,19 @@ export function Floor({ data }: { data: Cafe }) {
             </div>
             <div className="row spread">
               <div className="row arena-chips" aria-label="Station type">
-                {stationTypes.map((value) => (
+                {presentTypes.map((value) => (
                   <button
                     key={value}
                     className="secondary"
-                    aria-pressed={type === value}
+                    aria-pressed={activeType === value}
                     onClick={() => setType(value)}
                   >
-                    {value === "VIP room" ? "VIP" : value}
+                    {value === "VIP room" ? "VIP" : value}{" "}
+                    <small>
+                      {value === "All"
+                        ? data.stations.length
+                        : data.stations.filter((s) => s.type === value).length}
+                    </small>
                   </button>
                 ))}
               </div>

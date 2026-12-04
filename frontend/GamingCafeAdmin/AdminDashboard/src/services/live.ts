@@ -8,7 +8,7 @@ import type { HubConnection } from "@microsoft/signalr";
 import { getSignalRConnection, paymentEvents, startSignalR, subscribeSignalRState } from "../../../src/services/signalr";
 import { apiClient } from "../../../src/services/api";
 import type { DashboardSummary, Device, GamingSession } from "../../../src/types";
-import type { Cafe, Session } from "../types";
+import type { Cafe, Session, StationType } from "../types";
 import { floorLayout } from "../../../shared-ui/src/floor";
 import axios from "axios";
 
@@ -169,8 +169,30 @@ export function useLiveUpdates() {
 type Customer = { id: string; name: string; phone: string | null; isActive: boolean; createdAtUtc: string };
 const epoch = (iso?: string) => { const ms = iso ? Date.parse(iso) : NaN; return Number.isNaN(ms) ? undefined : ms; };
 
+// Station rows from /api/stations. A station links one approved device to its floor name and type.
+interface StationRecord {
+  id: string;
+  deviceId: string | null;
+  code: string;
+  displayName: string;
+  stationType: string;
+  isActive: boolean;
+}
+
+const stationTypeLabels: Record<string, StationType> = {
+  PC_STANDARD: "PC",
+  PC_HIGH_END: "PC",
+  PS5: "PS5",
+  XBOX: "Xbox",
+  VIP: "VIP room",
+};
+
+export function floorType(stationType: string | undefined): StationType {
+  return (stationType && stationTypeLabels[stationType]) || "PC";
+}
+
 export async function loadLiveCafe(data: Cafe): Promise<Cafe> {
-  const [devices, sessions, active, customers, summary, payments, settings] = await Promise.all([
+  const [devices, sessions, active, customers, summary, payments, settings, stationList] = await Promise.all([
     apiClient.get<Device[]>("/devices"),
     apiClient.get<GamingSession[]>("/sessions", { params: { limit: 100 } }),
     apiClient.get<GamingSession[]>("/sessions/active"),
@@ -179,7 +201,14 @@ export async function loadLiveCafe(data: Cafe): Promise<Cafe> {
     apiClient.get<{ time: string; amount: number }[]>("/dashboard/session-payments"),
     // Only used to warn when the GST rate is missing; a failure here must not hide the dashboard.
     apiClient.get<Record<string, string>>("/settings").catch(() => ({ data: undefined })),
+    // Older servers have no stations API; the floor then falls back to device names.
+    apiClient.get<StationRecord[]>("/stations").catch(() => ({ data: [] as StationRecord[] })),
   ]);
+  const stationByDevice = new Map(
+    (Array.isArray(stationList.data) ? stationList.data : [])
+      .filter(station => station.isActive && station.deviceId)
+      .map(station => [station.deviceId as string, station]),
+  );
   const all = new Map([...sessions.data, ...active.data].map(session => [session.id, session]));
   const maintenanceStations = new Set((summary.data.devices ?? []).filter(device => device.isInMaintenance).map(device => device.id));
   const records: Session[] = [...all.values()].map(session => ({
@@ -195,8 +224,8 @@ export async function loadLiveCafe(data: Cafe): Promise<Cafe> {
   }));
   const stations: Cafe["stations"] = devices.data.filter(device => device.registrationStatus === "APPROVED").map(device => ({
     id: device.id,
-    name: device.displayName || device.deviceCode,
-    type: "PC",
+    name: stationByDevice.get(device.id)?.displayName || device.displayName || device.deviceCode,
+    type: floorType(stationByDevice.get(device.id)?.stationType),
     status: (device.isMaintenance || maintenanceStations.has(device.id)) ? "Maintenance" : !device.isOnline ? "Offline" : records.some(s => s.station === device.id && s.state !== "Ended") ? "In Use" : "Available",
     connection: {
       online: device.isOnline === true,
