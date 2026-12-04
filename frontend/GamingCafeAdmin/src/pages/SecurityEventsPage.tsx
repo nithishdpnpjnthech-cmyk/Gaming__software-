@@ -8,12 +8,14 @@ export const SecurityEventsPage: React.FC = () => {
   const [events, setEvents] = useState<SecurityEvent[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const list = useList(events, {
-    text: evt => [evt.deviceCode || 'SERVER', evt.eventType, evt.outcome, evt.details],
+    text: evt => [evt.deviceCode || 'SERVER', evt.eventType, evt.outcome ?? 'NOT APPLICABLE', evt.details ?? ''],
     filters: [
       { label: 'Event type', get: evt => evt.eventType },
-      { label: 'Outcome', get: evt => evt.outcome },
+      { label: 'Outcome', get: evt => evt.outcome ?? 'NOT APPLICABLE' },
     ],
   });
+
+  const outcome = (event: SecurityEvent) => event.outcome ?? 'NOT APPLICABLE';
 
   const fetchEvents = async () => {
     setIsLoading(true);
@@ -73,10 +75,12 @@ export const SecurityEventsPage: React.FC = () => {
                       className={`px-2 py-0.5 rounded text-[11px] font-bold ${
                         evt.outcome === 'SUCCESS'
                           ? 'bg-emerald-500/10 text-emerald-400'
+                          : !evt.outcome
+                            ? 'bg-slate-700/50 text-slate-300'
                           : 'bg-rose-500/10 text-rose-400'
                       }`}
                     >
-                      {evt.outcome}
+                      {outcome(evt)}
                     </span>
                   </td>
                   <td className="px-5 py-3.5 text-slate-400 max-w-md truncate">{evt.details || '—'}</td>

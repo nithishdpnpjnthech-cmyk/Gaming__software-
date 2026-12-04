@@ -21,6 +21,7 @@ public enum CompanionUiState
 public class LockScreenStateMachine
 {
     private DeviceEnrollmentSnapshot? _enrollment;
+    private bool _administrativeLock;
 
     public string EnrollmentStatusText => !IsIpcConnected || _enrollment?.IsAvailable != true
         ? "Unavailable"
@@ -127,6 +128,7 @@ public class LockScreenStateMachine
                 catch (JsonException) { return false; }
 
             case "LOCK":
+                _administrativeLock = HasAdministrativeLock(message.PayloadJson) || _administrativeLock;
                 MaintenanceExpiresAtUtc = null;
                 bool isExpiry = !string.IsNullOrWhiteSpace(message.PayloadJson) &&
                                 message.PayloadJson.Contains("expired", StringComparison.OrdinalIgnoreCase);
@@ -157,6 +159,9 @@ public class LockScreenStateMachine
                 }
 
             case "UNLOCK":
+                if ((sync != null && !IsActiveEntitlement(sync)) || (_administrativeLock && sync?.MayClearAdministrativeLock != true))
+                    return false;
+                _administrativeLock = false;
                 UiState = CompanionUiState.Active;
                 SessionStatusText = "ACTIVE";
                 ApplySyncPayload(sync);
@@ -171,6 +176,9 @@ public class LockScreenStateMachine
                 return true;
 
             case "RESUME":
+                if ((sync != null && !IsActiveEntitlement(sync)) || (_administrativeLock && sync?.MayClearAdministrativeLock != true))
+                    return false;
+                _administrativeLock = false;
                 UiState = CompanionUiState.Active;
                 SessionStatusText = "ACTIVE";
                 ApplySyncPayload(sync);
@@ -178,9 +186,9 @@ public class LockScreenStateMachine
                 return true;
 
             case "TIMESYNC":
-                if (sync == null) return false;
+                if (!IsValidSessionSnapshot(sync) || _administrativeLock) return false;
                 ApplySyncPayload(sync);
-                if (string.Equals(sync.SessionStatus, "PAUSED", StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(sync!.SessionStatus, "PAUSED", StringComparison.OrdinalIgnoreCase))
                 {
                     UiState = CompanionUiState.Paused;
                     SessionStatusText = "PAUSED";
@@ -286,5 +294,24 @@ public class LockScreenStateMachine
         if (!string.IsNullOrWhiteSpace(sync.CustomerName)) CustomerName = sync.CustomerName;
         if (sync.AllocatedDurationMinutes > 0) AllocatedDurationMinutes = sync.AllocatedDurationMinutes;
         RemainingSeconds = Math.Max(0, sync.RemainingSeconds);
+    }
+
+    private static bool IsActiveEntitlement(LockScreenTimeSyncPayload? sync) => sync is { RemainingSeconds: > 0 } &&
+        (sync.SessionId != Guid.Empty || string.IsNullOrEmpty(sync.SessionStatus)) && (string.IsNullOrEmpty(sync.SessionStatus) ||
+        string.Equals(sync.SessionStatus, "ACTIVE", StringComparison.OrdinalIgnoreCase));
+
+    private static bool IsValidSessionSnapshot(LockScreenTimeSyncPayload? sync) => sync is { RemainingSeconds: > 0 } &&
+        sync.SessionId != Guid.Empty && (string.Equals(sync.SessionStatus, "ACTIVE", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(sync.SessionStatus, "PAUSED", StringComparison.OrdinalIgnoreCase));
+
+    private static bool HasAdministrativeLock(string? payload)
+    {
+        if (string.IsNullOrWhiteSpace(payload)) return false;
+        try
+        {
+            using var document = JsonDocument.Parse(payload);
+            return document.RootElement.TryGetProperty("administrativeLock", out var value) && value.ValueKind == JsonValueKind.True;
+        }
+        catch (JsonException) { return false; }
     }
 }

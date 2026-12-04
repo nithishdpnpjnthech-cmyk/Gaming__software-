@@ -64,7 +64,7 @@ export interface SecurityEvent {
   deviceId?: string;
   deviceCode?: string;
   eventType: string;
-  outcome: 'SUCCESS' | 'FAILURE' | 'DENIED';
+  outcome?: 'SUCCESS' | 'FAILURE' | 'DENIED';
   details?: string;
   occurredAt: string;
 }
@@ -91,6 +91,7 @@ export interface DeviceCommand {
   dispatchedAt?: string;
   completedAt?: string;
   errorMessage?: string;
+  resultPayload?: string;
   requestedByUsername?: string;
 }
 

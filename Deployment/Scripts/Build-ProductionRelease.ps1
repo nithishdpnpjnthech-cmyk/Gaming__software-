@@ -48,7 +48,7 @@ if (Test-Path -LiteralPath $legacySchema) { Remove-Item -LiteralPath $legacySche
 $developmentSettings = Join-Path $serverOut "appsettings.Development.json"
 if (Test-Path -LiteralPath $developmentSettings) { Remove-Item -LiteralPath $developmentSettings }
 New-Item -ItemType Directory -Path (Join-Path $serverOut "Scripts") -Force | Out-Null
-foreach ($script in @("Install-Server.ps1", "Start-Server.ps1", "Stop-Server.ps1", "Configure-LanTls.ps1", "Test-LanCertificate.ps1", "Backup-Database.ps1", "Restore-Database.ps1")) {
+foreach ($script in @("Install-Server.ps1", "Start-Server.ps1", "Stop-Server.ps1", "Configure-LanTls.ps1", "Test-LanCertificate.ps1", "Backup-Database.ps1", "Restore-Database.ps1", "DatabaseTargetGuard.ps1")) {
     Copy-Item (Join-Path $repoRoot "Deployment\Scripts\$script") (Join-Path $serverOut "Scripts")
 }
 Copy-Item (Join-Path $repoRoot "Deployment\Firewall") (Join-Path $serverOut "Firewall") -Recurse -Force
@@ -99,7 +99,7 @@ $agentPublishDir = Join-Path $clientOut "Agent"
 & $dotnet publish (Join-Path $repoRoot "client\GamingCafeClientAgent\GamingCafe.ClientAgent.csproj") -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:DebugType=None -p:DebugSymbols=false -m:1 -o $agentPublishDir
 if ($LASTEXITCODE -ne 0) { throw "ClientAgent publish failed." }
 
-& $dotnet publish (Join-Path $repoRoot "client\GamingCafeLockScreen\GamingCafe.LockScreen.csproj") -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:DebugType=None -p:DebugSymbols=false -m:1 -o (Join-Path $clientOut "LockScreen")
+& $dotnet publish (Join-Path $repoRoot "client\GamingCafeLockScreen\GamingCafe.LockScreen.csproj") -c Release -r win-x64 --self-contained true -p:PublishSingleFile=false -p:DebugType=None -p:DebugSymbols=false -m:1 -o (Join-Path $clientOut "LockScreen")
 if ($LASTEXITCODE -ne 0) { throw "LockScreen publish failed." }
 
 & $dotnet publish (Join-Path $repoRoot "client\GamingCafeAgentSetup\GamingCafe.AgentSetup.csproj") -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:DebugType=None -p:DebugSymbols=false -p:AgentPayloadPath="$agentPublishDir\GamingCafe.ClientAgent.exe" -m:1 -o (Join-Path $clientOut "Setup")
@@ -123,6 +123,23 @@ $requiredArtifacts = @(
 )
 $missingArtifacts = $requiredArtifacts | Where-Object { -not (Test-Path -LiteralPath $_) }
 if ($missingArtifacts) { throw "Release is incomplete. Missing: $($missingArtifacts -join ', ')" }
+
+$requiredFiles = @('Server\Scripts\DatabaseTargetGuard.ps1', 'Server\Scripts\Apply-Migrations.ps1',
+    'Server\Scripts\Backup-Database.ps1', 'Server\Scripts\Restore-Database.ps1',
+    'Server\Scripts\Test-LanCertificate.ps1', 'Server\Firewall\Configure-Firewall.ps1',
+    'Server\Database\Scripts\11_command_lifecycle.sql', 'Server\Database\Scripts\12_command_observation.sql',
+    'Client\LockScreen\GamingCafe.LockScreen.dll', 'Client\LockScreen\GamingCafe.LockScreen.runtimeconfig.json',
+    'Client\LockScreen\GamingCafe.LockScreen.deps.json', 'Client\LockScreen\hostfxr.dll',
+    'Client\Scripts\Install-ClientSuite.ps1', 'Client\Scripts\Apply-LockScreenHardening.ps1')
+foreach ($path in $requiredFiles) {
+    if (-not (Test-Path -LiteralPath (Join-Path $releaseRoot $path) -PathType Leaf)) { throw "Release is incomplete: $path" }
+}
+foreach ($script in Get-ChildItem -LiteralPath $releaseRoot -Recurse -File -Filter '*.ps1') {
+    $tokens = $null; $parseErrors = $null
+    [void][Management.Automation.Language.Parser]::ParseFile($script.FullName, [ref]$tokens, [ref]$parseErrors)
+    if ($parseErrors.Count -gt 0) { throw "PowerShell syntax errors in $($script.FullName): $($parseErrors -join '; ')" }
+    if (Select-String -LiteralPath $script.FullName -Pattern '^(<<<<<<< |=======\s*$|>>>>>>> )') { throw "Merge conflict marker in $($script.FullName)" }
+}
 
 foreach ($artifact in $requiredArtifacts) {
     $bytes = [System.IO.File]::ReadAllBytes($artifact)
