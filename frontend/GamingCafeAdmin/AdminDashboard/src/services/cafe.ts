@@ -1,9 +1,8 @@
 import { loadLiveCafe } from "./live";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useAuth, useToasts } from "../../../shared-ui/src/store";
-import { seed } from "../mock-data/cafe";
 import type { Cafe } from "../types";
-import { branches, useBranch, type Branch } from "./branches";
+import { useBranch, type Branch } from "./branches";
 const storageKey = (branch: Branch) =>
   branch === "central" ? "gcms-cafe-v1" : "gcms-cafe-v1-" + branch;
 export const cafeQueryKey = (branch: Branch) => ["cafe", branch];
@@ -19,14 +18,24 @@ function read(branch: Branch): Cafe {
       /* Recover invalid demo storage. */
     }
   }
-  const data = seed();
-  if (branch !== "central") data.settings.business += " - " + branches[branch];
-  localStorage.setItem(key, JSON.stringify(data));
-  return data;
+  // Keep existing browser data intact, but never create demo business records.
+  return {
+    stations: [], sessions: [], members: [], menu: [], bookings: [], staff: [],
+    tournaments: [], orders: [], games: [], notices: [], plans: [], invoices: [],
+    activity: [], settings: { business: "", hours: "", tax: 0, coupon: "", discount: 0, stationGroups: "", alerts: false },
+  };
+}
+function emptyCafe(): Cafe {
+  return {
+    stations: [], sessions: [], members: [], menu: [], bookings: [], staff: [],
+    tournaments: [], orders: [], games: [], notices: [], plans: [], invoices: [],
+    activity: [], settings: { business: "", hours: "", tax: 0, coupon: "", discount: 0, stationGroups: "", alerts: false },
+  };
 }
 export async function getCafe(branch: Branch) {
   await delay();
-  return localStorage.getItem("gcms_token") ? loadLiveCafe(read(branch)) : read(branch);
+  // Never merge browser-local business records into live server snapshots.
+  return localStorage.getItem("gcms_token") ? loadLiveCafe(emptyCafe()) : read(branch);
 }
 export async function updateCafe(
   change: (draft: Cafe) => void,
@@ -34,6 +43,9 @@ export async function updateCafe(
   staff = useAuth.getState().user?.name ?? "System",
   branch = useBranch.getState().branch,
 ) {
+  if (localStorage.getItem("gcms_token")) {
+    throw new Error("Local browser mutations are disabled in live mode; use server APIs.");
+  }
   await delay();
   const draft = read(branch);
   change(draft);

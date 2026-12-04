@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
@@ -120,6 +121,69 @@ public class LockScreenTests
 
         // 5. Malformed / unknown message safely ignored
         sm.ApplyIpcMessage(new LockScreenIpcMessage { MessageType = "UNKNOWN_CMD", PayloadJson = "{bad" }).Should().BeFalse();
+    }
+
+    [Fact]
+    public void AdministrativeLock_RejectsTimerUpdatesUntilEntitlementCheckedUnlock()
+    {
+        var state = new LockScreenStateMachine();
+        var session = new LockScreenTimeSyncPayload
+        {
+            SessionId = Guid.NewGuid(), CustomerName = "Player", RemainingSeconds = 120,
+            AllocatedDurationMinutes = 10, SessionStatus = "ACTIVE"
+        };
+
+        state.ApplyIpcMessage(new LockScreenIpcMessage
+        {
+            MessageType = "LOCK", PayloadJson = "{\"administrativeLock\":true}"
+        }).Should().BeTrue();
+        state.ApplyIpcMessage(new LockScreenIpcMessage
+        {
+            MessageType = "TIMESYNC", PayloadJson = JsonSerializer.Serialize(session)
+        }).Should().BeFalse("a routine timer update must not reverse a manual lock");
+        state.UiState.Should().Be(CompanionUiState.Locked);
+
+        session.MayClearAdministrativeLock = true;
+        state.ApplyIpcMessage(new LockScreenIpcMessage
+        {
+            MessageType = "UNLOCK", PayloadJson = JsonSerializer.Serialize(session)
+        }).Should().BeTrue();
+        state.UiState.Should().Be(CompanionUiState.Active);
+    }
+
+    [Fact]
+    public void MaintenanceLease_RequiresTrustedConnection_AndRelocksOnDisconnect()
+    {
+        var state = new LockScreenStateMachine();
+        var maintenance = new LockScreenIpcMessage
+        {
+            MessageType = "MAINTENANCE_MODE",
+            PayloadJson = JsonSerializer.Serialize(new MaintenanceState(DateTimeOffset.UtcNow.AddMinutes(1)))
+        };
+
+        state.ApplyIpcMessage(maintenance).Should().BeFalse();
+        state.UiState.Should().Be(CompanionUiState.Locked);
+
+        state.SetConnectionState(true);
+        state.ApplyIpcMessage(maintenance).Should().BeTrue();
+        state.UiState.Should().Be(CompanionUiState.Maintenance);
+        state.SessionId.Should().BeEmpty();
+
+        state.SetConnectionState(false);
+        state.UiState.Should().Be(CompanionUiState.Locked);
+        state.MaintenanceExpiresAtUtc.Should().BeNull();
+    }
+
+    [Fact]
+    public void MaintenanceLease_RejectsMalformedAndExpiredStatus()
+    {
+        var state = new LockScreenStateMachine();
+        state.SetConnectionState(true);
+        var maintenance = new LockScreenIpcMessage { MessageType = "MAINTENANCE_MODE", PayloadJson = "{" };
+        state.ApplyIpcMessage(maintenance).Should().BeFalse();
+        maintenance.PayloadJson = JsonSerializer.Serialize(new MaintenanceState(DateTimeOffset.UtcNow.AddSeconds(-1)));
+        state.ApplyIpcMessage(maintenance).Should().BeFalse();
+        state.UiState.Should().Be(CompanionUiState.Locked);
     }
 
     [Fact]
@@ -327,7 +391,7 @@ public class LockScreenTests
     public async Task NamedPipeIpc_Roundtrip_ExtensionRequest_And_ReconnectReplay()
     {
         string pipeName = $"GamingCafe_IPC_Test_{Guid.NewGuid():N}";
-        using var server = new LockScreenIpcServer(NullLogger<LockScreenIpcServer>.Instance, pipeName);
+        using var server = new LockScreenIpcServer(NullLogger<LockScreenIpcServer>.Instance, pipeName, serviceSession: false);
         using var client = new LockScreenIpcClient(pipeName);
 
         int? receivedMinutes = null;
@@ -450,7 +514,7 @@ public class LockScreenTests
     public async Task CommandRequest_RequiresCorrelatedLockScreenResult()
     {
         var pipeName = $"GamingCafe_IPC_Test_{Guid.NewGuid():N}";
-        using var server = new LockScreenIpcServer(NullLogger<LockScreenIpcServer>.Instance, pipeName);
+        using var server = new LockScreenIpcServer(NullLogger<LockScreenIpcServer>.Instance, pipeName, serviceSession: false);
         using var client = new LockScreenIpcClient(pipeName);
         var connected = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         client.OnConnectionChanged += value => { if (value) connected.TrySetResult(true); };
@@ -462,5 +526,74 @@ public class LockScreenTests
         await Task.Delay(100);
         (await server.RequestCommandAsync("LOCK", null, TimeSpan.FromSeconds(2))).Should().BeTrue();
         (await server.RequestCommandAsync("UNLOCK", null, TimeSpan.FromSeconds(2))).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task AdministrativeLock_SurvivesRecoverySnapshot_AndRejectsExpiredEntitlement()
+    {
+        var pipeName = $"GamingCafe_IPC_Test_{Guid.NewGuid():N}";
+        using var server = new LockScreenIpcServer(NullLogger<LockScreenIpcServer>.Instance, pipeName, serviceSession: false);
+        using var client = new LockScreenIpcClient(pipeName);
+        var connected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.OnConnectionChanged += value => { if (value) connected.TrySetResult(); };
+        client.OnCommandReceived += _ => Task.FromResult(true);
+        server.Start();
+        client.Start();
+        await connected.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await Task.Delay(100);
+        var session = new LockScreenTimeSyncPayload { SessionId = Guid.NewGuid(), RemainingSeconds = 1, SessionStatus = "ACTIVE" };
+        await server.BroadcastMessageAsync("UNLOCK", session);
+        (await server.RequestCommandAsync("LOCK", null, TimeSpan.FromSeconds(2))).Should().BeTrue();
+        await server.BroadcastMessageAsync("UNLOCK", session); // reconnect recovery
+        await Task.Delay(1200);
+        (await server.RequestCommandAsync("UNLOCK", null, TimeSpan.FromSeconds(2))).Should().BeFalse();
+    }
+
+    [Fact]
+    public void AdministrativeLockStore_RestartRecoveryAndCorruptionFailClosed()
+    {
+        var directory = Directory.CreateTempSubdirectory("gcms-lock-");
+        try
+        {
+            var store = new AdministrativeLockStore(directory.FullName);
+            store.Load().Should().BeFalse();
+            store.Save(true);
+            new AdministrativeLockStore(directory.FullName).Load().Should().BeTrue();
+            store.Save(false);
+            new AdministrativeLockStore(directory.FullName).Load().Should().BeFalse();
+            File.WriteAllBytes(Path.Combine(directory.FullName, "administrative-lock.bin"), new byte[] { 1, 2, 3 });
+            new AdministrativeLockStore(directory.FullName).Load().Should().BeTrue();
+        }
+        finally { directory.Delete(true); }
+    }
+
+    [Fact]
+    public async Task AdministrativeLock_AgentRestartReplaysLockDespiteActiveSnapshot()
+    {
+        var directory = Directory.CreateTempSubdirectory("gcms-lock-restart-");
+        try
+        {
+            using (var first = new LockScreenIpcServer(NullLogger<LockScreenIpcServer>.Instance,
+                $"gcms-{Guid.NewGuid():N}", serviceSession: false, lockStoreDirectory: directory.FullName))
+            {
+                first.Start();
+                (await first.RequestCommandAsync("LOCK", null, TimeSpan.FromSeconds(1))).Should().BeFalse();
+                first.Stop();
+            }
+            var pipe = $"gcms-{Guid.NewGuid():N}";
+            using var restarted = new LockScreenIpcServer(NullLogger<LockScreenIpcServer>.Instance,
+                pipe, serviceSession: false, lockStoreDirectory: directory.FullName);
+            using var client = new LockScreenIpcClient(pipe);
+            var received = new TaskCompletionSource<LockScreenIpcMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+            client.OnMessageReceived += msg => received.TrySetResult(msg);
+            restarted.Start();
+            await restarted.BroadcastMessageAsync("UNLOCK", new LockScreenTimeSyncPayload {
+                SessionId = Guid.NewGuid(), RemainingSeconds = 60, SessionStatus = "ACTIVE", MayClearAdministrativeLock = true });
+            client.Start();
+            var replay = await received.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            replay.MessageType.Should().Be("LOCK");
+            replay.PayloadJson.Should().Contain("administrativeLock");
+        }
+        finally { directory.Delete(true); }
     }
 }

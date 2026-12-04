@@ -13,8 +13,9 @@ public sealed class DeviceConnectionTracker
     private readonly object _gate = new();
     private readonly Dictionary<string, Guid> _connections = new(StringComparer.Ordinal);
     private readonly Dictionary<Guid, HashSet<string>> _deviceConnections = [];
+    private readonly Dictionary<string, Action> _abort = new(StringComparer.Ordinal);
 
-    public bool Add(string connectionId, Guid deviceId)
+    public bool Add(string connectionId, Guid deviceId, Action? abort = null)
     {
         if (string.IsNullOrWhiteSpace(connectionId) || deviceId == Guid.Empty)
             return false;
@@ -27,6 +28,8 @@ public sealed class DeviceConnectionTracker
             if (!_deviceConnections.TryGetValue(deviceId, out var ids))
                 _deviceConnections.Add(deviceId, ids = new HashSet<string>(StringComparer.Ordinal));
             ids.Add(connectionId);
+            if (abort != null)
+                _abort.Add(connectionId, abort);
             return true;
         }
     }
@@ -37,6 +40,7 @@ public sealed class DeviceConnectionTracker
         {
             if (!_connections.Remove(connectionId, out deviceId))
                 return false;
+            _abort.Remove(connectionId);
 
             // This should always exist because Add updates both indexes while holding the
             // same gate. Keeping the conditional makes removal safe even if a future
@@ -61,6 +65,20 @@ public sealed class DeviceConnectionTracker
 
     public IReadOnlyList<string> GetConnectionIds(Guid deviceId) =>
         GetConnectionIdsSnapshot(deviceId);
+
+    public void AbortDevice(Guid deviceId)
+    {
+        Action[] callbacks;
+        lock (_gate)
+        {
+            if (!_deviceConnections.TryGetValue(deviceId, out var ids))
+                return;
+            callbacks = ids.Where(_abort.ContainsKey).Select(id => _abort[id]).ToArray();
+        }
+
+        foreach (var abort in callbacks)
+            abort();
+    }
 
     private IReadOnlyList<string> GetConnectionIdsSnapshot(Guid deviceId)
     {

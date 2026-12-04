@@ -85,6 +85,7 @@ public class HeartbeatDto
     public long SequenceNumber { get; set; }
     public string? AgentVersion { get; set; }
     public string PowerState { get; set; } = "ON";
+    public DateTimeOffset? MaintenanceExpiresAtUtc { get; set; }
     public double? CpuUsagePercent { get; set; }
     public double? RamUsagePercent { get; set; }
     public double? DiskUsagePercent { get; set; }
@@ -117,6 +118,7 @@ public class CommandAckDto
     public Guid DeviceId { get; set; }
     public string Status { get; set; } = string.Empty; // ACKNOWLEDGED, SUCCEEDED, FAILED
     public string? ErrorMessage { get; set; }
+    public string? ResultPayload { get; set; }
     public DateTime ExecutedAtUtc { get; set; } = DateTime.UtcNow;
 }
 

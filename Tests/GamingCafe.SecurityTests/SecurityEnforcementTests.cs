@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Security.Claims;
 using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Threading.Tasks;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
@@ -242,35 +243,31 @@ public class SecurityEnforcementTests
         public void Advance(TimeSpan delta) => _utcNow = _utcNow.Add(delta);
     }
 
-    private static (string Thumbprint, string PublicKeyPem, RSA Key) CreateRsaTestIdentity(string deviceCode)
+    private static (string Thumbprint, string CertificateBase64, RSA Key) CreateRsaTestIdentity(string deviceCode)
     {
         var rsa = RSA.Create(2048);
-        var thumbprint = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(deviceCode + Guid.NewGuid())));
-        return (thumbprint, rsa.ExportSubjectPublicKeyInfoPem(), rsa);
+        var request = new CertificateRequest($"CN={deviceCode}", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        var now = DateTimeOffset.UtcNow;
+        using var certificate = request.CreateSelfSigned(now.AddMinutes(-1), now.AddHours(1));
+        return (certificate.GetCertHashString(HashAlgorithmName.SHA256), Convert.ToBase64String(certificate.RawData), rsa);
     }
 
-    private static string SignRsaPss(RSA rsa, string challenge)
-    {
-        byte[] sig = rsa.SignData(
-            System.Text.Encoding.UTF8.GetBytes(challenge),
-            System.Security.Cryptography.HashAlgorithmName.SHA256,
-            System.Security.Cryptography.RSASignaturePadding.Pss);
-        return Convert.ToBase64String(sig);
-    }
+    private static string SignChallenge(RSA rsa, string challenge) =>
+        Convert.ToHexString(rsa.SignData(System.Text.Encoding.UTF8.GetBytes(challenge),
+            HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1));
 
     [Fact]
-    public async Task Security_RsaPssChallengeResponse_ValidSignatureIssuesJwt()
+    public async Task Security_CertificateChallengeResponse_ValidSignatureIssuesJwt()
     {
         var (_, authService, deviceService, _, jwt) = SetupEnvironment();
-        var (thumb, pubPem, rsa) = CreateRsaTestIdentity("PC-RSA-OK");
+        var (thumb, certificate, rsa) = CreateRsaTestIdentity("PC-RSA-OK");
         using (rsa)
         {
             var reg = await deviceService.RegisterDeviceAsync(new DeviceRegistrationRequestDto
             {
                 DeviceCode = "PC-RSA-OK",
                 DisplayName = "RSA OK",
-                CertificateThumbprint = thumb,
-                PublicKeyPem = pubPem
+                CertificateThumbprint = thumb
             });
             await deviceService.ApproveDeviceAsync(reg.BackendDeviceId, Guid.NewGuid());
 
@@ -288,7 +285,8 @@ public class SecurityEnforcementTests
                 DeviceCode = "PC-RSA-OK",
                 CertificateThumbprint = thumb,
                 Challenge = chal!.Challenge,
-                ChallengeSignature = SignRsaPss(rsa, chal.Challenge)
+                CertificateBase64 = certificate,
+                ChallengeSignature = SignChallenge(rsa, chal.Challenge)
             });
 
             auth.Should().NotBeNull();
@@ -298,10 +296,10 @@ public class SecurityEnforcementTests
     }
 
     [Fact]
-    public async Task Security_RsaPssChallengeResponse_WrongPrivateKeyIsRejected()
+    public async Task Security_CertificateChallengeResponse_WrongPrivateKeyIsRejected()
     {
         var (_, authService, deviceService, _, _) = SetupEnvironment();
-        var (thumb, pubPem, rsaRegistered) = CreateRsaTestIdentity("PC-RSA-WRONG");
+        var (thumb, certificate, rsaRegistered) = CreateRsaTestIdentity("PC-RSA-WRONG");
         using var rsaAttacker = RSA.Create(2048);
         using (rsaRegistered)
         {
@@ -309,8 +307,7 @@ public class SecurityEnforcementTests
             {
                 DeviceCode = "PC-RSA-WRONG",
                 DisplayName = "RSA Wrong Key",
-                CertificateThumbprint = thumb,
-                PublicKeyPem = pubPem
+                CertificateThumbprint = thumb
             });
             await deviceService.ApproveDeviceAsync(reg.BackendDeviceId, Guid.NewGuid());
 
@@ -327,7 +324,8 @@ public class SecurityEnforcementTests
                 DeviceCode = "PC-RSA-WRONG",
                 CertificateThumbprint = thumb,
                 Challenge = chal!.Challenge,
-                ChallengeSignature = SignRsaPss(rsaAttacker, chal.Challenge)
+                CertificateBase64 = certificate,
+                ChallengeSignature = SignChallenge(rsaAttacker, chal.Challenge)
             });
 
             auth.Should().BeNull();
@@ -335,7 +333,7 @@ public class SecurityEnforcementTests
     }
 
     [Fact]
-    public async Task Security_RsaPssChallengeResponse_ExpiredChallengeIsRejected()
+    public async Task Security_CertificateChallengeResponse_ExpiredChallengeIsRejected()
     {
         var options = new DbContextOptionsBuilder<GamingCafeDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options;
         var db = new GamingCafeDbContext(options);
@@ -349,15 +347,14 @@ public class SecurityEnforcementTests
         var authService = new AuthService(new UserRepository(db), new DeviceRepository(db), new LogRepository(db), new JwtTokenService(cfg), time);
         var deviceService = new DeviceService(new DeviceRepository(db), new LogRepository(db));
 
-        var (thumb, pubPem, rsa) = CreateRsaTestIdentity("PC-RSA-EXP");
+        var (thumb, certificate, rsa) = CreateRsaTestIdentity("PC-RSA-EXP");
         using (rsa)
         {
             var reg = await deviceService.RegisterDeviceAsync(new DeviceRegistrationRequestDto
             {
                 DeviceCode = "PC-RSA-EXP",
                 DisplayName = "RSA Expired",
-                CertificateThumbprint = thumb,
-                PublicKeyPem = pubPem
+                CertificateThumbprint = thumb
             });
             await deviceService.ApproveDeviceAsync(reg.BackendDeviceId, Guid.NewGuid());
 
@@ -376,7 +373,8 @@ public class SecurityEnforcementTests
                 DeviceCode = "PC-RSA-EXP",
                 CertificateThumbprint = thumb,
                 Challenge = chal!.Challenge,
-                ChallengeSignature = SignRsaPss(rsa, chal.Challenge)
+                CertificateBase64 = certificate,
+                ChallengeSignature = SignChallenge(rsa, chal.Challenge)
             });
 
             auth.Should().BeNull();
@@ -384,18 +382,17 @@ public class SecurityEnforcementTests
     }
 
     [Fact]
-    public async Task Security_RsaPssChallengeResponse_ReusedChallengeIsRejected()
+    public async Task Security_CertificateChallengeResponse_ReusedChallengeIsRejected()
     {
         var (_, authService, deviceService, _, _) = SetupEnvironment();
-        var (thumb, pubPem, rsa) = CreateRsaTestIdentity("PC-RSA-REPLAY");
+        var (thumb, certificate, rsa) = CreateRsaTestIdentity("PC-RSA-REPLAY");
         using (rsa)
         {
             var reg = await deviceService.RegisterDeviceAsync(new DeviceRegistrationRequestDto
             {
                 DeviceCode = "PC-RSA-REPLAY",
                 DisplayName = "RSA Replay",
-                CertificateThumbprint = thumb,
-                PublicKeyPem = pubPem
+                CertificateThumbprint = thumb
             });
             await deviceService.ApproveDeviceAsync(reg.BackendDeviceId, Guid.NewGuid());
 
@@ -405,7 +402,7 @@ public class SecurityEnforcementTests
                 DeviceCode = "PC-RSA-REPLAY",
                 CertificateThumbprint = thumb
             });
-            string sig = SignRsaPss(rsa, chal!.Challenge);
+            string sig = SignChallenge(rsa, chal!.Challenge);
 
             var first = await authService.AuthenticateDeviceAsync(new DeviceAuthRequestDto
             {
@@ -413,6 +410,7 @@ public class SecurityEnforcementTests
                 DeviceCode = "PC-RSA-REPLAY",
                 CertificateThumbprint = thumb,
                 Challenge = chal.Challenge,
+                CertificateBase64 = certificate,
                 ChallengeSignature = sig
             });
             first.Should().NotBeNull();
@@ -423,6 +421,7 @@ public class SecurityEnforcementTests
                 DeviceCode = "PC-RSA-REPLAY",
                 CertificateThumbprint = thumb,
                 Challenge = chal.Challenge,
+                CertificateBase64 = certificate,
                 ChallengeSignature = sig
             });
             replay.Should().BeNull("Challenges must be single-use.");
@@ -430,7 +429,7 @@ public class SecurityEnforcementTests
     }
 
     [Fact]
-    public async Task Security_RsaPssChallengeResponse_UnknownDeviceAndThumbprintMismatchRejected()
+    public async Task Security_CertificateChallengeResponse_UnknownDeviceAndThumbprintMismatchRejected()
     {
         var (_, authService, deviceService, _, _) = SetupEnvironment();
         var unknown = await authService.CreateDeviceChallengeAsync(new DeviceAuthChallengeRequestDto
@@ -441,23 +440,22 @@ public class SecurityEnforcementTests
         });
         unknown.Should().BeNull();
 
-        var (thumb1, pubPem1, rsa1) = CreateRsaTestIdentity("PC-MISMATCH-1");
-        var (thumb2, pubPem2, _) = CreateRsaTestIdentity("PC-MISMATCH-2");
+        var (thumb1, _, rsa1) = CreateRsaTestIdentity("PC-MISMATCH-1");
+        var (thumb2, _, rsa2) = CreateRsaTestIdentity("PC-MISMATCH-2");
+        using (rsa2)
         using (rsa1)
         {
             var r1 = await deviceService.RegisterDeviceAsync(new DeviceRegistrationRequestDto
             {
                 DeviceCode = "PC-MISMATCH-1",
                 DisplayName = "M1",
-                CertificateThumbprint = thumb1,
-                PublicKeyPem = pubPem1
+                CertificateThumbprint = thumb1
             });
             var r2 = await deviceService.RegisterDeviceAsync(new DeviceRegistrationRequestDto
             {
                 DeviceCode = "PC-MISMATCH-2",
                 DisplayName = "M2",
-                CertificateThumbprint = thumb2,
-                PublicKeyPem = pubPem2
+                CertificateThumbprint = thumb2
             });
             await deviceService.ApproveDeviceAsync(r1.BackendDeviceId, Guid.NewGuid());
             await deviceService.ApproveDeviceAsync(r2.BackendDeviceId, Guid.NewGuid());

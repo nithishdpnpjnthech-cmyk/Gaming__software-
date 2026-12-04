@@ -9,7 +9,9 @@ param(
     [string]$DbRootCertificate,
     [int]$ServerPort = 5022,
     [string]$CertificateThumbprint,
-    [string]$RemoteAddress = "LocalSubnet",
+    [string[]]$RemoteAddress,
+    [string]$InterfaceAlias,
+    [switch]$ApproveFirewallChange,
     [switch]$ForceOverwriteConfig
 )
 
@@ -88,17 +90,10 @@ if ($hasDatabaseConfig -and -not $ForceOverwriteConfig) {
     Write-Host "[OK] Generated $configPath with cryptographic JWT secret." -ForegroundColor Green
 }
 
-# Configure scoped Windows Firewall (Domain/Private only, never Public)
-$ruleName = "GamingCafe-RC1 Server (TCP $ServerPort)"
-$existing = Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue
-if ($existing) { Remove-NetFirewallRule -DisplayName $ruleName | Out-Null }
-
-New-NetFirewallRule -DisplayName $ruleName `
-    -Description "GCMS RC1 Testing Release inbound rule (Private/Domain only)" `
-    -Direction Inbound -Action Allow -Protocol TCP -LocalPort $ServerPort `
-    -Profile @("Domain", "Private") -RemoteAddress $RemoteAddress `
-    -Program $serverExe -Enabled True | Out-Null
-
-Write-Host "[OK] Windows Firewall rule '$ruleName' configured (Profile: Domain/Private, RemoteAddress: $RemoteAddress)." -ForegroundColor Green
+if ($ApproveFirewallChange) {
+    if (-not $RemoteAddress -or -not $InterfaceAlias) { throw 'Firewall setup requires -RemoteAddress and -InterfaceAlias.' }
+    & (Join-Path $serverDir 'Firewall/Configure-Firewall.ps1') -Port $ServerPort -ServerBinaryPath $serverExe `
+        -InterfaceAlias $InterfaceAlias -RemoteAddress $RemoteAddress -ApproveFirewallChange
+}
 Write-Host "[NOTICE] Database migrations are NOT executed automatically in RC1." -ForegroundColor Yellow
 Write-Host "         Review Database/Scripts/ and Documentation/03-PostgreSQL-Setup-Guide.md before running migrations." -ForegroundColor Yellow

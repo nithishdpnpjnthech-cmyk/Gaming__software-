@@ -130,7 +130,8 @@ public class DeviceRepository : IDeviceRepository
     public async Task UpdateAsync(Device device, CancellationToken ct = default)
     {
         device.UpdatedAt = DateTime.UtcNow;
-        _db.Devices.Update(device);
+        if (_db.Entry(device).State == EntityState.Detached)
+            _db.Devices.Update(device);
         await _db.SaveChangesAsync(ct);
     }
 
@@ -182,6 +183,7 @@ public class DeviceRepository : IDeviceRepository
             existing.LastSeenAt = status.LastSeenAt;
             existing.LastIpAddress = status.LastIpAddress;
             existing.ReportedPowerState = status.ReportedPowerState;
+            existing.MaintenanceExpiresAtUtc = status.MaintenanceExpiresAtUtc;
             // A heartbeat refreshes liveness, not the time at which the device's power
             // state changed. Rewriting this on every heartbeat makes the dashboard imply
             // that a device changed state every few seconds.
@@ -229,6 +231,28 @@ public class DeviceRepository : IDeviceRepository
             .GroupBy(n => (n.DeviceId, MacAddressFormat.Normalize(n.MacAddress) ?? n.MacAddress), new DeviceNicKeyComparer())
             .ToDictionary(group => group.Key, group => group.First(), new DeviceNicKeyComparer());
 
+        var primaryChanged = false;
+        foreach (var deviceNics in reported.GroupBy(n => n.DeviceId))
+        {
+            var primary = deviceNics.FirstOrDefault(n => n.IsPrimary);
+            if (primary == null)
+                continue;
+
+            foreach (var nic in deviceNics)
+                nic.IsPrimary = nic == primary;
+
+            var previous = existingByKey.Values.FirstOrDefault(n => n.DeviceId == primary.DeviceId && n.IsPrimary);
+            if (previous != null && !string.Equals(previous.MacAddress, primary.MacAddress, StringComparison.OrdinalIgnoreCase))
+            {
+                previous.IsPrimary = false;
+                primaryChanged = true;
+            }
+        }
+
+        // PostgreSQL checks the partial unique index at each statement.
+        if (primaryChanged)
+            await _db.SaveChangesAsync(ct);
+
         foreach (var nic in reported)
         {
             existingByKey.TryGetValue((nic.DeviceId, nic.MacAddress), out var existing);
@@ -241,7 +265,7 @@ public class DeviceRepository : IDeviceRepository
                 existing.IsPrimary = nic.IsPrimary;
                 existing.WolEnabled = nic.WolEnabled;
                 existing.WolSupported = nic.WolSupported;
-                existing.LastReportedAt = DateTime.UtcNow;
+                existing.LastReportedAt = nic.LastReportedAt ?? DateTime.UtcNow;
             }
             else
             {
@@ -250,6 +274,11 @@ public class DeviceRepository : IDeviceRepository
         }
         await _db.SaveChangesAsync(ct);
     }
+
+    private static string NormalizeMac(string value) =>
+        System.Net.NetworkInformation.PhysicalAddress.TryParse(value.Trim().ToUpperInvariant(), out var mac)
+            ? string.Join(":", mac.GetAddressBytes().Select(b => b.ToString("X2")))
+            : value.Trim();
 
     private sealed class DeviceNicKeyComparer : IEqualityComparer<(Guid DeviceId, string MacAddress)>
     {
@@ -304,7 +333,8 @@ public class CommandRepository : ICommandRepository
 
     public async Task<List<DeviceCommand>> GetUnresolvedCommandsForDeviceAsync(Guid deviceId, CancellationToken ct = default)
         => await _db.DeviceCommands
-            .Where(c => c.DeviceId == deviceId && (c.CommandStatus == "PENDING" || c.CommandStatus == "DISPATCHED"))
+            .Where(c => c.DeviceId == deviceId && c.CommandType != "WAKE" &&
+                (c.CommandStatus == "PENDING" || c.CommandStatus == "DISPATCHED") && c.ExpiresAt > DateTime.UtcNow)
             .OrderBy(c => c.RequestedAt)
             .ToListAsync(ct);
 
@@ -312,6 +342,44 @@ public class CommandRepository : ICommandRepository
     {
         await _db.DeviceCommands.AddAsync(command, ct);
         await _db.SaveChangesAsync(ct);
+    }
+
+    public async Task AddPowerCommandReservationAsync(DeviceCommand command, DeviceCommandLog log, AuditLog auditLog, CancellationToken ct = default)
+    {
+        // A PostgreSQL transaction-scoped advisory lock serializes the two
+        // competing business operations (start a paid session / reserve a
+        // disruptive power command) without holding a process-local lock.
+        await using var transaction = await DeviceWriteTransaction.BeginAsync(_db, $"session-power:{command.DeviceId}", ct);
+        var now = DateTime.UtcNow;
+        await ExpireReservationsAsync(command.DeviceId, now, ct);
+        var sessionExists = await _db.GamingSessions.AnyAsync(session => session.DeviceId == command.DeviceId &&
+            (session.SessionStatus == "CREATED" || session.SessionStatus == "ACTIVE" || session.SessionStatus == "PAUSED"), ct);
+        if (sessionExists)
+            throw new InvalidOperationException("Power commands are disabled while a session is active or reserved.");
+
+        _db.DeviceCommands.Add(command);
+        _db.DeviceCommandLogs.Add(log);
+        _db.AuditLogs.Add(auditLog);
+        await _db.SaveChangesAsync(ct);
+        if (transaction != null) await transaction.CommitAsync(ct);
+    }
+
+    private async Task ExpireReservationsAsync(Guid deviceId, DateTime now, CancellationToken ct)
+    {
+        var reservations = await _db.DeviceCommands.Where(command => command.DeviceId == deviceId &&
+            command.ExpiresAt <= now && (command.CommandStatus == "PENDING" || command.CommandStatus == "DISPATCHED" || command.CommandStatus == "SCHEDULED"))
+            .ToListAsync(ct);
+        foreach (var reservation in reservations)
+        {
+            var scheduled = reservation.CommandStatus == "SCHEDULED";
+            reservation.CommandStatus = scheduled ? "UNKNOWN" : "EXPIRED";
+            reservation.CompletedAt = now;
+            reservation.ErrorMessage = scheduled
+                ? "Scheduled power request was not physically confirmed before its reservation expired; outcome is unknown."
+                : "Command expired before execution or acknowledgement.";
+            _db.DeviceCommandLogs.Add(new DeviceCommandLog { CommandId = reservation.Id, EventType = reservation.CommandStatus,
+                Details = reservation.ErrorMessage, EventTime = now });
+        }
     }
 
     public async Task<bool> MarkDispatchedAsync(DeviceCommand command, CancellationToken ct = default)
@@ -488,6 +556,25 @@ public class SessionRepository : ISessionRepository
             .Select(station => station.DeviceId).SingleOrDefaultAsync(ct);
 
     public async Task CreateSessionAsync(GamingSession session, AuditLog auditLog, CancellationToken ct = default)
+    {
+        await SaveSessionAsync(session, auditLog, ct);
+    }
+
+    public async Task CreateSessionWithPowerCommandGuardAsync(GamingSession session, AuditLog auditLog, CancellationToken ct = default)
+    {
+        await using var transaction = await DeviceWriteTransaction.BeginAsync(_db, $"session-power:{session.DeviceId}", ct);
+        var now = DateTime.UtcNow;
+        var reservation = await _db.DeviceCommands.AnyAsync(command => command.DeviceId == session.DeviceId &&
+            command.ExpiresAt > now &&
+            (command.CommandType == "SHUTDOWN" || command.CommandType == "RESTART" || command.CommandType == "SLEEP" || command.CommandType == "HIBERNATE") &&
+            (command.CommandStatus == "PENDING" || command.CommandStatus == "DISPATCHED" || command.CommandStatus == "SCHEDULED"), ct);
+        if (reservation)
+            throw new InvalidOperationException("A disruptive power command is reserved for this PC; wait for its terminal outcome before starting a session.");
+        await SaveSessionAsync(session, auditLog, ct);
+        if (transaction != null) await transaction.CommitAsync(ct);
+    }
+
+    private async Task SaveSessionAsync(GamingSession session, AuditLog auditLog, CancellationToken ct)
     {
         _db.GamingSessions.Add(session);
         _db.AuditLogs.Add(auditLog);

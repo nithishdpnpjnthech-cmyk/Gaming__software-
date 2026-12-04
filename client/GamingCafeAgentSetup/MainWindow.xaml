@@ -218,19 +218,8 @@
 
             <!-- STEP 6: COMPLETION -->
             <StackPanel Visibility="{Binding IsStep6, Converter={StaticResource BoolToVis}}" VerticalAlignment="Center">
-                <TextBlock Text="Setup Complete – Device is ONLINE!" FontSize="26" FontWeight="Bold" Foreground="#10B981" Margin="0,0,0,6"/>
-                <TextBlock Text="This gaming PC is fully enrolled, authenticated, and communicating with the central server." Foreground="#CBD5E1" Margin="0,0,0,20"/>
-
-                <Border Background="#1E293B" CornerRadius="8" Padding="20" Margin="0,0,0,20" BorderBrush="#10B981" BorderThickness="1">
-                    <StackPanel>
-                        <TextBlock Text="✓ Windows Service: GamingCafeClientAgent (Running in Background)" Foreground="#10B981" Margin="0,4"/>
-                        <TextBlock Text="✓ Server Connection: Established via SignalR" Foreground="#10B981" Margin="0,4"/>
-                        <TextBlock Text="✓ Authentication: X.509 Cryptographic Certificate Active" Foreground="#10B981" Margin="0,4"/>
-                        <TextBlock Text="✓ Telemetry: 5-second automatic heartbeat enabled" Foreground="#10B981" Margin="0,4"/>
-                    </StackPanel>
-                </Border>
-
-                <TextBlock Text="You can close this wizard now. The Agent will continue running in the background automatically." Foreground="#94A3B8"/>
+                <TextBlock Text="Client Suite staged" FontSize="26" FontWeight="Bold" Foreground="#10B981" Margin="0,0,0,6"/>
+                <TextBlock Text="Provision the maintenance password and verify recovery before enabling persistent Lock Screen enforcement." TextWrapping="Wrap" Foreground="#CBD5E1"/>
             </StackPanel>
 
         </Grid>

@@ -158,7 +158,7 @@ public class DeviceRegistrationTests
         var deviceRepo = new DeviceRepository(db);
         var logRepo = new LogRepository(db);
         var settingsRepo = new SystemSettingsRepository(db);
-        var dashboard = new DashboardService(deviceRepo, logRepo, settingsRepo);
+        var dashboard = new DashboardService(deviceRepo, logRepo, settingsRepo, new SessionRepository(db));
 
         await settingsRepo.SetSettingValueAsync("heartbeat_timeout_seconds", "10");
 

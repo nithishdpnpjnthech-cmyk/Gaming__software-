@@ -387,8 +387,8 @@ public sealed class DeviceFlowHttpTests(WebApplicationFactory<Program> factory)
         using var body = await response.Content.ReadFromJsonAsync<JsonDocument>();
         var rows = body!.RootElement.EnumerateArray().ToArray();
         Assert.Equal(2, rows.Length);
-        Assert.Equal("FAILED", rows[0].GetProperty("commandStatus").GetString());
-        Assert.Equal("Device offline", rows[0].GetProperty("message").GetString());
+        Assert.Equal("PENDING", rows[0].GetProperty("commandStatus").GetString());
+        Assert.Equal("Device offline; command is queued until the agent reconnects.", rows[0].GetProperty("message").GetString());
         Assert.Equal(JsonValueKind.Null, rows[1].GetProperty("commandId").ValueKind);
         Assert.Equal(HttpStatusCode.BadRequest, (await client.PostAsJsonAsync("/api/devices/commands/dispatch-bulk",
             new { deviceIds = Enumerable.Repeat(offline, 51), commandType = CommandTypes.GetStatus })).StatusCode);
@@ -471,17 +471,17 @@ public sealed class DeviceFlowHttpTests(WebApplicationFactory<Program> factory)
     {
         var (id, admin) = await SeedAsync(RegistrationStatuses.Approved);
         using var client = Client(UserToken(admin));
-        foreach (var (type, reason) in new[]
+        foreach (var (type, status, reason) in new[]
         {
-            (CommandTypes.GetStatus, "Device offline"),
-            (CommandTypes.Wake, "No Wake-on-LAN-enabled network interface is configured.")
+            (CommandTypes.GetStatus, "PENDING", "Device offline; command is queued until the agent reconnects."),
+            (CommandTypes.Wake, "FAILED", "No Wake-on-LAN-enabled network interface is configured.")
         })
         {
             using var response = await client.PostAsJsonAsync("/api/devices/commands/dispatch",
                 new { deviceId = id, commandType = type });
             response.EnsureSuccessStatusCode();
             using var result = await response.Content.ReadFromJsonAsync<JsonDocument>();
-            Assert.Equal("FAILED", result!.RootElement.GetProperty("commandStatus").GetString());
+            Assert.Equal(status, result!.RootElement.GetProperty("commandStatus").GetString());
             Assert.Equal(reason, result.RootElement.GetProperty("errorMessage").GetString());
         }
     }
@@ -573,4 +573,3 @@ public sealed class DeviceFlowHttpTests(WebApplicationFactory<Program> factory)
         return (id, admin);
     }
 }
-

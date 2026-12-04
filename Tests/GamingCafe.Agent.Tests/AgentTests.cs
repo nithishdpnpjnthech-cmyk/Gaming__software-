@@ -21,7 +21,8 @@ public class AgentTests
     public async Task DeviceIdentityManager_GeneratesStableDeviceCodeAndX509Certificate()
     {
         // Arrange
-        var manager = new DeviceIdentityManager();
+        var directory = Directory.CreateTempSubdirectory("GamingCafeLegacyAgent-");
+        var manager = new DeviceIdentityManager(directory.FullName);
 
         // Act
         await manager.InitializeAsync();
@@ -37,6 +38,9 @@ public class AgentTests
         string signature = manager.SignChallenge(challenge);
 
         signature.Should().NotBeNullOrEmpty();
+        var restarted = new DeviceIdentityManager(directory.FullName);
+        await restarted.InitializeAsync();
+        restarted.Identity.DeviceCode.Should().Be(manager.Identity.DeviceCode);
     }
 
     [Fact]
@@ -54,7 +58,7 @@ public class AgentTests
         telemetry.DeviceId.Should().Be(deviceId);
         telemetry.AgentVersion.Should().Be("1.0.0");
         telemetry.PowerState.Should().Be("ON");
-        telemetry.CpuUsagePercent.Should().BeInRange(0.0, 100.0);
+        telemetry.CpuUsagePercent.Should().BeNull();
         telemetry.RamUsagePercent.Should().BeInRange(0.0, 100.0);
         telemetry.DiskUsagePercent.Should().BeInRange(0.0, 100.0);
         telemetry.NetworkInterfaces.Should().NotBeEmpty();
@@ -82,7 +86,7 @@ public class AgentTests
     }
 
     [Fact]
-    public async Task CommandExecutor_ExecutesPermittedGetStatusCommand()
+    public async Task CommandExecutor_RequiresConnectedAgentForGetStatusCommand()
     {
         // Arrange
         var executor = new CommandExecutor(NullLogger<CommandExecutor>.Instance);
@@ -98,7 +102,8 @@ public class AgentTests
         var ack = await executor.ExecuteCommandAsync(cmd);
 
         // Assert
-        ack.Status.Should().Be("SUCCEEDED");
+        ack.Status.Should().Be("FAILED");
+        ack.ErrorMessage.Should().Contain("connected agent");
     }
 
     [Fact]

@@ -13,12 +13,25 @@ public sealed class PackagedMigrationTests
     private const string Branch = "20261203120000_BranchFoundation";
     private const string Station = "20261203121000_StationFoundation";
     private const string Revision = "20261203122000_EnrollmentRevision";
+    private const string K01 = "20261203170000_K01LayoutsAndTelemetry";
+    private const string BusinessModules = "20261203202951_BusinessModulesAndArenaActions";
+    private const string CommandLifecycle = "20261204190000_CommandLifecycle";
+    private const string CommandObservation = "20261204200000_CommandObservation";
 
     [BranchFoundationFact]
     public Task FreshInstall_UsesPackagedSchemaAndApprovalTrigger() => InScratchSchemaAsync(async db =>
     {
         await db.Database.MigrateAsync();
-        Assert.Equal(new[] { Initial, Branch, Station, Revision }, await db.Database.GetAppliedMigrationsAsync());
+        Assert.Equal(new[] { Initial, Branch, Station, Revision, K01, BusinessModules, CommandLifecycle, CommandObservation }, await db.Database.GetAppliedMigrationsAsync());
+        await using (var command = db.Database.GetDbConnection().CreateCommand())
+        {
+            command.CommandText = "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'device_commands'::regclass AND conname = 'device_commands_command_status_check'";
+            var definition = (string)(await command.ExecuteScalarAsync())!;
+            Assert.Contains("SCHEDULED", definition);
+            Assert.Contains("UNKNOWN", definition);
+            Assert.Contains("EXPIRED", definition);
+        Assert.True(await db.Database.SqlQueryRaw<bool>("SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'device_commands' AND column_name = 'result_payload') AS \"Value\"").SingleAsync());
+        }
         await AssertApprovalTriggerAsync(db);
         Assert.Empty(await db.Database.GetPendingMigrationsAsync());
     });
@@ -78,7 +91,7 @@ public sealed class PackagedMigrationTests
         await db.Database.MigrateAsync();
         await db.Database.MigrateAsync();
 
-        Assert.Equal(new[] { Initial, Branch, Station, Revision }, await db.Database.GetAppliedMigrationsAsync());
+        Assert.Equal(new[] { Initial, Branch, Station, Revision, K01, BusinessModules, CommandLifecycle, CommandObservation }, await db.Database.GetAppliedMigrationsAsync());
         var session = await db.GamingSessions.SingleAsync(row => row.DeviceId == historical);
         Assert.Equal(42.50m, session.TotalAmount);
         Assert.Equal(historical, session.StationId);

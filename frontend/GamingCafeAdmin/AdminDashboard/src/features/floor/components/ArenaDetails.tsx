@@ -53,9 +53,9 @@ function Summary({
   const percent = stations.length
     ? Math.round((live.length * 100) / stations.length)
     : 0;
-  const revenue = data.invoices
+  const revenue = (data.sessionPayments ?? data.invoices)
     .filter((i) => i.time <= now && i.time >= now - 3600000)
-    .reduce((sum, i) => sum + i.total, 0);
+    .reduce((sum, i) => sum + ("amount" in i ? i.amount : i.total), 0);
   const longest = live.reduce<ArenaStation | undefined>(
     (best, s) =>
       !best || s.session!.started < best.session!.started ? s : best,
@@ -88,7 +88,7 @@ function Summary({
       </p>
       <dl className="arena-facts">
         <div>
-          <dt>Revenue this hour</dt>
+          <dt>{data.liveSummary ? "Net session payments this hour" : "Revenue this hour"}</dt>
           <dd>{money(revenue)}</dd>
         </div>
         <div>
@@ -129,7 +129,7 @@ function Summary({
           ))}
         </ul>
       ) : (
-        <p>No reservations coming up.</p>
+        <p>{data.liveSummary ? "Booking data is unavailable." : "No reservations coming up."}</p>
       )}
     </>
   );
@@ -350,8 +350,8 @@ function Live({ item, props }: { item: ArenaStation; props: Props }) {
           <dd>{item.game ?? "Game not logged"}</dd>
         </div>
         <div>
-          <dt>Amount so far</dt>
-          <dd>{money(((usage(session) / minute) * hourly(session)) / 60)}</dd>
+          <dt>{props.data.liveSummary ? "Session amount (server)" : "Amount so far"}</dt>
+          <dd>{money(props.data.liveSummary ? session.amount : ((usage(session) / minute) * hourly(session)) / 60)}</dd>
         </div>
       </dl>
       <div className="arena-action-grid">
@@ -441,12 +441,13 @@ export function ArenaDetails(props: Props) {
                 Some selected stations are unavailable for this slot.
               </small>
             )}
-            <strong>
+            {!data.liveSummary && <strong>
               {money(props.selection.total)} <small>including tax</small>
-            </strong>
+            </strong>}
             <button
               className="primary"
-              disabled={props.selection.ids.length !== selected.length}
+              disabled={!!data.liveSummary || props.selection.ids.length !== selected.length}
+              title={data.liveSummary ? "Bookings are not connected to the server." : undefined}
               onClick={props.onBook}
             >
               Book {selected.length} stations
@@ -535,7 +536,8 @@ export function ArenaDetails(props: Props) {
                 <small>{item.notes ?? "No staff notes recorded."}</small>
                 <button
                   className="primary"
-                  disabled={props.busy}
+                  disabled={props.busy || item.status === "Offline"}
+                  title={item.status === "Offline" ? "Offline devices cannot be marked available manually." : undefined}
                   onClick={props.onStatus}
                 >
                   Mark as available

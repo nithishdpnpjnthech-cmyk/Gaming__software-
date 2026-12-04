@@ -1,7 +1,6 @@
 using System;
 using System.Diagnostics;
 using System.IO;
-using System.Reflection;
 using System.Threading.Tasks;
 
 namespace GamingCafe.AgentSetup.Services;
@@ -10,40 +9,28 @@ public class InstallerService
 {
     private static readonly string InstallDir = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "GamingCafe", "Agent");
-    private static readonly string ServiceExePath = Path.Combine(InstallDir, "GamingCafe.ClientAgent.exe");
     public const string ServiceName = "GamingCafeClientAgent";
 
-    public static async Task<bool> InstallAndStartServiceAsync()
+    public static async Task<bool> InstallAndStartServiceAsync(string serverHost, int serverPort)
     {
         try
         {
-            // 1. Extract embedded payload
-            var assembly = Assembly.GetExecutingAssembly();
-            var resourceName = "GamingCafe.AgentSetup.Payload.GamingCafe.ClientAgent.exe";
+            var script = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "Scripts", "Install-ClientSuite.ps1"));
+            if (!File.Exists(script)) return false;
 
-            using (var stream = assembly.GetManifestResourceStream(resourceName))
+            var start = new ProcessStartInfo
             {
-                if (stream == null) return false;
-
-                Directory.CreateDirectory(InstallDir);
-                using var fileStream = new FileStream(ServiceExePath, FileMode.Create, FileAccess.Write);
-                await stream.CopyToAsync(fileStream);
-            }
-
-            // 2. Register Windows Service if not already registered
-            RunProcess("sc.exe", $"create \"{ServiceName}\" binPath= \"\\\"{ServiceExePath}\\\"\" start= auto DisplayName= \"Gaming Cafe Client Agent\"");
-
-            // 2b. Configure Hardened Service Recovery Options (Restart on failure: 5s, 10s, 30s)
-            RunProcess("sc.exe", $"failure \"{ServiceName}\" reset= 86400 actions= restart/5000/restart/10000/restart/30000");
-            RunProcess("sc.exe", $"failureflag \"{ServiceName}\" 1");
-
-            // 3. Configure Windows Firewall (Outbound only, scoped to binary)
-            RunProcess("netsh.exe", $"advfirewall firewall add rule name=\"Gaming Cafe Client Agent\" dir=out action=allow program=\"{ServiceExePath}\" enable=yes");
-
-            // 4. Start Windows Service
-            RunProcess("sc.exe", $"start \"{ServiceName}\"");
-
-            return true;
+                FileName = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe"),
+                UseShellExecute = true,
+                Verb = "runas"
+            };
+            foreach (string argument in new[] { "-NoProfile", "-File", script, "-ServerHost", serverHost,
+                         "-ServerPort", serverPort.ToString(System.Globalization.CultureInfo.InvariantCulture) })
+                start.ArgumentList.Add(argument);
+            using var installer = Process.Start(start);
+            if (installer == null) return false;
+            await installer.WaitForExitAsync();
+            return installer.ExitCode == 0;
         }
         catch
         {

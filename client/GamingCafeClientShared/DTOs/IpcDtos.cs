@@ -10,7 +10,18 @@ public class LockScreenIpcMessage
     public Guid? CorrelationId { get; set; }
     public bool? Succeeded { get; set; }
     public DateTime TimestampUtc { get; set; } = DateTime.UtcNow;
+    public Guid RequestId { get; set; }
 }
+
+public sealed record MaintenanceState(DateTimeOffset ExpiresAtUtc);
+
+public sealed record LockScreenObservationSnapshot(string State, bool AdministrativeLock, bool CompanionConnected,
+    DateTime ObservedAtUtc);
+
+public sealed record MaintenanceAuditEvent(
+    Guid EventId, Guid LocalDeviceId, string DeviceCode, Guid? DeviceId,
+    DateTimeOffset TimestampUtc, string EventType, bool AdminLinkConnected,
+    DateTimeOffset? StartedAtUtc = null, long? DurationSeconds = null);
 
 public class LockScreenTimeSyncPayload
 {
@@ -19,6 +30,10 @@ public class LockScreenTimeSyncPayload
     public int RemainingSeconds { get; set; }
     public int AllocatedDurationMinutes { get; set; }
     public string SessionStatus { get; set; } = string.Empty;
+    // Only an authoritative session transition or an entitlement-checked admin
+    // request may clear an administrative lock.  This travels with the IPC
+    // message so a queued/stale timer update cannot make the companion active.
+    public bool MayClearAdministrativeLock { get; set; }
 }
 
 public sealed record DeviceEnrollmentSnapshot(string? RegistrationStatus, string? CredentialStatus, bool IsAvailable)

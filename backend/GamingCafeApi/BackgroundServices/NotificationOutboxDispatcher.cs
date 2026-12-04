@@ -51,31 +51,35 @@ public sealed class NotificationOutboxDispatcher : BackgroundService
     {
         using var scope = _serviceProvider.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
-        var hub = scope.ServiceProvider.GetService<IHubContext<AgentHub>>();
+        var hub = scope.ServiceProvider.GetRequiredService<IHubContext<AgentHub>>();
         var now = DateTime.UtcNow;
 
-        var pending = await db.NotificationOutbox
-            .Where(o => o.Status == "PENDING" && o.NextAttemptAtUtc <= now)
-            .OrderBy(o => o.CreatedAtUtc)
-            .Take(25)
-            .ToListAsync(ct);
+        var isPostgreSql = db.Database.IsNpgsql();
+        await using var transaction = isPostgreSql ? await db.Database.BeginTransactionAsync(ct) : null;
+        var pending = isPostgreSql
+            ? await db.NotificationOutbox.FromSqlInterpolated($"""
+                SELECT * FROM notification_outbox
+                WHERE status = 'PENDING' AND next_attempt_at_utc <= {now}
+                ORDER BY created_at_utc, id
+                LIMIT 25
+                FOR UPDATE SKIP LOCKED
+                """).ToListAsync(ct)
+            : await db.NotificationOutbox.Where(o => o.Status == "PENDING" && o.NextAttemptAtUtc <= now)
+                .OrderBy(o => o.CreatedAtUtc).ThenBy(o => o.Id).Take(25).ToListAsync(ct);
 
         int deliveredCount = 0;
         foreach (var item in pending)
         {
             try
             {
-                if (hub != null)
-                {
-                    using var doc = JsonDocument.Parse(item.PayloadJson);
-                    await hub.Clients.Group(item.TargetGroup).SendAsync(item.MethodName, doc.RootElement.Clone(), ct);
-                }
+                using var doc = JsonDocument.Parse(item.PayloadJson);
+                await hub.Clients.Group(item.TargetGroup).SendAsync(item.MethodName, doc.RootElement.Clone(), ct);
                 item.Status = "DELIVERED";
                 item.DeliveredAtUtc = DateTime.UtcNow;
                 item.LastError = null;
                 deliveredCount++;
             }
-            catch (Exception ex)
+            catch (Exception ex) when (!ct.IsCancellationRequested)
             {
                 item.AttemptCount++;
                 item.LastError = ex.Message.Length > 500 ? ex.Message[..500] : ex.Message;
@@ -95,6 +99,8 @@ public sealed class NotificationOutboxDispatcher : BackgroundService
 
         if (pending.Count > 0)
             await db.SaveChangesAsync(ct);
+        if (transaction != null)
+            await transaction.CommitAsync(ct);
 
         return deliveredCount;
     }
