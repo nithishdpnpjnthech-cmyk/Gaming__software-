@@ -434,7 +434,9 @@ function Dashboard() {
       ],
     ),
   }));
-  groups.push({ label: "Developer", links: [designModule] });
+  // The design system page uses sample data. Only show it to Owner/Manager in development builds.
+  const showDesignSystem = import.meta.env.DEV && (user?.role === "Owner" || user?.role === "Manager");
+  if (showDesignSystem) groups.push({ label: "Developer", links: [designModule] });
   const searchItems = data
     ? [
         ...data.members.map((m) => ({
@@ -488,7 +490,7 @@ function Dashboard() {
             : <EmptyState title="Access restricted" detail="This page is unavailable for your role." />}
           />
         ))}
-        {(
+        {showDesignSystem && (
           <Route path="/design-system" element={<DesignSystem />} />
         )}
         {data ? (
