@@ -7,6 +7,11 @@ namespace GamingCafe.Api.Services;
 
 public sealed class BillingService(GamingCafeDbContext db)
 {
+    private static bool IsLegacyDiscount(SessionPayment p) => p.PaymentType == "ADJUSTMENT" && p.Amount < 0 && p.PaymentStatus == "PAID";
+    public static decimal LegacyDiscountTotal(SessionInvoice invoice) => -invoice.Payments.Where(IsLegacyDiscount).Sum(p => p.Amount);
+    public static decimal CollectedTotal(SessionInvoice invoice) =>
+        invoice.Payments.Where(p => p.PaymentStatus is "PAID" or "REFUNDED" && !IsLegacyDiscount(p)).Sum(p => p.Amount);
+
     public async Task<List<SessionInvoice>> ListInvoicesAsync(int offset, int limit, CancellationToken ct)
     {
         if (offset < 0 || limit < 1 || limit > 100) throw new ArgumentException("Invalid pagination.");
@@ -35,15 +40,17 @@ public sealed class BillingService(GamingCafeDbContext db)
         if (invoice.InvoiceStatus is not ("ISSUED" or "PARTIALLY_PAID") || invoice.Session == null || invoice.Session.SessionStatus == "CANCELLED")
             throw new InvalidOperationException("Invoice cannot be paid in its current state.");
 
-        var confirmed = invoice.Payments.Where(x => x.PaymentStatus is "PAID" or "REFUNDED").Sum(x => x.Amount);
-        var remaining = invoice.TotalAmount - confirmed;
+        // Older discounts were stored as negative ADJUSTMENT rows: they reduce what is owed, they are not money received.
+        var legacyDiscounts = LegacyDiscountTotal(invoice);
+        var confirmed = CollectedTotal(invoice);
+        var remaining = invoice.TotalAmount - legacyDiscounts - confirmed;
         if (amount > remaining)
             throw new InvalidOperationException("Cash confirmation cannot exceed the remaining invoice balance.");
         if (!allowPartial && amount != remaining)
             throw new InvalidOperationException("Cash confirmation must match the remaining invoice balance.");
 
         var now = DateTime.UtcNow;
-        bool isFullPayment = (confirmed + amount) >= invoice.TotalAmount;
+        bool isFullPayment = (confirmed + amount) >= invoice.TotalAmount - legacyDiscounts;
         var payment = new SessionPayment
         {
             Id = Guid.NewGuid(),
@@ -167,7 +174,7 @@ public sealed class BillingService(GamingCafeDbContext db)
             .FirstOrDefaultAsync(x => x.Id == invoiceId, ct) ?? throw new KeyNotFoundException("Invoice not found.");
         if (invoice.InvoiceStatus is not ("PAID" or "PARTIALLY_PAID") || invoice.Session == null)
             throw new InvalidOperationException("Only a paid or partially paid invoice can be refunded.");
-        var confirmed = invoice.Payments.Where(x => x.PaymentStatus is "PAID" or "REFUNDED").ToList();
+        var confirmed = invoice.Payments.Where(x => x.PaymentStatus is "PAID" or "REFUNDED" && !IsLegacyDiscount(x)).ToList();
         if (confirmed.Any(x => x.PaymentMethod != "CASH") || amount != confirmed.Sum(x => x.Amount))
             throw new InvalidOperationException("Confirm the full recorded cash balance; non-cash and partial refunds are not supported.");
         var now = DateTime.UtcNow;

@@ -19,6 +19,7 @@
     <EmbeddedResource Include="..\..\Database\Scripts\06_remove_tax_default.sql" Link="Database\Migrations\06_remove_tax_default.sql" />
     <EmbeddedResource Include="..\..\Database\Scripts\07_invoice_tax_snapshot.sql" Link="Database\Migrations\07_invoice_tax_snapshot.sql" />
     <EmbeddedResource Include="..\..\Database\Scripts\08_notification_outbox_and_maintenance.sql" Link="Database\Migrations\08_notification_outbox_and_maintenance.sql" />
+    <EmbeddedResource Include="..\..\Database\Scripts\09_pricing_snapshot_and_quotes.sql" Link="Database\Migrations\09_pricing_snapshot_and_quotes.sql" />
   </ItemGroup>
 
   <ItemGroup>

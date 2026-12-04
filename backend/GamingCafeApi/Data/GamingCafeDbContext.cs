@@ -43,6 +43,7 @@ public class GamingCafeDbContext : DbContext
     public DbSet<SessionTransaction> SessionTransactions => Set<SessionTransaction>();
     public DbSet<SessionEvent> SessionEvents => Set<SessionEvent>();
     public DbSet<NotificationOutbox> NotificationOutbox => Set<NotificationOutbox>();
+    public DbSet<PricingQuote> PricingQuotes => Set<PricingQuote>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -499,6 +500,7 @@ public class GamingCafeDbContext : DbContext
             entity.Property(e => e.PeakEndHour).HasColumnName("peak_end_hour");
             entity.Property(e => e.IsActive).HasColumnName("is_active").HasDefaultValue(true);
             entity.Property(e => e.IsDefault).HasColumnName("is_default").HasDefaultValue(false);
+            entity.Property(e => e.MinimumCharge).HasColumnName("minimum_charge").HasPrecision(10, 2);
             entity.Property(e => e.CreatedAt).HasColumnName("created_at");
             entity.Property(e => e.UpdatedAt).HasColumnName("updated_at");
             if (isNpgsql)
@@ -563,6 +565,14 @@ public class GamingCafeDbContext : DbContext
             entity.Property(e => e.GstPercentageSnapshot).HasColumnName("gst_percentage_snapshot").HasPrecision(5, 2);
             entity.Property(e => e.TaxAmount).HasColumnName("tax_amount").HasPrecision(10, 2);
             entity.Property(e => e.TotalAmount).HasColumnName("total_amount").HasPrecision(10, 2);
+            entity.Property(e => e.TaxMethodSnapshot).HasColumnName("tax_method_snapshot").HasMaxLength(20);
+            entity.Property(e => e.RateTypeSnapshot).HasColumnName("rate_type_snapshot").HasMaxLength(20);
+            entity.Property(e => e.RoundingRuleSnapshot).HasColumnName("rounding_rule_snapshot").HasMaxLength(40);
+            entity.Property(e => e.MinimumChargeSnapshot).HasColumnName("minimum_charge_snapshot").HasPrecision(10, 2);
+            entity.Property(e => e.ExtensionHourlyRateSnapshot).HasColumnName("extension_hourly_rate_snapshot").HasPrecision(10, 2);
+            entity.Property(e => e.CustomerTypeSnapshot).HasColumnName("customer_type_snapshot").HasMaxLength(20);
+            entity.Property(e => e.PricingCalculatedAtUtc).HasColumnName("pricing_calculated_at_utc");
+            entity.Property(e => e.QuoteId).HasColumnName("quote_id");
             entity.Property(e => e.PaymentStatus).HasColumnName("payment_status").HasMaxLength(30).IsRequired();
             entity.Property(e => e.PaymentMethod).HasColumnName("payment_method").HasMaxLength(30);
             entity.Property(e => e.CreatedByUserId).HasColumnName("created_by_user_id");
@@ -576,6 +586,7 @@ public class GamingCafeDbContext : DbContext
                 entity.Property(e => e.EndTimeUtc).HasColumnType("timestamptz");
                 entity.Property(e => e.ActualEndTimeUtc).HasColumnType("timestamptz");
                 entity.Property(e => e.PausedAtUtc).HasColumnType("timestamptz");
+                entity.Property(e => e.PricingCalculatedAtUtc).HasColumnType("timestamptz");
                 entity.Property(e => e.CreatedAt).HasColumnType("timestamptz");
                 entity.Property(e => e.UpdatedAt).HasColumnType("timestamptz");
             }
@@ -763,6 +774,7 @@ public class GamingCafeDbContext : DbContext
             entity.Property(e => e.DiscountAmount).HasColumnName("discount_amount").HasPrecision(10, 2).HasDefaultValue(0.00m);
             entity.Property(e => e.TaxAmount).HasColumnName("tax_amount").HasPrecision(10, 2).HasDefaultValue(0.00m);
             entity.Property(e => e.TaxPercentageSnapshot).HasColumnName("tax_percentage_snapshot").HasPrecision(5, 2);
+            entity.Property(e => e.TaxMethodSnapshot).HasColumnName("tax_method_snapshot").HasMaxLength(20);
             entity.Property(e => e.TotalAmount).HasColumnName("total_amount").HasPrecision(10, 2);
             entity.Property(e => e.Currency).HasColumnName("currency").HasMaxLength(10).HasDefaultValue("INR");
             entity.Property(e => e.InvoiceStatus).HasColumnName("invoice_status").HasMaxLength(50).IsRequired().IsConcurrencyToken();
@@ -826,6 +838,46 @@ public class GamingCafeDbContext : DbContext
 
             entity.HasIndex(e => e.InvoiceId).HasDatabaseName("idx_session_payments_invoice");
             entity.HasIndex(e => e.SessionId).HasDatabaseName("idx_session_payments_session");
+        });
+
+        modelBuilder.Entity<PricingQuote>(entity =>
+        {
+            entity.ToTable("pricing_quotes");
+            entity.HasKey(e => e.Id);
+            entity.Property(e => e.Id).HasColumnName("id");
+            entity.Property(e => e.QuoteStatus).HasColumnName("quote_status").HasMaxLength(20).IsRequired().IsConcurrencyToken();
+            entity.Property(e => e.PricingType).HasColumnName("pricing_type").HasMaxLength(30).IsRequired();
+            entity.Property(e => e.DurationMinutes).HasColumnName("duration_minutes");
+            entity.Property(e => e.RateId).HasColumnName("rate_id");
+            entity.Property(e => e.PackageId).HasColumnName("package_id");
+            entity.Property(e => e.PackageNameSnapshot).HasColumnName("package_name_snapshot").HasMaxLength(100);
+            entity.Property(e => e.AppliedRateName).HasColumnName("applied_rate_name").HasMaxLength(100).IsRequired();
+            entity.Property(e => e.AppliedHourlyRate).HasColumnName("applied_hourly_rate").HasPrecision(10, 2);
+            entity.Property(e => e.RateTypeApplied).HasColumnName("rate_type_applied").HasMaxLength(20).IsRequired();
+            entity.Property(e => e.MinimumCharge).HasColumnName("minimum_charge").HasPrecision(10, 2);
+            entity.Property(e => e.MinimumChargeApplied).HasColumnName("minimum_charge_applied");
+            entity.Property(e => e.ExtensionHourlyRate).HasColumnName("extension_hourly_rate").HasPrecision(10, 2);
+            entity.Property(e => e.BaseAmount).HasColumnName("base_amount").HasPrecision(10, 2);
+            entity.Property(e => e.DiscountAmount).HasColumnName("discount_amount").HasPrecision(10, 2);
+            entity.Property(e => e.TaxPercent).HasColumnName("tax_percent").HasPrecision(5, 2);
+            entity.Property(e => e.TaxMethod).HasColumnName("tax_method").HasMaxLength(20).IsRequired();
+            entity.Property(e => e.TaxAmount).HasColumnName("tax_amount").HasPrecision(10, 2);
+            entity.Property(e => e.TotalAmount).HasColumnName("total_amount").HasPrecision(10, 2);
+            entity.Property(e => e.Currency).HasColumnName("currency").HasMaxLength(10).IsRequired();
+            entity.Property(e => e.RoundingRule).HasColumnName("rounding_rule").HasMaxLength(40).IsRequired();
+            entity.Property(e => e.CustomerId).HasColumnName("customer_id");
+            entity.Property(e => e.CustomerType).HasColumnName("customer_type").HasMaxLength(20).IsRequired();
+            entity.Property(e => e.CalculatedAtUtc).HasColumnName("calculated_at_utc");
+            entity.Property(e => e.ExpiresAtUtc).HasColumnName("expires_at_utc");
+            entity.Property(e => e.CreatedByUserId).HasColumnName("created_by_user_id");
+            entity.Property(e => e.ConsumedBySessionId).HasColumnName("consumed_by_session_id");
+            entity.Property(e => e.ConsumedAtUtc).HasColumnName("consumed_at_utc");
+            if (isNpgsql)
+            {
+                entity.Property(e => e.CalculatedAtUtc).HasColumnType("timestamptz");
+                entity.Property(e => e.ExpiresAtUtc).HasColumnType("timestamptz");
+                entity.Property(e => e.ConsumedAtUtc).HasColumnType("timestamptz");
+            }
         });
 
         modelBuilder.Entity<NotificationOutbox>(entity =>

@@ -425,6 +425,10 @@ public class SessionRepository : ISessionRepository
         {
             await _db.SaveChangesAsync(ct);
         }
+        catch (DbUpdateConcurrencyException ex)
+        {
+            throw new InvalidOperationException("The quote was used by another session at the same time. Create a new quote.", ex);
+        }
         catch (DbUpdateException ex) when (ex.InnerException is PostgresException
         {
             SqlState: PostgresErrorCodes.UniqueViolation,
@@ -434,6 +438,25 @@ public class SessionRepository : ISessionRepository
             throw new InvalidOperationException("This PC already has an active or paused session.", ex);
         }
     }
+
+    public async Task SaveDiscountAsync(GamingSession session, SessionInvoice invoice, SessionEvent sessionEvent, AuditLog audit, CancellationToken ct = default)
+    {
+        _db.Entry(session).State = EntityState.Modified;
+        _db.Entry(invoice).State = EntityState.Modified;
+        _db.SessionEvents.Add(sessionEvent);
+        _db.AuditLogs.Add(audit);
+        try { await _db.SaveChangesAsync(ct); }
+        catch (DbUpdateConcurrencyException ex) { throw new InvalidOperationException("The session or invoice changed (for example a payment was recorded); refresh and retry the discount.", ex); }
+    }
+
+    public async Task AddQuoteAsync(PricingQuote quote, CancellationToken ct = default)
+    {
+        _db.PricingQuotes.Add(quote);
+        await _db.SaveChangesAsync(ct);
+    }
+
+    public async Task<PricingQuote?> GetQuoteByIdAsync(Guid id, CancellationToken ct = default)
+        => await _db.PricingQuotes.FirstOrDefaultAsync(q => q.Id == id, ct);
 
     public async Task UpdateSessionAsync(GamingSession session, CancellationToken ct = default)
     {
@@ -469,9 +492,9 @@ public class SessionRepository : ISessionRepository
     public async Task<SessionPackage?> GetPackageByIdAsync(Guid id, CancellationToken ct = default)
         => await _db.SessionPackages.FirstOrDefaultAsync(p => p.Id == id, ct);
 
+    /// <summary>Only the rate explicitly marked as default is used; there is no fallback to another rate.</summary>
     public async Task<SessionRate?> GetDefaultRateAsync(CancellationToken ct = default)
-        => await _db.SessionRates.FirstOrDefaultAsync(r => r.IsDefault && r.IsActive, ct)
-           ?? await _db.SessionRates.FirstOrDefaultAsync(r => r.IsActive, ct);
+        => await _db.SessionRates.FirstOrDefaultAsync(r => r.IsDefault && r.IsActive, ct);
 
     public async Task<SessionRate?> GetRateByIdAsync(Guid id, CancellationToken ct = default)
         => await _db.SessionRates.FirstOrDefaultAsync(r => r.Id == id, ct);

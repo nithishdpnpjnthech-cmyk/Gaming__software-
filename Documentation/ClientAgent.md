@@ -15,13 +15,13 @@
 
 ## 2. Directory Layout & Storage
 
-The Agent maintains its runtime state in `C:\ProgramData\GamingCafeAgent`:
+The Agent keeps its runtime state in `C:\ProgramData\GamingCafe` (access restricted to SYSTEM and Administrators):
 ```
-C:\ProgramData\GamingCafeAgent\
-├── agent-config.dat         <- DPAPI-encrypted configuration vault
-└── Logs\
-    ├── agent-20261129.log   <- Daily Serilog rolling file log
-    └── agent-20261130.log
+C:\ProgramData\GamingCafe\
+├── identity.bin             <- DPAPI (LocalMachine) protected device identity and RSA key
+├── agent_config.json        <- Server host/port written by the Setup Wizard
+└── logs\
+    └── agent-YYYYMMDD.log   <- Daily Serilog rolling file log (14 days)
 ```
 
 ---
@@ -41,8 +41,9 @@ The `HardwareMonitor` subsystem extracts real-time station metrics:
 
 The Agent can be registered using standard Windows `sc.exe`:
 ```powershell
-sc.exe create "GamingCafeAgent" binPath= "C:\Program Files\GamingCafeAgent\GamingCafe.ClientAgent.exe" start= auto
-sc.exe description "GamingCafeAgent" "Gaming Cafe Management System Client Service"
-sc.exe start "GamingCafeAgent"
+sc.exe create "GamingCafeClientAgent" binPath= "\"C:\Program Files\GamingCafe\Agent\GamingCafe.ClientAgent.exe\"" start= auto DisplayName= "Gaming Cafe Client Agent"
+sc.exe failure "GamingCafeClientAgent" reset= 86400 actions= restart/5000/restart/10000/restart/30000
+sc.exe failureflag "GamingCafeClientAgent" 1
+sc.exe start "GamingCafeClientAgent"
 ```
 During standard deployment, this registration is performed automatically by the Setup Wizard.

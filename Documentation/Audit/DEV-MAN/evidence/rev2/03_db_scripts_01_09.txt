@@ -1,0 +1,9 @@
+01_schema.sql exit=0
+02_seeds.sql exit=0
+03_roles_permissions.sql exit=0
+04_business_session_schema.sql exit=0
+05_command_types_patch.sql exit=0
+06_remove_tax_default.sql exit=0
+07_invoice_tax_snapshot.sql exit=0
+08_notification_outbox_and_maintenance.sql exit=0
+09_pricing_snapshot_and_quotes.sql exit=0

@@ -64,6 +64,7 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
         var logRepo = new LogRepository(db);
         var settingsRepo = new SystemSettingsRepository(db);
         await settingsRepo.SetSettingValueAsync("billing.tax_percent", "18");
+        await settingsRepo.SetSettingValueAsync("billing.tax_method", "\"INCLUSIVE\"");
         var pricing = new PricingEngine(sessionRepo, settingsRepo);
         var cmdService = new DeviceCommandService(cmdRepo, deviceRepo, logRepo);
         var sessionService = new GamingSessionService(sessionRepo, deviceRepo, pricing, logRepo, cmdService);
