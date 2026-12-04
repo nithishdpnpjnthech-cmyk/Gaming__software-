@@ -324,14 +324,6 @@ app.MapControllers();
 app.MapHub<AgentHub>("/hubs/agent", options => options.CloseOnAuthenticationExpiration = true);
 
 // Keep the API root response for deployments without the packaged dashboard.
-if (!System.IO.File.Exists(System.IO.Path.Combine(app.Environment.WebRootPath ?? "", "index.html")))
-    app.MapGet("/", () => Results.Ok(new
-{
-    system = "Gaming Cafe Management System Backend",
-    version = "1.0.0",
-    status = "RUNNING",
-    openapi = app.Environment.IsDevelopment() ? "/openapi/v1.json" : null
-}));
 
 app.Run();
 
