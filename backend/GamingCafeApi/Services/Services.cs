@@ -308,6 +308,7 @@ public class DeviceService : IDeviceService
 
     public async Task<DeviceRegistrationResponseDto> RegisterDeviceAsync(DeviceRegistrationRequestDto request, CancellationToken ct = default)
     {
+        var hostname = string.IsNullOrWhiteSpace(request.Hostname) ? null : request.Hostname.Trim();
         var code = request.DeviceCode.ToUpperInvariant();
         await using var transaction = await DeviceWriteTransaction.BeginAsync(_db, $"registration:{code}", ct);
         if (_db?.Database.CurrentTransaction != null)

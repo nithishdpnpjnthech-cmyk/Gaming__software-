@@ -278,11 +278,15 @@ public sealed class StationMigrationTests : IAsyncLifetime
         client.DefaultRequestHeaders.Authorization =
             new AuthenticationHeaderValue("Bearer", tokens.GenerateUserToken(user, ["ADMIN"], []));
 
-        foreach (var deviceId in new[] { Standard, Paused, Retired, Rejected })
+        foreach (var (deviceId, expected) in new[]
+        {
+            (Standard, HttpStatusCode.Conflict), (Paused, HttpStatusCode.Conflict),
+            (Retired, HttpStatusCode.BadRequest), (Rejected, HttpStatusCode.BadRequest)
+        })
         {
             using var denied = await client.PostAsJsonAsync("/api/sessions/start",
                 new { deviceId, customerName = "Guest", durationMinutes = 30 });
-            Assert.Equal(HttpStatusCode.BadRequest, denied.StatusCode);
+            Assert.Equal(expected, denied.StatusCode);
         }
 
         using var legacy = await client.PostAsJsonAsync("/api/sessions/start",
@@ -332,7 +336,7 @@ public sealed class StationMigrationTests : IAsyncLifetime
                 new { stationId = spareStationId, customerName = "Guest", durationMinutes = 30 }));
         using var firstStart = starts[0];
         using var secondStart = starts[1];
-        Assert.Equal(new[] { HttpStatusCode.OK, HttpStatusCode.BadRequest },
+        Assert.Equal(new[] { HttpStatusCode.OK, HttpStatusCode.Conflict },
             starts.Select(response => response.StatusCode).OrderBy(status => status));
         Assert.Equal(1L, await ScalarAsync(_db, $"""
             SELECT count(*) FROM gaming_sessions WHERE station_id = '{spareStationId}' AND device_id = '{newlyApproved}'
