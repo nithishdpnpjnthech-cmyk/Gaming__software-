@@ -92,12 +92,14 @@ export function subscribeToLiveUpdates(hub: HubConnection, cache: QueryClient, s
     let refreshTimer: number | undefined;
     let refreshInventory = false;
     let refreshLayout = false;
+    let refreshHistory = false;
     const invalidate = () => {
       if (disposed || refreshTimer !== undefined) return;
       refreshTimer = window.setTimeout(() => {
         refreshTimer = undefined;
         if (disposed) return;
         if (refreshInventory) { refreshInventory = false; void cache.invalidateQueries({ queryKey: deviceOperationsKeys.devices }); }
+        if (refreshHistory) { refreshHistory = false; void cache.invalidateQueries({ queryKey: deviceOperationsKeys.history }); }
         if (refreshLayout) {
           refreshLayout = false;
           void cache.invalidateQueries({ queryKey: ["server-layouts"] });
@@ -112,6 +114,11 @@ export function subscribeToLiveUpdates(hub: HubConnection, cache: QueryClient, s
       if (disposed) return;
       void cache.invalidateQueries({ queryKey: deviceOperationsKeys.pending });
       void cache.invalidateQueries({ queryKey: deviceOperationsKeys.devices });
+      invalidate();
+    };
+    const invalidateCommandHistory = () => {
+      if (disposed) return;
+      refreshHistory = true;
       invalidate();
     };
     const onHeartbeat = (event: HeartbeatEvent) => {
@@ -132,7 +139,8 @@ export function subscribeToLiveUpdates(hub: HubConnection, cache: QueryClient, s
     };
     const change = (value: string) => { if (!disposed) setState(value); };
     const presence = ["DeviceConnected", "DeviceDisconnected", "DeviceStatusChanged"];
-    refreshEvents.filter(event => !presence.includes(event)).forEach(event => hub.on(event, invalidate));
+    refreshEvents.filter(event => !presence.includes(event) && event !== "CommandAcknowledged").forEach(event => hub.on(event, invalidate));
+    hub.on("CommandAcknowledged", invalidateCommandHistory);
     presence.forEach(event => hub.on(event, invalidateDevices));
     hub.on("DeviceEnrollmentChanged", invalidateEnrollment);
     hub.on("LayoutChanged", invalidateLayout);
@@ -158,7 +166,8 @@ export function subscribeToLiveUpdates(hub: HubConnection, cache: QueryClient, s
       disposed = true;
       window.clearInterval(retry);
       if (refreshTimer !== undefined) window.clearTimeout(refreshTimer);
-      refreshEvents.filter(event => !presence.includes(event)).forEach(event => hub.off(event, invalidate));
+      refreshEvents.filter(event => !presence.includes(event) && event !== "CommandAcknowledged").forEach(event => hub.off(event, invalidate));
+      hub.off("CommandAcknowledged", invalidateCommandHistory);
       presence.forEach(event => hub.off(event, invalidateDevices));
       hub.off("DeviceEnrollmentChanged", invalidateEnrollment);
       hub.off("LayoutChanged", invalidateLayout);

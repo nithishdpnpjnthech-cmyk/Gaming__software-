@@ -6,6 +6,9 @@ using GamingCafe.Api.Models;
 
 namespace GamingCafe.Api.Interfaces;
 
+public sealed class SessionConflictException(string message, Exception? innerException = null)
+    : InvalidOperationException(message, innerException);
+
 public interface IUserRepository
 {
     Task<User?> GetByIdAsync(Guid id, CancellationToken ct = default);
@@ -43,6 +46,7 @@ public interface ICommandRepository
     Task<List<DeviceCommand>> GetPendingCommandsForDeviceAsync(Guid deviceId, CancellationToken ct = default);
     Task<List<DeviceCommand>> GetUnresolvedCommandsForDeviceAsync(Guid deviceId, CancellationToken ct = default);
     Task AddCommandAsync(DeviceCommand command, CancellationToken ct = default);
+    Task AddPowerCommandReservationAsync(DeviceCommand command, DeviceCommandLog log, AuditLog auditLog, CancellationToken ct = default);
     Task<bool> MarkDispatchedAsync(DeviceCommand command, CancellationToken ct = default);
     Task<bool> CompleteCommandAsync(DeviceCommand command, DeviceCommandLog log, CancellationToken ct = default);
     Task AddCommandLogAsync(DeviceCommandLog log, CancellationToken ct = default);
@@ -74,7 +78,9 @@ public interface ISessionRepository
     Task<List<GamingSession>> GetActiveSessionsAsync(CancellationToken ct = default);
     Task<Guid?> GetAssignedDeviceForStationAsync(Guid stationId, CancellationToken ct = default);
     Task CreateSessionAsync(GamingSession session, AuditLog auditLog, CancellationToken ct = default);
+    Task CreateSessionWithPowerCommandGuardAsync(GamingSession session, AuditLog auditLog, CancellationToken ct = default);
     Task UpdateSessionAsync(GamingSession session, CancellationToken ct = default);
+    Task SaveLifecycleAsync(GamingSession session, SessionEvent sessionEvent, AuditLog? audit, CancellationToken ct = default);
     Task SaveExtensionAsync(GamingSession session, SessionExtensionRequest? request, SessionInvoice invoice, SessionEvent sessionEvent, AuditLog audit, CancellationToken ct = default);
     Task SaveCancellationAsync(GamingSession session, IReadOnlyCollection<SessionInvoice> invoices, SessionEvent sessionEvent, AuditLog audit, CancellationToken ct = default);
 
@@ -86,7 +92,7 @@ public interface ISessionRepository
 
     Task<SessionExtensionRequest?> GetExtensionRequestByIdAsync(Guid id, CancellationToken ct = default);
     Task<List<SessionExtensionRequest>> GetPendingExtensionRequestsAsync(CancellationToken ct = default);
-    Task AddExtensionRequestAsync(SessionExtensionRequest request, CancellationToken ct = default);
+    Task AddExtensionRequestAsync(GamingSession session, SessionExtensionRequest request, CancellationToken ct = default);
     Task UpdateExtensionRequestAsync(SessionExtensionRequest request, CancellationToken ct = default);
     Task RejectExtensionRequestAsync(SessionExtensionRequest request, AuditLog audit, CancellationToken ct = default);
 

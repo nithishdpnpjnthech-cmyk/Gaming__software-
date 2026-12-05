@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, getNodeText, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { AxiosError } from "axios";
 import { MemoryRouter } from "react-router-dom";
@@ -68,6 +68,71 @@ describe("Live floor pending PC reviews", () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it.each([
+    { hostname: null, expected: "Unavailable" },
+    { hostname: "", expected: "Unavailable" },
+    { hostname: "  ", expected: "Unavailable" },
+    { hostname: "  waiting-host  ", expected: "waiting-host" },
+  ])("renders Hostname for $hostname", async ({ hostname, expected }) => {
+    vi.mocked(devices.pending).mockResolvedValue([{ ...pending[0], hostname }]);
+    show();
+
+    const table = within(await screen.findByRole("table"));
+    const hostnameColumn = table.getAllByRole("columnheader").indexOf(table.getByRole("columnheader", { name: "Hostname" }));
+    const row = within(await table.findByRole("row", { name: /Waiting PC/ }));
+    expect(getNodeText(row.getAllByRole("cell")[hostnameColumn])).toBe(expected);
+  });
+
+  it("shows Loading... until inventory arrives", async () => {
+    let resolveInventory!: (inventory: Device[]) => void;
+    vi.mocked(devices.list).mockReturnValue(new Promise(resolve => { resolveInventory = resolve; }));
+    show();
+
+    const row = within(await screen.findByRole("row", { name: /Waiting PC/ }));
+    expect(row.getByRole("cell", { name: "Loading..." })).toBeInTheDocument();
+
+    await act(async () => resolveInventory([]));
+    expect(await row.findByRole("cell", { name: "Unavailable" })).toBeInTheDocument();
+  });
+
+  it("shows Unavailable when inventory completes without a matching device", async () => {
+    vi.mocked(devices.list).mockResolvedValue([
+      { id: "pending-2", status: { lastSeenAt: lastSeen } },
+    ] as Device[]);
+    show();
+
+    const row = within(await screen.findByRole("row", { name: /Waiting PC/ }));
+    expect(await row.findByRole("cell", { name: "Unavailable" })).toBeInTheDocument();
+  });
+
+  it.each([
+    { timestamp: null, expected: "No heartbeat recorded" },
+    { timestamp: undefined, expected: "No heartbeat recorded" },
+    { timestamp: lastSeen, expected: new Date(lastSeen).toLocaleString() },
+    { timestamp: "", expected: "No heartbeat recorded" },
+    { timestamp: "  ", expected: "No heartbeat recorded" },
+    { timestamp: "invalid timestamp", expected: "Unavailable" },
+  ])("renders Last seen for timestamp $timestamp", async ({ timestamp, expected }) => {
+    vi.mocked(devices.list).mockResolvedValue([
+      { id: "pending-1", status: { lastSeenAt: timestamp } },
+    ] as Device[]);
+    show();
+
+    const row = within(await screen.findByRole("row", { name: /Waiting PC/ }));
+    expect(await row.findByRole("cell", { name: expected })).toBeInTheDocument();
+  });
+
+  it("shows an inventory failure and lets the operator retry", async () => {
+    vi.mocked(devices.list).mockRejectedValueOnce(new Error("Inventory request failed"));
+    show();
+
+    const row = within(await screen.findByRole("row", { name: /Waiting PC/ }));
+    expect(await row.findByRole("cell", { name: "Could not load" })).toBeInTheDocument();
+    const alert = within(await screen.findByRole("alert"));
+    fireEvent.click(alert.getByRole("button", { name: "Retry" }));
+    expect(await row.findByRole("cell", { name: new Date(lastSeen).toLocaleString() })).toBeInTheDocument();
   });
 
   it.each(["approve", "reject"] as const)("confirms or cancels %s and refreshes all data once", async decision => {

@@ -333,7 +333,8 @@ public class CommandRepository : ICommandRepository
 
     public async Task<List<DeviceCommand>> GetUnresolvedCommandsForDeviceAsync(Guid deviceId, CancellationToken ct = default)
         => await _db.DeviceCommands
-            .Where(c => c.DeviceId == deviceId && (c.CommandStatus == "PENDING" || c.CommandStatus == "DISPATCHED"))
+            .Where(c => c.DeviceId == deviceId && c.CommandType != "WAKE" &&
+                (c.CommandStatus == "PENDING" || c.CommandStatus == "DISPATCHED") && c.ExpiresAt > DateTime.UtcNow)
             .OrderBy(c => c.RequestedAt)
             .ToListAsync(ct);
 
@@ -341,6 +342,44 @@ public class CommandRepository : ICommandRepository
     {
         await _db.DeviceCommands.AddAsync(command, ct);
         await _db.SaveChangesAsync(ct);
+    }
+
+    public async Task AddPowerCommandReservationAsync(DeviceCommand command, DeviceCommandLog log, AuditLog auditLog, CancellationToken ct = default)
+    {
+        // A PostgreSQL transaction-scoped advisory lock serializes the two
+        // competing business operations (start a paid session / reserve a
+        // disruptive power command) without holding a process-local lock.
+        await using var transaction = await DeviceWriteTransaction.BeginAsync(_db, $"session-power:{command.DeviceId}", ct);
+        var now = DateTime.UtcNow;
+        await ExpireReservationsAsync(command.DeviceId, now, ct);
+        var sessionExists = await _db.GamingSessions.AnyAsync(session => session.DeviceId == command.DeviceId &&
+            (session.SessionStatus == "CREATED" || session.SessionStatus == "ACTIVE" || session.SessionStatus == "PAUSED"), ct);
+        if (sessionExists)
+            throw new InvalidOperationException("Power commands are disabled while a session is active or reserved.");
+
+        _db.DeviceCommands.Add(command);
+        _db.DeviceCommandLogs.Add(log);
+        _db.AuditLogs.Add(auditLog);
+        await _db.SaveChangesAsync(ct);
+        if (transaction != null) await transaction.CommitAsync(ct);
+    }
+
+    private async Task ExpireReservationsAsync(Guid deviceId, DateTime now, CancellationToken ct)
+    {
+        var reservations = await _db.DeviceCommands.Where(command => command.DeviceId == deviceId &&
+            command.ExpiresAt <= now && (command.CommandStatus == "PENDING" || command.CommandStatus == "DISPATCHED" || command.CommandStatus == "SCHEDULED"))
+            .ToListAsync(ct);
+        foreach (var reservation in reservations)
+        {
+            var scheduled = reservation.CommandStatus == "SCHEDULED";
+            reservation.CommandStatus = scheduled ? "UNKNOWN" : "EXPIRED";
+            reservation.CompletedAt = now;
+            reservation.ErrorMessage = scheduled
+                ? "Scheduled power request was not physically confirmed before its reservation expired; outcome is unknown."
+                : "Command expired before execution or acknowledgement.";
+            _db.DeviceCommandLogs.Add(new DeviceCommandLog { CommandId = reservation.Id, EventType = reservation.CommandStatus,
+                Details = reservation.ErrorMessage, EventTime = now });
+        }
     }
 
     public async Task<bool> MarkDispatchedAsync(DeviceCommand command, CancellationToken ct = default)
@@ -482,6 +521,7 @@ public class SessionRepository : ISessionRepository
 
     public async Task<GamingSession?> GetActiveSessionForDeviceAsync(Guid deviceId, CancellationToken ct = default)
         => await _db.GamingSessions
+            .AsNoTracking()
             .Include(s => s.Device)
             .Include(s => s.Package)
             .Include(s => s.CreatedByUser)
@@ -518,6 +558,25 @@ public class SessionRepository : ISessionRepository
 
     public async Task CreateSessionAsync(GamingSession session, AuditLog auditLog, CancellationToken ct = default)
     {
+        await SaveSessionAsync(session, auditLog, ct);
+    }
+
+    public async Task CreateSessionWithPowerCommandGuardAsync(GamingSession session, AuditLog auditLog, CancellationToken ct = default)
+    {
+        await using var transaction = await DeviceWriteTransaction.BeginAsync(_db, $"session-power:{session.DeviceId}", ct);
+        var now = DateTime.UtcNow;
+        var reservation = await _db.DeviceCommands.AnyAsync(command => command.DeviceId == session.DeviceId &&
+            command.ExpiresAt > now &&
+            (command.CommandType == "SHUTDOWN" || command.CommandType == "RESTART" || command.CommandType == "SLEEP" || command.CommandType == "HIBERNATE") &&
+            (command.CommandStatus == "PENDING" || command.CommandStatus == "DISPATCHED" || command.CommandStatus == "SCHEDULED"), ct);
+        if (reservation)
+            throw new InvalidOperationException("A disruptive power command is reserved for this PC; wait for its terminal outcome before starting a session.");
+        await SaveSessionAsync(session, auditLog, ct);
+        if (transaction != null) await transaction.CommitAsync(ct);
+    }
+
+    private async Task SaveSessionAsync(GamingSession session, AuditLog auditLog, CancellationToken ct)
+    {
         _db.GamingSessions.Add(session);
         _db.AuditLogs.Add(auditLog);
         try
@@ -530,7 +589,7 @@ public class SessionRepository : ISessionRepository
             ConstraintName: "uq_single_active_session_per_device" or "uq_single_active_session_per_station"
         })
         {
-            throw new InvalidOperationException("This PC or station already has an active or paused session.", ex);
+            throw new SessionConflictException("This PC or station already has an active or paused session.", ex);
         }
         catch (DbUpdateException ex) when (ex.InnerException is PostgresException
         {
@@ -548,6 +607,22 @@ public class SessionRepository : ISessionRepository
         await _db.SaveChangesAsync(ct);
     }
 
+    public async Task SaveLifecycleAsync(GamingSession session, SessionEvent sessionEvent, AuditLog? audit, CancellationToken ct = default)
+    {
+        _db.SessionEvents.Add(sessionEvent);
+        if (audit != null) _db.AuditLogs.Add(audit);
+
+        try { await _db.SaveChangesAsync(ct); }
+        catch (DbUpdateConcurrencyException ex)
+        {
+            // Remove this failed write so a timer batch can continue with other sessions.
+            _db.Entry(sessionEvent).State = EntityState.Detached;
+            if (audit != null) _db.Entry(audit).State = EntityState.Detached;
+            _db.Entry(session).State = EntityState.Detached;
+            throw new SessionConflictException("The session changed. Refresh its state and retry.", ex);
+        }
+    }
+
     public async Task SaveExtensionAsync(GamingSession session, SessionExtensionRequest? request, SessionInvoice invoice, SessionEvent sessionEvent, AuditLog audit, CancellationToken ct = default)
     {
         _db.Entry(session).State = EntityState.Modified;
@@ -557,7 +632,7 @@ public class SessionRepository : ISessionRepository
         _db.AuditLogs.Add(audit);
         // EF Core wraps one SaveChanges in a transaction on relational providers.
         try { await _db.SaveChangesAsync(ct); }
-        catch (DbUpdateConcurrencyException ex) { throw new InvalidOperationException("The session or extension request changed; refresh and retry.", ex); }
+        catch (DbUpdateConcurrencyException ex) { throw new SessionConflictException("The session or extension request changed; refresh and retry.", ex); }
     }
 
     public async Task SaveCancellationAsync(GamingSession session, IReadOnlyCollection<SessionInvoice> invoices, SessionEvent sessionEvent, AuditLog audit, CancellationToken ct = default)
@@ -567,7 +642,7 @@ public class SessionRepository : ISessionRepository
         _db.SessionEvents.Add(sessionEvent);
         _db.AuditLogs.Add(audit);
         try { await _db.SaveChangesAsync(ct); }
-        catch (DbUpdateConcurrencyException ex) { throw new InvalidOperationException("Session or billing changed; refresh and retry cancellation.", ex); }
+        catch (DbUpdateConcurrencyException ex) { throw new SessionConflictException("Session or billing changed; refresh and retry cancellation.", ex); }
     }
 
     public async Task<List<SessionPackage>> GetActivePackagesAsync(CancellationToken ct = default)
@@ -600,10 +675,13 @@ public class SessionRepository : ISessionRepository
             .OrderByDescending(e => e.RequestedAt)
             .ToListAsync(ct);
 
-    public async Task AddExtensionRequestAsync(SessionExtensionRequest request, CancellationToken ct = default)
+    public async Task AddExtensionRequestAsync(GamingSession session, SessionExtensionRequest request, CancellationToken ct = default)
     {
-        await _db.SessionExtensionRequests.AddAsync(request, ct);
-        await _db.SaveChangesAsync(ct);
+        // Persist the request with the session's optimistic concurrency check.
+        _db.Entry(session).Property(s => s.UpdatedAt).IsModified = true;
+        _db.SessionExtensionRequests.Add(request);
+        try { await _db.SaveChangesAsync(ct); }
+        catch (DbUpdateConcurrencyException ex) { throw new SessionConflictException("The session changed before the extension was requested.", ex); }
     }
 
     public async Task UpdateExtensionRequestAsync(SessionExtensionRequest request, CancellationToken ct = default)
@@ -617,7 +695,7 @@ public class SessionRepository : ISessionRepository
         _db.Entry(request).State = EntityState.Modified;
         _db.AuditLogs.Add(audit);
         try { await _db.SaveChangesAsync(ct); }
-        catch (DbUpdateConcurrencyException ex) { throw new InvalidOperationException("The extension request was already reviewed.", ex); }
+        catch (DbUpdateConcurrencyException ex) { throw new SessionConflictException("The extension request was already reviewed.", ex); }
     }
 
     public async Task AddTransactionAsync(SessionTransaction transaction, CancellationToken ct = default)

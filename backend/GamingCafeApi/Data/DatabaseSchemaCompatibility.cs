@@ -57,6 +57,22 @@ public sealed class DatabaseSchemaCompatibility(GamingCafeDbContext db, IHostEnv
                         ('stations','trg_stations_guard_link'),('gaming_sessions','trg_gaming_sessions_resolve_station')) AS expected(table_name,name)
                       WHERE NOT EXISTS (SELECT 1 FROM pg_trigger t WHERE t.tgrelid=to_regclass(format('%I.%I',current_schema(),expected.table_name))
                         AND t.tgname=expected.name AND NOT t.tgisinternal AND t.tgenabled IN ('O','A'))
+                      UNION ALL
+                      SELECT 'constraint', expected.table_name || '.' || expected.name FROM (VALUES
+                        ('device_commands','device_commands_command_status_check'),
+                        ('device_command_logs','device_command_logs_event_type_check')) AS expected(table_name,name)
+                      WHERE NOT EXISTS (SELECT 1 FROM pg_constraint c
+                        WHERE c.conrelid=to_regclass(format('%I.%I',current_schema(),expected.table_name))
+                          AND c.conname=expected.name AND c.convalidated
+                          AND pg_get_constraintdef(c.oid) LIKE '%SCHEDULED%'
+                          AND pg_get_constraintdef(c.oid) LIKE '%UNKNOWN%'
+                          AND pg_get_constraintdef(c.oid) LIKE '%UNSUPPORTED%'
+                          AND pg_get_constraintdef(c.oid) LIKE '%REJECTED%'
+                          AND pg_get_constraintdef(c.oid) LIKE '%EXPIRED%')
+                      UNION ALL
+                      SELECT 'column', 'device_commands.result_payload'
+                      WHERE NOT EXISTS (SELECT 1 FROM information_schema.columns c WHERE c.table_schema=current_schema()
+                        AND c.table_name='device_commands' AND c.column_name='result_payload')
                     ) missing ORDER BY kind,name LIMIT 1
                     """;
                 var missing = await command.ExecuteScalarAsync(ct);

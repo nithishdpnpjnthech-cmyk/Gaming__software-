@@ -5,7 +5,7 @@ function Get-ReleaseSource {
     if ($LASTEXITCODE -ne 0) { throw "Git could not resolve the release source base commit." }
     $conflicts = & git -C $Repository ls-files --unmerged
     if ($LASTEXITCODE -ne 0 -or $conflicts) { throw "Resolve Git index conflicts before building a release." }
-    $status = & git -C $Repository status --porcelain=v1 --untracked-files=all
+    $status = & git --no-optional-locks -C $Repository status --porcelain=v1 --untracked-files=all
     if ($LASTEXITCODE -ne 0) { throw "Git could not determine the release working-tree status." }
 
     # NUL-delimited paths avoid Git quoting and preserve Unicode filenames.
@@ -18,7 +18,7 @@ function Get-ReleaseSource {
     $start.StandardOutputEncoding = [System.Text.Encoding]::UTF8
     $process = [System.Diagnostics.Process]::Start($start)
     try {
-        $paths = $process.StandardOutput.ReadToEnd().Split([char]0, [StringSplitOptions]::RemoveEmptyEntries)
+        $paths = $process.StandardOutput.ReadToEnd().Split([char[]]@([char]0), [StringSplitOptions]::RemoveEmptyEntries)
         $process.WaitForExit()
         if ($process.ExitCode -ne 0) { throw "Git could not enumerate release source files." }
     }
@@ -71,16 +71,19 @@ function Assert-ReleaseContent {
         if ($content -cmatch '\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{16,}\b|\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,}|AKIA[A-Z0-9]{16})\b') {
             "$relativePath (token or access-key pattern)"
         }
-        if ($content -match '(?:postgres(?:ql)?|mysql|sqlserver|mongodb(?:\+srv)?|redis(?:s)?)://[^\s''"<>]+' -and
+        if ($content -match '(?:(?:postgres(?:ql)?|mysql|sqlserver|mongodb(?:\+srv)?|redis(?:s)?)://[^\s''"<>]+|https?://[^\s/:''"<>]+:[^\s/@''"<>]+@)' -and
             $file.Extension -notin @('.md', '.txt')) {
-            "$relativePath (literal database connection URI)"
+            "$relativePath (literal database connection URI or URL credentials)"
         }
 
         if ($file.Extension -in @('.md', '.txt', '.map', '.css')) { continue }
+        if ($content -match '\b(?:Password|Pwd)\s*=\s*(?:design|postgres)\b') {
+            "$relativePath (known development database password)"
+        }
         $template = $file.Name -match '\.template\.(?:json|ya?ml|ini|config)$'
         $config = $file.Extension -match '^\.(?:jsonc?|xml|config|ini|toml|ya?ml|env|properties|conf|cfg)$' -and
             $file.Name -notmatch '\.(?:deps|runtimeconfig)\.json$'
-        if ($config -and $content -match '(?i)(?<![\w.-])(?:localhost|127\.0\.0\.1|\[::1\])(?=$|[^\w.-])|(?i)["'']?UseInMemoryDatabase["'']?\s*[:=]\s*["'']?true\b') {
+        if ($config -and $content -match '(?i)(?<![\w.-])(?:localhost|127\.0\.0\.1|::1)(?=$|[^\w.-])|(?i)["'']?UseInMemoryDatabase["'']?\s*[:=]\s*["'']?true\b') {
             "$relativePath (loopback endpoint or in-memory database in configuration)"
         }
         $connectionPattern = '(?i)\b(?:Host|Server|Data Source|Address)\s*=\s*[^;\r\n''"<>]+\s*;\s*(?:[A-Za-z][A-Za-z ]*\s*=\s*[^;\r\n''"<>]+\s*;\s*)*(?:Database|Initial Catalog|User(?:name| ID)|Password|Pwd)\s*=\s*[^;\r\n''"<>]+'
@@ -88,9 +91,10 @@ function Assert-ReleaseContent {
             if ($template -and $match.Value -match '^(?:[A-Za-z][A-Za-z ]*\s*=\s*\{\{[A-Z][A-Z0-9_]*\}\}\s*;\s*)*[A-Za-z][A-Za-z ]*\s*=\s*\{\{[A-Z][A-Z0-9_]*\}\}\s*$') { continue }
             "$relativePath (literal database connection string)"
         }
-        $secretPattern = '(?im)(?<![\w-])(?:[\w.-]+[:_])?(?:password|pwd|jwtsecret|secretkey|apikey|clientsecret|privatekey|accesstoken|connectionstring|defaultconnection)["'']?\s*[:=]\s*(?<quote>["''])(?<value>[^\r\n"'']+)\k<quote>'
+        $secretKey = '(?:[\w.-]+[:_])?(?:(?:db|postgres|admin|smtp|service)?password|pwd|jwt[_-]?secret(?:[_-]?key)?|secret[_-]?key|api[_-]?key|client[_-]?secret|private[_-]?key|access[_-]?token|bearer[_-]?token|signing[_-]?key|connection[_-]?string|default[_-]?connection)'
+        $secretPattern = '(?im)(?<![\w-])' + $secretKey + '["'']?\s*[:=]\s*(?<quote>["''])(?<value>[^\r\n"'']+)\k<quote>'
         if ($config) {
-            $secretPattern += '|(?im)^(?:[ \t]*)(?:[\w.-]+[:_])?(?:password|pwd|jwtsecret|secretkey|apikey|clientsecret|privatekey|accesstoken|connectionstring|defaultconnection)[ \t]*[:=][ \t]*(?<plain>[^\s"''#{][^\r\n]*)'
+            $secretPattern += '|(?im)^[ \t]*' + $secretKey + '[ \t]*[:=][ \t]*(?<plain>[^\s"''#{][^\r\n]*)'
         }
         foreach ($match in [regex]::Matches($content, $secretPattern)) {
             $value = ($match.Groups['value'].Value + $match.Groups['plain'].Value).Trim()
@@ -98,6 +102,9 @@ function Assert-ReleaseContent {
             if ($template -and ($value -match '^\{\{[A-Z][A-Z0-9_]*\}\}$' -or
                 $value -match '^(?:[A-Za-z][A-Za-z ]*=\{\{[A-Z][A-Z0-9_]*\}\};)*[A-Za-z][A-Za-z ]*=\{\{[A-Z][A-Z0-9_]*\}\}$')) { continue }
             "$relativePath (literal secret or connection setting)"
+        }
+        if ($file.Extension -eq '.sql' -and $content -match '(?i)\bPASSWORD\s+''[^'']+''') {
+            "$relativePath (literal SQL password)"
         }
     }
 
@@ -117,4 +124,100 @@ function Get-ReleaseChecksums {
             $relativePath = $_.FullName.Substring($Root.Length + 1).Replace('\', '/')
             "$hash *$relativePath"
         }
+}
+
+function Test-ReleaseMigrationSql {
+    param([string]$SqlPath)
+
+    $sql = Get-Content -LiteralPath $SqlPath -Raw
+    $required = @(
+        '20261202120000_InitialPostgreSqlSchema'
+        '20261203120000_BranchFoundation'
+        '20261203121000_StationFoundation'
+        '20261203122000_EnrollmentRevision'
+    )
+    $pattern = '(?is)INSERT\s+INTO\s+"__EFMigrationsHistory"\s*\([^)]+\)\s*VALUES\s*\(\s*''([^'']+)'''
+    $entries = @([regex]::Matches($sql, $pattern))
+    if ($entries.Count -lt $required.Count) { throw "Offline EF SQL omits required migration history entries." }
+    $checks = @(
+        @('CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+notification_outbox', 'ADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\s+desired_kiosk_state'),
+        @('CREATE\s+TABLE\s+branches'),
+        @('CREATE\s+TABLE\s+stations', 'ADD\s+COLUMN\s+station_id', 'CREATE\s+TRIGGER\s+trg_devices_sync_station'),
+        @('ADD\s+COLUMN\s+enrollment_revision')
+    )
+    $start = 0
+    for ($i = 0; $i -lt $required.Count; $i++) {
+        if ($entries[$i].Groups[1].Value -cne $required[$i]) {
+            throw "Offline EF SQL migration order differs at position $($i + 1). Expected '$($required[$i])'."
+        }
+        $body = $sql.Substring($start, $entries[$i].Index - $start)
+        foreach ($check in $checks[$i]) {
+            if ($body -notmatch $check) { throw "Offline EF SQL for '$($required[$i])' is missing required DDL matching '$check'." }
+        }
+        $start = $entries[$i].Index + $entries[$i].Length
+    }
+    $entries | ForEach-Object { $_.Groups[1].Value }
+}
+
+function Assert-ReleaseMigrationResources {
+    param([string]$Dotnet, [string]$ServerDirectory, [string]$ScratchDirectory)
+
+    $probeDirectory = Join-Path $ScratchDirectory "ResourceProbe"
+    New-Item -ItemType Directory -Path $probeDirectory -Force | Out-Null
+    $project = Join-Path $probeDirectory "ResourceProbe.csproj"
+    @'
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UseAppHost>false</UseAppHost>
+    <NuGetAudit>false</NuGetAudit>
+  </PropertyGroup>
+</Project>
+'@ | Set-Content -LiteralPath $project -Encoding UTF8
+    $probe = Join-Path $probeDirectory "Program.cs"
+    @'
+using System.Reflection.Metadata;
+using System.Reflection.PortableExecutable;
+using System.Security.Cryptography;
+
+using var stream = File.OpenRead(args[0]);
+using var pe = new PEReader(stream);
+var metadata = pe.GetMetadataReader();
+var resources = pe.GetSectionData(pe.PEHeaders.CorHeader!.ResourcesDirectory.RelativeVirtualAddress);
+foreach (var handle in metadata.ManifestResources)
+{
+    var resource = metadata.GetManifestResource(handle);
+    var name = metadata.GetString(resource.Name);
+    if (!resource.Implementation.IsNil || !name.StartsWith("GamingCafe.Api.Database.Migrations.", StringComparison.Ordinal))
+        continue;
+    var offset = checked((int)resource.Offset);
+    var reader = resources.GetReader(offset, resources.Length - offset);
+    var bytes = reader.ReadBytes(reader.ReadInt32());
+    Console.WriteLine($"{name} {Convert.ToHexString(SHA256.HashData(bytes))}");
+}
+'@ | Set-Content -LiteralPath $probe -Encoding UTF8
+    $probeOutput = Join-Path $probeDirectory "bin/probe"
+    & $Dotnet build $project --source $probeDirectory --output $probeOutput --nologo --verbosity quiet | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw "Could not build the local API resource inspector. Check the .NET 10 SDK." }
+    $assembly = Join-Path $ServerDirectory "GamingCafe.Api.dll"
+    $output = & $Dotnet (Join-Path $probeOutput "ResourceProbe.dll") $assembly
+    if ($LASTEXITCODE -ne 0) { throw "Could not inspect embedded migrations in '$assembly'. Check the .NET 10 SDK and published API." }
+    $hashes = @{}
+    foreach ($line in $output) {
+        if ($line -match '^(GamingCafe\.Api\.Database\.Migrations\.\S+) ([A-F0-9]{64})$') {
+            $hashes.Add($Matches[1], $Matches[2])
+        }
+    }
+    foreach ($script in @("06_branch_foundation.sql", "07_stations.sql", "08_notification_outbox_and_maintenance.sql", "09_enrollment_revision.sql")) {
+        $packaged = Join-Path $ServerDirectory "Database/Scripts/$script"
+        $name = "GamingCafe.Api.Database.Migrations.$script"
+        if (!(Test-Path -LiteralPath $packaged -PathType Leaf) -or !$hashes.ContainsKey($name)) {
+            throw "Release migration '$script' is missing from the packaged SQL or embedded API resources."
+        }
+        if ($hashes[$name] -ne (Get-FileHash -LiteralPath $packaged -Algorithm SHA256).Hash) {
+            throw "Embedded migration '$script' differs from the packaged SQL file. Rebuild from one source snapshot."
+        }
+    }
 }

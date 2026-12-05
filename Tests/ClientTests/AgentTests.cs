@@ -24,6 +24,33 @@ namespace GamingCafe.Agent.Tests;
 public class AgentTests
 {
     [Fact]
+    public async Task PowerProcessObserver_DistinguishesSchedulingFailureAndUnknown()
+    {
+        (await PowerProcessObserver.ObserveAsync(_ => Task.FromResult(0), TimeSpan.FromSeconds(1))).Status.Should().Be("SCHEDULED");
+        (await PowerProcessObserver.ObserveAsync(_ => Task.FromResult(5), TimeSpan.FromSeconds(1))).Status.Should().Be("FAILED");
+        (await PowerProcessObserver.ObserveAsync(async token => { await Task.Delay(1000, token); return 0; }, TimeSpan.FromMilliseconds(10))).Status.Should().Be("UNKNOWN");
+    }
+
+    [Theory]
+    [InlineData("SLEEP", false)]
+    [InlineData("HIBERNATE", true)]
+    public async Task Suspend_ReportsUnsupportedFailureAndUnconfirmedOutcome(string type, bool hibernate)
+    {
+        var native = new Mock<IWindowsSuspend>();
+        var executor = new CommandExecutor(NullLogger<CommandExecutor>.Instance, suspend: native.Object);
+        var command = new DeviceCommandDto { CommandId = Guid.NewGuid(), DeviceId = Guid.NewGuid(), CommandType = type, ExpiresAtUtc = DateTime.UtcNow.AddMinutes(1) };
+        native.Setup(x => x.IsAllowed(hibernate)).Returns(false);
+        (await executor.ExecuteCommandAsync(command)).Status.Should().Be("UNSUPPORTED");
+        native.Verify(x => x.Suspend(It.IsAny<bool>()), Times.Never);
+        native.Setup(x => x.IsAllowed(hibernate)).Returns(true);
+        native.Setup(x => x.Suspend(hibernate)).Returns((false, 5));
+        var failed = await executor.ExecuteCommandAsync(command);
+        failed.Status.Should().Be("FAILED");
+        failed.ErrorMessage.Should().Contain("5");
+        native.Setup(x => x.Suspend(hibernate)).Returns((true, 0));
+        (await executor.ExecuteCommandAsync(command)).Status.Should().Be("UNKNOWN");
+    }
+    [Fact]
     public void SessionRecovery_OnlyUnlocksForActiveSessionWithTimeRemaining()
     {
         AgentWorkerService.GetRecoveryAction(null).Should().Be("LOCK");

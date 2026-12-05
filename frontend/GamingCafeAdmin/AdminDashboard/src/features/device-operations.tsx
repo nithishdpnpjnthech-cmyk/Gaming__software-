@@ -220,12 +220,16 @@ export function PendingPcReviewPanel() {
     {pending.data && pending.data.length > 0 && <DataTable rows={pending.data} columns={[
       { label: "Device name", value: device => device.displayName },
       { label: "Device code", value: device => device.deviceCode },
-      { label: "Hostname", value: device => device.hostname ?? "Unavailable" },
+      { label: "Hostname", value: device => device.hostname?.trim() || "Unavailable" },
       { label: "Last seen", value: device => {
+        if (inventory.isFetching && inventory.data === undefined) return "Loading...";
         const inventoryDevice = byId.get(device.id);
+        if (inventory.isError && !inventoryDevice) return "Could not load";
         if (!inventoryDevice) return "Unavailable";
-        const value = inventoryDevice.status?.lastSeenAt;
-        return value ? time(value) : "No heartbeat recorded";
+        const value = inventoryDevice.status?.lastSeenAt?.trim();
+        if (!value) return "No heartbeat recorded";
+        const timestamp = new Date(value);
+        return Number.isNaN(timestamp.getTime()) ? "Unavailable" : timestamp.toLocaleString();
       } },
       { label: "Registered", value: device => time(device.createdAt) },
     ]} actions={canReview ? device => <div className="row">

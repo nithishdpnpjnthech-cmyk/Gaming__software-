@@ -27,14 +27,15 @@ public sealed class LayoutsController(LayoutService service) : ControllerBase
     public async Task<ActionResult<LayoutDetails>> Get(Guid id, CancellationToken ct) =>
         await service.GetAsync(id, ct) is { } layout ? Ok(layout) : NotFound();
 
-    [HttpGet("{id:guid}/available-devices")]
-    public async Task<ActionResult<List<AvailableLayoutDevice>>> Available(Guid id, CancellationToken ct) =>
-        await service.AvailableAsync(id, ct) is { } devices ? Ok(devices) : NotFound();
-
     [Authorize(Roles = "SUPER_ADMIN,ADMIN")]
     [HttpPost]
     public Task<IActionResult> Create(CreateLayoutRequest request, CancellationToken ct) =>
         Write(actor => service.CreateAsync(request.Name.Trim(), actor, ct));
+    
+    [HttpGet("{id:guid}/available-devices")]
+    public async Task<ActionResult<List<AvailableLayoutDevice>>> Available(Guid id, CancellationToken ct) =>
+        await service.AvailableAsync(id, ct) is { } devices ? Ok(devices) : NotFound();
+
 
     [Authorize(Roles = "SUPER_ADMIN,ADMIN")]
     [HttpPut("{id:guid}")]

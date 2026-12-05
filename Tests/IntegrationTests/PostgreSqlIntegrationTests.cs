@@ -21,6 +21,7 @@ using GamingCafe.Api.Models;
 using GamingCafe.Api.Models.DTOs;
 using GamingCafe.Api.Authentication;
 using GamingCafe.Api.Controllers;
+using GamingCafe.Api.Interfaces;
 using GamingCafe.Api.Repositories;
 using GamingCafe.Api.Services;
 using GamingCafe.Shared.DTOs;
@@ -137,6 +138,101 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
         health.Should().NotBeNull();
         health!.DatabaseConnected.Should().BeTrue();
         health.Status.Should().Be("Healthy");
+    }
+
+    [Fact]
+    public async Task PostgreSql_SessionTransitionsPreserveTimersAndRejectStaleWrites()
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+        await using var transaction = await db.Database.BeginTransactionAsync();
+        var sessions = scope.ServiceProvider.GetRequiredService<IGamingSessionService>();
+        var settings = new SystemSettingsRepository(db);
+        await settings.SetSettingValueAsync("billing.tax_percent", "18");
+        var adminId = Guid.Parse("00000000-0000-0000-0000-000000000100");
+        var deviceId = Guid.NewGuid();
+        db.Devices.Add(new Device
+        {
+            Id = deviceId,
+            DeviceCode = $"LIFE-{deviceId:N}"[..14],
+            DisplayName = "Session lifecycle station",
+            RegistrationStatus = RegistrationStatuses.Approved
+        });
+        await db.SaveChangesAsync();
+
+        Task<GamingSessionDto> Start() => sessions.StartSessionAsync(new StartSessionRequestDto
+        {
+            DeviceId = deviceId, CustomerName = "Lifecycle test", DurationMinutes = 60
+        }, adminId);
+
+        var active = await Start();
+        await Assert.ThrowsAsync<SessionConflictException>(Start);
+        var activeRow = await db.GamingSessions.SingleAsync(s => s.Id == active.Id);
+        activeRow.StartTimeUtc = activeRow.StartTimeUtc!.Value.AddMinutes(-5);
+        activeRow.EndTimeUtc = activeRow.EndTimeUtc!.Value.AddMinutes(-5);
+        await db.SaveChangesAsync();
+
+        var paused = await sessions.PauseSessionAsync(active.Id, adminId);
+        paused.ElapsedSeconds.Should().BeGreaterThanOrEqualTo(300);
+        paused.RemainingSeconds.Should().BeGreaterThan(0);
+        (paused.ElapsedSeconds + paused.RemainingSeconds).Should().Be(3600);
+        (await sessions.GetActiveSessionForDeviceAsync(deviceId))!.RemainingSeconds.Should().Be(paused.RemainingSeconds);
+
+        var extension = new ExtendSessionRequestDto { AdditionalMinutes = 15 };
+        var extended = await sessions.ExtendSessionAsync(active.Id, extension, adminId);
+        extended.RemainingSeconds.Should().Be(paused.RemainingSeconds + 900);
+        extended.ElapsedSeconds.Should().Be(paused.ElapsedSeconds);
+        (await sessions.ResumeSessionAsync(active.Id, adminId)).RemainingSeconds.Should()
+            .BeInRange(extended.RemainingSeconds - 5, extended.RemainingSeconds);
+
+        // Hold a tracked ACTIVE snapshot while another context completes the same session.
+        var options = new DbContextOptionsBuilder<GamingCafeDbContext>()
+            .UseNpgsql(db.Database.GetDbConnection()).Options;
+        await using (var competing = new GamingCafeDbContext(options))
+        {
+            await competing.Database.UseTransactionAsync(transaction.GetDbTransaction());
+            var row = await competing.GamingSessions.SingleAsync(s => s.Id == active.Id);
+            row.SessionStatus = SessionStatuses.Completed;
+            row.ActualEndTimeUtc = row.UpdatedAt = DateTime.UtcNow;
+            await competing.SaveChangesAsync();
+        }
+        var stale = await Assert.ThrowsAsync<SessionConflictException>(() => sessions.PauseSessionAsync(active.Id, adminId));
+        stale.InnerException.Should().BeOfType<DbUpdateConcurrencyException>();
+        (await db.SessionEvents.CountAsync(e => e.SessionId == active.Id && e.EventType == "SESSION_PAUSED")).Should().Be(1);
+        (await db.AuditLogs.CountAsync(a => a.TargetId == active.Id && a.Action == "SESSION_PAUSED")).Should().Be(1);
+        (await db.GamingSessions.AsNoTracking().SingleAsync(s => s.Id == active.Id)).SessionStatus.Should().Be(SessionStatuses.Completed);
+        await Assert.ThrowsAsync<SessionConflictException>(() => sessions.ResumeSessionAsync(active.Id, adminId));
+        await Assert.ThrowsAsync<SessionConflictException>(() => sessions.ExtendSessionAsync(active.Id, extension, adminId));
+        await Assert.ThrowsAsync<SessionConflictException>(() => sessions.CancelSessionAsync(active.Id, adminId));
+
+        var ended = await Start();
+        (await sessions.EndSessionAsync(ended.Id, adminId)).SessionStatus.Should().Be(SessionStatuses.Completed);
+        await sessions.EndSessionAsync(ended.Id, adminId);
+        (await db.SessionEvents.CountAsync(e => e.SessionId == ended.Id && e.EventType == "SESSION_TERMINATED")).Should().Be(1);
+
+        var cancelled = await Start();
+        await sessions.CancelSessionAsync(cancelled.Id, adminId);
+        await Assert.ThrowsAsync<SessionConflictException>(() => sessions.ResumeSessionAsync(cancelled.Id, adminId));
+        await Assert.ThrowsAsync<SessionConflictException>(() => sessions.ExtendSessionAsync(cancelled.Id, extension, adminId));
+        (await sessions.GetActiveSessionForDeviceAsync(deviceId)).Should().BeNull();
+
+        var expired = await Start();
+        var expiredRow = await db.GamingSessions.SingleAsync(s => s.Id == expired.Id);
+        var deadline = DateTime.UtcNow.AddSeconds(-3);
+        expiredRow.StartTimeUtc = deadline.AddHours(-1);
+        expiredRow.EndTimeUtc = deadline;
+        await db.SaveChangesAsync();
+        (await sessions.GetActiveSessionForDeviceAsync(deviceId)).Should().BeNull();
+        await Assert.ThrowsAsync<SessionConflictException>(() => sessions.PauseSessionAsync(expired.Id, adminId));
+        await Assert.ThrowsAsync<SessionConflictException>(() => sessions.RequestExtensionAsync(expired.Id, 15));
+        await sessions.SyncSessionTimersAsync();
+        await sessions.SyncSessionTimersAsync();
+        var completed = (await sessions.GetSessionByIdAsync(expired.Id))!;
+        completed.SessionStatus.Should().Be(SessionStatuses.Completed);
+        completed.ActualEndTimeUtc!.Value.Should().BeCloseTo(deadline, TimeSpan.FromMilliseconds(1));
+        completed.ElapsedSeconds.Should().Be(3600);
+        completed.RemainingSeconds.Should().Be(0);
+        (await db.SessionEvents.CountAsync(e => e.SessionId == expired.Id && e.EventType == "SESSION_EXPIRED")).Should().Be(1);
     }
 
     [Fact]
