@@ -128,7 +128,7 @@ export interface GamingSession {
   discountAmount: number;
   taxAmount: number;
   totalAmount: number;
-  paymentStatus: 'PENDING' | 'PAID' | 'REFUNDED' | 'FAILED';
+  paymentStatus: 'PENDING' | 'PARTIALLY_PAID' | 'PAID' | 'REFUNDED' | 'FAILED';
   paymentMethod: string;
   notes?: string;
   createdAt: string;

@@ -279,8 +279,9 @@ const modules: Module[] = [
     Screen: NotificationsPage,
   },
 ];
+const sessionManagerPath = "/sessions/manage";
+const sessionManagerLink = { label: "Session manager", path: sessionManagerPath, icon: <Timer size={17} /> };
 modules.push(
-  { label: "Session manager", path: "/sessions/manage", icon: <Timer size={17} />, Screen: SessionsPage },
   { label: "Customers", path: "/customers", icon: <Users size={17} />, Screen: CustomerPage },
   { label: "Devices", path: "/devices", icon: <Monitor size={17} />, Screen: DevicesPage },
   { label: "Pending approvals", path: "/approvals", icon: <ClipboardList size={17} />, Screen: PendingApprovalsPage },
@@ -303,7 +304,7 @@ const unavailableDemoPaths = new Set<string>();
 const navigation = [
   {
     label: "Operations",
-    paths: ["/", "/floor", "/sessions", "/bookings", "/cash-drawer", ...deviceModules.map(module => module.path)],
+    paths: ["/", "/floor", "/sessions", sessionManagerPath, "/bookings", "/cash-drawer", ...deviceModules.map(module => module.path)],
   },
   { label: "Sales", paths: ["/billing", "/food"] },
   { label: "People", paths: ["/customers", "/members", "/staff", "/users", "/roles"] },
@@ -412,6 +413,7 @@ function Dashboard() {
     links: paths.flatMap((path) =>
       [
         ...modules.filter(module => module.path === path && permitted(module)),
+        ...(path === sessionManagerPath ? [sessionManagerLink] : []),
         ...deviceModules.filter(module => module.path === path && canReadDevices).map(module => ({
           ...module,
           icon: module.path === "/devices" ? (
@@ -499,6 +501,7 @@ function Dashboard() {
       {data && <Expiration data={data} showWarning={pathname !== "/"} />}
       {data && <SessionCheckout data={data} />}
       <Routes>
+        <Route path={sessionManagerPath} element={<SessionsPage />} />
         {deviceModules.map(({ path, Screen }) => (
           <Route key={path} path={path} element={canReadDevices
             ? <Screen />
