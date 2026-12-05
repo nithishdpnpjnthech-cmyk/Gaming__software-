@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useSearchParams } from "react-router-dom";
 import { Activity, Lock, Unlock, Power, RotateCw, Moon, Timer, Radio } from "lucide-react";
+import { isAxiosError } from "axios";
 import { DataTable, Drawer, EmptyState, FormField, Modal, PageHeading, QueryState, StatusBadge } from "../../../shared-ui/src/ui";
 import { useAuth, useToasts } from "../../../shared-ui/src/store";
 import { devices, type PendingDevice } from "../../../src/services/devices";
@@ -9,6 +10,7 @@ import { deviceOperations, deviceOperationsKeys as keys, devicePresenceNotice, d
 import { useAuth as useBackendAuth } from "../../../src/contexts/AuthContext";
 import { commands } from "../../../src/services/commands";
 import { readApiError } from "../../../src/services/api-error";
+import { isDisruptivePowerCommand, powerSessionRestriction, usePowerSessionState } from "../../../src/services/operational-state";
 import type { AuditLog, Device, DeviceCommand } from "../../../src/types";
 
 const unsupported = "Not supported by the server yet";
@@ -40,12 +42,15 @@ function useCanManage() {
   return role === "Owner" || role === "Manager";
 }
 
-export function ApiFailure({ error, retry, announce = true }: { error: unknown; retry?: () => void; announce?: boolean }) {
+export function ApiFailure({ error, retry, announce = true, message, retryLabel = "Retry" }: {
+  error: unknown; retry?: () => void; announce?: boolean; message?: string; retryLabel?: string;
+}) {
   const info = readApiError(error);
+  const detail = message ?? info.message;
   const notify = useToasts(s => s.notify);
   useEffect(() => {
-    if (announce) notify(info.message);
-  }, [announce, error, info.message, notify]);
+    if (announce) notify(detail);
+  }, [announce, error, detail, notify]);
   async function copy(id: string) {
     try {
       await navigator.clipboard.writeText(id);
@@ -55,11 +60,11 @@ export function ApiFailure({ error, retry, announce = true }: { error: unknown; 
     }
   }
   return <div className="panel device-error" role="alert">
-    <strong>{info.message}</strong>
+    <strong>{detail}</strong>
     {info.correlationId && <small className="row">Correlation ID {info.correlationId}
       <button className="secondary" onClick={() => void copy(info.correlationId!)}>Copy</button>
     </small>}
-    {retry && <button className="secondary" onClick={retry}>Retry</button>}
+    {retry && <button className="secondary" onClick={retry}>{retryLabel}</button>}
   </div>;
 }
 
@@ -93,25 +98,79 @@ function AuditTable({ entries }: { entries: AuditLog[] }) {
   ]} />;
 }
 
+const commandProgress = new Map([
+  ["PENDING", "Command queued."],
+  ["DISPATCHED", "Dispatch attempted. Waiting for a device outcome."],
+  ["SCHEDULED", "Power action scheduled. Physical completion is unconfirmed."],
+  ["UNKNOWN", "Execution outcome is unconfirmed."],
+]);
+
+function CommandTimestamp({ value }: { value?: string | null }) {
+  const timestamp = value ? Date.parse(value) : NaN;
+  if (!Number.isFinite(timestamp)) return <>Unavailable</>;
+  return <time dateTime={value ?? undefined}>{new Date(timestamp).toLocaleString()}</time>;
+}
+
+function CommandResultPayload({ payload }: { payload?: string | null }) {
+  if (typeof payload !== "string" || !payload.trim()) return <>Unavailable</>;
+  let formatted: string;
+  try {
+    formatted = JSON.stringify(JSON.parse(payload), null, 2);
+  } catch {
+    return <><small>Raw result text</small><pre>{payload}</pre></>;
+  }
+  return <pre>{formatted}</pre>;
+}
+
+type CommandEvidenceFields = Partial<Pick<DeviceCommand,
+  "requestedAt" | "dispatchedAt" | "completedAt" | "expiresAt" | "resultPayload">>;
+
+function CommandEvidence({ command }: { command: CommandEvidenceFields }) {
+  return <details>
+    <summary>Execution evidence</summary>
+    <dl className="device-details">
+      <div><dt>Requested at</dt><dd><CommandTimestamp value={command.requestedAt} /></dd></div>
+      <div><dt>Dispatched at</dt><dd><CommandTimestamp value={command.dispatchedAt} /></dd></div>
+      <div><dt>Outcome recorded at</dt><dd><CommandTimestamp value={command.completedAt} /></dd></div>
+      <div><dt>Expires at</dt><dd><CommandTimestamp value={command.expiresAt} /></dd></div>
+      <div><dt>Result payload</dt><dd><CommandResultPayload payload={command.resultPayload} /></dd></div>
+    </dl>
+  </details>;
+}
+
 function HistoryTable({ history }: { history: DeviceCommand[] }) {
   if (!history.length) return <EmptyState title="No command history" detail="Command results will appear here." />;
   return <DataTable rows={history} columns={[
     { label: "Command", value: command => command.commandType },
+    { label: "Command ID", value: command => command.id, render: command => <code>{command.id}</code> },
     { label: "Status", value: command => command.commandStatus, render: command => <StatusBadge status={command.commandStatus} /> },
-    { label: "Time", value: command => time(command.requestedAt) },
+    { label: "Requested at", value: command => command.requestedAt, render: command => <CommandTimestamp value={command.requestedAt} /> },
     { label: "Requested by", value: command => command.requestedByUsername ?? "Unavailable" },
-    { label: "Result", value: command => command.errorMessage ?? (command.completedAt ? time(command.completedAt) : "Awaiting acknowledgement") },
+    { label: "Result", value: command => command.errorMessage ?? "", render: command => <>
+      {command.errorMessage && <div>{command.errorMessage}</div>}
+      {commandProgress.has(command.commandStatus) && <div>{commandProgress.get(command.commandStatus)}</div>}
+      <CommandEvidence command={command} />
+    </> },
   ]} />;
 }
 
-function useHistory(id: string, refresh = false) {
+const unresolvedCommandStatuses = new Set(["PENDING", "DISPATCHED", "SCHEDULED"]);
+const commandHistoryIntervalMs = 3000;
+// The backend expiry worker can persist the terminal result after expiresAt.
+const commandExpiryGraceMs = 30_000;
+
+function useHistory(id: string, poll = true) {
   return useQuery({
     queryKey: [...keys.history, id],
     enabled: !!id,
     queryFn: () => commands.history(id),
     retry: false,
-    refetchInterval: query => refresh || query.state.data?.some(command =>
-      ["PENDING", "DISPATCHED"].includes(command.commandStatus) && Date.parse(command.expiresAt) > Date.now()) ? 3000 : false,
+    refetchInterval: query => {
+      if (!poll) return false;
+      const now = Date.now();
+      return query.state.data?.some(command => unresolvedCommandStatuses.has(command.commandStatus) &&
+        now < Date.parse(command.expiresAt) + commandExpiryGraceMs) ? commandHistoryIntervalMs : false;
+    },
   });
 }
 
@@ -396,16 +455,32 @@ const catalog = [
   ].map(([type, label]) => ({ type, label, description: "Use Sessions to update the server's session state.", icon: Timer, unavailable: true })),
 ];
 type CatalogCommand = (typeof catalog)[number];
-type DispatchRow = Awaited<ReturnType<typeof commands.dispatchBulk>>[number] & { name: string; online: boolean };
+type DispatchRow = Awaited<ReturnType<typeof commands.dispatchBulk>>[number] &
+  Pick<CommandEvidenceFields, "requestedAt" | "expiresAt"> & { name: string; online: boolean };
 
-function DispatchTargetStatus({ row }: { row: DispatchRow }) {
-  const history = useHistory(row.commandId ? row.deviceId : "");
+function dispatchFailure(error: unknown) {
+  const response = isAxiosError<{ message?: string; errors?: Record<string, string[]> }>(error) ? error.response : undefined;
+  const message = response?.data?.message || Object.values(response?.data?.errors ?? {}).flat().join(" ") || readApiError(error).message;
+  if (!response || response.status === 408 || response.status >= 500) {
+    return `${message} Dispatch could not be confirmed. Refresh command history to check the outcome before sending again.`;
+  }
+  return message;
+}
+
+function DispatchTargetStatus({ row, poll }: { row: DispatchRow; poll: boolean }) {
+  const history = useHistory(row.commandId ? row.deviceId : "", poll);
   const result = history.data?.find(command => command.id === row.commandId);
+  const status = result?.commandStatus ?? row.commandStatus;
+  const message = result ? result.errorMessage : row.message;
+  const progress = status ? commandProgress.get(status) : undefined;
   return <div className="device-result">
     <strong>{row.name}</strong>
     <span>{row.online ? "Online at dispatch" : "Offline at dispatch"}</span>
-    <StatusBadge status={result?.commandStatus ?? row.commandStatus ?? "Failed"} />
-    {(result?.errorMessage || row.message) && <small>{result?.errorMessage ?? row.message}</small>}
+    {status ? <StatusBadge status={status} /> : <span>No command status</span>}
+    {row.commandId && <span>Command ID <code>{row.commandId}</code></span>}
+    {message && <small role={!status || status === "FAILED" || status === "REJECTED" ? "alert" : undefined}>{message}</small>}
+    {progress && <small>{progress}</small>}
+    {row.commandId && <CommandEvidence command={result ?? row} />}
     {history.isError && <button className="secondary" onClick={() => void history.refetch()}>Retry status</button>}
   </div>;
 }
@@ -424,48 +499,73 @@ export function RemoteCommands() {
   const [result, setResult] = useState<DispatchRow[]>([]);
   const [resultOpen, setResultOpen] = useState(false);
   const [dispatchError, setDispatchError] = useState<unknown>();
+  const [powerCheckError, setPowerCheckError] = useState("");
   const [busy, setBusy] = useState(false);
+  const dispatching = useRef(false);
   const canManage = useCanManage();
-  const notify = useToasts(s => s.notify);
   const cache = useQueryClient();
-  const history = useHistory(selected.length === 1 ? selected[0] : "");
+  const historyDevice = selected.length === 1 ? selected[0] : "";
+  const history = useHistory(historyDevice);
   const audit = useQuery({ queryKey: keys.audit, queryFn: () => devices.auditLog(100), enabled: canManage && tab === "Activity", retry: false });
-  const all = inventory.data ?? [];
+  const all = Array.isArray(inventory.data) ? inventory.data.filter(device => !!device) : [];
   const targets = all.filter(device => selected.includes(device.id) && device.registrationStatus === "APPROVED");
+  const powerState = usePowerSessionState(canManage && tab === "Commands" && selected.length > 0);
+  const powerRestriction = inventory.isError || powerState.isError
+    ? `Power command eligibility could not be verified. ${readApiError(inventory.isError ? inventory.error : powerState.error).message}`
+    : !inventory.isSuccess || !Array.isArray(inventory.data) || inventory.isStale || !powerState.isSuccess || !powerState.isFetchedAfterMount || powerState.isStale
+      ? "Checking current device and session state before enabling power commands."
+      : targets.length !== selected.length ? "Power commands require approved target devices."
+        : powerSessionRestriction(powerState.data, targets);
   const visible = all.filter(device => searchDevice(device, search) && (!online || device.isOnline) &&
     (!approved || device.registrationStatus === "APPROVED"));
+
+  useEffect(() => { setSelected(preselect ? [preselect] : []); }, [preselect]);
 
   function toggle(id: string) {
     setSelected(ids => ids.includes(id) ? ids.filter(other => other !== id) : [...ids, id].slice(0, 50));
   }
 
   async function dispatch(command: CatalogCommand, chosen: Device[]) {
-    if (!canManage || !chosen.length || chosen.length > 50 || busy || command.unavailable) return;
+    if (!canManage || !chosen.length || chosen.length > 50 || dispatching.current || command.unavailable) return;
+    const power = isDisruptivePowerCommand(command.type);
+    if (power && powerRestriction) return;
+    dispatching.current = true;
     setBusy(true);
     setDispatchError(undefined);
+    setPowerCheckError("");
+    let dispatchAttempted = false;
     try {
+      if (power) {
+        const [currentDevices, currentSessions] = await Promise.all([
+          inventory.refetch({ throwOnError: true }), powerState.refetch({ throwOnError: true }),
+        ]);
+        const availableDevices = currentDevices.data;
+        if (!Array.isArray(availableDevices) || !currentSessions.data) throw new Error("The server returned incomplete device or session state.");
+        if (chosen.some(target => !availableDevices.some(device => device?.id === target.id && device.registrationStatus === "APPROVED"))) {
+          throw new Error("A selected device is no longer approved for power commands.");
+        }
+        const restriction = powerSessionRestriction(currentSessions.data, chosen);
+        if (restriction) throw new Error(restriction);
+      }
+      dispatchAttempted = true;
+      setResult([]);
       const details = await deviceOperations.dispatch(chosen.map(device => device.id), command.type, reason.trim() || undefined);
       setResult(details.map(row => {
         const device = chosen.find(target => target.id === row.deviceId);
         return { ...row, name: device?.displayName ?? row.deviceId, online: !!device?.isOnline };
       }));
       setResultOpen(chosen.length > 1);
-      if (chosen.length > 1) {
-        notify("Bulk dispatch results received.");
-      } else if (details[0]?.commandStatus === "FAILED") {
-        notify(details[0].message ?? "Command dispatch failed.");
-      } else if (details[0]?.commandStatus === "SUCCEEDED") {
-        notify("Wake-on-LAN packet sent.");
-      } else {
-        notify("Command dispatched. Waiting for the agent.");
-      }
     } catch (error) {
-      setDispatchError(error);
+      if (dispatchAttempted) setDispatchError(error);
+      else setPowerCheckError(readApiError(error).message);
     } finally {
+      dispatching.current = false;
       setConfirmation(undefined);
       setBusy(false);
-      void cache.invalidateQueries({ queryKey: keys.history });
-      void cache.invalidateQueries({ queryKey: keys.audit });
+      if (dispatchAttempted) {
+        void cache.invalidateQueries({ queryKey: keys.history });
+        void cache.invalidateQueries({ queryKey: keys.audit });
+      }
     }
   }
 
@@ -474,10 +574,11 @@ export function RemoteCommands() {
     {canManage && <div className="row device-filters" aria-label="Command views">{["Commands", "Activity"].map(value =>
       <button className={tab === value ? "primary" : "secondary"} key={value} aria-pressed={tab === value} onClick={() => setTab(value)}>{value}</button>)}</div>}
     {tab === "Activity" && canManage ? <><LoadState query={audit} />{audit.data && <AuditTable entries={audit.data} />}</> : <>
-      {dispatchError != null && <ApiFailure error={dispatchError} retry={() => {
-        void inventory.refetch();
-        void cache.invalidateQueries({ queryKey: keys.history });
-      }} />}
+      {dispatchError != null && <>
+        <ApiFailure error={dispatchError} message={dispatchFailure(dispatchError)} announce={false}
+          retryLabel="Refresh command history" retry={selected.length === 1 ? () => void history.refetch() : undefined} />
+        {selected.length !== 1 && <p>Select one target device to view and refresh its command history.</p>}
+      </>}
       <div className="device-command-layout">
         <aside className="panel stack">
           <h3>Target devices</h3>
@@ -503,30 +604,43 @@ export function RemoteCommands() {
         <div className="panel stack">
           <h3>Commands</h3>
           {canManage ? <>
+            {powerCheckError && <p role="alert">{powerCheckError}</p>}
+            {selected.length > 0 && powerRestriction && <div role="status">
+              {powerRestriction}{" "}
+              <button type="button" className="secondary" disabled={busy || inventory.isFetching || powerState.isFetching}
+                onClick={() => { setPowerCheckError(""); void inventory.refetch(); void powerState.refetch(); }}>Refresh power command eligibility</button>
+            </div>}
             <FormField label="Reason (optional)"><input value={reason} disabled={busy} onChange={event => setReason(event.target.value)} /></FormField>
             <div className="device-card-grid">{catalog.map(command => <button key={command.type} type="button" className="secondary device-command"
-              title={command.unavailable ? command.description : undefined} disabled={busy || !targets.length || command.unavailable}
+              aria-label={command.label} aria-describedby={`command-description-${command.type}`}
+              title={command.unavailable ? command.description : isDisruptivePowerCommand(command.type) ? powerRestriction ?? undefined : undefined}
+              disabled={busy || !targets.length || command.unavailable || (isDisruptivePowerCommand(command.type) && !!powerRestriction)}
               onClick={() => command.confirm || targets.length > 1 ? setConfirmation({ command, targets }) : void dispatch(command, targets)}>
-              <command.icon size={18} /><span>{command.label}<small>{command.description}</small></span>
+              <command.icon size={18} /><span>{command.label}<small id={`command-description-${command.type}`}>{command.description}</small></span>
             </button>)}</div>
           </> : <p>You don't have permission to dispatch commands. Select a device to view its history.</p>}
+          {result.length === 1 && <DispatchTargetStatus row={result[0]} poll={result[0].deviceId !== historyDevice} />}
         </div>
       </div>
       <div className="panel stack">
         <div className="row spread"><h3>Command history</h3>
+          {historyDevice && dispatchError == null && <button type="button" className="secondary" disabled={history.isFetching}
+            onClick={() => void history.refetch()}>Refresh history</button>}
           <Unavailable title="Cancellation is not supported by the agent">Cancellation unavailable</Unavailable></div>
         {selected.length === 1 ? <><LoadState query={history} />{history.data && <HistoryTable history={history.data} />}</>
-          : result.length ? result.map(row => <DispatchTargetStatus key={row.deviceId} row={row} />)
+          : result.length > 1 ? result.map(row => <DispatchTargetStatus key={row.deviceId} row={row} poll={!resultOpen} />)
             : <EmptyState title="No dispatch results" detail="Select a device to see its history, or send a batch to see results here." />}
       </div>
     </>}
     {confirmation && <Modal open title={confirmation.command.label} onOpen={open => !open && !busy && setConfirmation(undefined)}>
       <div className="stack"><p>Send {confirmation.command.label.toLowerCase()} to {confirmation.targets.length} {confirmation.targets.length === 1 ? "device" : "devices"}?</p>
+        {isDisruptivePowerCommand(confirmation.command.type) && powerRestriction && <p role="status">{powerRestriction}</p>}
         <div className="row"><button className="secondary" disabled={busy} onClick={() => setConfirmation(undefined)}>Go back</button>
-          <button className="primary" disabled={busy} onClick={() => void dispatch(confirmation.command, confirmation.targets)}>{busy ? "Dispatching…" : "Confirm dispatch"}</button></div></div>
+          <button className="primary" disabled={busy || (isDisruptivePowerCommand(confirmation.command.type) && !!powerRestriction)}
+            onClick={() => void dispatch(confirmation.command, confirmation.targets)}>{busy ? "Dispatching…" : "Confirm dispatch"}</button></div></div>
     </Modal>}
     {resultOpen && <Modal open title="Bulk dispatch results" onOpen={setResultOpen}>
-      <div className="stack">{result.map(row => <DispatchTargetStatus key={row.deviceId} row={row} />)}</div>
+      <div className="stack">{result.map(row => <DispatchTargetStatus key={row.deviceId} row={row} poll={row.deviceId !== historyDevice} />)}</div>
     </Modal>}
   </section>;
 }

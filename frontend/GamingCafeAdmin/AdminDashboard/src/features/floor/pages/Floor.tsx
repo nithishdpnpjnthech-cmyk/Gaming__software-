@@ -16,6 +16,7 @@ import { useCafeUpdate } from "../../../services/cafe";
 import {
   activeFor,
   cleanExpired,
+  mayStartSession,
   pauseSession,
   resumeSession,
   start,
@@ -79,6 +80,7 @@ export function Floor({ data }: { data: Cafe }) {
   const [groupMode, setGroupMode] = useState(false);
   const notify = useToasts((s) => s.notify);
   const role = useAuth((s) => s.user?.role);
+  const canStart = mayStartSession(role);
   const now = useClock();
   const [action, setAction] = useState("");
   const [starting, setStarting] = useState(false);
@@ -93,10 +95,18 @@ export function Floor({ data }: { data: Cafe }) {
   function change(operation: "pause" | "lock") {
     if (!station || !session) return;
     if (operation === "lock") {
-      void run(() => commands.dispatch({
-        deviceId: station.id, commandType: station.locked ? "UNLOCK" : "LOCK",
-        reason: "Floor operator action", expirySeconds: 300,
-      }), () => { notify("Command dispatched."); close(); });
+      if (!canStart || busy) return;
+      void run(async () => {
+        const result = await commands.dispatch({
+          deviceId: station.id, commandType: station.locked ? "UNLOCK" : "LOCK",
+          reason: "Floor operator action", expirySeconds: 300,
+        });
+        const status = result.commandStatus;
+        notify(result.errorMessage || (status === "PENDING" ? "Command queued."
+          : status === "DISPATCHED" ? "Dispatch attempted. Check command history for the device outcome."
+          : status ? `Server reported ${status}. Check command history for details.`
+          : "Dispatch outcome unavailable. Check command history."));
+      }, close);
       return;
     }
     void act("/sessions/" + session.id + (session.state === "Paused" ? "/resume" : "/pause"), undefined, close);
@@ -208,11 +218,6 @@ export function Floor({ data }: { data: Cafe }) {
     const rest = selectedIds.filter((s) => s !== value);
     setExtra(rest.slice(1));
     if (value === id) setId(rest[0] ?? "");
-  }
-  function startSelected(member: string, mode: "Prepaid" | "Postpaid") {
-    // The server owns session creation and pricing. Open the real start form
-    // instead of modifying the browser-local floor data.
-    setStarting(true);
   }
   function markAvailable() {
     if (data.liveSummary) {
@@ -442,7 +447,8 @@ export function Floor({ data }: { data: Cafe }) {
                 }
                 setGroup(selection);
               }}
-              onStart={startSelected}
+              onStart={canStart ? () => setStarting(true) : undefined}
+              canDispatchCommands={canStart}
               onAction={(next) => {
                 if (next === "end" && session) {
                   stop(session.id);
@@ -468,7 +474,7 @@ export function Floor({ data }: { data: Cafe }) {
           }}
         />
       )}
-      {starting && <StartForm data={data} station={id} close={() => setStarting(false)} />}
+      {canStart && starting && <StartForm data={data} station={id} close={() => setStarting(false)} />}
       {action === "extend" && session && (
         <ExtendForm session={session} close={close} />
       )}{" "}

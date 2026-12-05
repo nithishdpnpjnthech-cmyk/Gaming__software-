@@ -93,6 +93,7 @@ export function subscribeToLiveUpdates(hub: HubConnection, cache: QueryClient, s
     let refreshInventory = false;
     let refreshLayout = false;
     let refreshHistory = false;
+    let recoveringConnection = false;
     const invalidate = () => {
       if (disposed || refreshTimer !== undefined) return;
       refreshTimer = window.setTimeout(() => {
@@ -146,19 +147,28 @@ export function subscribeToLiveUpdates(hub: HubConnection, cache: QueryClient, s
     hub.on("LayoutChanged", invalidateLayout);
     hub.on("HeartbeatReceived", onHeartbeat);
     hub.on("ActiveSessionsUpdated", onActiveSessions);
-    const stateChanged = (value: string) => { change(value); if (value === "Connected") invalidateEnrollment(); };
+    const stateChanged = (value: string) => {
+      if (disposed) return;
+      change(value);
+      if (value === "Reconnecting" || value === "Offline") recoveringConnection = true;
+      if (value === "Connected") {
+        if (recoveringConnection) invalidateCommandHistory();
+        recoveringConnection = false;
+        invalidateEnrollment();
+      }
+    };
     let unsubscribe: (() => void) | undefined;
     if (lifecycle) unsubscribe = lifecycle.subscribe(stateChanged);
     else {
-      hub.onreconnecting(() => change("Reconnecting"));
+      hub.onreconnecting(() => stateChanged("Reconnecting"));
       hub.onreconnected(() => stateChanged("Connected"));
-      hub.onclose(() => change("Offline"));
+      hub.onclose(() => stateChanged("Offline"));
     }
     const start = async () => {
       if (disposed) return;
       if (lifecycle) { await lifecycle.start(); return; }
       if (hub.state !== "Disconnected") return;
-      try { await hub.start(); stateChanged("Connected"); } catch { change("Offline"); }
+      try { await hub.start(); stateChanged("Connected"); } catch { stateChanged("Offline"); }
     };
     void start();
     const retry = window.setInterval(() => void start(), 15000);

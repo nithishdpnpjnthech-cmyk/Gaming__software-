@@ -62,7 +62,7 @@ import {
 } from "./features/sessions/components/EndSession";
 import { ExtendForm } from "./features/sessions/pages/Sessions";
 import { useToasts } from "../../shared-ui/src/store";
-import { minute } from "./services/sessions";
+import { mayStartSession, minute } from "./services/sessions";
 import { EmptyState, useClock } from "../../shared-ui/src/ui";
 import "./admin.css";
 import "./shell.css";
@@ -81,7 +81,6 @@ import { SessionsPage } from "../../src/pages/SessionsPage";
 import { stopSignalR } from "../../src/services/signalr";
 import { DevicesPage } from "../../src/pages/DevicesPage";
 import { PendingApprovalsPage } from "../../src/pages/PendingApprovalsPage";
-import { CommandsPage } from "../../src/pages/CommandsPage";
 import { UsersPage } from "../../src/pages/UsersPage";
 import { RolesPage } from "../../src/pages/RolesPage";
 import { AuditLogsPage } from "../../src/pages/AuditLogsPage";
@@ -279,12 +278,12 @@ const modules: Module[] = [
     Screen: NotificationsPage,
   },
 ];
+const sessionManagerPath = "/sessions/manage";
+const sessionManagerLink = { label: "Session manager", path: sessionManagerPath, icon: <Timer size={17} /> };
 modules.push(
-  { label: "Session manager", path: "/sessions/manage", icon: <Timer size={17} />, Screen: SessionsPage },
   { label: "Customers", path: "/customers", icon: <Users size={17} />, Screen: CustomerPage },
   { label: "Devices", path: "/devices", icon: <Monitor size={17} />, Screen: DevicesPage },
   { label: "Pending approvals", path: "/approvals", icon: <ClipboardList size={17} />, Screen: PendingApprovalsPage },
-  { label: "Remote commands", path: "/commands", icon: <Monitor size={17} />, Screen: CommandsPage, allowed: ["Owner", "Manager"] },
   { label: "Users", path: "/users", icon: <Users size={17} />, Screen: UsersPage, allowed: ["Owner", "Manager"] },
   { label: "Roles & permissions", path: "/roles", icon: <UserRoundCog size={17} />, Screen: RolesPage, allowed: ["Owner", "Manager"] },
   { label: "Audit logs", path: "/audit-logs", icon: <ClipboardList size={17} />, Screen: AuditLogsPage, allowed: ["Owner", "Manager"] },
@@ -293,9 +292,10 @@ modules.push(
 );
 
 // These pages use the device API and can load independently of the cafe snapshot.
+const remoteCommandsPath = "/remote-commands";
 const deviceModules = [
   { label: "Device approval", path: "/devices", icon: <ShieldCheck size={17} />, Screen: DeviceApproval },
-  { label: "Remote commands", path: "/remote-commands", icon: <Terminal size={17} />, Screen: RemoteCommands },
+  { label: "Remote commands", path: remoteCommandsPath, icon: <Terminal size={17} />, Screen: RemoteCommands },
 ];
 const deviceReadRoles: Role[] = ["Owner", "Manager", "Cashier"];
 const unavailableDemoPaths = new Set<string>();
@@ -303,7 +303,7 @@ const unavailableDemoPaths = new Set<string>();
 const navigation = [
   {
     label: "Operations",
-    paths: ["/", "/floor", "/sessions", "/bookings", "/cash-drawer", ...deviceModules.map(module => module.path)],
+    paths: ["/", "/floor", "/sessions", sessionManagerPath, "/bookings", "/cash-drawer", ...deviceModules.map(module => module.path)],
   },
   { label: "Sales", paths: ["/billing", "/food"] },
   { label: "People", paths: ["/customers", "/members", "/staff", "/users", "/roles"] },
@@ -311,7 +311,7 @@ const navigation = [
   { label: "Business", paths: ["/reports", "/expenses"] },
   {
     label: "System",
-    paths: ["/devices", "/approvals", "/commands", "/security-policies", "/security-events", "/audit-logs", "/settings", "/notifications", "/audit", "/help"],
+    paths: ["/devices", "/approvals", "/security-policies", "/security-events", "/audit-logs", "/settings", "/notifications", "/audit", "/help"],
   },
 ];
 const designModule = {
@@ -394,9 +394,10 @@ function Expiration({
 }
 function Dashboard() {
   const connection = useLiveUpdates();
-  const { pathname, search } = useLocation();
+  const { pathname, search, hash } = useLocation();
   const navigate = useNavigate();
   const { user, signOut } = useAuth();
+  const canStart = mayStartSession(user?.role);
   const canReadDevices = !!user && deviceReadRoles.includes(user.role);
   const pending = usePendingDevices({ enabled: canReadDevices, announce: true });
   const [starting, setStarting] = useState(false);
@@ -412,6 +413,7 @@ function Dashboard() {
     links: paths.flatMap((path) =>
       [
         ...modules.filter(module => module.path === path && permitted(module)),
+        ...(path === sessionManagerPath ? [sessionManagerLink] : []),
         ...deviceModules.filter(module => module.path === path && canReadDevices).map(module => ({
           ...module,
           icon: module.path === "/devices" ? (
@@ -473,7 +475,7 @@ function Dashboard() {
       }
       unread={data?.notices.filter((notice) => !notice.read).length ?? 0}
       shiftLabel="Shift status unavailable"
-      onQuickStart={data ? () => setStarting(true) : undefined}
+      onQuickStart={data && canStart ? () => setStarting(true) : undefined}
       quickActions={quickActions}
       searchItems={searchItems}
       user={user ?? undefined}
@@ -493,12 +495,14 @@ function Dashboard() {
         <p role="status">Dashboard data is stale. Showing the last successful update.</p>
         <button className="secondary" disabled={query.isFetching} onClick={() => void query.refetch()}>Retry</button>
       </div>}
-      {data && starting && (
+      {data && canStart && starting && (
         <StartForm data={data} close={() => setStarting(false)} />
       )}
       {data && <Expiration data={data} showWarning={pathname !== "/"} />}
       {data && <SessionCheckout data={data} />}
       <Routes>
+        <Route path={sessionManagerPath} element={<SessionsPage />} />
+        <Route path="/commands" element={<Navigate to={{ pathname: remoteCommandsPath, search, hash }} replace />} />
         {deviceModules.map(({ path, Screen }) => (
           <Route key={path} path={path} element={canReadDevices
             ? <Screen />
