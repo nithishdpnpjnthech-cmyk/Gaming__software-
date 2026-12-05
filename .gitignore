@@ -92,3 +92,6 @@ Release/
 *.nupkg
 
 /src/
+
+# TypeScript incremental build info
+*.tsbuildinfo
