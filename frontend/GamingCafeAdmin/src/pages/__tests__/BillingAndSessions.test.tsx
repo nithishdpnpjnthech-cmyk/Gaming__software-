@@ -322,4 +322,182 @@ describe('Session Manager', () => {
     act(() => { hubHandlers.get('ActiveSessionsUpdated')!([]); });
     expect(await screen.findByText('No active sessions.')).toBeVisible();
   });
+
+  function openHistory() {
+    fireEvent.mouseDown(screen.getByRole('tab', { name: 'History' }), { button: 0 });
+  }
+
+  async function captureHistoryUrls() {
+    const { apiClient: realClient } = await vi.importActual<typeof import('../../services/api')>('../../services/api');
+    const get = vi.mocked(apiClient.get).getMockImplementation()!;
+    const urls: URL[] = [];
+    vi.mocked(apiClient.get).mockImplementation((path, options) => path === '/sessions'
+      ? realClient.get(path, {
+        ...options,
+        adapter: async config => {
+          urls.push(new URL(realClient.getUri(config)));
+          return { data: [], status: 200, statusText: 'OK', headers: {}, config };
+        },
+      })
+      : get(path, options));
+    return urls;
+  }
+
+  it.each(['CREATED', 'ACTIVE', 'PAUSED', 'COMPLETED', 'CANCELLED', 'TERMINATED'])(
+    'serializes the %s History filter with each result limit', async status => {
+      const urls = await captureHistoryUrls();
+      renderSessions();
+      openHistory();
+      const statusFilter = screen.getByRole('combobox', { name: 'Lifecycle status' });
+      const limitFilter = screen.getByRole('combobox', { name: 'Result limit' });
+      await screen.findByText('No sessions match these filters.');
+      expect(urls[urls.length - 1]?.pathname).toBe('/api/sessions');
+      expect(Object.fromEntries(urls[urls.length - 1]!.searchParams)).toEqual({ limit: '100' });
+
+      fireEvent.change(statusFilter, { target: { value: status } });
+      await waitFor(() => expect(Object.fromEntries(urls[urls.length - 1]!.searchParams)).toEqual({ status, limit: '100' }));
+      for (const limit of ['25', '50']) {
+        fireEvent.change(limitFilter, { target: { value: limit } });
+        await waitFor(() => expect(Object.fromEntries(urls[urls.length - 1]!.searchParams)).toEqual({ status, limit }));
+      }
+
+      fireEvent.change(statusFilter, { target: { value: '' } });
+      await waitFor(() => expect(Object.fromEntries(urls[urls.length - 1]!.searchParams)).toEqual({ limit: '50' }));
+      expect(await screen.findByText('No sessions match these filters.')).toBeInTheDocument();
+    },
+  );
+
+  it('cancels the unfiltered history request when CREATED is selected', async () => {
+    const get = vi.mocked(apiClient.get).getMockImplementation()!;
+    let initialSignal: { readonly aborted: boolean } | undefined;
+    let rejectInitial!: (error: Error) => void;
+    vi.mocked(apiClient.get).mockImplementation((path, options) => {
+      if (path !== '/sessions') return get(path, options);
+      const params = options?.params as { status?: string } | undefined;
+      if (params?.status === 'CREATED') return Promise.resolve({ data: [] });
+      initialSignal = options?.signal;
+      return new Promise((_, reject) => { rejectInitial = reject; });
+    });
+    renderSessions();
+    openHistory();
+    await waitFor(() => expect(initialSignal?.aborted).toBe(false));
+
+    fireEvent.change(screen.getByRole('combobox', { name: 'Lifecycle status' }), { target: { value: 'CREATED' } });
+    expect(await screen.findByText('No sessions match these filters.')).toBeInTheDocument();
+    expect(initialSignal?.aborted).toBe(true);
+    await act(async () => { rejectInitial(new Error('Unfiltered request finished late')); });
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.getByRole('combobox', { name: 'Lifecycle status' })).toHaveValue('CREATED');
+  });
+
+  it('keeps Active sessions usable after filtering History', async () => {
+    const urls = await captureHistoryUrls();
+    renderSessions();
+    expect(await screen.findByRole('button', { name: 'Pause' })).toBeEnabled();
+    openHistory();
+    fireEvent.change(screen.getByRole('combobox', { name: 'Lifecycle status' }), { target: { value: 'CREATED' } });
+    await waitFor(() => expect(Object.fromEntries(urls[urls.length - 1]!.searchParams)).toEqual({ status: 'CREATED', limit: '100' }));
+
+    const activeTab = screen.getByRole('tab', { name: 'Active sessions' });
+    fireEvent.mouseDown(activeTab, { button: 0 });
+    expect(activeTab).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByRole('button', { name: 'Pause' })).toBeEnabled();
+    expect(screen.getByText('00:58:20')).toBeVisible();
+    expect(screen.queryByRole('combobox', { name: 'Lifecycle status' })).not.toBeInTheDocument();
+
+    openHistory();
+    expect(screen.getByRole('combobox', { name: 'Lifecycle status' })).toHaveValue('');
+    expect(await screen.findByText('No sessions match these filters.')).toBeInTheDocument();
+  });
+
+  it('reads history from the API and displays the backend lifecycle, timing, and payment fields', async () => {
+    const statuses = ['CREATED', 'ACTIVE', 'PAUSED', 'COMPLETED', 'CANCELLED', 'TERMINATED'];
+    const start = '2026-12-05T10:00:00Z';
+    const actualEnd = '2026-12-05T10:17:18Z';
+    const scheduledEnd = '2026-12-05T11:00:00Z';
+    const formatter = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'medium' });
+    responses['/sessions'] = statuses.map(status => ({
+      ...activeSession,
+      id: `history-${status}`,
+      sessionStatus: status,
+      startTimeUtc: status === 'CREATED' ? null : start,
+      actualEndTimeUtc: status === 'COMPLETED' ? actualEnd : null,
+      endTimeUtc: scheduledEnd,
+      elapsedSeconds: status === 'COMPLETED' ? 1038 : status === 'CREATED' ? null : 0,
+      paymentMethod: status === 'COMPLETED' ? 'UPI' : null,
+    }));
+    renderSessions();
+    expect(screen.getByRole('tab', { name: 'Active sessions' })).toHaveAttribute('aria-selected', 'true');
+    expect(apiClient.get).not.toHaveBeenCalledWith('/sessions', expect.anything());
+    openHistory();
+
+    const history = within(await screen.findByRole('tabpanel', { name: 'History' }));
+    const completed = within(await history.findByRole('row', { name: /history-COMPLETED/ }));
+    expect(apiClient.get).toHaveBeenCalledWith('/sessions', expect.objectContaining({ params: { status: undefined, limit: 100 } }));
+    expect(history.queryByText(formatter.format(new Date(scheduledEnd)))).not.toBeInTheDocument();
+    for (const value of ['Aarav', 'Station 1', 'COMPLETED', formatter.format(new Date(start)),
+      formatter.format(new Date(actualEnd)), '0h 17m 18s', '₹100.00', 'PARTIALLY PAID', 'UPI']) {
+      expect(completed.getByText(value)).toBeInTheDocument();
+    }
+    for (const status of statuses) {
+      const row = within(history.getByRole('row', { name: new RegExp(`history-${status}`) }));
+      expect(row.getByText(status)).toBeInTheDocument();
+    }
+    const created = within(history.getByRole('row', { name: /history-CREATED/ }));
+    expect(created.getAllByText('—')).toHaveLength(4);
+    expect(within(history.getByRole('row', { name: /history-ACTIVE/ })).getByText('0h 0m 0s')).toBeInTheDocument();
+  });
+
+  it('shows history loading, empty, and retry states and sends status and limit to the server', async () => {
+    const get = vi.mocked(apiClient.get).getMockImplementation()!;
+    let resolveHistory!: (value: { data: unknown[] }) => void;
+    vi.mocked(apiClient.get).mockImplementation((path, options) => path === '/sessions'
+      ? new Promise(resolve => { resolveHistory = resolve; })
+      : get(path, options));
+    renderSessions();
+    openHistory();
+    expect(screen.getByText('Loading session history…')).toBeInTheDocument();
+    await waitFor(() => expect(resolveHistory).toBeDefined());
+    await act(async () => { resolveHistory({ data: [] }); });
+    expect(await screen.findByText('No sessions match these filters.')).toBeInTheDocument();
+
+    responses['/sessions'] = new Error('Sessions service unavailable');
+    vi.mocked(apiClient.get).mockImplementation(get);
+    fireEvent.change(screen.getByLabelText('Lifecycle status'), { target: { value: 'CANCELLED' } });
+    fireEvent.change(screen.getByLabelText('Result limit'), { target: { value: '25' } });
+    expect(await screen.findByText(/Session history could not be loaded/)).toHaveTextContent('Sessions service unavailable');
+    expect(apiClient.get).toHaveBeenLastCalledWith('/sessions', expect.objectContaining({ params: { status: 'CANCELLED', limit: 25 } }));
+    responses['/sessions'] = [{ ...activeSession, id: 'cancelled-record', sessionStatus: 'CANCELLED' }];
+    fireEvent.click(screen.getByRole('button', { name: 'Retry history' }));
+    expect(await screen.findByText('cancelled-record')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Retry history' })).not.toBeInTheDocument();
+  });
+
+  it('refreshes open history after End succeeds', async () => {
+    let finish!: () => void;
+    vi.mocked(apiClient.post).mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve({ data: {} }); }));
+    responses['/sessions'] = [activeSession];
+    renderSessions();
+    fireEvent.click(await screen.findByRole('button', { name: 'End' }));
+    openHistory();
+    expect(await screen.findByText(activeSession.id)).toBeInTheDocument();
+    responses['/sessions'] = [{ ...activeSession, sessionStatus: 'COMPLETED' }];
+    await act(async () => { finish(); });
+    expect(await screen.findByRole('row', { name: /sess-1.*COMPLETED/ })).toBeInTheDocument();
+  });
+
+  it('refreshes history on a lifecycle snapshot change and a payment event', async () => {
+    responses['/sessions'] = [activeSession];
+    renderSessions();
+    openHistory();
+    expect(await screen.findByRole('row', { name: /sess-1.*ACTIVE/ })).toBeInTheDocument();
+    act(() => { hubHandlers.get('ActiveSessionsUpdated')!([activeSession]); });
+    responses['/sessions/active'] = [];
+    responses['/sessions'] = [{ ...activeSession, sessionStatus: 'COMPLETED' }];
+    act(() => { hubHandlers.get('ActiveSessionsUpdated')!([]); });
+    expect(await screen.findByRole('row', { name: /sess-1.*COMPLETED.*PARTIALLY PAID/ })).toBeInTheDocument();
+    responses['/sessions'] = [{ ...activeSession, sessionStatus: 'COMPLETED', paymentStatus: 'PAID' }];
+    act(() => { hubHandlers.get('PaymentConfirmed')!(); });
+    expect(await screen.findByText('PAID')).toBeInTheDocument();
+  });
 });

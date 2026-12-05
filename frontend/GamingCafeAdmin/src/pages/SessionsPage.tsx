@@ -1,11 +1,13 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useLocation } from 'react-router-dom';
-import { useMutation, useMutationState, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useIsFetching, useMutation, useMutationState, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useAuth } from '../contexts/AuthContext';
 import { readApiError } from '../services/api-error';
 import { apiClient } from '../services/api';
 import { devices as deviceService } from '../services/devices';
-import { getSignalRConnection, paymentEvents, startSignalR } from '../services/signalr';
+import { getSignalRConnection, paymentEvents, startSignalR, subscribeSignalRState } from '../services/signalr';
+import { Tabs } from '../../shared-ui/src/ui';
+import { SessionHistory, sessionHistoryKey } from './SessionHistory';
 import { Device, GamingSession, SessionPackage, SessionExtensionRequest } from '../types';
 import { 
   Play, Pause, PlayCircle, Clock, PlusCircle, XCircle, 
@@ -19,9 +21,19 @@ const activeKey = [...managerKey, 'active'] as const;
 const extensionsKey = [...managerKey, 'extensions'] as const;
 const manualExtendKey = [...managerKey, 'manual-extend'] as const;
 
+function sessionsChanged(previous: GamingSession[] | undefined, current: GamingSession[]) {
+  if (!previous || previous.length !== current.length) return true;
+  const byId = new Map(previous.map(session => [session.id, session]));
+  return current.some(session => {
+    const before = byId.get(session.id);
+    return !before || before.sessionStatus !== session.sessionStatus || before.endTimeUtc !== session.endTimeUtc;
+  });
+}
+
 export const SessionsPage: React.FC = () => {
   const location = useLocation();
   const cache = useQueryClient();
+  const refreshing = useIsFetching({ queryKey: managerKey }) > 0;
   const { user } = useAuth();
   const canStartOrReview = !!user?.roles.some(role => role === 'SUPER_ADMIN' || role === 'ADMIN');
   const canManage = canStartOrReview || !!user?.roles.includes('STAFF');
@@ -94,31 +106,42 @@ export const SessionsPage: React.FC = () => {
     const hub = getSignalRConnection();
     const refreshDevices = () => { void cache.invalidateQueries({ queryKey: devicesKey }); };
     const refreshActive = () => { void cache.invalidateQueries({ queryKey: activeKey }); };
+    const refreshHistory = () => { void cache.invalidateQueries({ queryKey: sessionHistoryKey }); };
+    const refreshPayment = () => {
+      refreshActive();
+      refreshHistory();
+    };
     const refreshExtensions = () => {
       void cache.invalidateQueries({ queryKey: extensionsKey });
       refreshActive();
     };
+    const refreshReviewed = () => {
+      refreshExtensions();
+      refreshHistory();
+    };
+    let previousSnapshot: GamingSession[] | undefined;
     const onActiveSessions = (sessions: GamingSession[]) => {
       if (!Array.isArray(sessions)) return;
       const cached = cache.getQueryData<GamingSession[]>(activeKey);
-      const byId = new Map(cached?.map(session => [session.id, session]));
-      if (cached?.length !== sessions.length || sessions.some(session => {
-        const previous = byId.get(session.id);
-        return !previous || previous.sessionStatus !== session.sessionStatus || previous.endTimeUtc !== session.endTimeUtc;
-      })) refreshActive();
+      if (sessionsChanged(cached, sessions)) refreshActive();
+      if (sessionsChanged(previousSnapshot, sessions)) refreshHistory();
+      previousSnapshot = sessions;
     };
     const deviceEvents = ['DeviceConnected', 'DeviceDisconnected', 'DeviceStatusChanged', 'DeviceMaintenanceChanged', 'DeviceEnrollmentChanged'];
-    const extensionEvents = ['ExtensionRequestReceived', 'ExtensionReviewed'];
     deviceEvents.forEach(event => hub.on(event, refreshDevices));
-    extensionEvents.forEach(event => hub.on(event, refreshExtensions));
-    paymentEvents.forEach(event => hub.on(event, refreshActive));
+    hub.on('ExtensionRequestReceived', refreshExtensions);
+    hub.on('ExtensionReviewed', refreshReviewed);
+    paymentEvents.forEach(event => hub.on(event, refreshPayment));
     hub.on('ActiveSessionsUpdated', onActiveSessions);
+    const unsubscribe = subscribeSignalRState(state => { if (state === 'Connected') refreshHistory(); });
     void startSignalR();
     return () => {
       deviceEvents.forEach(event => hub.off(event, refreshDevices));
-      extensionEvents.forEach(event => hub.off(event, refreshExtensions));
-      paymentEvents.forEach(event => hub.off(event, refreshActive));
+      hub.off('ExtensionRequestReceived', refreshExtensions);
+      hub.off('ExtensionReviewed', refreshReviewed);
+      paymentEvents.forEach(event => hub.off(event, refreshPayment));
       hub.off('ActiveSessionsUpdated', onActiveSessions);
+      unsubscribe();
     };
   }, [cache, canManage]);
 
@@ -157,6 +180,7 @@ export const SessionsPage: React.FC = () => {
       await request();
       onSuccess?.();
       void cache.invalidateQueries({ queryKey: ['cafe'] });
+      void cache.invalidateQueries({ queryKey: sessionHistoryKey });
       await Promise.all([
         cache.invalidateQueries({ queryKey: activeKey }),
         cache.invalidateQueries({ queryKey: extensionsKey }),
@@ -230,28 +254,8 @@ export const SessionsPage: React.FC = () => {
     { label: 'Extension requests', query: extensionsQuery },
   ];
 
-  return (
+  const activePanel = (
     <div className="space-y-6">
-      {/* Header */}
-      <div className="flex justify-between items-center bg-slate-900 border border-slate-800 p-6 rounded-2xl shadow-xl">
-        <div>
-          <h1 className="text-2xl font-black tracking-tight text-white flex items-center gap-3">
-            <Clock className="w-7 h-7 text-indigo-400" />
-            Session Manager
-          </h1>
-          <p className="text-sm text-slate-400 mt-1">
-            Real-time station monitoring, billing, and timer synchronization.
-          </p>
-        </div>
-        <button 
-          onClick={() => void cache.invalidateQueries({ queryKey: managerKey })}
-          className="flex items-center gap-2 px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 text-sm font-semibold rounded-xl border border-slate-700 transition-all shadow"
-        >
-          <RefreshCw className={`w-4 h-4 ${queries.some(({ query }) => query.isFetching) ? 'animate-spin text-indigo-400' : ''}`} />
-          Refresh Fleet
-        </button>
-      </div>
-
       {(devicesQuery.isPending || activeQuery.isPending) && <p role="status">Loading stations and active sessions...</p>}
       {queries.map(({ label, query }) => query.isError && (
         <div key={label} role="alert">
@@ -612,6 +616,34 @@ export const SessionsPage: React.FC = () => {
           </div>
         </div>
       )}
+    </div>
+  );
+
+  return (
+    <div className="space-y-6">
+      {/* Header */}
+      <div className="flex justify-between items-center bg-slate-900 border border-slate-800 p-6 rounded-2xl shadow-xl">
+        <div>
+          <h1 className="text-2xl font-black tracking-tight text-white flex items-center gap-3">
+            <Clock className="w-7 h-7 text-indigo-400" />
+            Session Manager
+          </h1>
+          <p className="text-sm text-slate-400 mt-1">
+            Real-time station monitoring, billing, and timer synchronization.
+          </p>
+        </div>
+        <button
+          onClick={() => void cache.invalidateQueries({ queryKey: managerKey })}
+          className="flex items-center gap-2 px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 text-sm font-semibold rounded-xl border border-slate-700 transition-all shadow"
+        >
+          <RefreshCw className={`w-4 h-4 ${refreshing ? 'animate-spin text-indigo-400' : ''}`} />
+          Refresh session data
+        </button>
+      </div>
+      <Tabs items={[
+        { label: 'Active sessions', content: activePanel },
+        { label: 'History', content: <SessionHistory /> },
+      ]} />
     </div>
   );
 };
