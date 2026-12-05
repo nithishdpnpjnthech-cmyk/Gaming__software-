@@ -62,7 +62,7 @@ import {
 } from "./features/sessions/components/EndSession";
 import { ExtendForm } from "./features/sessions/pages/Sessions";
 import { useToasts } from "../../shared-ui/src/store";
-import { minute } from "./services/sessions";
+import { mayStartSession, minute } from "./services/sessions";
 import { EmptyState, useClock } from "../../shared-ui/src/ui";
 import "./admin.css";
 import "./shell.css";
@@ -397,6 +397,7 @@ function Dashboard() {
   const { pathname, search, hash } = useLocation();
   const navigate = useNavigate();
   const { user, signOut } = useAuth();
+  const canStart = mayStartSession(user?.role);
   const canReadDevices = !!user && deviceReadRoles.includes(user.role);
   const pending = usePendingDevices({ enabled: canReadDevices, announce: true });
   const [starting, setStarting] = useState(false);
@@ -474,7 +475,7 @@ function Dashboard() {
       }
       unread={data?.notices.filter((notice) => !notice.read).length ?? 0}
       shiftLabel="Shift status unavailable"
-      onQuickStart={data ? () => setStarting(true) : undefined}
+      onQuickStart={data && canStart ? () => setStarting(true) : undefined}
       quickActions={quickActions}
       searchItems={searchItems}
       user={user ?? undefined}
@@ -494,7 +495,7 @@ function Dashboard() {
         <p role="status">Dashboard data is stale. Showing the last successful update.</p>
         <button className="secondary" disabled={query.isFetching} onClick={() => void query.refetch()}>Retry</button>
       </div>}
-      {data && starting && (
+      {data && canStart && starting && (
         <StartForm data={data} close={() => setStarting(false)} />
       )}
       {data && <Expiration data={data} showWarning={pathname !== "/"} />}

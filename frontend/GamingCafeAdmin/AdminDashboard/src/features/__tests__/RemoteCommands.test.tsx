@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter, useLocation } from 'react-router-dom';
 import { AxiosError } from 'axios';
@@ -17,11 +17,15 @@ vi.mock('../../../../src/contexts/AuthContext', () => ({
   useAuth: () => ({ user: { username: 'operator', roles: [serverRole] }, isLoading: false }),
 }));
 
+const signalRListeners = new Set<(state: string) => void>();
 vi.mock('../../../../src/services/signalr', () => ({
   getSignalRConnection: () => ({ on: vi.fn(), off: vi.fn() }),
   startSignalR: vi.fn().mockResolvedValue(undefined),
   stopSignalR: vi.fn().mockResolvedValue(undefined),
-  subscribeSignalRState: () => () => {},
+  subscribeSignalRState: (listener: (state: string) => void) => {
+    signalRListeners.add(listener);
+    return () => { signalRListeners.delete(listener); };
+  },
   paymentEvents: [],
 }));
 
@@ -31,6 +35,32 @@ const pending = { ...first, id: 'device-3', displayName: 'Pending Station', devi
 const queued = { deviceId: first.id, commandId: 'command-1', commandType: 'LOCK', commandStatus: 'PENDING' };
 const singlePath = '/devices/commands/dispatch';
 const bulkPath = '/devices/commands/dispatch-bulk';
+const historyPath = `/devices/commands/${first.id}`;
+
+function mockCommandHistory(status: string, expiresInMs: number, evidence: Partial<{
+  commandType: string;
+  requestedAt: string;
+  dispatchedAt: string | null;
+  completedAt: string | null;
+  expiresAt: string;
+  errorMessage: string;
+  resultPayload: string | null;
+}> = {}) {
+  const get = vi.mocked(apiClient.get).getMockImplementation()!;
+  let result = {
+    id: 'command-1', deviceId: first.id, commandType: 'RESTART', commandStatus: status,
+    requestedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + expiresInMs).toISOString(),
+    ...evidence,
+  };
+  vi.mocked(apiClient.get).mockImplementation((path, options) => path === historyPath
+    ? Promise.resolve({ data: [result] }) : get(path, options));
+  return {
+    reads: () => vi.mocked(apiClient.get).mock.calls.filter(([path]) => path === historyPath).length,
+    update: (commandStatus: string, errorMessage: string) => { result = { ...result, commandStatus, errorMessage }; },
+  };
+}
+
+const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
 
 function CurrentLocation() {
   const { pathname, search } = useLocation();
@@ -68,6 +98,7 @@ describe('Remote Commands', () => {
 
   afterEach(() => {
     cleanup();
+    vi.useRealTimers();
     useAuth.getState().signOut();
     localStorage.removeItem('gcms_token');
   });
@@ -163,7 +194,7 @@ describe('Remote Commands', () => {
     expect(apiClient.post).toHaveBeenCalledWith(bulkPath, expect.objectContaining({ deviceIds: [first.id, second.id], commandType: 'GET_STATUS' }));
   });
 
-  it('shows the server rejection without a dispatch result', async () => {
+  it('shows the server rejection when a session wins the race after the power preflight', async () => {
     vi.mocked(apiClient.post).mockRejectedValue(apiError(400));
     renderCommands();
     const restart = await screen.findByRole('button', { name: /^Restart\b/ });
@@ -173,6 +204,53 @@ describe('Remote Commands', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('Power commands are disabled while a session is active or reserved.');
     expect(screen.queryByText('Command queued.')).not.toBeInTheDocument();
     expect(screen.queryByText(/Dispatch attempted/)).not.toBeInTheDocument();
+    expect(apiClient.post).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('checkbox', { name: /Station One/ })).toBeChecked();
+  });
+
+  it.each(['CREATED', 'ACTIVE', 'PAUSED'])('blocks all four disruptive power commands with a %s session', async sessionStatus => {
+    const get = vi.mocked(apiClient.get).getMockImplementation()!;
+    const session = { id: 'session-1', deviceId: first.id, sessionStatus };
+    vi.mocked(apiClient.get).mockImplementation((path, options) =>
+      path === (sessionStatus === 'CREATED' ? '/sessions' : '/sessions/active')
+        ? Promise.resolve({ data: [session] }) : get(path, options));
+    renderCommands();
+    expect(await screen.findByText(new RegExp(`Station One has a ${sessionStatus} session`))).toBeInTheDocument();
+    for (const label of ['Restart', 'Shut down', 'Sleep', 'Hibernate']) {
+      expect(screen.getByRole('button', { name: label })).toBeDisabled();
+    }
+    expect(screen.getByRole('button', { name: 'Refresh status' })).toBeEnabled();
+    expect(apiClient.get).toHaveBeenCalledWith('/sessions', { params: { status: 'CREATED', limit: 100 } });
+    expect(apiClient.post).not.toHaveBeenCalled();
+  });
+
+  it.each([null, new Error('Sessions unavailable')])('keeps power commands disabled when session state is missing or fails', async state => {
+    const get = vi.mocked(apiClient.get).getMockImplementation()!;
+    vi.mocked(apiClient.get).mockImplementation((path, options) => {
+      if (path !== '/sessions/active') return get(path, options);
+      return state instanceof Error ? Promise.reject(state) : Promise.resolve({ data: state });
+    });
+    renderCommands();
+    expect(await screen.findByText(/Power command eligibility could not be verified/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Restart' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Refresh power command eligibility' })).toBeEnabled();
+    expect(apiClient.post).not.toHaveBeenCalled();
+  });
+
+  it('rechecks the session state at confirmation and sends no command if a session has appeared', async () => {
+    const get = vi.mocked(apiClient.get).getMockImplementation()!;
+    let occupied = false;
+    vi.mocked(apiClient.get).mockImplementation((path, options) => path === '/sessions' && occupied
+      ? Promise.resolve({ data: [{ id: 'new-session', deviceId: first.id, sessionStatus: 'CREATED' }] }) : get(path, options));
+    renderCommands();
+    const restart = await screen.findByRole('button', { name: 'Restart' });
+    await waitFor(() => expect(restart).toBeEnabled());
+    fireEvent.click(restart);
+    occupied = true;
+    fireEvent.click(within(await screen.findByRole('dialog', { name: 'Restart' })).getByRole('button', { name: 'Confirm dispatch' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Station One has a CREATED session.');
+    expect(restart).toBeDisabled();
+    expect(apiClient.post).not.toHaveBeenCalled();
   });
 
   it('refreshes history after an ambiguous transport failure without dispatching again', async () => {
@@ -214,5 +292,182 @@ describe('Remote Commands', () => {
     expect(screen.queryByRole('checkbox', { name: /Station Two/ })).not.toBeInTheDocument();
     fireEvent.change(screen.getByRole('textbox', { name: 'Search devices' }), { target: { value: 'missing' } });
     expect(screen.getByText('No devices match these filters.')).toBeInTheDocument();
+  });
+
+  async function openEvidence() {
+    const row = within(await screen.findByRole('row', { name: /command-1/ }));
+    fireEvent.click(row.getByText('Execution evidence'));
+    return row;
+  }
+
+  it('shows the actual ID, FAILED status, and server error in command history', async () => {
+    mockCommandHistory('FAILED', 0, { errorMessage: 'Windows rejected the power request.' });
+    renderCommands();
+    const row = within(await screen.findByRole('row', { name: /command-1/ }));
+    await waitFor(() => expect(row.getByText('command-1')).toBeVisible());
+    expect(row.getByText('FAILED')).toBeVisible();
+    expect(row.getByText('Windows rejected the power request.')).toBeVisible();
+  });
+
+  it('shows a SUCCEEDED observation and its exact server timestamps', async () => {
+    const requestedAt = '2026-12-05T10:00:00Z';
+    const dispatchedAt = '2026-12-05T10:00:01Z';
+    const completedAt = '2026-12-05T10:00:02Z';
+    const expiresAt = '2026-12-05T10:05:00Z';
+    const resultPayload = JSON.stringify({ observationState: 'CURRENT', lockScreen: { state: 'Locked' } });
+    mockCommandHistory('SUCCEEDED', 0, { commandType: 'GET_STATUS', requestedAt, dispatchedAt, completedAt, expiresAt, resultPayload });
+    renderCommands();
+    const row = await openEvidence();
+    await waitFor(() => expect(row.getByText('SUCCEEDED')).toBeVisible());
+    expect(row.getByText(/"observationState": "CURRENT"/)).toBeVisible();
+    for (const [label, timestamp] of [
+      ['Requested at', requestedAt], ['Dispatched at', dispatchedAt],
+      ['Outcome recorded at', completedAt], ['Expires at', expiresAt],
+    ]) {
+      const entry = row.getByText(label, { selector: 'dt' }).parentElement;
+      expect(entry?.querySelector('time')).toHaveAttribute('datetime', timestamp);
+    }
+  });
+
+  it.each(['EXPIRED', 'UNKNOWN', 'REJECTED', 'UNSUPPORTED'])('keeps %s distinguishable in history', async status => {
+    mockCommandHistory(status, 0, { errorMessage: 'Server outcome detail.' });
+    renderCommands();
+    const row = within(await screen.findByRole('row', { name: /command-1/ }));
+    await waitFor(() => expect(row.getByText(status)).toBeVisible());
+    expect(row.getByText('Server outcome detail.')).toBeVisible();
+  });
+
+  it('shows SCHEDULED as physically unconfirmed even with an outcome timestamp', async () => {
+    mockCommandHistory('SCHEDULED', 60_000, { completedAt: '2026-12-05T10:00:02Z' });
+    renderCommands();
+    const row = await openEvidence();
+    await waitFor(() => expect(row.getByText('SCHEDULED')).toBeVisible());
+    expect(row.getByText('Power action scheduled. Physical completion is unconfirmed.')).toBeVisible();
+    expect(row.getByText('Outcome recorded at').parentElement?.querySelector('time')).toHaveAttribute('datetime', '2026-12-05T10:00:02Z');
+    expect(row.queryByText('SUCCEEDED')).not.toBeInTheDocument();
+  });
+
+  it('marks absent or invalid timestamps and a null payload as unavailable', async () => {
+    mockCommandHistory('PENDING', 60_000, { dispatchedAt: null, completedAt: 'invalid date', resultPayload: null });
+    renderCommands();
+    const row = await openEvidence();
+    for (const label of ['Dispatched at', 'Outcome recorded at', 'Result payload']) {
+      expect(row.getByText(label).parentElement?.querySelector('dd')).toHaveTextContent('Unavailable');
+    }
+    expect(row.queryByText('Invalid Date')).not.toBeInTheDocument();
+  });
+
+  it('renders a malformed payload as inert text', async () => {
+    const resultPayload = '<img src=x onerror="alert(1)">';
+    mockCommandHistory('SUCCEEDED', 0, { commandType: 'GET_STATUS', resultPayload });
+    renderCommands();
+    const row = await openEvidence();
+    const result = row.getByText('Result payload').parentElement;
+    expect(result).toHaveTextContent('Raw result text');
+    expect(result?.querySelector('pre')).toHaveTextContent(resultPayload);
+    expect(result?.querySelector('img')).toBeNull();
+  });
+
+  it.each([200, 202])('shows acceptance and never infers execution from HTTP %s', async status => {
+    vi.mocked(apiClient.post).mockResolvedValue({ status, data: { ...queued, commandType: 'GET_STATUS', commandStatus: 'DISPATCHED' } });
+    renderCommands();
+    const command = await screen.findByRole('button', { name: 'Refresh status' });
+    await waitFor(() => expect(command).toBeEnabled());
+    fireEvent.click(command);
+
+    await waitFor(() => expect(screen.getByText('Dispatch attempted. Waiting for a device outcome.')).toBeVisible());
+    expect(screen.getByText('command-1')).toBeVisible();
+    expect(screen.queryByText('SUCCEEDED')).not.toBeInTheDocument();
+    const reads = () => vi.mocked(apiClient.get).mock.calls.filter(([path]) => path === historyPath).length;
+    const before = reads();
+    const refresh = screen.getByRole('button', { name: 'Refresh history' });
+    await waitFor(() => expect(refresh).toBeEnabled());
+    fireEvent.click(refresh);
+    await waitFor(() => expect(reads()).toBeGreaterThan(before));
+    expect(apiClient.post).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['PENDING', 'EXPIRED', -1000],
+    ['DISPATCHED', 'FAILED', 60_000],
+    ['SCHEDULED', 'UNKNOWN', 500],
+  ] as const)('polls %s until the server reports %s and then stops', async (initial, terminal, expiresInMs) => {
+    vi.useFakeTimers();
+    const history = mockCommandHistory(initial, expiresInMs);
+    renderCommands();
+    await advance(10);
+    expect(screen.getByText(initial)).toBeInTheDocument();
+    expect(history.reads()).toBe(1);
+
+    await advance(3000);
+    expect(history.reads()).toBe(2);
+    expect(screen.getByText(initial)).toBeInTheDocument();
+    history.update(terminal, 'Server-recorded outcome');
+    await advance(3000);
+    expect(screen.getByText(terminal)).toBeInTheDocument();
+    expect(screen.getByText('Server-recorded outcome')).toBeInTheDocument();
+
+    const terminalReads = history.reads();
+    await advance(12_000);
+    expect(history.reads()).toBe(terminalReads);
+    expect(apiClient.post).not.toHaveBeenCalled();
+  });
+
+  it('bounds post-expiry polling and leaves a GET-only manual refresh', async () => {
+    vi.useFakeTimers();
+    const history = mockCommandHistory('SCHEDULED', -1000);
+    renderCommands();
+    await advance(40_000);
+    expect(screen.getByText('SCHEDULED')).toBeInTheDocument();
+    const boundedReads = history.reads();
+    expect(boundedReads).toBeGreaterThan(1);
+    expect(boundedReads).toBeLessThanOrEqual(11);
+
+    await advance(30_000);
+    expect(history.reads()).toBe(boundedReads);
+    history.update('UNKNOWN', 'Server did not observe physical completion');
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh history' }));
+    await advance(10);
+    expect(history.reads()).toBe(boundedReads + 1);
+    expect(screen.getByText('UNKNOWN')).toBeInTheDocument();
+    expect(apiClient.post).not.toHaveBeenCalled();
+  });
+
+  it('refreshes command history after SignalR reconnect even beyond the polling window', async () => {
+    vi.useFakeTimers();
+    const history = mockCommandHistory('DISPATCHED', -60_000);
+    renderCommands();
+    await advance(10);
+    expect(screen.getByText('DISPATCHED')).toBeInTheDocument();
+
+    act(() => signalRListeners.forEach(listener => listener('Connected')));
+    await advance(4000);
+    expect(history.reads()).toBe(1);
+    act(() => signalRListeners.forEach(listener => listener('Reconnecting')));
+    history.update('EXPIRED', 'Command expired before acknowledgement');
+    act(() => signalRListeners.forEach(listener => listener('Connected')));
+    await advance(1100);
+
+    expect(screen.getByText('EXPIRED')).toBeInTheDocument();
+    expect(history.reads()).toBe(2);
+    expect(apiClient.post).not.toHaveBeenCalled();
+  });
+
+  it('disables power commands when a previously valid session snapshot becomes stale', async () => {
+    vi.useFakeTimers();
+    const get = vi.mocked(apiClient.get).getMockImplementation()!;
+    let holdRefresh = false;
+    let finishRefresh!: () => void;
+    vi.mocked(apiClient.get).mockImplementation((path, options) => path === '/sessions' && holdRefresh
+      ? new Promise(resolve => { finishRefresh = () => resolve({ data: [] }); }) : get(path, options));
+    renderCommands();
+    await advance(10);
+    expect(screen.getByRole('button', { name: 'Restart' })).toBeEnabled();
+    holdRefresh = true;
+    await advance(12_100);
+    expect(screen.getByRole('button', { name: 'Restart' })).toBeDisabled();
+    expect(screen.getByText(/Checking current device and session state/)).toBeInTheDocument();
+    await act(async () => { finishRefresh(); });
+    expect(apiClient.post).not.toHaveBeenCalled();
   });
 });

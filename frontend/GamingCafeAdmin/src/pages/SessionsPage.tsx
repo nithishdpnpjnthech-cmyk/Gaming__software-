@@ -6,8 +6,9 @@ import { readApiError } from '../services/api-error';
 import { apiClient } from '../services/api';
 import { devices as deviceService } from '../services/devices';
 import { getSignalRConnection, paymentEvents, startSignalR, subscribeSignalRState } from '../services/signalr';
-import { Tabs } from '../../shared-ui/src/ui';
+import { SessionTimer, Tabs } from '../../shared-ui/src/ui';
 import { SessionHistory, sessionHistoryKey } from './SessionHistory';
+import { readActiveSessions, useStartSessionCheck } from '../services/operational-state';
 import { Device, GamingSession, SessionPackage, SessionExtensionRequest } from '../types';
 import { 
   Play, Pause, PlayCircle, Clock, PlusCircle, XCircle, 
@@ -45,7 +46,7 @@ export const SessionsPage: React.FC = () => {
     select: devices => devices.filter(device => device.registrationStatus === 'APPROVED'),
   });
   const activeQuery = useQuery({
-    queryKey: activeKey, queryFn: async () => (await apiClient.get<GamingSession[]>('/sessions/active')).data,
+    queryKey: activeKey, queryFn: readActiveSessions,
     enabled: canManage, refetchInterval: 4000,
   });
   const packagesQuery = useQuery({
@@ -85,6 +86,7 @@ export const SessionsPage: React.FC = () => {
 
   // Start Session Modal State
   const [isStartModalOpen, setIsStartModalOpen] = useState(false);
+  const startCheck = useStartSessionCheck(canStartOrReview && isStartModalOpen ? selectedDevice?.id ?? '' : '');
   const [customerName, setCustomerName] = useState('');
   const [customerPhone, setCustomerPhone] = useState('');
   const [pricingType, setPricingType] = useState<'HOURLY' | 'PACKAGE'>('HOURLY');
@@ -197,8 +199,8 @@ export const SessionsPage: React.FC = () => {
 
   const handleStartSession = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedDevice || !canStartOn(selectedDevice) || calculatedPrice === null) return;
-    void submit('/sessions/start', {
+    if (!selectedDevice || !canStartOn(selectedDevice) || calculatedPrice === null || startCheck.reason) return;
+    const request = {
       deviceId: selectedDevice.id,
       customerId: customer?.id,
       customerName: customer?.name ?? customerName,
@@ -207,6 +209,10 @@ export const SessionsPage: React.FC = () => {
       packageId: pricingType === 'PACKAGE' ? selectedPackageId : null,
       durationMinutes: pricingType === 'PACKAGE' ? (packages.find(p => p.id === selectedPackageId)?.durationMinutes ?? durationMinutes) : durationMinutes,
       discountAmount,
+    };
+    void runSessionAction(async () => {
+      await startCheck.verify();
+      return apiClient.post('/sessions/start', request);
     }, () => {
       setIsStartModalOpen(false);
       setCustomerName('');
@@ -235,14 +241,6 @@ export const SessionsPage: React.FC = () => {
       setIsExtendModalOpen(false);
       setExtendSessionTarget(null);
     });
-  };
-
-  const formatTimeRemaining = (seconds: number) => {
-    if (seconds <= 0) return '00:00:00';
-    const h = Math.floor(seconds / 3600);
-    const m = Math.floor((seconds % 3600) / 60);
-    const s = seconds % 60;
-    return `${h.toString().padStart(2, '0')}:${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
   };
 
   if (!canManage) return <p role="alert">Session Manager is unavailable for your role.</p>;
@@ -311,6 +309,9 @@ export const SessionsPage: React.FC = () => {
         {[...stations].map(([id, { device, session }]) => {
           const isOccupied = !!session;
           const isPaused = session?.sessionStatus === 'PAUSED';
+          const deadline = Date.parse(session?.endTimeUtc ?? '');
+          const paused = isPaused && typeof session?.remainingSeconds === 'number' && Number.isFinite(session.remainingSeconds)
+            ? session.remainingSeconds * 1000 : undefined;
 
           return (
             <div 
@@ -364,7 +365,8 @@ export const SessionsPage: React.FC = () => {
                       <div className={`text-3xl font-black font-mono tracking-tight ${
                         isPaused ? 'text-amber-400' : session.remainingSeconds < 300 ? 'text-red-400 animate-pulse' : 'text-emerald-400'
                       }`}>
-                        {formatTimeRemaining(session.remainingSeconds)}
+                        {(isPaused ? paused !== undefined : Number.isFinite(deadline))
+                          ? <SessionTimer ends={deadline} paused={paused} /> : 'Time unavailable'}
                       </div>
                       <div className="text-xs text-slate-400 mt-1">
                         Allocated: {session.allocatedDurationMinutes}m | Total: ₹{session.totalAmount}
@@ -449,6 +451,10 @@ export const SessionsPage: React.FC = () => {
             <form onSubmit={handleStartSession} className="space-y-4">
               {actionError && <p role="alert">{actionError}</p>}
               {(!selectedDevice || !canStartOn(selectedDevice)) && <p role="alert">This station is no longer available to start.</p>}
+              {selectedDevice && startCheck.reason && <p role="status">
+                {startCheck.reason}{' '}
+                <button type="button" disabled={busy || startCheck.refreshing} onClick={() => void startCheck.refresh()}>Refresh station state</button>
+              </p>}
               {customer && (
                 <div className="flex justify-between gap-3">
                   <span>Customer profile · {customer.name}</span>
@@ -553,7 +559,7 @@ export const SessionsPage: React.FC = () => {
                 </button>
                 <button 
                   type="submit"
-                  disabled={busy || calculatedPrice === null || !selectedDevice || !canStartOn(selectedDevice)}
+                  disabled={busy || calculatedPrice === null || !selectedDevice || !canStartOn(selectedDevice) || !!startCheck.reason}
                   className="px-5 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-sm font-bold"
                 >
                   Confirm & Start Session

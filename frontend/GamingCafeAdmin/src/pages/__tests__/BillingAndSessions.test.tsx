@@ -7,6 +7,7 @@ import { useAuth as useShellAuth } from '../../../shared-ui/src/store';
 import { BillingPage } from '../BillingPage';
 import { SessionsPage } from '../SessionsPage';
 import { apiClient } from '../../services/api';
+import { AxiosError } from 'axios';
 
 vi.mock('../../../shared-ui/src/BrandLogo', () => ({ BrandLogo: () => null }));
 
@@ -96,23 +97,23 @@ describe('BillingPage', () => {
 
 });
 
-const station = { id: 'dev-1', deviceCode: 'PC-01', displayName: 'Station 1', registrationStatus: 'APPROVED', isOnline: true };
+const station = { id: 'dev-1', deviceCode: 'PC-01', displayName: 'Station 1', registrationStatus: 'APPROVED', isOnline: true, isMaintenance: false };
 const spare = { ...station, id: 'dev-2', deviceCode: 'PC-02', displayName: 'Station 2' };
 const activeSession = {
   id: 'sess-1', deviceId: station.id, deviceCode: station.deviceCode, deviceDisplayName: station.displayName,
   customerName: 'Aarav', sessionStatus: 'ACTIVE', paymentStatus: 'PARTIALLY_PAID',
-  allocatedDurationMinutes: 60, remainingSeconds: 3500, totalAmount: 100, endTimeUtc: '2026-12-05T12:00:00Z',
+  allocatedDurationMinutes: 60, remainingSeconds: 3500, totalAmount: 100, endTimeUtc: new Date(Date.now() + 3_500_000).toISOString(),
 };
 const extension = {
   id: 'ext-1', deviceCode: station.deviceCode, customerName: 'Aarav', requestedDurationMinutes: 30, calculatedAmount: 50,
 };
 const selectedCustomer = { id: 'customer-1', name: 'Anika Rao', phone: '9876543210' };
 
-function renderSessions({ app = false, customer = false } = {}) {
+function renderSessions({ app = false, customer = false, path = '/sessions/manage' } = {}) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   render(
     <QueryClientProvider client={client}>
-      <MemoryRouter initialEntries={[{ pathname: '/sessions/manage', state: customer ? { customer: selectedCustomer } : null }]}>
+      <MemoryRouter initialEntries={[customer ? { pathname: path, state: { customer: selectedCustomer } } : path]}>
         {app ? <App /> : <SessionsPage />}
       </MemoryRouter>
     </QueryClientProvider>,
@@ -129,18 +130,20 @@ describe('Session Manager', () => {
     roles = ['ADMIN'];
     responses = {
       '/devices': [station, spare], '/sessions/active': [activeSession], '/sessions/packages': [],
+      [`/devices/${spare.id}`]: spare, [`/devices/${station.id}`]: station,
       '/sessions/extension-requests/pending': [extension], '/sessions/calculate-price': { totalAmount: 50 },
     };
     vi.mocked(apiClient.get).mockImplementation(async (path: string) => {
-      const data = responses[path];
+      const data = path in responses ? responses[path] : [];
       if (data instanceof Error) throw data;
-      return { data: data ?? [] };
+      return { data };
     });
     vi.spyOn(window, 'confirm').mockReturnValue(true);
   });
 
   afterEach(() => {
     cleanup();
+    vi.useRealTimers();
     useShellAuth.getState().signOut();
     localStorage.removeItem('gcms_token');
     vi.restoreAllMocks();
@@ -175,12 +178,80 @@ describe('Session Manager', () => {
     const form = confirmStart.closest('form')!;
     fireEvent.submit(form);
     fireEvent.submit(form);
-    expect(apiClient.post).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(apiClient.post).toHaveBeenCalledTimes(1));
     expect(apiClient.post).toHaveBeenCalledWith('/sessions/start', expect.objectContaining({
       deviceId: spare.id, customerId: selectedCustomer.id, customerName: selectedCustomer.name, customerPhone: selectedCustomer.phone,
     }));
     await act(async () => { finish(); });
     await waitFor(() => expect(confirmStart).not.toBeInTheDocument());
+  });
+
+  it.each(['PENDING', 'DISPATCHED', 'SCHEDULED'])('blocks Start when the server reports %s power work', async commandStatus => {
+    responses[`/devices/commands/${spare.id}`] = [{ deviceId: spare.id, commandType: 'RESTART', commandStatus }];
+    renderSessions();
+    fireEvent.click(await screen.findByRole('button', { name: 'Start Session' }));
+    expect(await screen.findByText(new RegExp(`RESTART command is ${commandStatus}`))).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Confirm & Start Session' })).toBeDisabled();
+    expect(apiClient.post).not.toHaveBeenCalled();
+  });
+
+  it.each([null, new Error('Command history failed')])('blocks Start when reservation state is unavailable', async history => {
+    responses[`/devices/commands/${spare.id}`] = history;
+    renderSessions();
+    fireEvent.click(await screen.findByRole('button', { name: 'Start Session' }));
+    expect(await screen.findByText(/Start eligibility could not be verified/)).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Confirm & Start Session' })).toBeDisabled();
+    expect(apiClient.post).not.toHaveBeenCalled();
+  });
+
+  it('disables the Start confirmation when verification becomes stale', async () => {
+    vi.useFakeTimers();
+    const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+    const get = vi.mocked(apiClient.get).getMockImplementation()!;
+    let holdRefresh = false;
+    let finishRefresh!: () => void;
+    vi.mocked(apiClient.get).mockImplementation((path, options) => path === `/devices/commands/${spare.id}` && holdRefresh
+      ? new Promise(resolve => { finishRefresh = () => resolve({ data: [] }); }) : get(path, options));
+    renderSessions({ customer: true });
+    await advance(10);
+    fireEvent.click(screen.getByRole('button', { name: 'Start Session' }));
+    await advance(10);
+    const confirmStart = screen.getByRole('button', { name: 'Confirm & Start Session' });
+    expect(confirmStart).toBeEnabled();
+    holdRefresh = true;
+    await advance(12_100);
+    expect(confirmStart).toBeDisabled();
+    expect(screen.getByText(/Checking device, session, and power command state/)).toBeVisible();
+    await act(async () => { finishRefresh(); });
+    expect(apiClient.post).not.toHaveBeenCalled();
+  });
+
+  it('handles a power reservation winning the race after the Start preflight', async () => {
+    const reason = 'A disruptive power command is reserved for this PC; wait for its terminal outcome before starting a session.';
+    const conflict = new AxiosError('Request failed');
+    Object.assign(conflict, { response: { status: 400, data: { message: reason } } });
+    vi.mocked(apiClient.post).mockRejectedValueOnce(conflict);
+    renderSessions({ customer: true });
+    fireEvent.click(await screen.findByRole('button', { name: 'Start Session' }));
+    const confirmStart = screen.getByRole('button', { name: 'Confirm & Start Session' });
+    await waitFor(() => expect(confirmStart).toBeEnabled());
+    fireEvent.click(confirmStart);
+    expect(await screen.findByRole('alert')).toHaveTextContent(reason);
+    expect(confirmStart).toBeInTheDocument();
+    expect(screen.getByText('Aarav')).toBeInTheDocument();
+    expect(apiClient.post).toHaveBeenCalledTimes(1);
+  });
+
+  it('rechecks Start eligibility at confirmation and skips the POST if a power reservation appeared', async () => {
+    renderSessions({ customer: true });
+    fireEvent.click(await screen.findByRole('button', { name: 'Start Session' }));
+    const confirmStart = screen.getByRole('button', { name: 'Confirm & Start Session' });
+    await waitFor(() => expect(confirmStart).toBeEnabled());
+    responses[`/devices/commands/${spare.id}`] = [{ deviceId: spare.id, commandType: 'SHUTDOWN', commandStatus: 'SCHEDULED' }];
+    fireEvent.click(confirmStart);
+    expect(await screen.findByRole('alert')).toHaveTextContent('SHUTDOWN command is SCHEDULED');
+    expect(confirmStart).toBeDisabled();
+    expect(apiClient.post).not.toHaveBeenCalled();
   });
 
   it('keeps active sessions visible through supporting failures and retries the failed request', async () => {
@@ -310,17 +381,97 @@ describe('Session Manager', () => {
     await waitFor(() => expect(screen.queryByRole('button', { name: 'Confirm & Extend' })).not.toBeInTheDocument());
   });
 
-  it('refreshes the server timer on live lifecycle changes, including when the last session ends', async () => {
+  it('counts down to the server deadline, freezes when paused, resumes, extends, and expires', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-05T12:00:00Z'));
+    const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+    const timed = { ...activeSession, remainingSeconds: 10, endTimeUtc: new Date(Date.now() + 10_000).toISOString() };
+    responses['/sessions/active'] = [timed];
     renderSessions();
-    expect(await screen.findByText('00:58:20')).toBeVisible();
-    const paused = { ...activeSession, sessionStatus: 'PAUSED', remainingSeconds: 3499 };
+    await advance(10);
+    expect(screen.getByText('00:00:10')).toBeVisible();
+    await advance(2000);
+    expect(screen.getByText('00:00:08')).toBeVisible();
+
+    const paused = { ...timed, sessionStatus: 'PAUSED', remainingSeconds: 8 };
     responses['/sessions/active'] = [paused];
     act(() => { hubHandlers.get('ActiveSessionsUpdated')!([paused]); });
-    expect(await screen.findByText('00:58:19')).toBeVisible();
+    await advance(10);
     expect(screen.getByRole('button', { name: 'Resume' })).toBeEnabled();
+    await advance(3000);
+    expect(screen.getByText('00:00:08')).toBeVisible();
+
+    const resumed = { ...timed, remainingSeconds: 8, endTimeUtc: new Date(Math.floor(Date.now() / 1000) * 1000 + 8000).toISOString() };
+    vi.mocked(apiClient.post).mockImplementationOnce(async () => {
+      responses['/sessions/active'] = [resumed];
+      return { data: resumed };
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Resume' }));
+    await advance(1010);
+    expect(screen.getByText('00:00:07')).toBeVisible();
+
+    fireEvent.click(screen.getByRole('button', { name: /^Extend$/ }));
+    await advance(10);
+    const extended = { ...resumed, remainingSeconds: 1807, endTimeUtc: new Date(Date.now() + 1_807_000).toISOString() };
+    vi.mocked(apiClient.post).mockImplementationOnce(async () => {
+      responses['/sessions/active'] = [extended];
+      return { data: extended };
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm & Extend' }));
+    await advance(1010);
+    expect(apiClient.post).toHaveBeenLastCalledWith('/sessions/sess-1/extend', { additionalMinutes: 30 });
+    expect(screen.getByText('00:30:07')).toBeVisible();
+
+    vi.setSystemTime(Date.parse(extended.endTimeUtc));
+    await advance(1000);
+    expect(screen.getByText('00:00:00')).toBeVisible();
     responses['/sessions/active'] = [];
     act(() => { hubHandlers.get('ActiveSessionsUpdated')!([]); });
-    expect(await screen.findByText('No active sessions.')).toBeVisible();
+    await advance(10);
+    expect(screen.getByText('No active sessions.')).toBeVisible();
+  });
+
+  it('hides legacy and shell Start Session from Staff even through the legacy new-session link', async () => {
+    roles = ['STAFF'];
+    localStorage.setItem('gcms_token', 'test-token');
+    useShellAuth.getState().signIn('admin', 'Cashier');
+    renderSessions({ app: true, path: '/sessions?new=1' });
+    expect(await screen.findByRole('tab', { name: 'Active' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Start session' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Quick start session' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('dialog', { name: 'Start session' })).not.toBeInTheDocument();
+  });
+
+  it('shows real history status, actual end time, and payment details from the legacy Sessions route', async () => {
+    localStorage.setItem('gcms_token', 'test-token');
+    useShellAuth.getState().signIn('admin', 'Manager');
+    const actualEndTimeUtc = '2026-12-05T10:13:00Z';
+    const endTimeUtc = '2026-12-05T11:00:00Z';
+    const format = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'medium' });
+    responses['/sessions'] = [{ ...activeSession, id: 'cancelled-history', sessionStatus: 'CANCELLED', actualEndTimeUtc, endTimeUtc,
+      elapsedSeconds: 780, paymentStatus: 'PARTIALLY_PAID', paymentMethod: 'UPI' }];
+    renderSessions({ app: true, path: '/sessions' });
+    expect(await screen.findByRole('button', { name: 'Quick start session' })).toBeInTheDocument();
+    await screen.findByRole('tab', { name: 'History' });
+    openHistory();
+    const row = within(await screen.findByRole('row', { name: /cancelled-history/ }));
+    for (const value of ['CANCELLED', format.format(new Date(actualEndTimeUtc)), '0h 13m 0s', 'PARTIALLY PAID', 'UPI']) {
+      expect(row.getByText(value)).toBeInTheDocument();
+    }
+    expect(row.queryByText(format.format(new Date(endTimeUtc)))).not.toBeInTheDocument();
+  });
+
+  it('explains the unpaid extension invoice and submits only the additional duration from legacy Sessions', async () => {
+    localStorage.setItem('gcms_token', 'test-token');
+    useShellAuth.getState().signIn('admin', 'Manager');
+    vi.mocked(apiClient.post).mockResolvedValue({ data: {} });
+    renderSessions({ app: true, path: '/sessions' });
+    fireEvent.click(await screen.findByRole('button', { name: 'Extend' }));
+    const dialog = within(await screen.findByRole('dialog', { name: 'Extend session' }));
+    expect(dialog.getByText(/issues an unpaid invoice/)).toBeInTheDocument();
+    expect(dialog.queryByText('Payment received')).not.toBeInTheDocument();
+    fireEvent.click(dialog.getByRole('button', { name: 'Save' }));
+    expect(apiClient.post).toHaveBeenCalledWith('/sessions/sess-1/extend', { additionalMinutes: 30 });
   });
 
   function openHistory() {
@@ -402,7 +553,7 @@ describe('Session Manager', () => {
     fireEvent.mouseDown(activeTab, { button: 0 });
     expect(activeTab).toHaveAttribute('aria-selected', 'true');
     expect(screen.getByRole('button', { name: 'Pause' })).toBeEnabled();
-    expect(screen.getByText('00:58:20')).toBeVisible();
+    expect(screen.getByText(/^\d{2}:\d{2}:\d{2}$/)).toBeVisible();
     expect(screen.queryByRole('combobox', { name: 'Lifecycle status' })).not.toBeInTheDocument();
 
     openHistory();
