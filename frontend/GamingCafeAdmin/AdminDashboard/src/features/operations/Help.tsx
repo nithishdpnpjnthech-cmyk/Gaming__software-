@@ -19,7 +19,7 @@ export function Help() {
         </button>
       </ChartCard>
       <ChartCard title="Support">
-        <p>For this demo, ask your cafe manager for account or station help.</p>
+        <p>Ask your cafe manager for account or station help.</p>
       </ChartCard>
       <Modal title="Keyboard shortcuts" open={shortcuts} onOpen={setShortcuts}>
         <div className="stack">

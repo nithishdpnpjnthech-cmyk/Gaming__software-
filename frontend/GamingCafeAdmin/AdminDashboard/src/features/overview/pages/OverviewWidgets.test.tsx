@@ -30,7 +30,7 @@ const live = (overrides: Partial<NonNullable<Cafe["liveSummary"]>> = {}): Cafe =
 describe("liveAttention", () => {
   it("lists approvals, offline PCs, maintenance and recent security failures with links", () => {
     expect(liveAttention(live(), now, "Owner")).toEqual([
-      { label: "Devices awaiting approval", path: "/approvals", total: 1 },
+      { label: "Devices awaiting approval", path: "/devices", total: 1 },
       { label: "Offline PCs", path: "/floor", total: 3 },
       { label: "Stations in maintenance", path: "/floor", total: 1 },
       { label: "Security failures (24 h)", path: "/security-events", total: 2 },
@@ -64,7 +64,7 @@ describe("NeedsAttention", () => {
 
   it("links each live item to the page that fixes it", () => {
     render(<MemoryRouter><NeedsAttention data={live()} now={now} /></MemoryRouter>);
-    expect(screen.getByText("Devices awaiting approval").closest("a")?.getAttribute("href")).toBe("/approvals");
+    expect(screen.getByText("Devices awaiting approval").closest("a")?.getAttribute("href")).toBe("/devices");
     expect(screen.getByText("Security failures (24 h)").closest("a")?.getAttribute("href")).toBe("/security-events");
   });
 
