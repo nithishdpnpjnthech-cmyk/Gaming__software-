@@ -24,6 +24,25 @@ namespace GamingCafe.Agent.Tests;
 public class AgentTests
 {
     [Fact]
+    public void UiWatchdog_RequiresConsecutiveTimeoutsAndLimitsRestartRate()
+    {
+        var policy = new UiWatchdogPolicy();
+        policy.ShouldRestart(UiProbeResult.TimedOut, 0).Should().BeFalse();
+        policy.ShouldRestart(UiProbeResult.Unsupported, 1).Should().BeFalse();
+        policy.ShouldRestart(UiProbeResult.TimedOut, 2).Should().BeFalse();
+        policy.ShouldRestart(UiProbeResult.TimedOut, 3).Should().BeFalse();
+        policy.ShouldRestart(UiProbeResult.TimedOut, 4).Should().BeTrue();
+        for (var i = 0; i < 5; i++) policy.ShouldRestart(UiProbeResult.TimedOut, 5 + i).Should().BeFalse();
+        policy.ShouldRestart(UiProbeResult.TimedOut, 60_004).Should().BeTrue();
+        policy.ShouldRestart(UiProbeResult.TimedOut, 120_004).Should().BeFalse();
+        policy.ShouldRestart(UiProbeResult.TimedOut, 120_005).Should().BeFalse();
+        policy.ShouldRestart(UiProbeResult.TimedOut, 120_006).Should().BeTrue();
+        policy.ShouldRestart(UiProbeResult.TimedOut, 180_006).Should().BeFalse();
+        policy.ShouldRestart(UiProbeResult.TimedOut, 180_007).Should().BeFalse();
+        policy.ShouldRestart(UiProbeResult.TimedOut, 180_008).Should().BeFalse();
+        policy.ShouldRestart(UiProbeResult.TimedOut, 900_004).Should().BeTrue();
+    }
+    [Fact]
     public async Task PowerProcessObserver_DistinguishesSchedulingFailureAndUnknown()
     {
         (await PowerProcessObserver.ObserveAsync(_ => Task.FromResult(0), TimeSpan.FromSeconds(1))).Status.Should().Be("SCHEDULED");
@@ -58,6 +77,33 @@ public class AgentTests
         AgentWorkerService.GetRecoveryAction(new ClientSessionNotificationDto { SessionStatus = "ACTIVE", RemainingSeconds = 0 }).Should().Be("LOCK");
         AgentWorkerService.GetRecoveryAction(new ClientSessionNotificationDto { SessionStatus = "PAUSED", RemainingSeconds = 100 }).Should().Be("PAUSE");
         AgentWorkerService.GetRecoveryAction(new ClientSessionNotificationDto { SessionStatus = "CREATED", RemainingSeconds = 100 }).Should().Be("LOCK");
+    }
+
+    [Fact]
+    public void SessionEnd_IgnoresOtherSessionOrDevice()
+    {
+        var device = Guid.NewGuid();
+        var current = Guid.NewGuid();
+        var notification = new ClientSessionEndedNotificationDto { DeviceId = device, SessionId = current };
+        AgentWorkerService.ShouldApplySessionEnd(current, device, notification).Should().BeTrue();
+        AgentWorkerService.ShouldApplySessionEnd(Guid.NewGuid(), device, notification).Should().BeFalse();
+        AgentWorkerService.ShouldApplySessionEnd(current, Guid.NewGuid(), notification).Should().BeFalse();
+        notification.SessionId = Guid.Empty;
+        AgentWorkerService.ShouldApplySessionEnd(current, device, notification).Should().BeFalse();
+    }
+
+    [Fact]
+    public void SessionNotification_IgnoresOtherSessionOrDevice()
+    {
+        var device = Guid.NewGuid();
+        var current = Guid.NewGuid();
+        var notification = new ClientSessionNotificationDto { DeviceId = device, SessionId = current, SessionStatus = "ACTIVE" };
+        AgentWorkerService.ShouldApplySessionNotification(current, device, notification).Should().BeTrue();
+        AgentWorkerService.ShouldApplySessionNotification(Guid.Empty, device, notification).Should().BeTrue();
+        AgentWorkerService.ShouldApplySessionNotification(Guid.NewGuid(), device, notification).Should().BeFalse();
+        AgentWorkerService.ShouldApplySessionNotification(current, Guid.NewGuid(), notification).Should().BeFalse();
+        notification.SessionId = Guid.Empty;
+        AgentWorkerService.ShouldApplySessionNotification(current, device, notification).Should().BeFalse();
     }
 
     [Fact]

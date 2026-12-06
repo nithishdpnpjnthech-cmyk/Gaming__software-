@@ -22,6 +22,8 @@ public class LockScreenStateMachine
 {
     private DeviceEnrollmentSnapshot? _enrollment;
     private bool _administrativeLock;
+    private readonly Func<long> _monotonicMilliseconds;
+    private long? _entitlementDeadline;
 
     public string EnrollmentStatusText => !IsIpcConnected || _enrollment?.IsAvailable != true
         ? "Unavailable"
@@ -71,9 +73,10 @@ public class LockScreenStateMachine
 
     public string NotificationMessage { get; private set; } = "Station Locked. Please contact the counter to start a session.";
 
-    public LockScreenStateMachine(string? pcName = null)
+    public LockScreenStateMachine(string? pcName = null, Func<long>? monotonicMilliseconds = null)
     {
         PcName = string.IsNullOrWhiteSpace(pcName) ? Environment.MachineName : pcName;
+        _monotonicMilliseconds = monotonicMilliseconds ?? (() => Environment.TickCount64);
     }
 
     public void SetConnectionState(bool connected)
@@ -128,6 +131,7 @@ public class LockScreenStateMachine
                 catch (JsonException) { return false; }
 
             case "LOCK":
+                _entitlementDeadline = null;
                 _administrativeLock = HasAdministrativeLock(message.PayloadJson) || _administrativeLock;
                 MaintenanceExpiresAtUtc = null;
                 bool isExpiry = !string.IsNullOrWhiteSpace(message.PayloadJson) &&
@@ -165,10 +169,12 @@ public class LockScreenStateMachine
                 UiState = CompanionUiState.Active;
                 SessionStatusText = "ACTIVE";
                 ApplySyncPayload(sync);
+                SetDeadline();
                 NotificationMessage = "Session active. Enjoy your game!";
                 return true;
 
             case "PAUSE":
+                _entitlementDeadline = null;
                 UiState = CompanionUiState.Paused;
                 SessionStatusText = "PAUSED";
                 ApplySyncPayload(sync);
@@ -182,6 +188,7 @@ public class LockScreenStateMachine
                 UiState = CompanionUiState.Active;
                 SessionStatusText = "ACTIVE";
                 ApplySyncPayload(sync);
+                SetDeadline();
                 NotificationMessage = "Session resumed.";
                 return true;
 
@@ -190,11 +197,13 @@ public class LockScreenStateMachine
                 ApplySyncPayload(sync);
                 if (string.Equals(sync!.SessionStatus, "PAUSED", StringComparison.OrdinalIgnoreCase))
                 {
+                    _entitlementDeadline = null;
                     UiState = CompanionUiState.Paused;
                     SessionStatusText = "PAUSED";
                 }
                 else if (string.Equals(sync.SessionStatus, "ACTIVE", StringComparison.OrdinalIgnoreCase))
                 {
+                    SetDeadline();
                     UiState = CompanionUiState.Active;
                     SessionStatusText = "ACTIVE";
                 }
@@ -265,10 +274,12 @@ public class LockScreenStateMachine
         if (UiState != CompanionUiState.Active)
             return;
 
-        if (RemainingSeconds > 0)
+        if (_entitlementDeadline is long deadline)
         {
-            RemainingSeconds--;
+            var remainingMs = Math.Max(0, deadline - _monotonicMilliseconds());
+            RemainingSeconds = Math.Min(Math.Max(0, RemainingSeconds - 1), (int)Math.Min(int.MaxValue, (remainingMs + 999) / 1000));
         }
+        else RemainingSeconds = 0;
 
         if (RemainingSeconds == 0)
         {
@@ -277,6 +288,8 @@ public class LockScreenStateMachine
             NotificationMessage = "Your gaming session time has reached 00:00:00.";
         }
     }
+
+    private void SetDeadline() => _entitlementDeadline = _monotonicMilliseconds() + (long)RemainingSeconds * 1000;
 
     public string FormatRemainingTime()
     {

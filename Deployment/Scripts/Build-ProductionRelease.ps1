@@ -122,9 +122,9 @@ foreach ($document in @(
     "TWO_PC_ACCEPTANCE_CHECKLIST.md",
     "FINAL_TWO_PC_VERIFICATION_REPORT.md",
     "Gaming_Cafe_System_Installation_and_Execution_Guide.docx")) {
-    $source = Join-Path $repoRoot "Documentation\Project\$document"
-    if (-not (Test-Path -LiteralPath $source)) { throw "Required release documentation is missing: $source" }
-    Copy-Item -LiteralPath $source -Destination $documentationOut -Force
+    $documentSource = Join-Path $repoRoot "Documentation\Project\$document"
+    if (-not (Test-Path -LiteralPath $documentSource)) { throw "Required release documentation is missing: $documentSource" }
+    Copy-Item -LiteralPath $documentSource -Destination $documentationOut -Force
 }
 
 # 3. Publish Client Suite (Agent, LockScreen, AgentSetup)

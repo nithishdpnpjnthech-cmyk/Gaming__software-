@@ -25,6 +25,113 @@ namespace GamingCafe.Agent.Tests;
 public class LockScreenTests
 {
     [Fact]
+    public async Task UiProbe_DistinguishesUnsupportedCompanionFromUnresponsiveDispatcher()
+    {
+        var pipe = $"gcms-{Guid.NewGuid():N}";
+        using var server = new LockScreenIpcServer(NullLogger<LockScreenIpcServer>.Instance, pipe, serviceSession: false);
+        using var client = new LockScreenIpcClient(pipe);
+        var connected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.OnConnectionChanged += value => { if (value) connected.TrySetResult(); };
+        client.OnCommandReceived += _ => Task.FromResult(false);
+        server.Start();
+        client.Start();
+        await connected.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await Task.Delay(100);
+        (await server.ProbeUiAsync(TimeSpan.FromSeconds(2))).Should().Be(UiProbeResult.Unsupported);
+    }
+
+    [Fact]
+    public async Task UiProbe_ReportsTimeoutWhenDispatcherDoesNotComplete()
+    {
+        var pipe = $"gcms-{Guid.NewGuid():N}";
+        using var server = new LockScreenIpcServer(NullLogger<LockScreenIpcServer>.Instance, pipe, serviceSession: false);
+        using var client = new LockScreenIpcClient(pipe);
+        var connected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var blocked = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.OnConnectionChanged += value => { if (value) connected.TrySetResult(); };
+        client.OnCommandReceived += _ => blocked.Task;
+        server.Start(); client.Start();
+        await connected.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await Task.Delay(100);
+        (await server.ProbeUiAsync(TimeSpan.FromMilliseconds(200))).Should().Be(UiProbeResult.TimedOut);
+        blocked.TrySetResult(true);
+    }
+    [Fact]
+    public async Task DuplicateTimerSnapshot_DoesNotExtendTrustedEntitlement()
+    {
+        using var server = new LockScreenIpcServer(NullLogger<LockScreenIpcServer>.Instance,
+            $"gcms-{Guid.NewGuid():N}", serviceSession: false);
+        var session = new LockScreenTimeSyncPayload { SessionId = Guid.NewGuid(), SessionStatus = "ACTIVE", RemainingSeconds = 2, AllocatedDurationMinutes = 10 };
+        (await server.TryBroadcastMessageAsync("UNLOCK", session)).Should().BeTrue();
+        await Task.Delay(1200);
+        await server.TryBroadcastMessageAsync("TIMESYNC", session);
+        await Task.Delay(1000);
+        (await server.HasTrustedSessionAsync(session.SessionId)).Should().BeFalse();
+    }
+    [Fact]
+    public void DelayedUiTick_ExpiresUsingMonotonicTimeWhileDisconnected()
+    {
+        long clock = 1000;
+        var state = new LockScreenStateMachine(monotonicMilliseconds: () => clock);
+        var session = new LockScreenTimeSyncPayload { SessionId = Guid.NewGuid(), SessionStatus = "ACTIVE", RemainingSeconds = 10 };
+        state.ApplyIpcMessage(new LockScreenIpcMessage { MessageType = "UNLOCK", PayloadJson = JsonSerializer.Serialize(session) }).Should().BeTrue();
+        state.SetConnectionState(false);
+        clock += 11000;
+        state.TickOneSecond();
+        state.UiState.Should().Be(CompanionUiState.Expired);
+        state.RemainingSeconds.Should().Be(0);
+    }
+    [Fact]
+    public async Task OfflineTrustedSession_UsesDeadlineAndPreservesPauseWithoutAutoResume()
+    {
+        using var server = new LockScreenIpcServer(NullLogger<LockScreenIpcServer>.Instance,
+            $"gcms-{Guid.NewGuid():N}", serviceSession: false);
+        var id = Guid.NewGuid();
+        var session = new LockScreenTimeSyncPayload { SessionId = id, SessionStatus = "ACTIVE", RemainingSeconds = 1 };
+        (await server.TryBroadcastMessageAsync("UNLOCK", session)).Should().BeTrue();
+        (await server.HasTrustedSessionAsync(id)).Should().BeTrue();
+        (await server.HasTrustedSessionAsync(Guid.NewGuid())).Should().BeFalse();
+        await Task.Delay(1100);
+        (await server.HasTrustedSessionAsync(id)).Should().BeFalse();
+        session.SessionStatus = "PAUSED";
+        session.RemainingSeconds = 60;
+        (await server.TryBroadcastMessageAsync("PAUSE", session)).Should().BeTrue();
+        (await server.HasTrustedSessionAsync(id)).Should().BeTrue();
+        (await server.TryBroadcastMessageAsync("TIMESYNC", session)).Should().BeFalse();
+    }
+
+    [Fact]
+    public void SessionRecoveryStore_ProtectsContextAndFailsClosedOnCorruption()
+    {
+        var directory = Directory.CreateTempSubdirectory("gcms-session-recovery-");
+        try
+        {
+            var store = new SessionRecoveryStore(directory.FullName);
+            var session = new LockScreenTimeSyncPayload { SessionId = Guid.NewGuid(), SessionStatus = "ACTIVE", RemainingSeconds = 120, AllocatedDurationMinutes = 10 };
+            store.Save(session);
+            var snapshot = new SessionRecoveryStore(directory.FullName).Load();
+            snapshot.Should().NotBeNull();
+            snapshot!.SessionId.Should().Be(session.SessionId);
+            snapshot.RemainingSeconds.Should().Be(120);
+            snapshot.EstimatedExpiryUtc.Should().NotBeNull();
+            session.SessionStatus = "PAUSED";
+            store.Save(session);
+            store.Load()!.EstimatedExpiryUtc.Should().BeNull();
+            File.WriteAllBytes(Path.Combine(directory.FullName, "session-recovery.bin"), new byte[] { 1, 2, 3 });
+            store.Load().Should().BeNull();
+        }
+        finally { directory.Delete(true); }
+    }
+    [Fact]
+    public void Observation_WithoutCompanion_IsUnknownRatherThanAssumedLocked()
+    {
+        using var server = new LockScreenIpcServer(NullLogger<LockScreenIpcServer>.Instance,
+            $"GamingCafe_IPC_Test_{Guid.NewGuid():N}", serviceSession: false);
+        var observation = server.GetObservation();
+        observation.State.Should().Be("UNKNOWN");
+        observation.CompanionConnected.Should().BeFalse();
+    }
+    [Fact]
     public void IpcDtos_SerializeAndDeserializeCorrectly()
     {
         var payload = new LockScreenTimeSyncPayload
@@ -496,7 +603,8 @@ public class LockScreenTests
             CommandType = CommandTypes.Lock,
             ExpiresAtUtc = DateTime.UtcNow.AddMinutes(5)
         });
-        lockAck.Status.Should().Be("SUCCEEDED");
+        lockAck.Status.Should().Be("UNKNOWN");
+        lockAck.ErrorMessage.Should().Contain("physical lock state is unconfirmed");
         mockIpc.Verify(s => s.RequestCommandAsync("LOCK", It.IsAny<object>(), It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()), Times.Once);
 
         var unlockAck = await executor.ExecuteCommandAsync(new DeviceCommandDto
@@ -506,7 +614,8 @@ public class LockScreenTests
             CommandType = CommandTypes.Unlock,
             ExpiresAtUtc = DateTime.UtcNow.AddMinutes(5)
         });
-        unlockAck.Status.Should().Be("SUCCEEDED");
+        unlockAck.Status.Should().Be("UNKNOWN");
+        unlockAck.ErrorMessage.Should().Contain("physical unlock state is unconfirmed");
         mockIpc.Verify(s => s.RequestCommandAsync("UNLOCK", It.IsAny<object>(), It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()), Times.Once);
     }
 

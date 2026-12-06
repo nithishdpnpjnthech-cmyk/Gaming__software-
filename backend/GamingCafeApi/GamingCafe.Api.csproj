@@ -27,6 +27,7 @@
     <EmbeddedResource Include="..\..\Database\Scripts\09_enrollment_revision.sql" Link="Database\Migrations\09_enrollment_revision.sql" />
     <EmbeddedResource Include="..\..\Database\Scripts\11_command_lifecycle.sql" Link="Database\Migrations\11_command_lifecycle.sql" />
     <EmbeddedResource Include="..\..\Database\Scripts\12_command_observation.sql" Link="Database\Migrations\12_command_observation.sql" />
+    <EmbeddedResource Include="..\..\Database\Scripts\13_session_revision.sql" Link="Database\Migrations\13_session_revision.sql" />
   </ItemGroup>
 
   <ItemGroup>

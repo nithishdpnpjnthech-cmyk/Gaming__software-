@@ -1,0 +1,7 @@
+# K02 / K03 integration review handoff
+
+No owner review or approval has occurred. K02: current `ClientSessionNotificationDto` / `ClientSessionEndedNotificationDto` carry session identity and timing but no durable authoritative ordering revision. `AgentWorkerService` serializes local handlers and now rejects an end/expiry for another device or tracked active session; this cannot reject stale updates of the same session. Review a versioned server-issued revision, restart/reconnect snapshot ordering, paused time, expiry and older-Agent behavior. A database migration may be necessary; none is proposed as applied here.
+
+K03: `UNKNOWN` is an existing command status and is accepted by the backend. Interrupted journal intent and IPC acceptance now use it rather than claiming failure or physical success. Unknown power outcomes hold the existing reservation until `ExpiresAt`; this does not prove an already scheduled action cannot occur after that time. Review a durable reconciliation/clearance protocol, boot and power evidence, timeout semantics, retry idempotency, terminal protection, and safe operator recovery. Existing Agents and Admin must handle UNKNOWN throughout. No new API/DTO/SignalR schema or database migration was introduced.
+
+Automated suite counts are in `R02_Final_Verification.md`. Independent desktop lock observation, full offline recovery, and physical Windows behavior remain unverified. Do not use passing tests as physical acceptance.

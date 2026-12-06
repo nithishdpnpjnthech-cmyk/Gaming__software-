@@ -17,12 +17,48 @@ public sealed class PackagedMigrationTests
     private const string BusinessModules = "20261203202951_BusinessModulesAndArenaActions";
     private const string CommandLifecycle = "20261204190000_CommandLifecycle";
     private const string CommandObservation = "20261204200000_CommandObservation";
+    private const string SessionRevision = "20261206160000_SessionRevision";
+
+    [BranchFoundationFact]
+    public Task SessionRevision_UpgradePreservesRowsAndRollsBackWithTransition() => InScratchSchemaAsync(async db =>
+    {
+        await db.GetService<IMigrator>().MigrateAsync(CommandObservation);
+        var deviceId = Guid.NewGuid();
+        var sessionId = Guid.NewGuid();
+        await db.Database.ExecuteSqlInterpolatedAsync($"""
+            INSERT INTO devices (id, device_code, display_name, registration_status)
+                VALUES ({deviceId}, 'REVISION-TEST', 'Revision PC', 'APPROVED');
+            INSERT INTO gaming_sessions (id, device_id, customer_name, session_status, applied_rate_name,
+                applied_hourly_rate, allocated_duration_minutes, gst_percentage_snapshot, total_amount)
+                VALUES ({sessionId}, {deviceId}, 'Revision Guest', 'COMPLETED', 'Test', 60, 60, 18, 42.50);
+            """);
+        await db.Database.MigrateAsync();
+        var conn = db.Database.GetDbConnection();
+        async Task<long> ReadRevision()
+        {
+            await using var command = conn.CreateCommand();
+            command.CommandText = $"SELECT session_revision FROM gaming_sessions WHERE id = '{sessionId}'";
+            return (long)(await command.ExecuteScalarAsync())!;
+        }
+        Assert.Equal(1, await ReadRevision());
+        await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE gaming_sessions SET allocated_duration_minutes = 90 WHERE id = {sessionId}");
+        Assert.Equal(2, await ReadRevision());
+        await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE gaming_sessions SET notes = 'unchanged entitlement' WHERE id = {sessionId}");
+        Assert.Equal(2, await ReadRevision());
+        await using (var tx = await db.Database.BeginTransactionAsync())
+        {
+            await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE gaming_sessions SET allocated_duration_minutes = 120 WHERE id = {sessionId}");
+            await tx.RollbackAsync();
+        }
+        Assert.Equal(2, await ReadRevision());
+        Assert.Equal(42.50m, await db.Database.SqlQuery<decimal>($"SELECT total_amount AS \"Value\" FROM gaming_sessions WHERE id = {sessionId}").SingleAsync());
+    });
 
     [BranchFoundationFact]
     public Task FreshInstall_UsesPackagedSchemaAndApprovalTrigger() => InScratchSchemaAsync(async db =>
     {
         await db.Database.MigrateAsync();
-        Assert.Equal(new[] { Initial, Branch, Station, Revision, K01, BusinessModules, CommandLifecycle, CommandObservation }, await db.Database.GetAppliedMigrationsAsync());
+        Assert.Equal(new[] { Initial, Branch, Station, Revision, K01, BusinessModules, CommandLifecycle, CommandObservation, SessionRevision }, await db.Database.GetAppliedMigrationsAsync());
         await using (var command = db.Database.GetDbConnection().CreateCommand())
         {
             command.CommandText = "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'device_commands'::regclass AND conname = 'device_commands_command_status_check'";
@@ -91,7 +127,7 @@ public sealed class PackagedMigrationTests
         await db.Database.MigrateAsync();
         await db.Database.MigrateAsync();
 
-        Assert.Equal(new[] { Initial, Branch, Station, Revision, K01, BusinessModules, CommandLifecycle, CommandObservation }, await db.Database.GetAppliedMigrationsAsync());
+        Assert.Equal(new[] { Initial, Branch, Station, Revision, K01, BusinessModules, CommandLifecycle, CommandObservation, SessionRevision }, await db.Database.GetAppliedMigrationsAsync());
         var session = await db.GamingSessions.SingleAsync(row => row.DeviceId == historical);
         Assert.Equal(42.50m, session.TotalAmount);
         Assert.Equal(historical, session.StationId);

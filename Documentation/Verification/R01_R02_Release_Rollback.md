@@ -1,0 +1,5 @@
+# R01 / R02 release and rollback — not verified for this source
+
+The running operational backend can lock the normal Release output. It must not be stopped without explicit approval. Build a new release only after software acceptance and an approved window; run the existing release preflight, validate migration ordering and installer syntax, then verify every generated checksum and required Agent, LockScreen, runtime and guard file. The older 20261204 release predates these changes; do not represent it as this source's release.
+
+Before an approved client upgrade, preserve existing `%ProgramData%\GamingCafe` identity, configuration, protected command journal and certificates in place. Keep a protected copy of the current Agent and LockScreen binaries on the same PC. Follow the new package's installer instructions only after its checks pass. If upgrade fails, stop the client service during an approved window, restore the verified prior binaries and restart it; do not overwrite or regenerate the protected identity. This rollback remains untested on physical hardware and is not a verified procedure.

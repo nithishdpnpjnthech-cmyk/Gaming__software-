@@ -838,10 +838,19 @@ public class DeviceCommandService : IDeviceCommandService
         if (command.CommandStatus == status && command.DispatchedAt.HasValue) return true;
         if (command.CommandStatus != "DISPATCHED") return false;
 
+        // JSONB requires a complete valid JSON value. Truncating an untrusted
+        // payload can turn it into invalid JSON and leave a command stuck.
+        if (ack.ResultPayload is { } payload)
+        {
+            if (payload.Length > 16_000) return false;
+            try { using var document = JsonDocument.Parse(payload); }
+            catch (JsonException) { return false; }
+        }
+
         command.CommandStatus = status;
         command.CompletedAt = DateTime.UtcNow;
         command.ErrorMessage = ack.ErrorMessage is { Length: > 1000 } ? ack.ErrorMessage[..1000] : ack.ErrorMessage;
-        command.ResultPayload = ack.ResultPayload is { Length: > 16_000 } ? ack.ResultPayload[..16_000] : ack.ResultPayload;
+        command.ResultPayload = ack.ResultPayload;
 
         var applied = await _commandRepo.CompleteCommandAsync(command, new DeviceCommandLog
         {

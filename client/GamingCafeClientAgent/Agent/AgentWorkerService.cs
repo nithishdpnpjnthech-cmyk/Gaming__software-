@@ -2,6 +2,7 @@ using System;
 using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.AspNetCore.SignalR;
 using Microsoft.AspNetCore.SignalR.Client;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -40,6 +41,8 @@ public class AgentWorkerService : BackgroundService
     private DateTime? _activeSessionEndUtc;
     private readonly SemaphoreSlim _sessionGate = new(1, 1);
     private long _sessionEventVersion;
+    private readonly HashSet<Guid> _endedSessions = new();
+    private readonly Queue<Guid> _endedSessionOrder = new();
     private readonly SemaphoreSlim _heartbeatGate = new(1, 1);
     private string? _heartbeatConnectionId;
     private long _heartbeatSequence;
@@ -446,6 +449,7 @@ public class AgentWorkerService : BackgroundService
         // Gaming Session lifecycle notifications
         connection.On<ClientSessionNotificationDto>("SessionCreated", session => HandleSessionEventAsync(async () =>
         {
+            if (!ShouldApplySessionNotification(_activeSessionId, _configStore.Config.BackendDeviceId, session) || _endedSessions.Contains(session.SessionId)) return;
             _activeSessionId = session.SessionId;
             UpdateSessionObservation(session);
             _logger.LogInformation("Gaming Session Created for {Customer}.", session.CustomerName);
@@ -461,6 +465,7 @@ public class AgentWorkerService : BackgroundService
 
         connection.On<ClientSessionNotificationDto>("SessionStarted", session => HandleSessionEventAsync(async () =>
         {
+            if (!ShouldApplySessionNotification(_activeSessionId, _configStore.Config.BackendDeviceId, session) || _endedSessions.Contains(session.SessionId)) return;
             _activeSessionId = session.SessionId;
             UpdateSessionObservation(session);
             _logger.LogInformation("Gaming Session Started! Customer: {Customer}, Duration: {Minutes}m",
@@ -478,6 +483,7 @@ public class AgentWorkerService : BackgroundService
 
         connection.On<ClientSessionNotificationDto>("SessionUpdated", session => HandleSessionEventAsync(async () =>
         {
+            if (!ShouldApplySessionNotification(_activeSessionId, _configStore.Config.BackendDeviceId, session) || _endedSessions.Contains(session.SessionId)) return;
             _activeSessionId = session.SessionId;
             UpdateSessionObservation(session);
             _logger.LogDebug("Session timer update: {Remaining}s remaining.", session.RemainingSeconds);
@@ -493,6 +499,8 @@ public class AgentWorkerService : BackgroundService
 
         connection.On<ClientSessionNotificationDto>("SessionPaused", session => HandleSessionEventAsync(async () =>
         {
+            if (!ShouldApplySessionNotification(_activeSessionId, _configStore.Config.BackendDeviceId, session) || _endedSessions.Contains(session.SessionId)) return;
+            _activeSessionId = session.SessionId;
             UpdateSessionObservation(session);
             _logger.LogInformation("Gaming Session Paused.");
             await _ipcServer.BroadcastMessageAsync("PAUSE", new LockScreenTimeSyncPayload
@@ -508,6 +516,8 @@ public class AgentWorkerService : BackgroundService
 
         connection.On<ClientSessionNotificationDto>("SessionResumed", session => HandleSessionEventAsync(async () =>
         {
+            if (!ShouldApplySessionNotification(_activeSessionId, _configStore.Config.BackendDeviceId, session) || _endedSessions.Contains(session.SessionId)) return;
+            _activeSessionId = session.SessionId;
             UpdateSessionObservation(session);
             _logger.LogInformation("Gaming Session Resumed.");
             await _ipcServer.BroadcastMessageAsync("RESUME", new LockScreenTimeSyncPayload
@@ -523,6 +533,8 @@ public class AgentWorkerService : BackgroundService
 
         connection.On<ClientSessionEndedNotificationDto>("SessionExpired", session => HandleSessionEventAsync(async () =>
         {
+            if (!ShouldApplySessionEnd(_activeSessionId, _configStore.Config.BackendDeviceId, session)) return;
+            RememberEndedSession(session.SessionId);
             _activeSessionId = Guid.Empty;
             _activeSessionStatus = "EXPIRED";
             _activeSessionEndUtc = null;
@@ -532,6 +544,8 @@ public class AgentWorkerService : BackgroundService
 
         connection.On<ClientSessionEndedNotificationDto>("SessionEnded", session => HandleSessionEventAsync(async () =>
         {
+            if (!ShouldApplySessionEnd(_activeSessionId, _configStore.Config.BackendDeviceId, session)) return;
+            RememberEndedSession(session.SessionId);
             _activeSessionId = Guid.Empty;
             _activeSessionStatus = "ENDED";
             _activeSessionEndUtc = null;
@@ -657,11 +671,14 @@ public class AgentWorkerService : BackgroundService
             if (action == "LOCK")
             {
                 _activeSessionId = session?.SessionStatus == SessionStatuses.Created ? session.SessionId : Guid.Empty;
+                _activeSessionStatus = session?.SessionStatus ?? "NONE";
+                _activeSessionEndUtc = null;
                 await _ipcServer.BroadcastMessageAsync(action, new { reason = "No active session" });
                 return;
             }
 
             _activeSessionId = session!.SessionId;
+            UpdateSessionObservation(session);
             await _ipcServer.BroadcastMessageAsync(action, new LockScreenTimeSyncPayload
             {
                 SessionId = session.SessionId, CustomerName = session.CustomerName,
@@ -681,8 +698,16 @@ public class AgentWorkerService : BackgroundService
             {
                 if (version == Interlocked.Read(ref _sessionEventVersion))
                 {
-                    _activeSessionId = Guid.Empty;
-                    await _ipcServer.BroadcastMessageAsync("LOCK", new { reason = "Session state unavailable" });
+                    // A transport interruption must not terminate an already
+                    // trusted paid session. Do not reuse this path for an
+                    // explicit authorization or identity error.
+                    var transportFailure = connection.State != HubConnectionState.Connected &&
+                        ex is not HubException;
+                    if (!transportFailure || !await _ipcServer.HasTrustedSessionAsync(_activeSessionId, ct))
+                    {
+                        _activeSessionId = Guid.Empty;
+                        await _ipcServer.BroadcastMessageAsync("LOCK", new { reason = "Session state unavailable" });
+                    }
                 }
             }
             finally { _sessionGate.Release(); }
@@ -697,12 +722,29 @@ public class AgentWorkerService : BackgroundService
         finally { _sessionGate.Release(); }
     }
 
+    private void RememberEndedSession(Guid sessionId)
+    {
+        if (!_endedSessions.Add(sessionId)) return;
+        _endedSessionOrder.Enqueue(sessionId);
+        if (_endedSessionOrder.Count > 256) _endedSessions.Remove(_endedSessionOrder.Dequeue());
+    }
+
     public static string GetRecoveryAction(ClientSessionNotificationDto? session) => session?.SessionStatus switch
     {
         SessionStatuses.Active when session.RemainingSeconds > 0 => "UNLOCK",
         SessionStatuses.Paused => "PAUSE",
         _ => "LOCK"
     };
+
+    internal static bool ShouldApplySessionEnd(Guid currentSessionId, Guid? configuredDeviceId, ClientSessionEndedNotificationDto? notification) =>
+        notification != null && configuredDeviceId is Guid deviceId && deviceId != Guid.Empty &&
+        notification.DeviceId == deviceId && notification.SessionId != Guid.Empty &&
+        (currentSessionId == Guid.Empty || notification.SessionId == currentSessionId);
+
+    internal static bool ShouldApplySessionNotification(Guid currentSessionId, Guid? configuredDeviceId, ClientSessionNotificationDto? notification) =>
+        notification != null && configuredDeviceId is Guid deviceId && deviceId != Guid.Empty &&
+        notification.DeviceId == deviceId && notification.SessionId != Guid.Empty &&
+        (currentSessionId == Guid.Empty || notification.SessionId == currentSessionId);
 
     private async Task PublishConnectionStatusAsync(HubConnection? source, AgentBackendConnectionState? state = null)
     {
@@ -827,6 +869,12 @@ public class AgentWorkerService : BackgroundService
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(TimeSpan.FromSeconds(10));
             var ack = await connection.InvokeAsync<HeartbeatAckDto>("SendHeartbeat", heartbeat, timeout.Token);
+            if (IsAcceptedHeartbeat(heartbeat.SequenceNumber, ack))
+            {
+                try { await connection.InvokeAsync("ReportKioskState", _ipcServer.GetObservation().State, timeout.Token); }
+                catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+                { _logger.LogWarning("Unable to report current LockScreen observation: {ErrorType}", ex.GetType().Name); }
+            }
             return IsAcceptedHeartbeat(heartbeat.SequenceNumber, ack);
         }
         finally { _heartbeatGate.Release(); }
@@ -862,12 +910,24 @@ public class AgentWorkerService : BackgroundService
 
     private async Task RunCompanionWatchdogAsync(CancellationToken ct)
     {
+        var policy = new LockScreen.UiWatchdogPolicy();
         while (!ct.IsCancellationRequested)
         {
             try
             {
-                if (MaintenanceAccess.IsEnforcementEnabled())
-                    _sessionLauncher?.EnsureCompanionRunning();
+                if (MaintenanceAccess.IsEnforcementEnabled() && _sessionLauncher != null)
+                {
+                    _sessionLauncher.EnsureCompanionRunning();
+                    var processId = _ipcServer.GetConnectedCompanionProcessId();
+                    var result = await _ipcServer.ProbeUiAsync(TimeSpan.FromSeconds(3), ct);
+                    if (policy.ShouldRestart(result, Environment.TickCount64) && processId is int pid &&
+                        _ipcServer.GetConnectedCompanionProcessId() == pid)
+                    {
+                        _logger.LogWarning("LockScreen dispatcher did not respond; enforcement remains unknown while recovery is attempted.");
+                        if (_sessionLauncher.StopUnresponsiveCompanion(pid))
+                            _sessionLauncher.EnsureCompanionRunning();
+                    }
+                }
             }
             catch (Exception ex)
             {
