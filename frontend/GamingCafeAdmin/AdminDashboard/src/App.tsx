@@ -74,14 +74,12 @@ import { Expenses } from "./features/operations/Expenses";
 import { CashDrawer } from "./features/operations/CashDrawer";
 import { AuditBackup } from "./features/operations/AuditBackup";
 import { Help } from "./features/operations/Help";
-import { branches, useBranch, type Branch } from "./services/branches";
+import { useBranch } from "./services/branches";
 import { Display } from "./features/operations/Display";
 import { AuthProvider, useAuth as useAccount } from "../../src/contexts/AuthContext";
 import { SessionsPage } from "../../src/pages/SessionsPage";
 import { stopSignalR } from "../../src/services/signalr";
 import { DevicesPage } from "../../src/pages/DevicesPage";
-import { PendingApprovalsPage } from "../../src/pages/PendingApprovalsPage";
-import { CommandsPage } from "../../src/pages/CommandsPage";
 import { UsersPage } from "../../src/pages/UsersPage";
 import { RolesPage } from "../../src/pages/RolesPage";
 import { AuditLogsPage } from "../../src/pages/AuditLogsPage";
@@ -282,9 +280,6 @@ const modules: Module[] = [
 modules.push(
   { label: "Session manager", path: "/sessions/manage", icon: <Timer size={17} />, Screen: SessionsPage },
   { label: "Customers", path: "/customers", icon: <Users size={17} />, Screen: CustomerPage },
-  { label: "Devices", path: "/devices", icon: <Monitor size={17} />, Screen: DevicesPage },
-  { label: "Pending approvals", path: "/approvals", icon: <ClipboardList size={17} />, Screen: PendingApprovalsPage },
-  { label: "Remote commands", path: "/commands", icon: <Monitor size={17} />, Screen: CommandsPage, allowed: ["Owner", "Manager"] },
   { label: "Users", path: "/users", icon: <Users size={17} />, Screen: UsersPage, allowed: ["Owner", "Manager"] },
   { label: "Roles & permissions", path: "/roles", icon: <UserRoundCog size={17} />, Screen: RolesPage, allowed: ["Owner", "Manager"] },
   { label: "Audit logs", path: "/audit-logs", icon: <ClipboardList size={17} />, Screen: AuditLogsPage, allowed: ["Owner", "Manager"] },
@@ -292,6 +287,15 @@ modules.push(
   { label: "Security events", path: "/security-events", icon: <Monitor size={17} />, Screen: SecurityEventsPage }
 );
 
+// Old operations console paths. The device pages below replaced them and cover the same actions.
+const movedPaths: Record<string, string> = {
+  "/approvals": "/devices",
+  "/commands": "/remote-commands",
+};
+function Moved({ to }: { to: string }) {
+  const { search } = useLocation();
+  return <Navigate to={{ pathname: to, search }} replace />;
+}
 // These pages use the device API and can load independently of the cafe snapshot.
 const deviceModules = [
   { label: "Device approval", path: "/devices", icon: <ShieldCheck size={17} />, Screen: DeviceApproval },
@@ -306,12 +310,13 @@ const navigation = [
     paths: ["/", "/floor", "/sessions", "/bookings", "/cash-drawer", ...deviceModules.map(module => module.path)],
   },
   { label: "Sales", paths: ["/billing", "/food"] },
-  { label: "People", paths: ["/customers", "/members", "/staff", "/users", "/roles"] },
+  // /members and /staff open the same screens as /customers and /users, so only one of each is listed.
+  { label: "People", paths: ["/customers", "/users", "/roles"] },
   { label: "Content", paths: ["/games", "/tournaments", "/settings/offers"] },
   { label: "Business", paths: ["/reports", "/expenses"] },
   {
     label: "System",
-    paths: ["/devices", "/approvals", "/commands", "/security-policies", "/security-events", "/audit-logs", "/settings", "/notifications", "/audit", "/help"],
+    paths: ["/security-policies", "/security-events", "/audit-logs", "/settings", "/notifications", "/audit", "/help"],
   },
 ];
 const designModule = {
@@ -322,9 +327,10 @@ const designModule = {
 };
 const quickActions = [
   { label: "New booking", path: "/bookings?new=1" },
-  { label: "Add member", path: "/members?new=1" },
+  { label: "Add customer", path: "/customers" },
   { label: "Take order", path: "/food?new=1" },
   { label: "Add expense", path: "/expenses?new=1" },
+  { label: "Session manager", path: "/sessions/manage" },
 ];
 
 function Expiration({
@@ -400,7 +406,7 @@ function Dashboard() {
   const canReadDevices = !!user && deviceReadRoles.includes(user.role);
   const pending = usePendingDevices({ enabled: canReadDevices, announce: true });
   const [starting, setStarting] = useState(false);
-  const { branch, selectBranch } = useBranch();
+  const branch = useBranch((s) => s.branch);
   const closeCheckout = useSessionCheckout((s) => s.close);
   const query = useCafe();
   const data = query.data;
@@ -424,11 +430,13 @@ function Dashboard() {
       ],
     ),
   }));
-  groups.push({ label: "Developer", links: [designModule] });
+  // The design system page uses sample data. Only show it to Owner/Manager in development builds.
+  const showDesignSystem = import.meta.env.DEV && (user?.role === "Owner" || user?.role === "Manager");
+  if (showDesignSystem) groups.push({ label: "Developer", links: [designModule] });
   const searchItems = data
     ? [
         ...data.members.map((m) => ({
-          label: m.name + " · " + m.id,
+          label: m.name + (m.phone ? " · " + m.phone : ""),
           path: "/customers",
         })),
         ...data.stations.map((s) => ({
@@ -445,34 +453,7 @@ function Dashboard() {
     <AppShell
       key={branch}
       groups={groups}
-      branchPicker={
-        <select
-          aria-label="Branch"
-          className="branch-picker"
-          value={branch}
-          onChange={(event) => {
-            closeCheckout();
-            setStarting(false);
-            const params = new URLSearchParams(search);
-            if (params.has("new")) {
-              params.delete("new");
-              navigate(
-                { pathname, search: params.toString() },
-                { replace: true },
-              );
-            }
-            selectBranch(event.target.value as Branch);
-          }}
-        >
-          {Object.entries(branches).map(([id, name]) => (
-            <option key={id} value={id}>
-              {name}
-            </option>
-          ))}
-        </select>
-      }
       unread={data?.notices.filter((notice) => !notice.read).length ?? 0}
-      shiftLabel="Shift status unavailable"
       onQuickStart={data ? () => setStarting(true) : undefined}
       quickActions={quickActions}
       searchItems={searchItems}
@@ -505,7 +486,10 @@ function Dashboard() {
             : <EmptyState title="Access restricted" detail="This page is unavailable for your role." />}
           />
         ))}
-        {(
+        {Object.entries(movedPaths).map(([from, to]) => (
+          <Route key={from} path={from} element={<Moved to={to} />} />
+        ))}
+        {showDesignSystem && (
           <Route path="/design-system" element={<DesignSystem />} />
         )}
         {data ? (

@@ -3,73 +3,68 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useAuth, useToasts } from "../../../shared-ui/src/store";
 import type { Cafe } from "../types";
 import { useBranch, type Branch } from "./branches";
-const storageKey = (branch: Branch) =>
-  branch === "central" ? "gcms-cafe-v1" : "gcms-cafe-v1-" + branch;
+
 export const cafeQueryKey = (branch: Branch) => ["cafe", branch];
-const delay = () =>
-  new Promise<void>((resolve) => window.setTimeout(resolve, 180));
-function read(branch: Branch): Cafe {
-  const key = storageKey(branch);
-  const raw = localStorage.getItem(key);
-  if (raw) {
-    try {
-      return JSON.parse(raw) as Cafe;
-    } catch {
-      /* Recover invalid demo storage. */
-    }
-  }
-  // Keep existing browser data intact, but never create demo business records.
+
+export const notConnectedMessage =
+  "This action is not connected to the server yet. Nothing was saved.";
+
+// Everything shown in the shell comes from the API. Modules that have no
+// backend yet start empty instead of showing sample data.
+export function emptyCafe(): Cafe {
   return {
-    stations: [], sessions: [], members: [], menu: [], bookings: [], staff: [],
-    tournaments: [], orders: [], games: [], notices: [], plans: [], invoices: [],
-    activity: [], settings: { business: "", hours: "", tax: 0, coupon: "", discount: 0, stationGroups: "", alerts: false },
+    stations: [],
+    sessions: [],
+    members: [],
+    menu: [],
+    bookings: [],
+    staff: [],
+    tournaments: [],
+    orders: [],
+    games: [],
+    notices: [],
+    plans: [],
+    settings: {
+      business: "",
+      hours: "",
+      tax: 0,
+      coupon: "",
+      discount: 0,
+      stationGroups: "",
+      alerts: false,
+    },
+    activity: [],
+    invoices: [],
   };
 }
-function emptyCafe(): Cafe {
-  return {
-    stations: [], sessions: [], members: [], menu: [], bookings: [], staff: [],
-    tournaments: [], orders: [], games: [], notices: [], plans: [], invoices: [],
-    activity: [], settings: { business: "", hours: "", tax: 0, coupon: "", discount: 0, stationGroups: "", alerts: false },
-  };
+
+// Old builds kept sample cafe data in the browser. Remove it so it can't be read again.
+for (const key of Object.keys(localStorage)) {
+  if (key.startsWith("gcms-cafe-v1")) localStorage.removeItem(key);
 }
-export async function getCafe(branch: Branch) {
-  await delay();
-  // Never merge browser-local business records into live server snapshots.
-  return localStorage.getItem("gcms_token") ? loadLiveCafe(emptyCafe()) : read(branch);
+
+export async function getCafe(_branch: Branch) {
+  return loadLiveCafe(emptyCafe());
 }
+
 export async function updateCafe(
-  change: (draft: Cafe) => void,
-  description: string,
-  staff = useAuth.getState().user?.name ?? "System",
-  branch = useBranch.getState().branch,
-) {
-  if (localStorage.getItem("gcms_token")) {
-    throw new Error("Local browser mutations are disabled in live mode; use server APIs.");
-  }
-  await delay();
-  const draft = read(branch);
-  change(draft);
-  const time = Date.now();
-  draft.audit = [
-    { action: description, staff, time },
-    ...(draft.audit ?? []),
-  ].slice(0, 100);
-  draft.activityTimes = [
-    time,
-    ...draft.activity.map((_, index) => draft.activityTimes?.[index] ?? null),
-  ].slice(0, 100);
-  draft.activity = [description, ...draft.activity].slice(0, 100);
-  localStorage.setItem(storageKey(branch), JSON.stringify(draft));
-  return localStorage.getItem("gcms_token") ? loadLiveCafe(draft) : draft;
+  _change: (draft: Cafe) => void,
+  _description: string,
+  _staff?: string,
+  _branch?: Branch,
+): Promise<Cafe> {
+  throw new Error(notConnectedMessage);
 }
+
 export function useCafe() {
   const branch = useBranch((state) => state.branch);
   return useQuery({
     queryKey: cafeQueryKey(branch),
     queryFn: () => getCafe(branch),
-    refetchInterval: localStorage.getItem("gcms_token") ? 15000 : false,
+    refetchInterval: 15000,
   });
 }
+
 export function useCafeUpdate() {
   const cache = useQueryClient();
   const currentBranch = useBranch((state) => state.branch);

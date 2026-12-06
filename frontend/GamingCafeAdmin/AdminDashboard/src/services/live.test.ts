@@ -56,6 +56,34 @@ describe("live floor mapping", () => {
     expect(never.status).toBe("Offline");
   });
 
+  it("uses the linked station's name and type, and falls back to the device without one", async () => {
+    vi.mocked(apiClient.get).mockImplementation(async (path: string) => ({ data: path === "/devices" ? [
+      { id: "pc-1", displayName: "SIM-PC-01", registrationStatus: "APPROVED", isOnline: true },
+      { id: "pc-2", displayName: "Console box", registrationStatus: "APPROVED", isOnline: true },
+      { id: "pc-3", deviceCode: "DEV-3", registrationStatus: "APPROVED", isOnline: false },
+    ] : path === "/stations" ? [
+      { id: "st-1", deviceId: "pc-1", code: "PC-01", displayName: "Front row 1", stationType: "PC_HIGH_END", isActive: true },
+      { id: "st-2", deviceId: "pc-2", code: "PS-01", displayName: "PS5 lounge", stationType: "PS5", isActive: true },
+      { id: "st-3", deviceId: "pc-3", code: "OLD", displayName: "Retired", stationType: "VIP", isActive: false },
+    ] : path === "/dashboard" ? {} : [] }) as never);
+    const stations = (await loadLiveCafe(seed())).stations;
+    expect(stations.map(s => [s.name, s.type])).toEqual([
+      ["Front row 1", "PC"],
+      ["PS5 lounge", "PS5"],
+      ["DEV-3", "PC"],
+    ]);
+  });
+
+  it("still loads the floor when the stations API is unavailable", async () => {
+    vi.mocked(apiClient.get).mockImplementation(async (path: string) => {
+      if (path === "/stations") throw new Error("404");
+      return { data: path === "/devices"
+        ? [{ id: "pc-1", displayName: "Station 1", registrationStatus: "APPROVED", isOnline: true }]
+        : path === "/dashboard" ? {} : [] } as never;
+    });
+    expect((await loadLiveCafe(seed())).stations.map(s => s.name)).toEqual(["Station 1"]);
+  });
+
   it("knows whether the GST rate is set, and stays unknown if settings can't be read", async () => {
     const respond = (settings: unknown) => vi.mocked(apiClient.get).mockImplementation(async (path: string) => {
       if (path === "/settings") { if (settings instanceof Error) throw settings; return { data: settings } as never; }
