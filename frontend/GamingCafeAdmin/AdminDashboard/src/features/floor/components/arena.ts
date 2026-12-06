@@ -43,8 +43,8 @@ export const heartbeatLate = (station: Station, now: number) =>
   station.connection?.online === true &&
   station.connection.lastHeartbeat !== undefined &&
   now - station.connection.lastHeartbeat > HEARTBEAT_LATE_MS;
-export const stationLabel = (station: Station) =>
-  station.name.replace(/\s+(\d+)$/, "-$1");
+// Show the station name exactly as it is set on the server.
+export const stationLabel = (station: Station) => station.name;
 export const initials = (name: string) =>
   name
     .trim()
