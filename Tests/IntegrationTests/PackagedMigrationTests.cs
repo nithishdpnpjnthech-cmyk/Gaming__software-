@@ -28,6 +28,7 @@ public sealed class PackagedMigrationTests
     private const string SessionRevision = "20261206160000_SessionRevision";
     private const string DeviceSessionRevision = "20261206170000_DeviceSessionRevision";
     private const string SessionTransferEvent = "20261206180000_SessionTransferEvent";
+    private const string SessionOperationIdempotency = "20261207120000_SessionOperationIdempotency";
 
     [BranchFoundationFact]
     public Task RestrictedRole_SessionOrderingRequiresOnlyExplicitTablePrivileges() => InScratchSchemaAsync(async db =>
@@ -230,7 +231,7 @@ public sealed class PackagedMigrationTests
     public Task FreshInstall_UsesPackagedSchemaAndApprovalTrigger() => InScratchSchemaAsync(async db =>
     {
         await db.Database.MigrateAsync();
-        Assert.Equal(new[] { Initial, Branch, Station, Revision, K01, BusinessModules, CommandLifecycle, CommandObservation, SessionRevision, DeviceSessionRevision, SessionTransferEvent }, await db.Database.GetAppliedMigrationsAsync());
+        Assert.Equal(new[] { Initial, Branch, Station, Revision, K01, BusinessModules, CommandLifecycle, CommandObservation, SessionRevision, DeviceSessionRevision, SessionTransferEvent, SessionOperationIdempotency }, await db.Database.GetAppliedMigrationsAsync());
         await using (var command = db.Database.GetDbConnection().CreateCommand())
         {
             command.CommandText = "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'device_commands'::regclass AND conname = 'device_commands_command_status_check'";
@@ -242,6 +243,34 @@ public sealed class PackagedMigrationTests
         }
         await AssertApprovalTriggerAsync(db);
         Assert.Empty(await db.Database.GetPendingMigrationsAsync());
+    });
+
+    [BranchFoundationFact]
+    public Task SessionOperationMigration_EnforcesScopedKeyAndCanBeReapplied() => InScratchSchemaAsync(async db =>
+    {
+        var migrator = db.GetService<IMigrator>();
+        await migrator.MigrateAsync(SessionTransferEvent);
+        await migrator.MigrateAsync(SessionOperationIdempotency);
+        var caller = Guid.NewGuid();
+        var otherCaller = Guid.NewGuid();
+        Task InsertAsync(Guid user, string operation) => db.Database.ExecuteSqlInterpolatedAsync($"""
+            INSERT INTO session_operations
+                (caller_id, operation, idempotency_key, request_fingerprint, status_code, response_body, created_at_utc)
+            VALUES ({user}, {operation}, 'same-key', repeat('A', 64), 200, 'null', now())
+            """);
+        await InsertAsync(caller, "start");
+        await InsertAsync(otherCaller, "start");
+        await InsertAsync(caller, "pause");
+        var conflict = await Assert.ThrowsAsync<PostgresException>(() => InsertAsync(caller, "start"));
+        Assert.Equal(PostgresErrorCodes.UniqueViolation, conflict.SqlState);
+        Assert.Equal("pk_session_operations", conflict.ConstraintName);
+        await migrator.MigrateAsync(SessionTransferEvent);
+        Assert.False(await db.Database.SqlQueryRaw<bool>(
+            "SELECT to_regclass('session_operations') IS NOT NULL AS \"Value\"").SingleAsync());
+        await migrator.MigrateAsync(SessionOperationIdempotency);
+        Assert.Empty(await db.Set<SessionOperation>().ToListAsync());
+        await InsertAsync(caller, "start");
+        Assert.Single(await db.Set<SessionOperation>().ToListAsync());
     });
 
     [BranchFoundationFact]
@@ -299,7 +328,7 @@ public sealed class PackagedMigrationTests
         await db.Database.MigrateAsync();
         await db.Database.MigrateAsync();
 
-        Assert.Equal(new[] { Initial, Branch, Station, Revision, K01, BusinessModules, CommandLifecycle, CommandObservation, SessionRevision, DeviceSessionRevision, SessionTransferEvent }, await db.Database.GetAppliedMigrationsAsync());
+        Assert.Equal(new[] { Initial, Branch, Station, Revision, K01, BusinessModules, CommandLifecycle, CommandObservation, SessionRevision, DeviceSessionRevision, SessionTransferEvent, SessionOperationIdempotency }, await db.Database.GetAppliedMigrationsAsync());
         var session = await db.GamingSessions.SingleAsync(row => row.DeviceId == historical);
         Assert.Equal(42.50m, session.TotalAmount);
         Assert.Equal(historical, session.StationId);

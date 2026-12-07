@@ -1177,6 +1177,7 @@ public class GamingSessionService : IGamingSessionService
     private readonly IDeviceCommandService _cmdService;
     private readonly IHubContext<AgentHub>? _hubContext;
     private readonly ILogger<GamingSessionService>? _logger;
+    private readonly SessionPostCommitActions _postCommit;
 
     public GamingSessionService(
         ISessionRepository sessionRepo,
@@ -1185,7 +1186,8 @@ public class GamingSessionService : IGamingSessionService
         ILogRepository logRepo,
         IDeviceCommandService cmdService,
         IHubContext<AgentHub>? hubContext = null,
-        ILogger<GamingSessionService>? logger = null)
+        ILogger<GamingSessionService>? logger = null,
+        SessionPostCommitActions? postCommit = null)
     {
         _sessionRepo = sessionRepo;
         _deviceRepo = deviceRepo;
@@ -1193,6 +1195,7 @@ public class GamingSessionService : IGamingSessionService
         _cmdService = cmdService;
         _hubContext = hubContext;
         _logger = logger;
+        _postCommit = postCommit ?? new SessionPostCommitActions();
     }
 
     public async Task<GamingSessionDto> StartSessionAsync(StartSessionRequestDto request, Guid adminUserId, CancellationToken ct = default)
@@ -1328,26 +1331,29 @@ public class GamingSessionService : IGamingSessionService
         }, ct);
 
         // Send UNLOCK command and SessionStarted notification to Agent
-        try
+        await _postCommit.RunOrDeferAsync(async () =>
         {
-            await _cmdService.DispatchCommandAsync(device.Id, adminUserId, CommandTypes.Unlock, "Session started", 300, ct);
-            if (_hubContext != null)
+            try
             {
-                await _hubContext.Clients.Group($"device_{device.Id}").SendAsync("SessionStarted", new ClientSessionNotificationDto
+                await _cmdService.DispatchCommandAsync(device.Id, adminUserId, CommandTypes.Unlock, "Session started", 300, ct);
+                if (_hubContext != null)
                 {
-                    SessionId = session.Id,
-                    DeviceId = session.DeviceId,
-                    CustomerName = session.CustomerName,
-                    SessionStatus = session.SessionStatus,
-                    AllocatedDurationMinutes = session.AllocatedDurationMinutes,
-                    ElapsedSeconds = 0,
-                    RemainingSeconds = durationMinutes * 60,
-                    StartTimeUtc = session.StartTimeUtc,
-                    EndTimeUtc = session.EndTimeUtc
-                }, ct);
+                    await _hubContext.Clients.Group($"device_{device.Id}").SendAsync("SessionStarted", new ClientSessionNotificationDto
+                    {
+                        SessionId = session.Id,
+                        DeviceId = session.DeviceId,
+                        CustomerName = session.CustomerName,
+                        SessionStatus = session.SessionStatus,
+                        AllocatedDurationMinutes = session.AllocatedDurationMinutes,
+                        ElapsedSeconds = 0,
+                        RemainingSeconds = durationMinutes * 60,
+                        StartTimeUtc = session.StartTimeUtc,
+                        EndTimeUtc = session.EndTimeUtc
+                    }, ct);
+                }
             }
-        }
-        catch { }
+            catch { }
+        });
 
         return MapToDto(session, device.DeviceCode, device.DisplayName);
     }
@@ -1419,27 +1425,30 @@ public class GamingSessionService : IGamingSessionService
         await _sessionRepo.SaveLifecycleAsync(session, sessionEvent, audit, ct);
 
         // Lock Workstation on Pause & notify Agent
-        try
+        await _postCommit.RunOrDeferAsync(async () =>
         {
-            await _cmdService.DispatchCommandAsync(session.DeviceId, adminUserId, CommandTypes.Lock, "Session paused", 300, ct);
-            if (_hubContext != null)
+            try
             {
-                await _hubContext.Clients.Group($"device_{session.DeviceId}").SendAsync("SessionPaused", new ClientSessionNotificationDto
+                await _cmdService.DispatchCommandAsync(session.DeviceId, adminUserId, CommandTypes.Lock, "Session paused", 300, ct);
+                if (_hubContext != null)
                 {
-                    SessionId = session.Id,
-                    DeviceId = session.DeviceId,
-                    CustomerName = session.CustomerName,
-                    SessionStatus = session.SessionStatus,
-                    AllocatedDurationMinutes = session.AllocatedDurationMinutes,
-                    ElapsedSeconds = session.ElapsedSeconds,
-                    RemainingSeconds = remaining,
-                    StartTimeUtc = session.StartTimeUtc,
-                    EndTimeUtc = session.EndTimeUtc,
-                    PausedAtUtc = session.PausedAtUtc
-                }, ct);
+                    await _hubContext.Clients.Group($"device_{session.DeviceId}").SendAsync("SessionPaused", new ClientSessionNotificationDto
+                    {
+                        SessionId = session.Id,
+                        DeviceId = session.DeviceId,
+                        CustomerName = session.CustomerName,
+                        SessionStatus = session.SessionStatus,
+                        AllocatedDurationMinutes = session.AllocatedDurationMinutes,
+                        ElapsedSeconds = session.ElapsedSeconds,
+                        RemainingSeconds = remaining,
+                        StartTimeUtc = session.StartTimeUtc,
+                        EndTimeUtc = session.EndTimeUtc,
+                        PausedAtUtc = session.PausedAtUtc
+                    }, ct);
+                }
             }
-        }
-        catch { }
+            catch { }
+        });
 
         return MapToDto(session, session.Device?.DeviceCode ?? "", session.Device?.DisplayName ?? "");
     }
@@ -1488,26 +1497,29 @@ public class GamingSessionService : IGamingSessionService
         await _sessionRepo.SaveLifecycleAsync(session, sessionEvent, audit, ct);
 
         // Unlock Workstation & notify Agent
-        try
+        await _postCommit.RunOrDeferAsync(async () =>
         {
-            await _cmdService.DispatchCommandAsync(session.DeviceId, adminUserId, CommandTypes.Unlock, "Session resumed", 300, ct);
-            if (_hubContext != null)
+            try
             {
-                await _hubContext.Clients.Group($"device_{session.DeviceId}").SendAsync("SessionResumed", new ClientSessionNotificationDto
+                await _cmdService.DispatchCommandAsync(session.DeviceId, adminUserId, CommandTypes.Unlock, "Session resumed", 300, ct);
+                if (_hubContext != null)
                 {
-                    SessionId = session.Id,
-                    DeviceId = session.DeviceId,
-                    CustomerName = session.CustomerName,
-                    SessionStatus = session.SessionStatus,
-                    AllocatedDurationMinutes = session.AllocatedDurationMinutes,
-                    ElapsedSeconds = session.ElapsedSeconds,
-                    RemainingSeconds = remaining,
-                    StartTimeUtc = session.StartTimeUtc,
-                    EndTimeUtc = session.EndTimeUtc
-                }, ct);
+                    await _hubContext.Clients.Group($"device_{session.DeviceId}").SendAsync("SessionResumed", new ClientSessionNotificationDto
+                    {
+                        SessionId = session.Id,
+                        DeviceId = session.DeviceId,
+                        CustomerName = session.CustomerName,
+                        SessionStatus = session.SessionStatus,
+                        AllocatedDurationMinutes = session.AllocatedDurationMinutes,
+                        ElapsedSeconds = session.ElapsedSeconds,
+                        RemainingSeconds = remaining,
+                        StartTimeUtc = session.StartTimeUtc,
+                        EndTimeUtc = session.EndTimeUtc
+                    }, ct);
+                }
             }
-        }
-        catch { }
+            catch { }
+        });
 
         return MapToDto(session, session.Device?.DeviceCode ?? "", session.Device?.DisplayName ?? "");
     }
@@ -1637,21 +1649,24 @@ public class GamingSessionService : IGamingSessionService
         await _sessionRepo.SaveLifecycleAsync(session, sessionEvent, audit, ct);
 
         // Lock station upon completion & notify Agent
-        try
+        await _postCommit.RunOrDeferAsync(async () =>
         {
-            await _cmdService.DispatchCommandAsync(session.DeviceId, adminUserId, CommandTypes.Lock, "Session completed", 300, ct);
-            if (_hubContext != null)
+            try
             {
-                await _hubContext.Clients.Group($"device_{session.DeviceId}").SendAsync("SessionEnded", new ClientSessionEndedNotificationDto
+                await _cmdService.DispatchCommandAsync(session.DeviceId, adminUserId, CommandTypes.Lock, "Session completed", 300, ct);
+                if (_hubContext != null)
                 {
-                    SessionId = session.Id,
-                    DeviceId = session.DeviceId,
-                    Reason = reason,
-                    EndedAtUtc = now
-                }, ct);
+                    await _hubContext.Clients.Group($"device_{session.DeviceId}").SendAsync("SessionEnded", new ClientSessionEndedNotificationDto
+                    {
+                        SessionId = session.Id,
+                        DeviceId = session.DeviceId,
+                        Reason = reason,
+                        EndedAtUtc = now
+                    }, ct);
+                }
             }
-        }
-        catch { }
+            catch { }
+        });
 
         return MapToDto(session, session.Device?.DeviceCode ?? "", session.Device?.DisplayName ?? "");
     }
@@ -1697,11 +1712,14 @@ public class GamingSessionService : IGamingSessionService
         await _sessionRepo.SaveCancellationAsync(session, cancelledInvoices, sessionEvent, audit, ct);
 
         // Lock station
-        try
+        await _postCommit.RunOrDeferAsync(async () =>
         {
-            await _cmdService.DispatchCommandAsync(session.DeviceId, adminUserId, CommandTypes.Lock, "Session cancelled", 300, ct);
-        }
-        catch { }
+            try
+            {
+                await _cmdService.DispatchCommandAsync(session.DeviceId, adminUserId, CommandTypes.Lock, "Session cancelled", 300, ct);
+            }
+            catch { }
+        });
 
         return MapToDto(session, session.Device?.DeviceCode ?? "", session.Device?.DisplayName ?? "");
     }

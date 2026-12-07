@@ -68,6 +68,18 @@ public class GamingCafeDbContext : DbContext
     {
         base.OnModelCreating(modelBuilder);
         modelBuilder.ConfigureK01();
+        modelBuilder.Entity<SessionOperation>(entity =>
+        {
+            entity.ToTable("session_operations");
+            entity.HasKey(row => new { row.CallerId, row.Operation, row.Key }).HasName("pk_session_operations");
+            entity.Property(row => row.CallerId).HasColumnName("caller_id");
+            entity.Property(row => row.Operation).HasColumnName("operation").HasMaxLength(16);
+            entity.Property(row => row.Key).HasColumnName("idempotency_key").HasMaxLength(128);
+            entity.Property(row => row.Fingerprint).HasColumnName("request_fingerprint").HasMaxLength(64);
+            entity.Property(row => row.StatusCode).HasColumnName("status_code");
+            entity.Property(row => row.ResponseBody).HasColumnName("response_body");
+            entity.Property(row => row.CreatedAtUtc).HasColumnName("created_at_utc");
+        });
 
         bool isNpgsql = Database.ProviderName?.Contains("Npgsql", StringComparison.OrdinalIgnoreCase) == true;
         modelBuilder.ConfigureBusinessModules(isNpgsql);

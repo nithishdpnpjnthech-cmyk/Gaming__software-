@@ -149,6 +149,7 @@ builder.Services.AddScoped<IDeviceCommandService, DeviceCommandService>();
 builder.Services.AddScoped<IDashboardService, DashboardService>();
 builder.Services.AddScoped<IPricingEngine, PricingEngine>();
 builder.Services.AddScoped<IGamingSessionService, GamingSessionService>();
+builder.Services.AddScoped<SessionPostCommitActions>();
 builder.Services.AddScoped<BillingService>();
 builder.Services.AddScoped<CustomerService>();
 builder.Services.AddScoped<CashDrawerService>();
