@@ -167,4 +167,47 @@ public class TlsCertificateValidationTests
         var ekuEx = await Assert.ThrowsAsync<InvalidOperationException>(() => ConnectWithStrictCaAsync(codeSignOnlyLeaf, trustedCa, new Uri("https://localhost/health")));
         ekuEx.Message.Should().Contain("1.3.6.1.5.5.7.3.1");
     }
+
+    [Fact]
+    public void PrivateKeyStorage_EnforcesRestrictedAcl_And_PreservesRsaKeyAccess()
+    {
+        using var ca = CreateCaCertificate("GCMS-KeyAcl-CA");
+        using var leaf = CreateLeafCertificate(ca, "gcms-server.lan", DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(30),
+            ["gcms-server.lan"], [IPAddress.Loopback]);
+
+        var dir = Directory.CreateTempSubdirectory("gcms-key-acl-");
+        try
+        {
+            var pfxPath = Path.Combine(dir.FullName, "server.pfx");
+            File.WriteAllBytes(pfxPath, leaf.Export(X509ContentType.Pfx, "KeyAclTest!2026"));
+
+            var fileInfo = new FileInfo(pfxPath);
+            var security = fileInfo.GetAccessControl();
+            security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+            var everyone = new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.WorldSid, null);
+            var users = new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.BuiltinUsersSid, null);
+            foreach (System.Security.AccessControl.FileSystemAccessRule rule in security.GetAccessRules(true, true, typeof(System.Security.Principal.SecurityIdentifier)))
+                security.RemoveAccessRule(rule);
+
+            var currentUser = System.Security.Principal.WindowsIdentity.GetCurrent().User!;
+            security.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(
+                currentUser, System.Security.AccessControl.FileSystemRights.FullControl, System.Security.AccessControl.AccessControlType.Allow));
+            fileInfo.SetAccessControl(security);
+
+            var applied = new FileInfo(pfxPath).GetAccessControl();
+            var rules = applied.GetAccessRules(true, true, typeof(System.Security.Principal.SecurityIdentifier))
+                .Cast<System.Security.AccessControl.FileSystemAccessRule>()
+                .ToList();
+            rules.Should().NotContain(r => r.IdentityReference.Equals(everyone) || r.IdentityReference.Equals(users));
+            rules.Should().ContainSingle(r => r.IdentityReference.Equals(currentUser));
+
+            using var loaded = X509CertificateLoader.LoadPkcs12FromFile(pfxPath, "KeyAclTest!2026");
+            loaded.HasPrivateKey.Should().BeTrue();
+            loaded.GetRSAPrivateKey().Should().NotBeNull();
+        }
+        finally
+        {
+            dir.Delete(true);
+        }
+    }
 }

@@ -16,7 +16,7 @@
 | **Development Completion (Equal-Weighted)** | `91.25 / 101` | **90.3%** | `COMPLETED=1.0`, `PARTIAL=0.5`, `BACKEND/FRONTEND ONLY=0.25`, `NOT STARTED/BLOCKED=0.0` |
 | **Development Completion (Criticality-Weighted)** | `224.00 / 240` | **93.3%** | Feature weights `1..3` |
 | **Functional Completion** | `88 / 101` | **87.1%** | Fully integrated Frontend → API → Service → PostgreSQL |
-| **Automated Verification Coverage** | `82 / 101` | **81.2%** | Features with passing unit or integration tests (**387/387** total tests passing) |
+| **Automated Verification Coverage** | `82 / 101` | **81.2%** | Features with passing unit or integration tests (**389/389** total tests passing) |
 | **Physical Acceptance** | `0 / 56` | **0.0%** | Physical PC1 + PC2 execution not yet performed |
 | **Production Readiness** | `0 / 101` | **0.0%** | Gated on operational DB migration, physical acceptance, and K02/K03 review |
 
