@@ -5,7 +5,7 @@ import { Activity, Lock, Unlock, Power, RotateCw, Moon, Timer, Radio } from "luc
 import { DataTable, Drawer, EmptyState, FormField, Modal, PageHeading, QueryState, StatusBadge } from "../../../shared-ui/src/ui";
 import { useAuth, useToasts } from "../../../shared-ui/src/store";
 import { devices, type PendingDevice } from "../../../src/services/devices";
-import { deviceOperations, deviceOperationsKeys as keys, devicePresenceNotice, deviceReviewError, refreshDeviceReview } from "../services/device-operations";
+import { commandDispatchNotice, deviceOperations, deviceOperationsKeys as keys, devicePresenceNotice, deviceReviewError, refreshDeviceReview, shouldPollCommand } from "../services/device-operations";
 import { useAuth as useBackendAuth } from "../../../src/contexts/AuthContext";
 import { commands } from "../../../src/services/commands";
 import { readApiError } from "../../../src/services/api-error";
@@ -111,7 +111,7 @@ function useHistory(id: string, refresh = false) {
     queryFn: () => commands.history(id),
     retry: false,
     refetchInterval: query => refresh || query.state.data?.some(command =>
-      ["PENDING", "DISPATCHED"].includes(command.commandStatus) && Date.parse(command.expiresAt) > Date.now()) ? 3000 : false,
+      shouldPollCommand(command.commandStatus, command.expiresAt)) ? 3000 : false,
   });
 }
 
@@ -452,12 +452,8 @@ export function RemoteCommands() {
       setResultOpen(chosen.length > 1);
       if (chosen.length > 1) {
         notify("Bulk dispatch results received.");
-      } else if (details[0]?.commandStatus === "FAILED") {
-        notify(details[0].message ?? "Command dispatch failed.");
-      } else if (details[0]?.commandStatus === "SUCCEEDED") {
-        notify("Wake-on-LAN packet sent.");
       } else {
-        notify("Command dispatched. Waiting for the agent.");
+        notify(commandDispatchNotice(command.type, details[0]?.commandStatus, details[0]?.message));
       }
     } catch (error) {
       setDispatchError(error);

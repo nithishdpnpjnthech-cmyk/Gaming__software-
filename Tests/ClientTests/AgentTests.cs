@@ -17,12 +17,44 @@ using GamingCafe.ClientAgent.Security;
 using GamingCafe.Shared.Constants;
 using GamingCafe.Shared.DTOs;
 using Moq;
+using Microsoft.AspNetCore.SignalR;
+using Microsoft.AspNetCore.SignalR.Client;
 using Xunit;
 
 namespace GamingCafe.Agent.Tests;
 
 public class AgentTests
 {
+    [Fact]
+    public void RecoveryFailure_ExplicitAuthorizationAndInvalidStateFailClosed()
+    {
+        AgentWorkerService.CanRetainTrustedSessionAfterRecoveryError(new HubException("Device is not authorized."), HubConnectionState.Connected).Should().BeFalse();
+        AgentWorkerService.CanRetainTrustedSessionAfterRecoveryError(new HubException("An unexpected error occurred."), HubConnectionState.Connected).Should().BeFalse();
+        AgentWorkerService.CanRetainTrustedSessionAfterRecoveryError(new AgentWorkerService.SessionQueryUnavailableException(), HubConnectionState.Connected).Should().BeTrue();
+        AgentWorkerService.CanRetainTrustedSessionAfterRecoveryError(new OperationCanceledException(), HubConnectionState.Connected).Should().BeTrue();
+        AgentWorkerService.CanRetainTrustedSessionAfterRecoveryError(new InvalidDataException("corrupt"), HubConnectionState.Disconnected).Should().BeFalse();
+        AgentWorkerService.CanRetainTrustedSessionAfterRecoveryError(new IOException("storage"), HubConnectionState.Disconnected).Should().BeFalse();
+    }
+    [Fact]
+    public void OrderedSnapshots_RejectOlderOrConflictingStateAcrossSessions()
+    {
+        var local = Guid.NewGuid(); var device = Guid.NewGuid(); var session = Guid.NewGuid();
+        var previous = new SessionOrderingStore.Snapshot(1, local, device, 12, session, 4, "ACTIVE");
+        var current = new OrderedSessionSnapshotDto { DeviceId = device, DeviceRevision = 11, SessionRevision = 4,
+            Session = new ClientSessionNotificationDto { DeviceId = device, SessionId = session, SessionStatus = "ACTIVE" } };
+        AgentWorkerService.IsOrderingCompatible(previous, current).Should().BeFalse();
+        current.DeviceRevision = 12;
+        AgentWorkerService.IsOrderingCompatible(previous, current).Should().BeTrue();
+        current.Session!.SessionStatus = "PAUSED";
+        AgentWorkerService.IsOrderingCompatible(previous, current).Should().BeFalse();
+        current.DeviceRevision = 13;
+        current.SessionRevision = 3;
+        AgentWorkerService.IsOrderingCompatible(previous, current).Should().BeFalse();
+        current.Session.SessionId = Guid.NewGuid();
+        AgentWorkerService.IsOrderingCompatible(previous, current).Should().BeTrue();
+        current.DeviceRevision = 12;
+        AgentWorkerService.IsOrderingCompatible(previous, current).Should().BeFalse();
+    }
     [Fact]
     public void UiWatchdog_RequiresConsecutiveTimeoutsAndLimitsRestartRate()
     {
@@ -107,6 +139,18 @@ public class AgentTests
     }
 
     [Fact]
+    public void UnlockCapableNotifications_RequireConfiguredDeviceAndSessionBeforeReconciliation()
+    {
+        var device = Guid.NewGuid();
+        var notification = new ClientSessionNotificationDto { DeviceId = device, SessionId = Guid.NewGuid() };
+        AgentWorkerService.ShouldReconcileNotification(device, notification).Should().BeTrue();
+        AgentWorkerService.ShouldReconcileNotification(Guid.NewGuid(), notification).Should().BeFalse();
+        AgentWorkerService.ShouldReconcileNotification(null, notification).Should().BeFalse();
+        notification.SessionId = Guid.Empty;
+        AgentWorkerService.ShouldReconcileNotification(device, notification).Should().BeFalse();
+    }
+
+    [Fact]
     public void RecoveryActivationRequiresATestedReadableCurrentCredential()
     {
         var verifier = new byte[49];
@@ -122,6 +166,24 @@ public class AgentTests
         Assert.False(MaintenanceAccess.MatchesRecoveryTest(null, proof));
         Assert.False(MaintenanceAccess.MatchesRecoveryTest(rotated, proof));
         Assert.False(MaintenanceAccess.MatchesRecoveryTest(corrupt, Convert.ToHexString(SHA256.HashData(corrupt))));
+    }
+
+    [Fact]
+    public void EmergencyCredential_RejectsWrongShortAndCorruptCredentials()
+    {
+        const string password = "synthetic-maintenance-test-password";
+        var verifier = new byte[49];
+        verifier[0] = 1;
+        RandomNumberGenerator.Fill(verifier.AsSpan(1, 16));
+        Rfc2898DeriveBytes.Pbkdf2(password, verifier.AsSpan(1, 16), verifier.AsSpan(17), 600_000, HashAlgorithmName.SHA256);
+        var protectedVerifier = ProtectedData.Protect(verifier, null, DataProtectionScope.LocalMachine);
+        var verify = typeof(MaintenanceAccess).GetMethod("Verify", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
+        bool Check(string candidate, byte[] bytes) => (bool)verify.Invoke(null, [candidate, bytes])!;
+        Check(password, protectedVerifier).Should().BeTrue();
+        Check("incorrect-maintenance-test-password", protectedVerifier).Should().BeFalse();
+        Check("short", protectedVerifier).Should().BeFalse();
+        Check(password, [1, 2, 3]).Should().BeFalse();
+        CryptographicOperations.ZeroMemory(verifier);
     }
 
     [Theory]

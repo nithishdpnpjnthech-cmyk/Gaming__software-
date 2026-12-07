@@ -334,8 +334,15 @@ public sealed class DeviceFlowHttpTests(WebApplicationFactory<Program> factory)
         await closed.Task.WaitAsync(TimeSpan.FromSeconds(5));
     }
 
-    [Fact]
-    public async Task Ack_Duplicate_IsIdempotent_AndHistoryIncludesRequester()
+    [Theory]
+    [InlineData("LOCK")]
+    [InlineData("UNLOCK")]
+    [InlineData("GET_STATUS")]
+    [InlineData("SHUTDOWN")]
+    [InlineData("RESTART")]
+    [InlineData("SLEEP")]
+    [InlineData("HIBERNATE")]
+    public async Task Ack_Duplicate_IsIdempotent_AndHistoryIncludesRequester(string commandType)
     {
         var (id, admin) = await SeedAsync(RegistrationStatuses.Approved);
         using var client = Client(UserToken(admin));
@@ -346,15 +353,23 @@ public sealed class DeviceFlowHttpTests(WebApplicationFactory<Program> factory)
         await hub.StartAsync();
         await hub.InvokeAsync("SendHeartbeat", new HeartbeatDto { DeviceId = id });
         var response = await client.PostAsJsonAsync("/api/devices/commands/dispatch",
-            new { deviceId = id, commandType = CommandTypes.GetStatus });
+            new { deviceId = id, commandType });
         response.EnsureSuccessStatusCode();
         using var dispatch = await response.Content.ReadFromJsonAsync<JsonDocument>();
         Assert.Equal("DISPATCHED", dispatch!.RootElement.GetProperty("commandStatus").GetString());
         var command = await received.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        var ack = new CommandAckDto
-        {
-            DeviceId = id, CommandId = command.CommandId, Status = "FAILED", ErrorMessage = "First result"
-        };
+        Assert.Equal(commandType, command.CommandType);
+        var journalDirectory = Directory.CreateTempSubdirectory("gcms-command-flow-");
+        var executions = 0;
+        var journal = new GamingCafe.ClientAgent.Commands.CommandJournal(journalDirectory.FullName);
+        Task<CommandAckDto> ControlledExecute() { executions++; return Task.FromResult(new CommandAckDto
+            { DeviceId = id, CommandId = command.CommandId, Status = "FAILED", ErrorMessage = "First result" }); }
+        var ack = await journal.ExecuteOnceAsync(command, ControlledExecute);
+        var replay = await new GamingCafe.ClientAgent.Commands.CommandJournal(journalDirectory.FullName)
+            .ExecuteOnceAsync(command, ControlledExecute);
+        Assert.Equal(1, executions);
+        Assert.Equal("FAILED", replay.Status);
+        journalDirectory.Delete(true);
         await hub.InvokeAsync("AcknowledgeCommand", ack);
 
         using var agent = Client(token);
@@ -373,6 +388,47 @@ public sealed class DeviceFlowHttpTests(WebApplicationFactory<Program> factory)
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
         Assert.Single(db.DeviceCommandLogs, log => log.CommandId == command.CommandId && log.EventType == "FAILED");
+        Assert.Single(db.AuditLogs, log => log.TargetId == command.CommandId && log.UserId == admin.Id && log.Action == "COMMAND_DISPATCHED");
+    }
+
+    [Fact]
+    public async Task ExpiredDelivery_IsNotExecuted_AndIsReportedInHistory()
+    {
+        var (id, admin) = await SeedAsync(RegistrationStatuses.Approved);
+        using var client = Client(UserToken(admin));
+        await using var hub = Connect(DeviceToken(id));
+        var received = new TaskCompletionSource<DeviceCommandDto>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var subscription = hub.On<DeviceCommandDto>("ReceiveCommand", cmd => received.TrySetResult(cmd));
+        await hub.StartAsync();
+        await hub.InvokeAsync("SendHeartbeat", new HeartbeatDto { DeviceId = id });
+        using var response = await client.PostAsJsonAsync("/api/devices/commands/dispatch",
+            new { deviceId = id, commandType = CommandTypes.GetStatus });
+        response.EnsureSuccessStatusCode();
+        var command = await received.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        command.ExpiresAtUtc = DateTime.UtcNow.AddSeconds(-1);
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+            var stored = await db.DeviceCommands.FindAsync(command.CommandId);
+            stored!.ExpiresAt = command.ExpiresAtUtc;
+            stored.RequestedAt = command.ExpiresAtUtc.AddMinutes(-1);
+            await db.SaveChangesAsync();
+        }
+        var directory = Directory.CreateTempSubdirectory("gcms-expired-flow-");
+        try
+        {
+            var ran = false;
+            var ack = await new GamingCafe.ClientAgent.Commands.CommandJournal(directory.FullName)
+                .ExecuteOnceAsync(command, () => { ran = true; return Task.FromResult(new CommandAckDto()); });
+            Assert.False(ran);
+            Assert.Equal("EXPIRED", ack.Status);
+            await hub.InvokeAsync("AcknowledgeCommand", ack);
+            using var history = await GetAsync(client, $"/api/devices/commands/{id}");
+            var row = Assert.Single(history.RootElement.EnumerateArray());
+            Assert.Equal("EXPIRED", row.GetProperty("commandStatus").GetString());
+            Assert.Contains("expired", row.GetProperty("errorMessage").GetString()!, StringComparison.OrdinalIgnoreCase);
+        }
+        finally { directory.Delete(true); }
     }
 
     [Fact]
@@ -394,10 +450,14 @@ public sealed class DeviceFlowHttpTests(WebApplicationFactory<Program> factory)
             new { deviceIds = Enumerable.Repeat(offline, 51), commandType = CommandTypes.GetStatus })).StatusCode);
 
         using var staff = Client(UserToken(admin, "STAFF"));
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+        var commandsBefore = await db.DeviceCommands.CountAsync(row => row.DeviceId == offline);
         Assert.Equal(HttpStatusCode.Forbidden, (await staff.PostAsJsonAsync("/api/devices/commands/dispatch-bulk",
             new { deviceIds = new[] { offline }, commandType = CommandTypes.GetStatus })).StatusCode);
         Assert.Equal(HttpStatusCode.Forbidden, (await staff.PostAsJsonAsync("/api/devices/commands/dispatch",
             new { deviceId = offline, commandType = CommandTypes.GetStatus })).StatusCode);
+        Assert.Equal(commandsBefore, await db.DeviceCommands.CountAsync(row => row.DeviceId == offline));
     }
 
     [Fact]
@@ -467,6 +527,39 @@ public sealed class DeviceFlowHttpTests(WebApplicationFactory<Program> factory)
     }
 
     [Fact]
+    public async Task WakeDispatch_ReconnectionObservesDeviceWithoutClaimingPacketCausedPowerOn()
+    {
+        var (id, admin) = await SeedAsync(RegistrationStatuses.Approved);
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+        var service = new GamingCafe.Api.Services.DeviceCommandService(
+            scope.ServiceProvider.GetRequiredService<ICommandRepository>(),
+            scope.ServiceProvider.GetRequiredService<IDeviceRepository>(),
+            scope.ServiceProvider.GetRequiredService<ILogRepository>()) {
+                WakeSender = (_, _) => Task.FromResult<string?>(null)
+            };
+        var command = (await service.DispatchCommandAsync(id, admin.Id, CommandTypes.Wake, null))!;
+        Assert.Equal("DISPATCHED", command.CommandStatus);
+        await using var hub = Connect(DeviceToken(id), negotiate: true);
+        await hub.StartAsync();
+        var heartbeat = await hub.InvokeAsync<HeartbeatAckDto>("SendHeartbeat", new HeartbeatDto {
+            DeviceId = id, ConnectionId = hub.ConnectionId!, SequenceNumber = 1 });
+        Assert.True(heartbeat.Accepted);
+        using var client = Client(UserToken(admin));
+        using var history = await GetAsync(client, $"/api/devices/commands/{id}");
+        var row = Assert.Single(history.RootElement.EnumerateArray());
+        Assert.Equal("UNKNOWN", row.GetProperty("commandStatus").GetString());
+        Assert.Contains("effect cannot be verified", row.GetProperty("errorMessage").GetString()!);
+        Assert.NotNull((await db.DeviceStatuses.AsNoTracking().SingleAsync(x => x.DeviceId == id)).LastSeenAt);
+        Assert.Single(await db.AuditLogs.AsNoTracking().Where(x => x.TargetId == command.Id && x.Action == "COMMAND_DISPATCHED").ToListAsync());
+        await using var secondHub = Connect(DeviceToken(id), negotiate: true);
+        await secondHub.StartAsync();
+        await secondHub.InvokeAsync<HeartbeatAckDto>("SendHeartbeat", new HeartbeatDto {
+            DeviceId = id, ConnectionId = secondHub.ConnectionId!, SequenceNumber = 1 });
+        Assert.Single(await db.DeviceCommandLogs.AsNoTracking().Where(x => x.CommandId == command.Id && x.EventType == "UNKNOWN").ToListAsync());
+    }
+
+    [Fact]
     public async Task SingleDispatch_ReportsOfflineAndWakeUsesItsOwnPath()
     {
         var (id, admin) = await SeedAsync(RegistrationStatuses.Approved);
@@ -483,7 +576,78 @@ public sealed class DeviceFlowHttpTests(WebApplicationFactory<Program> factory)
             using var result = await response.Content.ReadFromJsonAsync<JsonDocument>();
             Assert.Equal(status, result!.RootElement.GetProperty("commandStatus").GetString());
             Assert.Equal(reason, result.RootElement.GetProperty("errorMessage").GetString());
+            if (type == CommandTypes.Wake)
+            {
+                var commandId = result.RootElement.GetProperty("commandId").GetGuid();
+                using var scope = factory.Services.CreateScope();
+                var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+                Assert.Single(db.AuditLogs, log => log.TargetId == commandId && log.UserId == admin.Id && log.Action == "COMMAND_DISPATCH_FAILED");
+                Assert.Single(db.DeviceCommandLogs, log => log.CommandId == commandId && log.EventType == "FAILED" && log.Details == reason);
+            }
         }
+    }
+
+    [Fact]
+    public async Task CommandAcknowledgement_RejectsCrossDeviceIdentityAndPreservesCommand()
+    {
+        var (owner, admin) = await SeedAsync(RegistrationStatuses.Approved);
+        var (other, _) = await SeedAsync(RegistrationStatuses.Approved);
+        using var adminClient = Client(UserToken(admin));
+        await using var ownerHub = Connect(DeviceToken(owner));
+        await ownerHub.StartAsync();
+        await ownerHub.InvokeAsync("SendHeartbeat", new HeartbeatDto { DeviceId = owner });
+        using var response = await adminClient.PostAsJsonAsync("/api/devices/commands/dispatch",
+            new { deviceId = owner, commandType = CommandTypes.GetStatus });
+        response.EnsureSuccessStatusCode();
+        using var result = await response.Content.ReadFromJsonAsync<JsonDocument>();
+        var commandId = result!.RootElement.GetProperty("commandId").GetGuid();
+        using var otherClient = Client(DeviceToken(other));
+        var ack = new CommandAckDto { DeviceId = owner, CommandId = commandId, Status = "SUCCEEDED" };
+        Assert.Equal(HttpStatusCode.Forbidden, (await otherClient.PostAsJsonAsync("/api/devices/commands/ack", ack)).StatusCode);
+        ack.DeviceId = other;
+        Assert.Equal(HttpStatusCode.NotFound, (await otherClient.PostAsJsonAsync("/api/devices/commands/ack", ack)).StatusCode);
+        using var history = await GetAsync(adminClient, $"/api/devices/commands/{owner}");
+        var row = Assert.Single(history.RootElement.EnumerateArray());
+        Assert.Equal("DISPATCHED", row.GetProperty("commandStatus").GetString());
+    }
+
+    [Fact]
+    public async Task BackgroundTimeout_PreservesUncertainOutcomesAndRejectsLateAcknowledgements()
+    {
+        var (deviceId, admin) = await SeedAsync(RegistrationStatuses.Approved);
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+        var now = DateTime.UtcNow;
+        DeviceCommand NewCommand(string status, string type) => new() {
+            Id = Guid.NewGuid(), DeviceId = deviceId, RequestedBy = admin.Id, CommandType = type,
+            CommandStatus = status, RequestedAt = now.AddMinutes(-2), ExpiresAt = now.AddSeconds(-1),
+            DispatchedAt = status == "PENDING" ? null : now.AddMinutes(-1)
+        };
+        var pending = NewCommand("PENDING", "GET_STATUS");
+        var dispatched = NewCommand("DISPATCHED", "LOCK");
+        var scheduled = NewCommand("SCHEDULED", "SHUTDOWN");
+        db.DeviceCommands.AddRange(pending, dispatched, scheduled);
+        await db.SaveChangesAsync();
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        List<DeviceCommand> rows;
+        do
+        {
+            await Task.Delay(200);
+            rows = await db.DeviceCommands.AsNoTracking().Where(x => x.DeviceId == deviceId).ToListAsync();
+        } while (DateTime.UtcNow < deadline && rows.Any(x => x.CommandStatus is "PENDING" or "DISPATCHED" or "SCHEDULED"));
+        Assert.Equal("EXPIRED", rows.Single(x => x.Id == pending.Id).CommandStatus);
+        Assert.Equal("UNKNOWN", rows.Single(x => x.Id == dispatched.Id).CommandStatus);
+        Assert.Equal("UNKNOWN", rows.Single(x => x.Id == scheduled.Id).CommandStatus);
+        Assert.All(rows, x => Assert.NotNull(x.ErrorMessage));
+        using var agent = Client(DeviceToken(deviceId));
+        var response = await agent.PostAsJsonAsync("/api/devices/commands/ack", new CommandAckDto {
+            DeviceId = deviceId, CommandId = scheduled.Id, Status = "SUCCEEDED" });
+        Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+        Assert.Equal("UNKNOWN", (await db.DeviceCommands.AsNoTracking().SingleAsync(x => x.Id == scheduled.Id)).CommandStatus);
+        var logs = await db.DeviceCommandLogs.AsNoTracking().Where(x => x.CommandId == pending.Id || x.CommandId == dispatched.Id || x.CommandId == scheduled.Id).ToListAsync();
+        Assert.Equal(3, logs.Count);
+        Assert.Single(logs, x => x.CommandId == pending.Id && x.EventType == "EXPIRED");
+        Assert.Single(logs, x => x.CommandId == scheduled.Id && x.EventType == "UNKNOWN");
     }
 
     [Fact]

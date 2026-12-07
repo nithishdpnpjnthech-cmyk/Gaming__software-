@@ -151,7 +151,11 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
             {
                 _lastEnrollmentMessage = CreateMessage(messageType, payload);
                 _enrollmentDenied = enrollment.IsAuthorizationDenied;
-                if (_enrollmentDenied) { _lastStateMessage = null; _customerAuthorized = false; _customerDeadline = null; }
+                if (_enrollmentDenied)
+                {
+                    await RelockAsync("ENROLLMENT_DENIED");
+                    _lastStateMessage = null; _customerAuthorized = false; _customerDeadline = null;
+                }
                 await SendAsync(_lastEnrollmentMessage);
                 return true;
             }
@@ -169,6 +173,7 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
             }
 
             var sync = payload as LockScreenTimeSyncPayload;
+            long? boundedDeadline = null;
             if (messageType == "LOCK")
             {
                 _customerAuthorized = false;
@@ -194,7 +199,9 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
                     sync.AllocatedDurationMinutes <= previous.AllocatedDurationMinutes &&
                     _customerDeadline is long priorDeadline)
                 {
-                    var remaining = Math.Max(0, (priorDeadline - Environment.TickCount64) / 1000);
+                    var now = Environment.TickCount64;
+                    boundedDeadline = BoundTimerDeadline(priorDeadline, now, sync.RemainingSeconds);
+                    var remaining = Math.Max(0, (boundedDeadline.Value - now) / 1000);
                     if (remaining == 0) return false;
                     sync = new LockScreenTimeSyncPayload
                     {
@@ -209,8 +216,8 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
                 _lastEntitlement = sync;
                 if (_administrativeLock)
                 {
-                    _customerDeadline = Environment.TickCount64 + (long)sync!.RemainingSeconds * 1000;
-                    SaveRecoverySnapshot(sync);
+                    _customerDeadline = boundedDeadline ?? Environment.TickCount64 + (long)sync!.RemainingSeconds * 1000;
+                    SaveRecoverySnapshot(sync!);
                     return true;
                 }
             }
@@ -222,7 +229,7 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
             else if (messageType is "UNLOCK" or "RESUME" or "TIMESYNC")
             {
                 int remaining = payload is LockScreenTimeSyncPayload timeSync ? timeSync.RemainingSeconds : 1;
-                _customerDeadline = Environment.TickCount64 + (long)Math.Max(0, remaining) * 1000;
+                _customerDeadline = boundedDeadline ?? Environment.TickCount64 + (long)Math.Max(0, remaining) * 1000;
             }
 
             if (_lastEntitlement is { } entitlement && messageType is "UNLOCK" or "RESUME" or "TIMESYNC" or "PAUSE")
@@ -236,6 +243,9 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
             _transitions.Release();
         }
     }
+
+    internal static long BoundTimerDeadline(long priorDeadline, long now, int remainingSeconds) =>
+        Math.Min(priorDeadline, now + (long)Math.Max(0, remainingSeconds) * 1000);
 
     private void SaveRecoverySnapshot(LockScreenTimeSyncPayload session)
     {
@@ -693,7 +703,7 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
                 }
 
                 bool customerSessionLocked = !_customerAuthorized || _customerDeadline <= Environment.TickCount64;
-                var state = customerSessionLocked && maintenance.ExpiresAtUtc == null
+                var state = !_administrativeLock && !_enrollmentDenied && customerSessionLocked && maintenance.ExpiresAtUtc == null
                     ? maintenance.Authenticate(JsonSerializer.Deserialize<string>(msg.PayloadJson ?? "null"))
                     : null;
                 if (state != null)

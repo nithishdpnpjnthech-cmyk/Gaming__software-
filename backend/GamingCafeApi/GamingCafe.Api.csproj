@@ -28,6 +28,8 @@
     <EmbeddedResource Include="..\..\Database\Scripts\11_command_lifecycle.sql" Link="Database\Migrations\11_command_lifecycle.sql" />
     <EmbeddedResource Include="..\..\Database\Scripts\12_command_observation.sql" Link="Database\Migrations\12_command_observation.sql" />
     <EmbeddedResource Include="..\..\Database\Scripts\13_session_revision.sql" Link="Database\Migrations\13_session_revision.sql" />
+    <EmbeddedResource Include="..\..\Database\Scripts\14_device_session_revision.sql" Link="Database\Migrations\14_device_session_revision.sql" />
+    <EmbeddedResource Include="..\..\Database\Scripts\15_session_transfer_event.sql" Link="Database\Migrations\15_session_transfer_event.sql" />
   </ItemGroup>
 
   <ItemGroup>

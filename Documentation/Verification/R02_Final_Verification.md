@@ -4,6 +4,8 @@
 
 Fresh regression evidence is recorded in `R01_R02_Automated_Regression_Report.md`: 294 automated tests passed, with zero failed and zero skipped. This run also produced the new checksum-verified package `Release/GamingCafe-Production-20261206-143748`; it contains the server, migration bundle, Agent, LockScreen and setup artifacts. It was built without stopping or deploying the backend.
 
+Later source changes supersede that package and test count. The current ordered-session continuation and its 305-test regression are documented in `R02_Zero_Grace_Implementation_Status.md`. No fresh release has been validated for the current source, and ordering, emergency, observed-state and physical acceptance remain incomplete.
+
 The current Agent validates configured-device and session identity on **all** session notifications, not just end/expiry messages. Misdirected or stale cross-session notifications are ignored locally. This is a defensive binding check; same-session event ordering remains an open K02 contract gap because the protocol carries no authoritative revision.
 
 Physical R01/R02 acceptance is still pending. No physical power action, Windows restart, service termination, network outage, operational migration, identity regeneration, certificate change, or emergency-recovery action was performed in this run.

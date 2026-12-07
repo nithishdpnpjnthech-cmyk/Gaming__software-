@@ -99,7 +99,7 @@ public class LockScreenStateMachine
         if (type == DeviceEnrollmentSnapshot.MessageType)
             return ApplyEnrollment(message.PayloadJson);
 
-        if (_enrollment?.IsAuthorizationDenied == true && type is "UNLOCK" or "RESUME" or "TIMESYNC" or "PAUSE")
+        if (_enrollment?.IsAuthorizationDenied == true && type is "UNLOCK" or "RESUME" or "TIMESYNC" or "PAUSE" or "MAINTENANCE_MODE")
             return false;
 
         LockScreenTimeSyncPayload? sync = null;
@@ -150,7 +150,7 @@ public class LockScreenStateMachine
                 try
                 {
                     var lease = JsonSerializer.Deserialize<MaintenanceState>(message.PayloadJson ?? "null");
-                    if (!IsIpcConnected || lease == null || lease.ExpiresAtUtc <= DateTimeOffset.UtcNow)
+                    if (!IsIpcConnected || _administrativeLock || lease == null || lease.ExpiresAtUtc <= DateTimeOffset.UtcNow)
                         return false;
                     MaintenanceExpiresAtUtc = lease.ExpiresAtUtc;
                     UiState = CompanionUiState.Maintenance;
@@ -163,7 +163,7 @@ public class LockScreenStateMachine
                 }
 
             case "UNLOCK":
-                if ((sync != null && !IsActiveEntitlement(sync)) || (_administrativeLock && sync?.MayClearAdministrativeLock != true))
+                if (!IsActiveEntitlement(sync) || (_administrativeLock && sync?.MayClearAdministrativeLock != true))
                     return false;
                 _administrativeLock = false;
                 UiState = CompanionUiState.Active;
@@ -182,7 +182,7 @@ public class LockScreenStateMachine
                 return true;
 
             case "RESUME":
-                if ((sync != null && !IsActiveEntitlement(sync)) || (_administrativeLock && sync?.MayClearAdministrativeLock != true))
+                if (!IsActiveEntitlement(sync) || (_administrativeLock && sync?.MayClearAdministrativeLock != true))
                     return false;
                 _administrativeLock = false;
                 UiState = CompanionUiState.Active;
@@ -250,6 +250,7 @@ public class LockScreenStateMachine
             : _enrollment with { IsAvailable = false };
         if (_enrollment.IsAuthorizationDenied)
         {
+            MaintenanceExpiresAtUtc = null;
             UiState = CompanionUiState.Locked;
             SessionStatusText = "LOCKED";
             SessionId = Guid.Empty;
@@ -310,8 +311,7 @@ public class LockScreenStateMachine
     }
 
     private static bool IsActiveEntitlement(LockScreenTimeSyncPayload? sync) => sync is { RemainingSeconds: > 0 } &&
-        (sync.SessionId != Guid.Empty || string.IsNullOrEmpty(sync.SessionStatus)) && (string.IsNullOrEmpty(sync.SessionStatus) ||
-        string.Equals(sync.SessionStatus, "ACTIVE", StringComparison.OrdinalIgnoreCase));
+        sync.SessionId != Guid.Empty && string.Equals(sync.SessionStatus, "ACTIVE", StringComparison.OrdinalIgnoreCase);
 
     private static bool IsValidSessionSnapshot(LockScreenTimeSyncPayload? sync) => sync is { RemainingSeconds: > 0 } &&
         sync.SessionId != Guid.Empty && (string.Equals(sync.SessionStatus, "ACTIVE", StringComparison.OrdinalIgnoreCase) ||

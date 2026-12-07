@@ -56,7 +56,7 @@ public class DeviceTimeoutBackgroundService : BackgroundService
                 foreach (var id in timedOutDevices)
                 {
                     await using var transaction = await DeviceWriteTransaction.BeginAsync(db, id.ToString(), stoppingToken);
-                    var device = await db.Devices.AsNoTracking().Include(d => d.Status)
+                    var device = await db.Devices.Include(d => d.Status)
                         .Where(DeviceConnectivity.TimedOut(cutoff))
                         .SingleOrDefaultAsync(d => d.Id == id && !db.DeviceConnectionLogs.Any(l =>
                             l.DeviceId == id && l.EventType == "TIMEOUT" &&
@@ -72,6 +72,13 @@ public class DeviceTimeoutBackgroundService : BackgroundService
                         EventTime = DateTime.UtcNow,
                         Details = $"Heartbeat timed out (last seen: {lastSeenAt:o})"
                     });
+                    var observedAt = DateTime.UtcNow;
+                    if (MarkObservationUnknown(device, observedAt))
+                        DeviceNotifications.Enqueue(db, "KIOSK_STATE_UPDATED", "AdminDashboard", "KioskStateUpdated", new
+                        {
+                            deviceId = id, observedKioskState = "UNKNOWN",
+                            desiredKioskState = device.DesiredKioskState, timestamp = observedAt
+                        });
                     DeviceNotifications.EnqueueStatus(db, device, false, lastSeenAt);
                     await db.SaveChangesAsync(stoppingToken);
                     if (transaction != null) await transaction.CommitAsync(stoppingToken);
@@ -87,6 +94,14 @@ public class DeviceTimeoutBackgroundService : BackgroundService
                 _logger.LogError(ex, "Error in DeviceTimeoutBackgroundService");
             }
         }
+    }
+
+    internal static bool MarkObservationUnknown(Device device, DateTime now)
+    {
+        if (device.ObservedKioskState == "UNKNOWN") return false;
+        device.ObservedKioskState = "UNKNOWN";
+        device.KioskStateUpdatedAtUtc = now;
+        return true;
     }
 
     private static async Task ExpireMaintenanceAsync(GamingCafeDbContext db, DateTime now, CancellationToken ct)

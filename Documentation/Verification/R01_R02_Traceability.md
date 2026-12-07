@@ -1,5 +1,7 @@
 # R01 / R02 requirement traceability — partial audit
 
+The table below is historical. The approved policy is zero offline grace; device-wide revisions, protected ordering, watchdog recovery and backend-outage handling have since been implemented. See `R01_R02_Automated_Regression_Report.md` for the current evidence and unfinished checklist. Software and physical acceptance remain incomplete.
+
 This is a grouped engineering trace, not a claim of exhaustive Jira acceptance. Status applies to the described evidence only. No physical case has been performed in this run.
 
 | ID and requirement | Source and changes | Automated evidence | Physical evidence | Status / blocker |

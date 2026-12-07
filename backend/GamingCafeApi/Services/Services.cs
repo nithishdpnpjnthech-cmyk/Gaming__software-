@@ -680,6 +680,7 @@ public class DeviceCommandService : IDeviceCommandService
     private readonly ILogRepository _logRepo;
     private readonly IHubContext<AgentHub>? _hubContext;
     private readonly AgentConnections? _connections;
+    internal Func<Device, CancellationToken, Task<string?>> WakeSender { get; set; } = SendWakeAsync;
 
     public DeviceCommandService(
         ICommandRepository commandRepo,
@@ -717,7 +718,7 @@ public class DeviceCommandService : IDeviceCommandService
         var wake = string.Equals(commandType, CommandTypes.Wake, StringComparison.OrdinalIgnoreCase);
         var connectionId = _connections?.Find(deviceId);
         var offline = !wake && (connectionId is null || _hubContext is null);
-        var error = wake ? await SendWakeAsync(device, ct) : offline ? "Device offline; command is queued until the agent reconnects." : null;
+        var error = wake ? await WakeSender(device, ct) : offline ? "Device offline; command is queued until the agent reconnects." : null;
         var dispatched = !offline && (!wake || error is null);
         var now = DateTime.UtcNow;
         var command = new DeviceCommand
