@@ -81,8 +81,30 @@ public class CommandJournalTests
             var restarted = new CommandJournal(dir.FullName);
             var result = await restarted.ExecuteOnceAsync(command, () => { ran = true; return Task.FromResult(new CommandAckDto()); });
             ran.Should().BeFalse();
-            result.Status.Should().Be("FAILED");
+            result.Status.Should().Be("UNKNOWN");
             result.ErrorMessage.Should().Contain("unknown");
+            (await new CommandJournal(dir.FullName).ExecuteOnceAsync(command, () => throw new InvalidOperationException("must not run")))
+                .Status.Should().Be("UNKNOWN");
+        }
+        finally { dir.Delete(true); }
+    }
+
+    [Fact]
+    public async Task ExecutorThrows_ResultIsUnknownAndNotRetried()
+    {
+        var dir = Directory.CreateTempSubdirectory("gcms-command-");
+        try
+        {
+            var command = new DeviceCommandDto { CommandId = Guid.NewGuid(), DeviceId = Guid.NewGuid(),
+                CommandType = "SHUTDOWN", ExpiresAtUtc = DateTime.UtcNow.AddMinutes(1) };
+            var attempts = 0;
+            Task<CommandAckDto> Execute() { attempts++; throw new IOException("private diagnostic"); }
+            var first = await new CommandJournal(dir.FullName).ExecuteOnceAsync(command, Execute);
+            var replay = await new CommandJournal(dir.FullName).ExecuteOnceAsync(command, Execute);
+            attempts.Should().Be(1);
+            first.Status.Should().Be("UNKNOWN");
+            replay.Status.Should().Be("UNKNOWN");
+            first.ErrorMessage.Should().NotContain("private diagnostic");
         }
         finally { dir.Delete(true); }
     }

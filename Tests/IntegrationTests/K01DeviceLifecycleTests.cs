@@ -127,7 +127,7 @@ public class K01DeviceLifecycleTests(WebApplicationFactory<Program> factory)
         Assert.True(timedOut.GetProperty("telemetry").GetProperty("isStale").GetBoolean());
         Assert.Equal(lastSeen, timedOut.GetProperty("telemetry").GetProperty("receivedAtUtc").GetDateTime());
         Assert.True(timedOut.GetProperty("isMaintenance").GetBoolean());
-        Assert.Equal("LOCKED", timedOut.GetProperty("observedKioskState").GetString());
+        Assert.Equal("UNKNOWN", timedOut.GetProperty("observedKioskState").GetString());
         Assert.Equal(lastSeen, timedOut.GetProperty("status").GetProperty("lastSeenAt").GetDateTime());
 
         await using var reconnected = Connect(token);

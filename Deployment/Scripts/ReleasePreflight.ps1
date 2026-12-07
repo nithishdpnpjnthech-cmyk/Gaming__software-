@@ -210,7 +210,7 @@ foreach (var handle in metadata.ManifestResources)
             $hashes.Add($Matches[1], $Matches[2])
         }
     }
-    foreach ($script in @("06_branch_foundation.sql", "07_stations.sql", "08_notification_outbox_and_maintenance.sql", "09_enrollment_revision.sql")) {
+    foreach ($script in @("06_branch_foundation.sql", "07_stations.sql", "08_notification_outbox_and_maintenance.sql", "09_enrollment_revision.sql", "11_command_lifecycle.sql", "12_command_observation.sql", "13_session_revision.sql", "14_device_session_revision.sql", "15_session_transfer_event.sql")) {
         $packaged = Join-Path $ServerDirectory "Database/Scripts/$script"
         $name = "GamingCafe.Api.Database.Migrations.$script"
         if (!(Test-Path -LiteralPath $packaged -PathType Leaf) -or !$hashes.ContainsKey($name)) {

@@ -369,7 +369,7 @@ function Live({ item, props }: { item: ArenaStation; props: Props }) {
         </button>
         <button
           className="secondary"
-          disabled={props.busy || !props.canDispatchCommands}
+          disabled={props.busy || session.awaitingCheckout}
           onClick={() => props.onChange("lock")}
         >
           {item.locked ? "Unlock" : "Lock"}

@@ -680,6 +680,7 @@ public class DeviceCommandService : IDeviceCommandService
     private readonly ILogRepository _logRepo;
     private readonly IHubContext<AgentHub>? _hubContext;
     private readonly AgentConnections? _connections;
+    internal Func<Device, CancellationToken, Task<string?>> WakeSender { get; set; } = SendWakeAsync;
 
     public DeviceCommandService(
         ICommandRepository commandRepo,
@@ -717,7 +718,7 @@ public class DeviceCommandService : IDeviceCommandService
         var wake = string.Equals(commandType, CommandTypes.Wake, StringComparison.OrdinalIgnoreCase);
         var connectionId = _connections?.Find(deviceId);
         var offline = !wake && (connectionId is null || _hubContext is null);
-        var error = wake ? await SendWakeAsync(device, ct) : offline ? "Device offline; command is queued until the agent reconnects." : null;
+        var error = wake ? await WakeSender(device, ct) : offline ? "Device offline; command is queued until the agent reconnects." : null;
         var dispatched = !offline && (!wake || error is null);
         var now = DateTime.UtcNow;
         var command = new DeviceCommand
@@ -846,17 +847,19 @@ public class DeviceCommandService : IDeviceCommandService
         if (command.CommandStatus != "DISPATCHED" &&
             (receipt || command.CommandStatus != "ACKNOWLEDGED" || !verifiedReceipt)) return false;
 
+        // JSONB requires a complete valid JSON value. Truncating an untrusted
+        // payload can turn it into invalid JSON and leave a command stuck.
+        if (ack.ResultPayload is { } payload)
+        {
+            if (payload.Length > 16_000) return false;
+            try { using var document = JsonDocument.Parse(payload); }
+            catch (JsonException) { return false; }
+        }
+
         command.CommandStatus = status;
-        if (receipt)
-        {
-            command.ErrorMessage = null;
-        }
-        else
-        {
-            command.CompletedAt = now;
-            command.ErrorMessage = ack.ErrorMessage is { Length: > 1000 } ? ack.ErrorMessage[..1000] : ack.ErrorMessage;
-            command.ResultPayload = ack.ResultPayload is { Length: > 16_000 } ? ack.ResultPayload[..16_000] : ack.ResultPayload;
-        }
+        command.CompletedAt = DateTime.UtcNow;
+        command.ErrorMessage = ack.ErrorMessage is { Length: > 1000 } ? ack.ErrorMessage[..1000] : ack.ErrorMessage;
+        command.ResultPayload = ack.ResultPayload;
 
         var applied = await _commandRepo.CompleteCommandAsync(command, new DeviceCommandLog
         {

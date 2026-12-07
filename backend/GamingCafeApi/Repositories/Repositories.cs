@@ -379,12 +379,12 @@ public class CommandRepository : ICommandRepository
             .ToListAsync(ct);
         foreach (var reservation in reservations)
         {
-            var scheduled = reservation.CommandStatus == "SCHEDULED";
-            reservation.CommandStatus = scheduled ? "UNKNOWN" : "EXPIRED";
+            var neverDispatched = reservation.CommandStatus == "PENDING";
+            reservation.CommandStatus = neverDispatched ? "EXPIRED" : "UNKNOWN";
             reservation.CompletedAt = now;
-            reservation.ErrorMessage = scheduled
-                ? "Scheduled power request was not physically confirmed before its reservation expired; outcome is unknown."
-                : "Command expired before an execution result was recorded.";
+            reservation.ErrorMessage = neverDispatched
+                ? "Command expired before dispatch."
+                : "Command was dispatched but its execution outcome was not confirmed before the deadline.";
             _db.DeviceCommandLogs.Add(new DeviceCommandLog { CommandId = reservation.Id, EventType = reservation.CommandStatus,
                 Details = reservation.ErrorMessage, EventTime = now });
         }
@@ -578,7 +578,7 @@ public class SessionRepository : ISessionRepository
         var reservation = await _db.DeviceCommands.AnyAsync(command => command.DeviceId == session.DeviceId &&
             command.ExpiresAt > now &&
             (command.CommandType == "SHUTDOWN" || command.CommandType == "RESTART" || command.CommandType == "SLEEP" || command.CommandType == "HIBERNATE") &&
-            (command.CommandStatus == "PENDING" || command.CommandStatus == "DISPATCHED" || command.CommandStatus == "ACKNOWLEDGED" || command.CommandStatus == "SCHEDULED"), ct);
+            (command.CommandStatus == "PENDING" || command.CommandStatus == "DISPATCHED" || command.CommandStatus == "SCHEDULED" || command.CommandStatus == "UNKNOWN"), ct);
         if (reservation)
             throw new InvalidOperationException("A disruptive power command is reserved for this PC; wait for its terminal outcome before starting a session.");
         await SaveSessionAsync(session, auditLog, ct);

@@ -42,7 +42,7 @@ public sealed class CommandJournal
                     previous.Reason != command.Reason || previous.ExpiresAtUtc != command.ExpiresAtUtc)
                     throw new InvalidDataException("Command ID was reused with different content.");
                 if (previous.Result != null) return previous.Result;
-                previous.Result = Failure(command, "Execution was interrupted; outcome is unknown and requires review.");
+                previous.Result = Unknown(command, "Execution was interrupted; outcome is unknown and requires review.");
                 await SaveAsync();
                 return previous.Result;
             }
@@ -59,7 +59,7 @@ public sealed class CommandJournal
                 if (entry.Result.CommandId != command.CommandId || entry.Result.DeviceId != command.DeviceId)
                     throw new InvalidDataException("Executor returned a mismatched acknowledgement.");
             }
-            catch (Exception) { entry.Result = Failure(command, "Command execution failed or its outcome is unknown."); }
+            catch (Exception) { entry.Result = Unknown(command, "Command execution was interrupted or could not be verified; outcome is unknown."); }
             await SaveAsync();
             return entry.Result;
         }
@@ -67,8 +67,8 @@ public sealed class CommandJournal
         finally { _gate.Release(); }
     }
 
-    private static CommandAckDto Failure(DeviceCommandDto command, string error) => new()
-    { CommandId = command.CommandId, DeviceId = command.DeviceId, Status = "FAILED", ErrorMessage = error, ExecutedAtUtc = DateTime.UtcNow };
+    private static CommandAckDto Unknown(DeviceCommandDto command, string error) => new()
+    { CommandId = command.CommandId, DeviceId = command.DeviceId, Status = "UNKNOWN", ErrorMessage = error, ExecutedAtUtc = DateTime.UtcNow };
 
     private async Task LoadAsync()
     {

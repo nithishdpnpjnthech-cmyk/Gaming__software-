@@ -103,6 +103,36 @@ public class AgentHub : Hub, IAgentHubServer
             _connections.Add(Context.ConnectionId, deviceId, Context.Abort);
             if (transaction != null) await transaction.CommitAsync(Context.ConnectionAborted);
 
+            // An authenticated reconnection observes the Agent online, but it
+            // cannot establish whether the previously sent packet caused it.
+            if (_db != null)
+            {
+                var observedAt = DateTime.UtcNow;
+                var wakes = await _db.DeviceCommands.Where(c => c.DeviceId == deviceId && c.CommandType == "WAKE" &&
+                    c.CommandStatus == "DISPATCHED" && c.DispatchedAt != null && c.DispatchedAt <= observedAt && c.ExpiresAt > observedAt)
+                    .ToListAsync(Context.ConnectionAborted);
+                foreach (var wake in wakes)
+                {
+                    wake.CommandStatus = "UNKNOWN";
+                    wake.CompletedAt = observedAt;
+                    wake.ErrorMessage = "Device reconnected after packet dispatch; the packet's effect cannot be verified.";
+                    _db.DeviceCommandLogs.Add(new DeviceCommandLog { CommandId = wake.Id, EventType = "UNKNOWN", Details = wake.ErrorMessage, EventTime = observedAt });
+                }
+                if (wakes.Count > 0)
+                {
+                    try
+                    {
+                        await _db.SaveChangesAsync(Context.ConnectionAborted);
+                        foreach (var wake in wakes)
+                            await Clients.Group("AdminDashboard").SendAsync("CommandAcknowledged", new { CommandId = wake.Id, DeviceId = deviceId });
+                    }
+                    catch (DbUpdateConcurrencyException)
+                    {
+                        _db.ChangeTracker.Clear(); // Another reconciliation won; never overwrite its result.
+                    }
+                }
+            }
+
             // Add to device-specific group
             await Groups.AddToGroupAsync(Context.ConnectionId, $"device_{deviceId}");
             await Groups.AddToGroupAsync(Context.ConnectionId, "AllDevices");
@@ -227,7 +257,7 @@ public class AgentHub : Hub, IAgentHubServer
                 entry.TimestampUtc == default || entry.DeviceCode is not { Length: > 0 and <= 128 } ||
                 entry.DurationSeconds < 0 ||
                 entry.EventType is not ("AUTH_SUCCESS" or "AUTH_FAILURE" or "AUTH_THROTTLED" or
-                    "ADMIN_RELOCK" or "MANUAL_RELOCK" or "TIMEOUT_RELOCK" or "COMPANION_DISCONNECTED" or "INTERRUPTED"))
+                    "ADMIN_RELOCK" or "MANUAL_RELOCK" or "TIMEOUT_RELOCK" or "COMPANION_DISCONNECTED" or "INTERRUPTED" or "ENROLLMENT_DENIED"))
                 throw new HubException("Invalid maintenance audit record.");
         }
 
@@ -322,6 +352,70 @@ public class AgentHub : Hub, IAgentHubServer
             ElapsedSeconds = session.ElapsedSeconds, RemainingSeconds = session.RemainingSeconds,
             StartTimeUtc = session.StartTimeUtc, EndTimeUtc = session.EndTimeUtc, PausedAtUtc = session.PausedAtUtc
         };
+    }
+
+    [Authorize(Roles = "Device")]
+    public async Task<OrderedSessionSnapshotDto> GetOrderedSessionSnapshot()
+    {
+        var claim = Context.User?.FindFirstValue("device_id") ?? Context.User?.FindFirstValue(ClaimTypes.NameIdentifier);
+        if (!Guid.TryParse(claim, out var deviceId))
+            throw new HubException("Device is not authorized.");
+        try { return await ReadOrderedSessionSnapshotAsync(deviceId); }
+        catch (Exception ex) when (ex is System.Data.Common.DbException or TimeoutException)
+        {
+            _logger.LogWarning("Ordered session state is temporarily unavailable ({ErrorType}).", ex.GetType().Name);
+            return new OrderedSessionSnapshotDto { DeviceId = deviceId, TemporarilyUnavailable = true };
+        }
+    }
+
+    private async Task<OrderedSessionSnapshotDto> ReadOrderedSessionSnapshotAsync(Guid deviceId)
+    {
+        if (await GetAuthorizedDeviceAsync(deviceId) is null)
+            throw new HubException("Device is not authorized.");
+        if (_db?.Database.IsNpgsql() != true) throw new HubException("Ordered sessions require PostgreSQL.");
+
+        var ct = Context.ConnectionAborted;
+        await _db.Database.OpenConnectionAsync(ct);
+        try
+        {
+            await using var command = _db.Database.GetDbConnection().CreateCommand();
+            command.CommandText = """
+                SELECT COALESCE(r.revision, 0), s.id, s.session_revision, s.customer_name,
+                       s.session_status, s.allocated_duration_minutes, s.start_time_utc,
+                       s.end_time_utc, s.paused_at_utc, statement_timestamp()
+                FROM devices d
+                LEFT JOIN device_session_revisions r ON r.device_id = d.id
+                LEFT JOIN LATERAL (
+                    SELECT * FROM gaming_sessions g WHERE g.device_id = d.id
+                    AND (g.session_status = 'PAUSED' OR
+                         (g.session_status = 'ACTIVE' AND g.end_time_utc > statement_timestamp()))
+                    ORDER BY g.created_at DESC LIMIT 1
+                ) s ON true WHERE d.id = @device
+                """;
+            var parameter = command.CreateParameter(); parameter.ParameterName = "device"; parameter.Value = deviceId;
+            command.Parameters.Add(parameter);
+            await using var reader = await command.ExecuteReaderAsync(ct);
+            if (!await reader.ReadAsync(ct)) throw new HubException("Device is unavailable.");
+            var result = new OrderedSessionSnapshotDto { DeviceId = deviceId, DeviceRevision = reader.GetInt64(0) };
+            if (!reader.IsDBNull(1))
+            {
+                var status = reader.GetString(4);
+                var deadline = reader.IsDBNull(7) ? (DateTime?)null : reader.GetDateTime(7);
+                var paused = reader.IsDBNull(8) ? (DateTime?)null : reader.GetDateTime(8);
+                var reference = status == "PAUSED" ? paused : reader.GetDateTime(9);
+                var remaining = deadline.HasValue && reference.HasValue
+                    ? (int)Math.Clamp(Math.Floor((deadline.Value - reference.Value).TotalSeconds), 0, int.MaxValue) : 0;
+                result.SessionRevision = reader.GetInt64(2);
+                result.Session = new ClientSessionNotificationDto
+                {
+                    SessionId = reader.GetGuid(1), DeviceId = deviceId, CustomerName = reader.GetString(3),
+                    SessionStatus = status, AllocatedDurationMinutes = reader.GetInt32(5), RemainingSeconds = remaining,
+                    StartTimeUtc = reader.IsDBNull(6) ? null : reader.GetDateTime(6), EndTimeUtc = deadline, PausedAtUtc = paused
+                };
+            }
+            return result;
+        }
+        finally { await _db.Database.CloseConnectionAsync(); }
     }
 
     [Authorize(Roles = "Device")]

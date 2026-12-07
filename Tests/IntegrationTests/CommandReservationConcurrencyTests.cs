@@ -10,6 +10,44 @@ namespace GamingCafe.IntegrationTests;
 public sealed class CommandReservationConcurrencyTests
 {
     [BranchFoundationFact]
+    public async Task Postgres_UnknownPowerOutcomeBlocksSessionUntilDeadline()
+    {
+        var config = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable(BranchFoundationMigrationTests.ConnectionVariable)!) { Pooling = false };
+        Assert.Contains(config.Host, new[] { "127.0.0.1", "localhost" });
+        Assert.StartsWith("gcms_branch_stage1_test_", config.Database, StringComparison.Ordinal);
+        var schema = $"power_unknown_{Guid.NewGuid():N}";
+        await using var admin = new NpgsqlConnection(config.ConnectionString);
+        await admin.OpenAsync();
+        await using (var create = new NpgsqlCommand($"CREATE SCHEMA {schema}", admin)) await create.ExecuteNonQueryAsync();
+        config.SearchPath = schema;
+        try
+        {
+            var options = new DbContextOptionsBuilder<GamingCafeDbContext>().UseNpgsql(config.ConnectionString).Options;
+            var deviceId = Guid.NewGuid();
+            var userId = Guid.NewGuid();
+            await using var db = new GamingCafeDbContext(options);
+            await db.Database.MigrateAsync();
+            db.Users.Add(new User { Id = userId, Username = "unknown-power-admin", PasswordHash = "test" });
+            db.Devices.Add(new Device { Id = deviceId, DeviceCode = "UNKNOWN-POWER-PC", DisplayName = "Test PC", RegistrationStatus = "APPROVED" });
+            var command = new DeviceCommand { DeviceId = deviceId, RequestedBy = userId, CommandType = "RESTART", CommandStatus = "UNKNOWN", RequestedAt = DateTime.UtcNow.AddMinutes(-2), ExpiresAt = DateTime.UtcNow.AddMinutes(5) };
+            db.DeviceCommands.Add(command);
+            await db.SaveChangesAsync();
+            var session = new GamingSession { DeviceId = deviceId, CustomerName = "Test", SessionStatus = "ACTIVE", PricingType = "HOURLY", AppliedRateName = "Test", AllocatedDurationMinutes = 30 };
+            var repo = new SessionRepository(db);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => repo.CreateSessionWithPowerCommandGuardAsync(session, new AuditLog { UserId = userId, Action = "SESSION_STARTED" }));
+            command.ExpiresAt = DateTime.UtcNow.AddSeconds(-1);
+            await db.SaveChangesAsync();
+            await repo.CreateSessionWithPowerCommandGuardAsync(session, new AuditLog { UserId = userId, Action = "SESSION_STARTED" });
+            Assert.Equal(1, await db.GamingSessions.CountAsync());
+        }
+        finally
+        {
+            await using var drop = new NpgsqlCommand($"DROP SCHEMA {schema} CASCADE", admin);
+            await drop.ExecuteNonQueryAsync();
+        }
+    }
+
+    [BranchFoundationFact]
     public async Task Postgres_ConcurrentSessionStartAndPowerReservation_AllowExactlyOne()
     {
         var config = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable(BranchFoundationMigrationTests.ConnectionVariable)!)
