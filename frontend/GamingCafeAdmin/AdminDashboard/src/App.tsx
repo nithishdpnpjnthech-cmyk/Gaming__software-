@@ -474,10 +474,6 @@ function Dashboard() {
       {data && !query.isError && connection !== "Connected" && (
         <p role="status">Live updates are unavailable. Dashboard data still refreshes through the API.</p>
       )}
-      {data && query.isError && <div className="row">
-        <p role="status">Dashboard data is stale. Showing the last successful update.</p>
-        <button className="secondary" disabled={query.isFetching} onClick={() => void query.refetch()}>Retry</button>
-      </div>}
       {data && canStart && starting && (
         <StartForm data={data} close={() => setStarting(false)} />
       )}
@@ -533,7 +529,7 @@ function Dashboard() {
                 error={query.isError}
                 errorDetail={loadError?.correlationId
                   ? `Dashboard data is unavailable. ${loadError.message} (Reference ${loadError.correlationId})`
-                  : loadError && `Dashboard data is unavailable. ${loadError.message}. Try again.`}
+                  : loadError && `Dashboard data is unavailable. ${loadError.message.replace(/\.+$/, "")}. Try again.`}
                 retry={() => void query.refetch()}
               />
             }

@@ -1,4 +1,6 @@
-# PC-only Gaming Floor - mock data audit and evidence
+# J02 - Connect the Gaming Floor to real PC and session data
+
+Jira: J02 sub-task (Jagadesh), due 7 Dec 2026.
 
 Branch: Dev-jag. Date: 7 Dec 2026.
 
@@ -49,9 +51,33 @@ New tests map to the acceptance criteria:
 
 Note: `DeviceFlowHttpTests.ExpiredDelivery_IsNotExecuted_AndIsReportedInHistory` failed once in a full run and passed 3/3 on re-run. It is a command expiry timing test, not related to this change.
 
-Not done yet: manual check in the browser with the API stopped and with an empty database (needs the local DB on the latest migrations).
+## 4. Browser evidence (same build)
 
-## 4. Coordination needed
+All screenshots are from one build: Dev-jag at 95fe760 plus the error text fix in this commit, frontend dev server and backend run from the same checkout. The backend ran against disposable databases on the local test PostgreSQL (port 55439), never the real `gamingcafe_gcms`.
+
+Setup:
+- `gcms_j02_empty`: all 11 migrations + `Database/Seeds`. 0 devices, 0 stations, 0 sessions, 0 payments.
+- `gcms_j02_evidence`: same start, then 3 PCs registered the way the client agent does it (own RSA certificate, `POST /api/devices/register`), approved by admin in the UI, PC-01 and PC-02 signed in with the certificate challenge and sent heartbeats to `/hubs/agent`. PC-03 never connected. PC-02 put in maintenance, a 60 min guest session started on PC-01 from the floor.
+
+| # | Screenshot | Shows |
+| --- | --- | --- |
+| 1 | `J02_Evidence/01_empty_db_floor_top.jpg` | Empty DB: all counts 0, no type filter, no PS5/Xbox |
+| 2 | `J02_Evidence/02_empty_db_floor_no_pcs.jpg` | Empty DB: "No PCs registered", summary "No PCs registered yet.", ₹0.00 |
+| 3 | `J02_Evidence/03_empty_db_dashboard_zero.jpg` | Empty DB dashboard: ₹0.00, 0 active, 0 free, "0 registered · 0 online · 0 offline · 0 pending" |
+| 4 | `J02_Evidence/04_pending_pcs_not_on_floor.jpg` | 3 pending PCs only in Pending approvals, floor still "No PCs registered" |
+| 5 | `J02_Evidence/05_live_floor_plan.jpg` | Live: one "Gaming PCs" zone, PC-01 In Use 60m, PC-02 Maintenance, PC-03 Offline |
+| 6 | `J02_Evidence/06_live_cards_states_apart.jpg` | Live cards: Status, Connection and Session shown separately |
+| 7 | `J02_Evidence/07_live_list_states_apart.jpg` | Live list: Status / Connection / Session columns, no Type or Rate |
+| 8 | `J02_Evidence/08_live_dashboard_real_metrics.jpg` | Live dashboard: 1 active session, 3 registered · 2 online · 1 offline |
+| 9 | `J02_Evidence/09_api_disconnected_error.jpg` | API stopped while on the floor: "Could not load the data" + Retry, SignalR Offline, no PCs shown |
+
+Found during the browser check and fixed in this commit:
+- After a failed refresh the old banner still said "Dashboard data is stale. Showing the last successful update." even though the app now shows the error instead. Banner removed.
+- Error text had a double full stop ("error.. Try again.").
+
+Found, not changed (separate issue): reloading the page while the API is down logs the user out, because `src/contexts/AuthContext.tsx` removes the token when `/auth/me` fails for any reason, not only 401.
+
+## 5. Coordination needed
 
 | Owner | Item |
 | --- | --- |
