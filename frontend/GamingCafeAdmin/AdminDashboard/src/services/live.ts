@@ -2,13 +2,13 @@ import { deviceOperationsKeys } from "./device-operations";
 import { devices } from "../../../src/services/devices";
 import { routes } from "../../../src/services/routes";
 import { useToasts } from "../../../shared-ui/src/store";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import type { HubConnection } from "@microsoft/signalr";
 import { getSignalRConnection, paymentEvents, startSignalR, subscribeSignalRState } from "../../../src/services/signalr";
 import { apiClient } from "../../../src/services/api";
 import type { DashboardSummary, Device, GamingSession } from "../../../src/types";
-import type { Cafe, Session } from "../types";
+import type { Cafe, Session, StationType } from "../types";
 import { floorLayout } from "../../../shared-ui/src/floor";
 import axios from "axios";
 
@@ -28,7 +28,7 @@ export const refreshEvents = [
 export const REFRESH_EVERY_MS = 3000;
 
 type HeartbeatEvent = { deviceId?: string; timestamp?: string };
-type ActiveSessionEvent = { id: string; sessionStatus?: string; endTimeUtc?: string | null };
+type ActiveSessionEvent = { id: string; sessionStatus?: string; endTimeUtc?: string | null; remainingSeconds?: number };
 
 /**
  * A heartbeat only moves the station's "last heartbeat" time, so patch it into the
@@ -65,6 +65,8 @@ export function activeSessionsChanged(cafe: Cafe, active: ActiveSessionEvent[]) 
     const mine = byId.get(next.id);
     if (!mine) return true;
     if ((next.sessionStatus === "PAUSED") !== (mine.state === "Paused")) return true;
+    if (next.sessionStatus === "PAUSED" && typeof next.remainingSeconds === "number" &&
+        mine.remaining !== next.remainingSeconds * 1000) return true;
     const ends = next.endTimeUtc ? Date.parse(next.endTimeUtc) : NaN;
     return !Number.isNaN(ends) && Math.abs(ends - mine.ends) > 1000;
   });
@@ -197,8 +199,30 @@ export function useLiveUpdates() {
 type Customer = { id: string; name: string; phone: string | null; isActive: boolean; createdAtUtc: string };
 const epoch = (iso?: string) => { const ms = iso ? Date.parse(iso) : NaN; return Number.isNaN(ms) ? undefined : ms; };
 
+// Station rows from /api/stations. A station links one approved device to its floor name and type.
+interface StationRecord {
+  id: string;
+  deviceId: string | null;
+  code: string;
+  displayName: string;
+  stationType: string;
+  isActive: boolean;
+}
+
+const stationTypeLabels: Record<string, StationType> = {
+  PC_STANDARD: "PC",
+  PC_HIGH_END: "PC",
+  PS5: "PS5",
+  XBOX: "Xbox",
+  VIP: "VIP room",
+};
+
+export function floorType(stationType: string | undefined): StationType {
+  return (stationType && stationTypeLabels[stationType]) || "PC";
+}
+
 export async function loadLiveCafe(data: Cafe): Promise<Cafe> {
-  const [devices, sessions, active, customers, summary, payments, settings] = await Promise.all([
+  const [devices, sessions, active, customers, summary, payments, settings, stationList] = await Promise.all([
     apiClient.get<Device[]>("/devices"),
     apiClient.get<GamingSession[]>("/sessions", { params: { limit: 100 } }),
     apiClient.get<GamingSession[]>("/sessions/active"),
@@ -207,7 +231,14 @@ export async function loadLiveCafe(data: Cafe): Promise<Cafe> {
     apiClient.get<{ time: string; amount: number }[]>("/dashboard/session-payments"),
     // Only used to warn when the GST rate is missing; a failure here must not hide the dashboard.
     apiClient.get<Record<string, string>>("/settings").catch(() => ({ data: undefined })),
+    // Older servers have no stations API; the floor then falls back to device names.
+    apiClient.get<StationRecord[]>("/stations").catch(() => ({ data: [] as StationRecord[] })),
   ]);
+  const stationByDevice = new Map(
+    (Array.isArray(stationList.data) ? stationList.data : [])
+      .filter(station => station.isActive && station.deviceId)
+      .map(station => [station.deviceId as string, station]),
+  );
   const all = new Map([...sessions.data, ...active.data].map(session => [session.id, session]));
   const maintenanceStations = new Set((summary.data.devices ?? []).filter(device => device.isInMaintenance).map(device => device.id));
   const records: Session[] = [...all.values()].map(session => ({
@@ -223,8 +254,8 @@ export async function loadLiveCafe(data: Cafe): Promise<Cafe> {
   }));
   const stations: Cafe["stations"] = devices.data.filter(device => device.registrationStatus === "APPROVED").map(device => ({
     id: device.id,
-    name: device.displayName || device.deviceCode,
-    type: "PC",
+    name: stationByDevice.get(device.id)?.displayName || device.displayName || device.deviceCode,
+    type: floorType(stationByDevice.get(device.id)?.stationType),
     status: (device.isMaintenance || maintenanceStations.has(device.id)) ? "Maintenance" : !device.isOnline ? "Offline" : records.some(s => s.station === device.id && s.state !== "Ended") ? "In Use" : "Available",
     connection: {
       online: device.isOnline === true,
@@ -240,8 +271,21 @@ export async function loadLiveCafe(data: Cafe): Promise<Cafe> {
   const assigned = new Set(saved.flatMap(zone => zone.rows.flatMap(row => row.seats.filter((id): id is string => id !== null && stationIds.has(id)))));
   const layout = saved.map(zone => ({ ...zone, rows: zone.rows.map(row => ({ ...row, seats: row.seats.map(id => id && stationIds.has(id) ? id : null) })) }));
   const unassigned = stations.filter(station => !assigned.has(station.id));
+  const serverSettings = settings.data && typeof settings.data === "object" && !Array.isArray(settings.data)
+    ? settings.data
+    : undefined;
+  // Settings values are stored JSON encoded ("\"Cafe\"", "\"18\"").
+  const setting = (key: string) => serverSettings?.[key]?.replace(/"/g, "").trim();
+  const taxText = setting("billing.tax_percent");
+  const taxPercent = taxText ? Number(taxText) : NaN;
   return {
     ...data,
+    // Only server values; never fall back to settings kept in the browser.
+    settings: {
+      business: setting("cafe_name") || "",
+      hours: "", coupon: "", discount: 0, stationGroups: "", alerts: false,
+      tax: Number.isFinite(taxPercent) ? taxPercent : 0,
+    },
     liveSummary: summary.data,
     // undefined = unknown (settings could not be read); false = no rate, sessions cannot be priced.
     taxRateSet: settings.data && typeof settings.data === "object" && !Array.isArray(settings.data)
@@ -265,10 +309,6 @@ export async function loadLiveCafe(data: Cafe): Promise<Cafe> {
     activity: [],
     activityTimes: [],
     lastBackup: undefined,
-    settings: {
-      business: typeof settings.data?.cafe_name === "string" ? settings.data.cafe_name.replace(/^"|"$/g, "") : "",
-      hours: "", tax: 0, coupon: "", discount: 0, stationGroups: "", alerts: false,
-    },
     stations,
     floorLayout: [...layout, ...floorLayout(unassigned).filter(zone => zone.rows.length > 0).map(zone => ({ ...zone, id: `live-${zone.id}` }))],
     sessions: records,
@@ -289,10 +329,13 @@ export function useSessionAction() {
   const cache = useQueryClient();
   const notify = useToasts(s => s.notify);
   const [busy, setBusy] = useState(false);
+  const submitting = useRef(false);
   async function act(path: string, payload?: object, onSuccess?: () => void) {
     return run(() => apiClient.post(path, payload), onSuccess);
   }
   async function run(request: () => Promise<unknown>, onSuccess?: () => void) {
+    if (submitting.current) return;
+    submitting.current = true;
     setBusy(true);
     try {
       await request();
@@ -304,6 +347,7 @@ export function useSessionAction() {
       const message = typeof body?.message === "string" ? body.message : validation || (typeof body?.title === "string" ? body.title : "The action could not be completed. Check your permissions and station state.");
       notify(message);
     } finally {
+      submitting.current = false;
       setBusy(false);
     }
   }

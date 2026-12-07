@@ -213,6 +213,7 @@ public class DeviceCommand
 
 public class DeviceCommandLog
 {
+    public const string AgentReceipt = "Agent confirmed receipt before execution.";
     public long Id { get; set; }
     public Guid CommandId { get; set; }
     public DeviceCommand? Command { get; set; }

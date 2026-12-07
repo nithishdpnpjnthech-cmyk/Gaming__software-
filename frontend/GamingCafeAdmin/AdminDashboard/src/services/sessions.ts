@@ -11,6 +11,12 @@ import {
   type EndPayload,
 } from "./session-billing";
 export { minute };
+
+export function hasLiveSessionTime(session: Session, now = Date.now()) {
+  return !session.awaitingCheckout && (session.state === "Paused"
+    ? Number.isFinite(session.remaining) && (session.remaining ?? 0) > 0
+    : session.state === "Active" && Number.isFinite(session.ends) && session.ends > now);
+}
 export const activeFor = (data: Cafe, station: string) =>
   data.sessions.find((s) => s.station === station && s.state !== "Ended");
 export const mayStartSession = (role?: Role) => role === "Owner" || role === "Manager";

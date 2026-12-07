@@ -379,6 +379,35 @@ public class AgentWorkerService : BackgroundService
 
         _hubConnection = connection;
 
+        async Task ReportCommandAsync(CommandAckDto acknowledgement, CancellationToken cancellationToken)
+        {
+            try
+            {
+                if (connection.State == HubConnectionState.Connected)
+                {
+                    await connection.InvokeAsync("AcknowledgeCommand", acknowledgement, cancellationToken);
+                    return;
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "SignalR acknowledgement failed for {CommandId}", acknowledgement.CommandId);
+            }
+
+            try
+            {
+                if (_currentJwtToken is { } token &&
+                    await _apiClient.AcknowledgeCommandAsync(acknowledgement, token, cancellationToken))
+                    return;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "HTTP acknowledgement failed for {CommandId}", acknowledgement.CommandId);
+            }
+
+            _logger.LogWarning("Acknowledgement could not be delivered for {CommandId}", acknowledgement.CommandId);
+        }
+
         // Register handlers for server-dispatched commands
         connection.On<DeviceCommandDto>("ReceiveCommand", async cmd =>
         {
@@ -393,23 +422,37 @@ public class AgentWorkerService : BackgroundService
             {
                 ack = await _commandJournal.ExecuteOnceAsync(cmd, async () =>
                 {
-                if (!string.Equals(cmd.CommandType, CommandTypes.GetStatus, StringComparison.OrdinalIgnoreCase))
-                    return await _commandExecutor.ExecuteCommandAsync(cmd);
-                var result = new CommandAckDto { CommandId = cmd.CommandId, DeviceId = cmd.DeviceId, ExecutedAtUtc = DateTime.UtcNow,
-                    ResultPayload = BuildStatusObservation(cmd.DeviceId, connection) };
-                try
-                {
-                    bool accepted = await SendHeartbeatAsync(connection, cmd.DeviceId, ct);
-                    result.Status = accepted ? "SUCCEEDED" : "FAILED";
-                    if (!accepted) result.ErrorMessage = "Server rejected the status report.";
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning(ex, "Status refresh failed for {CommandId}.", cmd.CommandId);
-                    result.Status = "FAILED";
-                    result.ErrorMessage = "Unable to send status to server.";
-                }
-                return result;
+                    using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                    {
+                        deadline.CancelAfter(TimeSpan.FromSeconds(2));
+                        await ReportCommandAsync(new CommandAckDto
+                        {
+                            CommandId = cmd.CommandId,
+                            DeviceId = cmd.DeviceId,
+                            Status = "ACKNOWLEDGED"
+                        }, deadline.Token);
+                    }
+
+                    if (!string.Equals(cmd.CommandType, CommandTypes.GetStatus, StringComparison.OrdinalIgnoreCase))
+                        return await _commandExecutor.ExecuteCommandAsync(cmd);
+                    if (cmd.ExpiresAtUtc <= DateTime.UtcNow)
+                        return new CommandAckDto { CommandId = cmd.CommandId, DeviceId = cmd.DeviceId, Status = "EXPIRED" };
+
+                    var result = new CommandAckDto { CommandId = cmd.CommandId, DeviceId = cmd.DeviceId, ExecutedAtUtc = DateTime.UtcNow,
+                        ResultPayload = BuildStatusObservation(cmd.DeviceId, connection) };
+                    try
+                    {
+                        bool accepted = await SendHeartbeatAsync(connection, cmd.DeviceId, ct);
+                        result.Status = accepted ? "SUCCEEDED" : "FAILED";
+                        if (!accepted) result.ErrorMessage = "Server rejected the status report.";
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogWarning(ex, "Status refresh failed for {CommandId}.", cmd.CommandId);
+                        result.Status = "FAILED";
+                        result.ErrorMessage = "Unable to send status to server.";
+                    }
+                    return result;
                 });
             }
             catch (Exception ex)
@@ -417,30 +460,7 @@ public class AgentWorkerService : BackgroundService
                 _logger.LogError(ex, "Command journal failed; command {CommandId} will not be executed or acknowledged.", cmd.CommandId);
                 return;
             }
-            try
-            {
-                if (connection.State == HubConnectionState.Connected)
-                {
-                    await connection.InvokeAsync("AcknowledgeCommand", ack);
-                    return;
-                }
-            }
-            catch (Exception ex)
-            {
-                _logger.LogDebug(ex, "SignalR acknowledgement failed for {CommandId}", cmd.CommandId);
-            }
-
-            try
-            {
-                if (_currentJwtToken is { } token && await _apiClient.AcknowledgeCommandAsync(ack, token, ct))
-                    return;
-            }
-            catch (Exception ex)
-            {
-                _logger.LogDebug(ex, "HTTP acknowledgement failed for {CommandId}", cmd.CommandId);
-            }
-
-            _logger.LogWarning("Acknowledgement could not be delivered for {CommandId}", cmd.CommandId);
+            await ReportCommandAsync(ack, ct);
         });
 
         // Gaming Session lifecycle notifications

@@ -134,7 +134,9 @@ describe('Session Manager', () => {
       '/sessions/extension-requests/pending': [extension], '/sessions/calculate-price': { totalAmount: 50 },
     };
     vi.mocked(apiClient.get).mockImplementation(async (path: string) => {
-      const data = path in responses ? responses[path] : [];
+      const current = Array.isArray(responses['/sessions/active']) ? responses['/sessions/active'] as Array<typeof activeSession> : [];
+      const data = path in responses ? responses[path] :
+        current.find(session => path === '/sessions/' + session.id) ?? [];
       if (data instanceof Error) throw data;
       return { data };
     });
@@ -381,6 +383,59 @@ describe('Session Manager', () => {
     await waitFor(() => expect(screen.queryByRole('button', { name: 'Confirm & Extend' })).not.toBeInTheDocument());
   });
 
+  it.each(['expired deadline', 'EXPIRED', 'COMPLETED', 'TERMINATED', 'refresh failure'])(
+    'does not dispatch Extend when the confirmation snapshot reports %s',
+    async outcome => {
+      responses['/sessions/sess-1'] = outcome === 'refresh failure' ? new Error('Session refresh failed')
+        : { ...activeSession, ...(outcome === 'expired deadline'
+          ? { endTimeUtc: new Date(Date.now() - 1000).toISOString() }
+          : { sessionStatus: outcome }) };
+      renderSessions();
+      fireEvent.click(await screen.findByRole('button', { name: /^Extend$/ }));
+      const confirm = screen.getByRole('button', { name: 'Confirm & Extend' });
+      await waitFor(() => expect(confirm).toBeEnabled());
+      fireEvent.click(confirm);
+      expect(await screen.findByRole('alert')).toHaveTextContent(
+        outcome === 'refresh failure' ? 'Session refresh failed' : 'This session can no longer be changed',
+      );
+      expect(apiClient.post).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['PAUSED', 'COMPLETED', 'TERMINATED'])(
+    'revalidates End against %s, including a paused session with no playable time',
+    async sessionStatus => {
+      responses['/sessions/sess-1'] = { ...activeSession, sessionStatus, remainingSeconds: 0 };
+      renderSessions();
+      fireEvent.click(await screen.findByRole('button', { name: 'End' }));
+      if (sessionStatus === 'PAUSED') {
+        await waitFor(() => expect(apiClient.post).toHaveBeenCalledWith('/sessions/sess-1/end', undefined));
+      } else {
+        expect(await screen.findByRole('alert')).toHaveTextContent('This session can no longer be changed');
+        expect(apiClient.post).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it('allows Extend when confirmation finds a paused session with remaining time', async () => {
+    responses['/sessions/sess-1'] = { ...activeSession, sessionStatus: 'PAUSED', remainingSeconds: 10 };
+    vi.mocked(apiClient.post).mockResolvedValue({ data: {} });
+    renderSessions();
+    fireEvent.click(await screen.findByRole('button', { name: /^Extend$/ }));
+    const confirm = screen.getByRole('button', { name: 'Confirm & Extend' });
+    await waitFor(() => expect(confirm).toBeEnabled());
+    fireEvent.click(confirm);
+    await waitFor(() => expect(apiClient.post).toHaveBeenCalledWith('/sessions/sess-1/extend', { additionalMinutes: 30 }));
+  });
+
+  it('prevents Pause if the session became paused since the displayed snapshot', async () => {
+    responses['/sessions/sess-1'] = { ...activeSession, sessionStatus: 'PAUSED' };
+    renderSessions();
+    fireEvent.click(await screen.findByRole('button', { name: 'Pause' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('This session can no longer be changed');
+    expect(apiClient.post).not.toHaveBeenCalled();
+  });
+
   it('counts down to the server deadline, freezes when paused, resumes, extends, and expires', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-12-05T12:00:00Z'));
@@ -425,10 +480,30 @@ describe('Session Manager', () => {
     vi.setSystemTime(Date.parse(extended.endTimeUtc));
     await advance(1000);
     expect(screen.getByText('00:00:00')).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Pause' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /^Extend$/ })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'End' })).toBeEnabled();
     responses['/sessions/active'] = [];
     act(() => { hubHandlers.get('ActiveSessionsUpdated')!([]); });
     await advance(10);
     expect(screen.getByText('No active sessions.')).toBeVisible();
+  });
+
+  it('keeps the server countdown across a browser remount and a second view', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-05T12:00:00Z'));
+    responses['/sessions/active'] = [{ ...activeSession, remainingSeconds: 3600,
+      endTimeUtc: new Date(Date.now() + 20_000).toISOString() }];
+    const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+    renderSessions();
+    await advance(10);
+    expect(screen.getByText('00:00:20')).toBeInTheDocument();
+    await advance(5000);
+    cleanup();
+    renderSessions();
+    renderSessions();
+    await advance(10);
+    expect(screen.getAllByText('00:00:15')).toHaveLength(2);
   });
 
   it('hides legacy and shell Start Session from Staff even through the legacy new-session link', async () => {
@@ -471,7 +546,30 @@ describe('Session Manager', () => {
     expect(dialog.getByText(/issues an unpaid invoice/)).toBeInTheDocument();
     expect(dialog.queryByText('Payment received')).not.toBeInTheDocument();
     fireEvent.click(dialog.getByRole('button', { name: 'Save' }));
-    expect(apiClient.post).toHaveBeenCalledWith('/sessions/sess-1/extend', { additionalMinutes: 30 });
+    await waitFor(() => expect(apiClient.post).toHaveBeenCalledWith('/sessions/sess-1/extend', { additionalMinutes: 30 }));
+    expect(apiClient.get).toHaveBeenCalledWith('/sessions/sess-1');
+  });
+
+  it('disables expired time changes in legacy Sessions while leaving End available', async () => {
+    localStorage.setItem('gcms_token', 'test-token');
+    useShellAuth.getState().signIn('admin', 'Manager');
+    responses['/sessions/active'] = [{ ...activeSession, endTimeUtc: new Date(Date.now() - 1000).toISOString() }];
+    renderSessions({ app: true, path: '/sessions' });
+    expect(await screen.findByRole('button', { name: 'Pause' })).toBeDisabled();
+    for (const button of screen.getAllByRole('button', { name: 'Extend' })) expect(button).toBeDisabled();
+    expect(screen.getAllByRole('button', { name: 'End session' }).every(button => !(button as HTMLButtonElement).disabled)).toBe(true);
+  });
+
+  it('rechecks legacy checkout after confirmation and keeps the server error visible', async () => {
+    localStorage.setItem('gcms_token', 'test-token');
+    useShellAuth.getState().signIn('admin', 'Manager');
+    responses['/sessions/sess-1'] = new Error('Session refresh failed');
+    renderSessions({ app: true, path: '/sessions' });
+    fireEvent.click(await screen.findByRole('button', { name: 'End session' }));
+    const dialog = within(await screen.findByRole('dialog', { name: 'End session' }));
+    fireEvent.click(dialog.getByRole('button', { name: 'Confirm and end' }));
+    expect(await dialog.findByRole('alert')).toHaveTextContent('Session refresh failed');
+    expect(apiClient.post).not.toHaveBeenCalled();
   });
 
   function openHistory() {
@@ -539,6 +637,19 @@ describe('Session Manager', () => {
     await act(async () => { rejectInitial(new Error('Unfiltered request finished late')); });
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     expect(screen.getByRole('combobox', { name: 'Lifecycle status' })).toHaveValue('CREATED');
+  });
+
+  it('filters station cards by device code and session state', async () => {
+    responses['/sessions/active'] = [activeSession];
+    renderSessions();
+    expect(await screen.findByText('Station 1')).toBeVisible();
+    const search = screen.getByRole('searchbox', { name: 'Find station' });
+    fireEvent.change(search, { target: { value: 'pc-01' } });
+    expect(screen.queryByText('Station 2')).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('Session state'), { target: { value: 'PAUSED' } });
+    expect(screen.getByText('No stations match these filters.')).toBeVisible();
+    fireEvent.change(screen.getByLabelText('Session state'), { target: { value: 'ACTIVE' } });
+    expect(screen.getByText('Station 1')).toBeVisible();
   });
 
   it('keeps Active sessions usable after filtering History', async () => {

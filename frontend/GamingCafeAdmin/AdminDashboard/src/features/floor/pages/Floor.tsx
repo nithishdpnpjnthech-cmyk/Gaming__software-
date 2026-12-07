@@ -1,4 +1,5 @@
 import { commands } from "../../../../../src/services/commands";
+import { verifySessionAction } from "../../../../../src/services/session-actions";
 import { apiClient } from "../../../../../src/services/api";
 import { arenaApi } from "../../../services/modulesApi";
 import { useSessionAction } from "../../../services/live";
@@ -17,6 +18,8 @@ import {
   activeFor,
   cleanExpired,
   mayStartSession,
+  hasLiveSessionTime,
+  mayManageSessions,
   pauseSession,
   resumeSession,
   start,
@@ -87,7 +90,7 @@ export function Floor({ data }: { data: Cafe }) {
   const openCheckout = useSessionCheckout((s) => s.open);
   const stop = (sessionId: string) => openCheckout([sessionId]);
   const { save, busy: localBusy } = useCafeUpdate();
-  const { act, run, busy: liveBusy } = useSessionAction();
+  const { run, busy: liveBusy } = useSessionAction();
   const busy = localBusy || liveBusy;
   const station = data.stations.find((s) => s.id === id);
   const session = activeFor(data, id);
@@ -109,7 +112,12 @@ export function Floor({ data }: { data: Cafe }) {
       }, close);
       return;
     }
-    void act("/sessions/" + session.id + (session.state === "Paused" ? "/resume" : "/pause"), undefined, close);
+    if (!mayManageSessions() || !hasLiveSessionTime(session)) return;
+    const action = session.state === "Paused" ? "resume" : "pause";
+    void run(async () => {
+      await verifySessionAction(session.id, action);
+      return apiClient.post("/sessions/" + session.id + "/" + action);
+    }, close);
   }
 
   const zones = serverLayout.data ? layoutRows(serverLayout.data, data.stations.map(s => s.id)) : data.floorLayout ?? floorLayout(data.stations);
@@ -179,7 +187,12 @@ export function Floor({ data }: { data: Cafe }) {
     slot,
     total: Math.round(subtotal * (100 + data.settings.tax)) / 100,
   };
-  const typed = items.filter((s) => type === "All" || s.type === type);
+  // Only offer types that exist on this floor; a type that disappears falls back to All.
+  const presentTypes = stationTypes.filter(
+    (value) => value === "All" || data.stations.some((s) => s.type === value),
+  );
+  const activeType = presentTypes.includes(type) ? type : "All";
+  const typed = items.filter((s) => activeType === "All" || s.type === activeType);
   const visible = typed.filter((s) => status === "All" || s.status === status);
   function clear() {
     setExtra([]);
@@ -293,15 +306,7 @@ export function Floor({ data }: { data: Cafe }) {
     <div className="arena-page stack">
       <PageHeading
         title="Live floor map"
-        description="Arena layout, live sessions and reservations."
-        actions={
-          (role === "Owner" || role === "Manager") &&
-          !editing && (
-            <button className="secondary" onClick={() => setEditing(true)}>
-              Floor layout editor
-            </button>
-          )
-        }
+        description="Live stations and sessions from the server."
       />
       {editing ? (
         data.liveSummary ? <ServerLayoutEditor selectedId={selectedLayout} onSelect={setChosenLayout} close={() => setEditing(false)} /> : <LayoutEditor data={data} close={() => setEditing(false)} />
@@ -350,26 +355,21 @@ export function Floor({ data }: { data: Cafe }) {
             </div>
             <div className="row spread">
               <div className="row arena-chips" aria-label="Station type">
-                {stationTypes.map((value) => (
+                {presentTypes.map((value) => (
                   <button
                     key={value}
                     className="secondary"
-                    aria-pressed={type === value}
+                    aria-pressed={activeType === value}
                     onClick={() => setType(value)}
                   >
-                    {value === "VIP room" ? "VIP" : value}
+                    {value === "VIP room" ? "VIP" : value}{" "}
+                    <small>
+                      {value === "All"
+                        ? data.stations.length
+                        : data.stations.filter((s) => s.type === value).length}
+                    </small>
                   </button>
                 ))}
-              </div>
-              <div className="row">
-                <button
-                  className="secondary"
-                  aria-pressed={groupMode}
-                  onClick={() => setGroupMode(!groupMode)}
-                >
-                  Group select
-                </button>
-                <ArenaSlot value={slot} onChange={setSlot} />
               </div>
             </div>
             <div className="row arena-chips" aria-label="Station status filter">

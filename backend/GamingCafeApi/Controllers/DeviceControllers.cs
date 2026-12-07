@@ -449,6 +449,8 @@ public class DeviceCommandsController : ControllerBase
             c.RequestedAt,
             c.ExpiresAt,
             c.DispatchedAt,
+            AcknowledgedAt = c.CommandLogs.Where(log => log.EventType == "ACKNOWLEDGED" && log.Details == DeviceCommandLog.AgentReceipt)
+                .Select(log => (DateTime?)log.EventTime).Min(),
             c.CompletedAt,
             c.ErrorMessage,
             c.ResultPayload,
@@ -671,7 +673,10 @@ public class HealthController : ControllerBase
 public class BulkDeviceCommandsController(IDeviceCommandService commandService) : ControllerBase
 {
     public record BulkDispatchRequest(Guid[] DeviceIds, string CommandType, string? Reason, int ExpirySeconds = 300);
-    public record BulkDispatchResult(Guid DeviceId, Guid? CommandId, string? CommandStatus, string? Message);
+    public record BulkDispatchResult(Guid DeviceId, Guid? CommandId, string? CommandStatus, string? Message)
+    {
+        public DateTime? ExpiresAt { get; init; }
+    }
 
     [HttpPost("dispatch-bulk")]
     public async Task<IActionResult> DispatchBulk([FromBody] BulkDispatchRequest request)
@@ -697,7 +702,7 @@ public class BulkDeviceCommandsController(IDeviceCommandService commandService) 
                     deviceId, adminId, request.CommandType, request.Reason, request.ExpirySeconds);
                 results.Add(command is null
                     ? new(deviceId, null, null, "Dispatch could not be confirmed.")
-                    : new(deviceId, command.Id, command.CommandStatus, command.ErrorMessage));
+                    : new(deviceId, command.Id, command.CommandStatus, command.ErrorMessage) { ExpiresAt = command.ExpiresAt });
             }
             catch (InvalidOperationException ex)
             {

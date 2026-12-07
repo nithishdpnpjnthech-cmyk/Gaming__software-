@@ -23,7 +23,7 @@ public sealed class CommandLifecycleBackgroundService(IServiceScopeFactory scope
                 var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
                 var now = DateTime.UtcNow;
                 var stale = await db.DeviceCommands.Where(command => command.ExpiresAt <= now &&
-                    (command.CommandStatus == "PENDING" || command.CommandStatus == "DISPATCHED" || command.CommandStatus == "SCHEDULED"))
+                    (command.CommandStatus == "PENDING" || command.CommandStatus == "DISPATCHED" || command.CommandStatus == "ACKNOWLEDGED" || command.CommandStatus == "SCHEDULED"))
                     .OrderBy(command => command.ExpiresAt).Take(100).ToListAsync(stoppingToken);
                 foreach (var command in stale)
                 {
@@ -32,7 +32,7 @@ public sealed class CommandLifecycleBackgroundService(IServiceScopeFactory scope
                     command.CompletedAt = now;
                     command.ErrorMessage = wasScheduled
                         ? "Scheduled power request was not physically confirmed before its reservation expired; outcome is unknown."
-                        : "Command expired before execution or acknowledgement.";
+                        : "Command expired before an execution result was recorded.";
                     db.DeviceCommandLogs.Add(new DeviceCommandLog { CommandId = command.Id, EventType = command.CommandStatus,
                         Details = command.ErrorMessage, EventTime = now });
                 }

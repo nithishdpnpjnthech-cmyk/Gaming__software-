@@ -101,9 +101,18 @@ function AuditTable({ entries }: { entries: AuditLog[] }) {
 const commandProgress = new Map([
   ["PENDING", "Command queued."],
   ["DISPATCHED", "Dispatch attempted. Waiting for a device outcome."],
+
   ["SCHEDULED", "Power action scheduled. Physical completion is unconfirmed."],
   ["UNKNOWN", "Execution outcome is unconfirmed."],
 ]);
+
+function commandProgressText(status: string, acknowledgedAt?: string | null) {
+  if (status === "ACKNOWLEDGED") {
+    return acknowledgedAt ? "Agent receipt confirmed. Waiting for the execution outcome."
+      : "Acknowledgement recorded without verified Agent receipt.";
+  }
+  return commandProgress.get(status);
+}
 
 function CommandTimestamp({ value }: { value?: string | null }) {
   const timestamp = value ? Date.parse(value) : NaN;
@@ -123,7 +132,7 @@ function CommandResultPayload({ payload }: { payload?: string | null }) {
 }
 
 type CommandEvidenceFields = Partial<Pick<DeviceCommand,
-  "requestedAt" | "dispatchedAt" | "completedAt" | "expiresAt" | "resultPayload">>;
+  "requestedAt" | "dispatchedAt" | "acknowledgedAt" | "completedAt" | "expiresAt" | "resultPayload">>;
 
 function CommandEvidence({ command }: { command: CommandEvidenceFields }) {
   return <details>
@@ -131,6 +140,7 @@ function CommandEvidence({ command }: { command: CommandEvidenceFields }) {
     <dl className="device-details">
       <div><dt>Requested at</dt><dd><CommandTimestamp value={command.requestedAt} /></dd></div>
       <div><dt>Dispatched at</dt><dd><CommandTimestamp value={command.dispatchedAt} /></dd></div>
+      <div><dt>Agent acknowledged at</dt><dd><CommandTimestamp value={command.acknowledgedAt} /></dd></div>
       <div><dt>Outcome recorded at</dt><dd><CommandTimestamp value={command.completedAt} /></dd></div>
       <div><dt>Expires at</dt><dd><CommandTimestamp value={command.expiresAt} /></dd></div>
       <div><dt>Result payload</dt><dd><CommandResultPayload payload={command.resultPayload} /></dd></div>
@@ -146,20 +156,25 @@ function HistoryTable({ history }: { history: DeviceCommand[] }) {
     { label: "Status", value: command => command.commandStatus, render: command => <StatusBadge status={command.commandStatus} /> },
     { label: "Requested at", value: command => command.requestedAt, render: command => <CommandTimestamp value={command.requestedAt} /> },
     { label: "Requested by", value: command => command.requestedByUsername ?? "Unavailable" },
-    { label: "Result", value: command => command.errorMessage ?? "", render: command => <>
-      {command.errorMessage && <div>{command.errorMessage}</div>}
-      {commandProgress.has(command.commandStatus) && <div>{commandProgress.get(command.commandStatus)}</div>}
-      <CommandEvidence command={command} />
-    </> },
+    { label: "Result", value: command => command.errorMessage ?? "", render: command => {
+      const progress = commandProgressText(command.commandStatus, command.acknowledgedAt);
+      return <>
+        {command.errorMessage && <div>{command.errorMessage}</div>}
+        {progress && <div>{progress}</div>}
+        <CommandEvidence command={command} />
+      </>;
+    } },
   ]} />;
 }
 
-const unresolvedCommandStatuses = new Set(["PENDING", "DISPATCHED", "SCHEDULED"]);
+const unresolvedCommandStatuses = new Set(["PENDING", "DISPATCHED", "ACKNOWLEDGED", "SCHEDULED"]);
 const commandHistoryIntervalMs = 3000;
 // The backend expiry worker can persist the terminal result after expiresAt.
 const commandExpiryGraceMs = 30_000;
 
-function useHistory(id: string, poll = true) {
+type TrackedCommand = { commandId?: string | null; commandStatus?: string | null; expiresAt?: string | null };
+
+function useHistory(id: string, poll = true, tracked?: TrackedCommand) {
   return useQuery({
     queryKey: [...keys.history, id],
     enabled: !!id,
@@ -168,8 +183,14 @@ function useHistory(id: string, poll = true) {
     refetchInterval: query => {
       if (!poll) return false;
       const now = Date.now();
-      return query.state.data?.some(command => unresolvedCommandStatuses.has(command.commandStatus) &&
-        now < Date.parse(command.expiresAt) + commandExpiryGraceMs) ? commandHistoryIntervalMs : false;
+      const awaitingOutcome = (command: TrackedCommand) =>
+        !!command.commandStatus && unresolvedCommandStatuses.has(command.commandStatus) &&
+        now < Date.parse(command.expiresAt ?? "") + commandExpiryGraceMs;
+      const history = query.state.data ?? [];
+      if (tracked?.commandId && !history.some(command => command.id === tracked.commandId) && awaitingOutcome(tracked)) {
+        return commandHistoryIntervalMs;
+      }
+      return history.some(awaitingOutcome) ? commandHistoryIntervalMs : false;
     },
   });
 }
@@ -468,11 +489,11 @@ function dispatchFailure(error: unknown) {
 }
 
 function DispatchTargetStatus({ row, poll }: { row: DispatchRow; poll: boolean }) {
-  const history = useHistory(row.commandId ? row.deviceId : "", poll);
+  const history = useHistory(row.commandId ? row.deviceId : "", poll, row);
   const result = history.data?.find(command => command.id === row.commandId);
   const status = result?.commandStatus ?? row.commandStatus;
   const message = result ? result.errorMessage : row.message;
-  const progress = status ? commandProgress.get(status) : undefined;
+  const progress = status ? commandProgressText(status, result?.acknowledgedAt) : undefined;
   return <div className="device-result">
     <strong>{row.name}</strong>
     <span>{row.online ? "Online at dispatch" : "Offline at dispatch"}</span>
@@ -505,7 +526,7 @@ export function RemoteCommands() {
   const canManage = useCanManage();
   const cache = useQueryClient();
   const historyDevice = selected.length === 1 ? selected[0] : "";
-  const history = useHistory(historyDevice);
+  const history = useHistory(historyDevice, true, result.find(row => row.deviceId === historyDevice));
   const audit = useQuery({ queryKey: keys.audit, queryFn: () => devices.auditLog(100), enabled: canManage && tab === "Activity", retry: false });
   const all = Array.isArray(inventory.data) ? inventory.data.filter(device => !!device) : [];
   const targets = all.filter(device => selected.includes(device.id) && device.registrationStatus === "APPROVED");
@@ -552,7 +573,7 @@ export function RemoteCommands() {
       const details = await deviceOperations.dispatch(chosen.map(device => device.id), command.type, reason.trim() || undefined);
       setResult(details.map(row => {
         const device = chosen.find(target => target.id === row.deviceId);
-        return { ...row, name: device?.displayName ?? row.deviceId, online: !!device?.isOnline };
+        return { ...row, expiresAt: row.expiresAt ?? undefined, name: device?.displayName ?? row.deviceId, online: !!device?.isOnline };
       }));
       setResultOpen(chosen.length > 1);
     } catch (error) {

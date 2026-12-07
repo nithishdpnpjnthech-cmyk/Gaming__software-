@@ -466,17 +466,125 @@ public sealed class DeviceFlowHttpTests(WebApplicationFactory<Program> factory)
         Assert.Equal(new[] { commandId }, events.ToArray());
     }
 
+    [Theory]
+    [InlineData("SUCCEEDED", null)]
+    [InlineData("FAILED", "Agent execution failed")]
+    public async Task AgentReceipt_IsDurableAndIdempotentAcrossReconnectWithoutCompletingCommand(string status, string? error)
+    {
+        var (id, admin) = await SeedAsync(RegistrationStatuses.Approved);
+        using var browser = Client(UserToken(admin));
+        using var agent = Client(DeviceToken(id));
+        var historyUrl = $"/api/devices/commands/{id}";
+        using var dispatch = await browser.PostAsJsonAsync("/api/devices/commands/dispatch",
+            new { deviceId = id, commandType = CommandTypes.GetStatus });
+        dispatch.EnsureSuccessStatusCode();
+        using var result = await dispatch.Content.ReadFromJsonAsync<JsonDocument>();
+        var commandId = result!.RootElement.GetProperty("commandId").GetGuid();
+        Assert.Equal("PENDING", result.RootElement.GetProperty("commandStatus").GetString());
+        var receipt = new CommandAckDto { DeviceId = id, CommandId = commandId, Status = "ACKNOWLEDGED" };
+        using var premature = await agent.PostAsJsonAsync("/api/devices/commands/ack", receipt);
+        Assert.Equal(HttpStatusCode.NotFound, premature.StatusCode);
+
+        await using var device = Connect(DeviceToken(id), negotiate: true);
+        var delivered = new TaskCompletionSource<DeviceCommandDto>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var subscription = device.On<DeviceCommandDto>("ReceiveCommand", cmd => { delivered.TrySetResult(cmd); });
+        await device.StartAsync();
+        Assert.Equal(commandId, (await delivered.Task.WaitAsync(TimeSpan.FromSeconds(5))).CommandId);
+        using (var dispatched = await GetAsync(browser, historyUrl))
+        {
+            var row = Assert.Single(dispatched.RootElement.EnumerateArray());
+            Assert.Equal("DISPATCHED", row.GetProperty("commandStatus").GetString());
+            Assert.Equal(JsonValueKind.Null, row.GetProperty("acknowledgedAt").ValueKind);
+        }
+
+        await device.InvokeAsync("AcknowledgeCommand", receipt);
+        using var duplicate = await agent.PostAsJsonAsync("/api/devices/commands/ack", receipt);
+        duplicate.EnsureSuccessStatusCode();
+        using (var acknowledged = await GetAsync(browser, historyUrl))
+        {
+            var row = Assert.Single(acknowledged.RootElement.EnumerateArray());
+            Assert.Equal("ACKNOWLEDGED", row.GetProperty("commandStatus").GetString());
+            Assert.NotEqual(default, row.GetProperty("acknowledgedAt").GetDateTime());
+            Assert.Equal(JsonValueKind.Null, row.GetProperty("completedAt").ValueKind);
+        }
+
+        await device.StopAsync();
+        await using var reconnect = Connect(DeviceToken(id), negotiate: true);
+        var replayed = new TaskCompletionSource<DeviceCommandDto>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var replay = reconnect.On<DeviceCommandDto>("ReceiveCommand", cmd => { replayed.TrySetResult(cmd); });
+        await reconnect.StartAsync();
+        await reconnect.InvokeAsync("ReplayOutstandingCommands");
+        Assert.Equal(commandId, (await replayed.Task.WaitAsync(TimeSpan.FromSeconds(5))).CommandId);
+        var completion = new CommandAckDto { DeviceId = id, CommandId = commandId, Status = status, ErrorMessage = error };
+        await reconnect.InvokeAsync("AcknowledgeCommand", completion);
+        using var final = await GetAsync(browser, historyUrl);
+        var outcome = Assert.Single(final.RootElement.EnumerateArray());
+        Assert.Equal(status, outcome.GetProperty("commandStatus").GetString());
+        Assert.Equal(error, outcome.GetProperty("errorMessage").GetString());
+        Assert.NotEqual(default, outcome.GetProperty("acknowledgedAt").GetDateTime());
+        Assert.NotEqual(default, outcome.GetProperty("completedAt").GetDateTime());
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+        Assert.Single(db.DeviceCommandLogs, log => log.CommandId == commandId && log.EventType == "ACKNOWLEDGED");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CommandDeadline_ExpiresWithoutAcceptingLateSuccess(bool received)
+    {
+        var (id, admin) = await SeedAsync(RegistrationStatuses.Approved);
+        var command = new DeviceCommand
+        {
+            DeviceId = id, RequestedBy = admin.Id, CommandType = CommandTypes.GetStatus,
+            CommandStatus = received ? "ACKNOWLEDGED" : "DISPATCHED",
+            RequestedAt = DateTime.UtcNow.AddMinutes(-2),
+            DispatchedAt = DateTime.UtcNow.AddMinutes(-1),
+            ExpiresAt = DateTime.UtcNow.AddSeconds(-1)
+        };
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+        db.DeviceCommands.Add(command);
+        if (received)
+            db.DeviceCommandLogs.Add(new DeviceCommandLog
+            {
+                CommandId = command.Id, EventType = "ACKNOWLEDGED", Details = DeviceCommandLog.AgentReceipt
+            });
+        await db.SaveChangesAsync();
+
+        using var agent = Client(DeviceToken(id));
+        var success = new CommandAckDto { DeviceId = id, CommandId = command.Id, Status = "SUCCEEDED" };
+        using var rejected = await agent.PostAsJsonAsync("/api/devices/commands/ack", success);
+        Assert.Equal(HttpStatusCode.NotFound, rejected.StatusCode);
+        using var browser = Client(UserToken(admin));
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        while (true)
+        {
+            using var history = await browser.GetFromJsonAsync<JsonDocument>($"/api/devices/commands/{id}", deadline.Token);
+            var row = Assert.Single(history!.RootElement.EnumerateArray());
+            if (row.GetProperty("commandStatus").GetString() == "EXPIRED") break;
+            await Task.Delay(100, deadline.Token);
+        }
+    }
+
     [Fact]
     public async Task SingleDispatch_ReportsOfflineAndWakeUsesItsOwnPath()
     {
-        var (id, admin) = await SeedAsync(RegistrationStatuses.Approved);
-        using var client = Client(UserToken(admin));
+        const string queued = "Device offline; command is queued until the agent reconnects.";
         foreach (var (type, status, reason) in new[]
         {
-            (CommandTypes.GetStatus, "PENDING", "Device offline; command is queued until the agent reconnects."),
+            (CommandTypes.GetStatus, "PENDING", queued),
+            (CommandTypes.Lock, "PENDING", queued),
+            (CommandTypes.Unlock, "PENDING", queued),
+            (CommandTypes.Restart, "PENDING", queued),
+            (CommandTypes.Shutdown, "PENDING", queued),
+            (CommandTypes.Sleep, "PENDING", queued),
+            (CommandTypes.Hibernate, "PENDING", queued),
             (CommandTypes.Wake, "FAILED", "No Wake-on-LAN-enabled network interface is configured.")
         })
         {
+            var (id, admin) = await SeedAsync(RegistrationStatuses.Approved);
+            using var client = Client(UserToken(admin));
             using var response = await client.PostAsJsonAsync("/api/devices/commands/dispatch",
                 new { deviceId = id, commandType = type });
             response.EnsureSuccessStatusCode();

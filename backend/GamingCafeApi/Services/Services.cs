@@ -830,25 +830,40 @@ public class DeviceCommandService : IDeviceCommandService
     public async Task<bool> AcknowledgeCommandAsync(CommandAckDto ack, CancellationToken ct = default)
     {
         var status = ack.Status?.ToUpperInvariant();
-        if (status is not ("SUCCEEDED" or "FAILED" or "EXPIRED" or "SCHEDULED" or "REJECTED" or "UNSUPPORTED" or "UNKNOWN")) return false;
+        if (status is not ("ACKNOWLEDGED" or "SUCCEEDED" or "FAILED" or "EXPIRED" or "SCHEDULED" or "REJECTED" or "UNSUPPORTED" or "UNKNOWN")) return false;
         var command = await _commandRepo.GetByIdAsync(ack.CommandId, ct);
         if (command == null || command.DeviceId != ack.DeviceId) return false;
         if (status == "SCHEDULED" && command.CommandType is not ("SHUTDOWN" or "RESTART")) return false;
         if (command.CommandType == "WAKE") return false;
-        if (command.CommandStatus == status && command.DispatchedAt.HasValue) return true;
-        if (command.CommandStatus != "DISPATCHED") return false;
+        var receipt = status == "ACKNOWLEDGED";
+        var verifiedReceipt = command.CommandLogs.Any(log =>
+            log.EventType == "ACKNOWLEDGED" && log.Details == DeviceCommandLog.AgentReceipt);
+        if (receipt && verifiedReceipt) return true;
+        if (!receipt && command.CommandStatus == status && command.DispatchedAt.HasValue) return true;
+
+        var now = DateTime.UtcNow;
+        if (command.ExpiresAt <= now && status != "EXPIRED") return false;
+        if (command.CommandStatus != "DISPATCHED" &&
+            (receipt || command.CommandStatus != "ACKNOWLEDGED" || !verifiedReceipt)) return false;
 
         command.CommandStatus = status;
-        command.CompletedAt = DateTime.UtcNow;
-        command.ErrorMessage = ack.ErrorMessage is { Length: > 1000 } ? ack.ErrorMessage[..1000] : ack.ErrorMessage;
-        command.ResultPayload = ack.ResultPayload is { Length: > 16_000 } ? ack.ResultPayload[..16_000] : ack.ResultPayload;
+        if (receipt)
+        {
+            command.ErrorMessage = null;
+        }
+        else
+        {
+            command.CompletedAt = now;
+            command.ErrorMessage = ack.ErrorMessage is { Length: > 1000 } ? ack.ErrorMessage[..1000] : ack.ErrorMessage;
+            command.ResultPayload = ack.ResultPayload is { Length: > 16_000 } ? ack.ResultPayload[..16_000] : ack.ResultPayload;
+        }
 
         var applied = await _commandRepo.CompleteCommandAsync(command, new DeviceCommandLog
         {
             CommandId = command.Id,
             EventType = status,
-            Details = command.ErrorMessage ?? "Command acknowledged by agent",
-            EventTime = DateTime.UtcNow
+            Details = receipt ? DeviceCommandLog.AgentReceipt : command.ErrorMessage ?? "Execution outcome reported by agent",
+            EventTime = now
         }, ct);
         if (!applied)
             return command.CommandStatus == status && command.DispatchedAt.HasValue;

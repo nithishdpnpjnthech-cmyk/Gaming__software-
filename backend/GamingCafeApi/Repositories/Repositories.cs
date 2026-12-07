@@ -320,6 +320,7 @@ public class CommandRepository : ICommandRepository
     public async Task<List<DeviceCommand>> GetByDeviceIdAsync(Guid deviceId, int limit = 50, CancellationToken ct = default)
         => await _db.DeviceCommands
             .Include(c => c.RequestedByUser)
+            .Include(c => c.CommandLogs.Where(log => log.EventType == "ACKNOWLEDGED" && log.Details == DeviceCommandLog.AgentReceipt))
             .Where(c => c.DeviceId == deviceId)
             .OrderByDescending(c => c.RequestedAt)
             .Take(limit)
@@ -334,7 +335,7 @@ public class CommandRepository : ICommandRepository
     public async Task<List<DeviceCommand>> GetUnresolvedCommandsForDeviceAsync(Guid deviceId, CancellationToken ct = default)
         => await _db.DeviceCommands
             .Where(c => c.DeviceId == deviceId && c.CommandType != "WAKE" &&
-                (c.CommandStatus == "PENDING" || c.CommandStatus == "DISPATCHED") && c.ExpiresAt > DateTime.UtcNow)
+                (c.CommandStatus == "PENDING" || c.CommandStatus == "DISPATCHED" || c.CommandStatus == "ACKNOWLEDGED") && c.ExpiresAt > DateTime.UtcNow)
             .OrderBy(c => c.RequestedAt)
             .ToListAsync(ct);
 
@@ -367,7 +368,7 @@ public class CommandRepository : ICommandRepository
     private async Task ExpireReservationsAsync(Guid deviceId, DateTime now, CancellationToken ct)
     {
         var reservations = await _db.DeviceCommands.Where(command => command.DeviceId == deviceId &&
-            command.ExpiresAt <= now && (command.CommandStatus == "PENDING" || command.CommandStatus == "DISPATCHED" || command.CommandStatus == "SCHEDULED"))
+            command.ExpiresAt <= now && (command.CommandStatus == "PENDING" || command.CommandStatus == "DISPATCHED" || command.CommandStatus == "ACKNOWLEDGED" || command.CommandStatus == "SCHEDULED"))
             .ToListAsync(ct);
         foreach (var reservation in reservations)
         {
@@ -376,7 +377,7 @@ public class CommandRepository : ICommandRepository
             reservation.CompletedAt = now;
             reservation.ErrorMessage = scheduled
                 ? "Scheduled power request was not physically confirmed before its reservation expired; outcome is unknown."
-                : "Command expired before execution or acknowledgement.";
+                : "Command expired before an execution result was recorded.";
             _db.DeviceCommandLogs.Add(new DeviceCommandLog { CommandId = reservation.Id, EventType = reservation.CommandStatus,
                 Details = reservation.ErrorMessage, EventTime = now });
         }
@@ -384,13 +385,15 @@ public class CommandRepository : ICommandRepository
 
     public async Task<bool> MarkDispatchedAsync(DeviceCommand command, CancellationToken ct = default)
     {
+        var now = DateTime.UtcNow;
+        if (command.CommandStatus != "PENDING" || command.ExpiresAt <= now) return false;
         command.CommandStatus = "DISPATCHED";
-        command.DispatchedAt = DateTime.UtcNow;
+        command.DispatchedAt = now;
         return await CompleteCommandAsync(command, new DeviceCommandLog
         {
             CommandId = command.Id,
             EventType = "DISPATCHED",
-            Details = "Delivered a pending command on reconnect",
+            Details = "Dispatch attempted for a pending command on reconnect",
             EventTime = command.DispatchedAt.Value
         }, ct);
     }
@@ -568,7 +571,7 @@ public class SessionRepository : ISessionRepository
         var reservation = await _db.DeviceCommands.AnyAsync(command => command.DeviceId == session.DeviceId &&
             command.ExpiresAt > now &&
             (command.CommandType == "SHUTDOWN" || command.CommandType == "RESTART" || command.CommandType == "SLEEP" || command.CommandType == "HIBERNATE") &&
-            (command.CommandStatus == "PENDING" || command.CommandStatus == "DISPATCHED" || command.CommandStatus == "SCHEDULED"), ct);
+            (command.CommandStatus == "PENDING" || command.CommandStatus == "DISPATCHED" || command.CommandStatus == "ACKNOWLEDGED" || command.CommandStatus == "SCHEDULED"), ct);
         if (reservation)
             throw new InvalidOperationException("A disruptive power command is reserved for this PC; wait for its terminal outcome before starting a session.");
         await SaveSessionAsync(session, auditLog, ct);

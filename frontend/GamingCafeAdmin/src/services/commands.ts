@@ -19,7 +19,7 @@ export const commands = {
     return (await apiClient.post<DispatchResult>(routes.dispatchCommand, request)).data;
   },
   async dispatchBulk(request: Omit<DispatchRequest, 'deviceId'> & { deviceIds: string[] }) {
-    return (await apiClient.post<Array<{ deviceId: string; commandId: string | null; commandStatus: string | null; message: string | null }>>(
+    return (await apiClient.post<Array<{ deviceId: string; commandId: string | null; commandStatus: string | null; message: string | null; expiresAt?: string | null }>>(
       routes.bulkCommand, request,
     )).data;
   },

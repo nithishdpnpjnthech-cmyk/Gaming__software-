@@ -41,6 +41,7 @@ function mockCommandHistory(status: string, expiresInMs: number, evidence: Parti
   commandType: string;
   requestedAt: string;
   dispatchedAt: string | null;
+  acknowledgedAt: string | null;
   completedAt: string | null;
   expiresAt: string;
   errorMessage: string;
@@ -411,6 +412,38 @@ describe('Remote Commands', () => {
     await advance(12_000);
     expect(history.reads()).toBe(terminalReads);
     expect(apiClient.post).not.toHaveBeenCalled();
+  });
+
+  it('keeps polling a dispatched command while its history row is missing', async () => {
+    vi.useFakeTimers();
+    const expiresAt = new Date(Date.now() + 60_000).toISOString();
+    vi.mocked(apiClient.post).mockResolvedValue({
+      data: { ...queued, commandType: 'GET_STATUS', commandStatus: 'DISPATCHED', expiresAt },
+    });
+    renderCommands();
+    await advance(10);
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh status' }));
+    await advance(10);
+    expect(screen.getByText('Dispatch attempted. Waiting for a device outcome.')).toBeInTheDocument();
+    const history = mockCommandHistory('SUCCEEDED', 60_000);
+    const before = history.reads();
+    await advance(3010);
+    expect(history.reads()).toBeGreaterThan(before);
+    expect(screen.getAllByText('SUCCEEDED').length).toBeGreaterThan(0);
+    expect(apiClient.post).toHaveBeenCalledTimes(1);
+  });
+
+  it('distinguishes authenticated Agent receipt from dispatch and execution', async () => {
+    vi.useFakeTimers();
+    const history = mockCommandHistory('ACKNOWLEDGED', 60_000, { acknowledgedAt: new Date().toISOString() });
+    renderCommands();
+    await advance(10);
+    expect(screen.getByText('Agent receipt confirmed. Waiting for the execution outcome.')).toBeInTheDocument();
+    expect(screen.queryByText('SUCCEEDED')).not.toBeInTheDocument();
+    history.update('FAILED', 'Execution failed after receipt');
+    await advance(3010);
+    expect(screen.getByText('FAILED')).toBeInTheDocument();
+    expect(screen.getByText('Execution failed after receipt')).toBeInTheDocument();
   });
 
   it('bounds post-expiry polling and leaves a GET-only manual refresh', async () => {

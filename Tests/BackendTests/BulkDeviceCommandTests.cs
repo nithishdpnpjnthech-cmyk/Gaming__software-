@@ -39,9 +39,10 @@ public class BulkDeviceCommandTests
         Assert.Equal(2, results.Count);
         var command = Assert.Single(db.DeviceCommands);
         Assert.Equal(admin, command.RequestedBy);
-        Assert.Equal(new(approved.Id, command.Id, "PENDING", "Device offline; command is queued until the agent reconnects."), results[0]);
+        Assert.Equal(new(approved.Id, command.Id, "PENDING", "Device offline; command is queued until the agent reconnects.") { ExpiresAt = command.ExpiresAt }, results[0]);
         Assert.Equal(unavailable, results[1].DeviceId);
         Assert.Null(results[1].CommandId);
+        Assert.Null(results[1].ExpiresAt);
         Assert.NotNull(results[1].Message);
         Assert.Single(db.DeviceCommandLogs);
         Assert.Single(db.AuditLogs);

@@ -6,7 +6,7 @@ import { devices } from './devices';
 import type { GamingSession } from '../types';
 
 const powerCommands = new Set(['RESTART', 'SHUTDOWN', 'SLEEP', 'HIBERNATE']);
-const unresolvedPowerStatuses = new Set(['PENDING', 'DISPATCHED', 'SCHEDULED']);
+const unresolvedPowerStatuses = new Set(['PENDING', 'DISPATCHED', 'ACKNOWLEDGED', 'SCHEDULED']);
 const stateLimit = 100;
 const stateQueryOptions = {
   staleTime: 12_000,

@@ -1,3 +1,5 @@
+import { apiClient } from "../../../../../src/services/api";
+import { verifySessionAction } from "../../../../../src/services/session-actions";
 import { useSessionAction } from "../../../services/live";
 import { useSearchParams } from "react-router-dom";
 import { useState } from "react";
@@ -11,10 +13,11 @@ import {
   StatusBadge,
   Tabs,
   money,
+  useClock,
 } from "../../../../../shared-ui/src/ui";
 import { RecordForm } from "../../../components/ui/RecordForm";
 import { StartForm } from "../components/StartForm";
-import { mayManageSessions, mayStartSession } from "../../../services/sessions";
+import { hasLiveSessionTime, mayManageSessions, mayStartSession } from "../../../services/sessions";
 import { useSessionCheckout } from "../components/EndSession";
 import type { Cafe, Session } from "../../../types";
 export function ExtendForm({
@@ -24,13 +27,21 @@ export function ExtendForm({
   session: Session;
   close: () => void;
 }) {
-  const { act, busy } = useSessionAction();
+  const { run, busy } = useSessionAction();
+  const now = useClock();
   return (
     <RecordForm
       title="Extend session"
       close={close}
       busy={busy}
-      submit={(v) => void act("/sessions/" + session.id + "/extend", { additionalMinutes: Number(v.minutes) }, close)}
+      disabled={!hasLiveSessionTime(session, now)}
+      submit={(v) => {
+        if (!mayManageSessions() || !hasLiveSessionTime(session)) return;
+        void run(async () => {
+          await verifySessionAction(session.id, "extend");
+          return apiClient.post("/sessions/" + session.id + "/extend", { additionalMinutes: Number(v.minutes) });
+        }, close);
+      }}
     >
       <FormField label="Additional minutes">
         <input
@@ -53,7 +64,8 @@ export function Sessions({ data }: { data: Cafe }) {
   const [extending, setExtending] = useState<Session | null>(null);
   const [chosen, setChosen] = useState<string[]>([]);
   const open = useSessionCheckout((s) => s.open);
-  const { act, busy } = useSessionAction();
+  const { run, busy } = useSessionAction();
+  const now = useClock();
   const active = data.sessions.filter((s) => s.state !== "Ended");
   const selected = active.filter((s) => chosen.includes(s.id));
   const canManage = mayManageSessions();
@@ -172,15 +184,22 @@ export function Sessions({ data }: { data: Cafe }) {
                       </label>
                       <button
                         className="secondary"
-                        disabled={!canManage}
+                        disabled={busy || !canManage || !hasLiveSessionTime(s, now)}
                         onClick={() => setExtending(s)}
                       >
                         Extend
                       </button>
                       <button
                         className="secondary"
-                        disabled={busy || !canManage || s.awaitingCheckout}
-                        onClick={() => void act("/sessions/" + s.id + (s.state === "Paused" ? "/resume" : "/pause"))}
+                        disabled={busy || !canManage || !hasLiveSessionTime(s, now)}
+                        onClick={() => {
+                          if (!mayManageSessions() || !hasLiveSessionTime(s)) return;
+                          const action = s.state === "Paused" ? "resume" : "pause";
+                          void run(async () => {
+                            await verifySessionAction(s.id, action);
+                            return apiClient.post("/sessions/" + s.id + "/" + action);
+                          });
+                        }}
                       >
                         {s.state === "Paused" ? "Resume" : "Pause"}
                       </button>

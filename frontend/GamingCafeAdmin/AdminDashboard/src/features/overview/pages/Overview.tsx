@@ -170,7 +170,7 @@ export function Overview({ data }: { data: Cafe }) {
         <div className="overview-hero-metrics">
           <Link className="overview-card-link" to="/billing" title="Open details">
             <StatCard
-              label={data.liveSummary ? "Net session payments today" : "Demo revenue today"}
+              label={"Net session payments today"}
               value={todayStats.amount}
               format={money}
               icon={<IndianRupee size={18} />}
@@ -202,14 +202,14 @@ export function Overview({ data }: { data: Cafe }) {
               icon={<Monitor size={18} />}
               detail={data.liveSummary
                 ? `${data.liveSummary.totalDevices} registered · ${data.liveSummary.onlineDevices} online · ${data.liveSummary.offlineDevices} offline · ${data.liveSummary.pendingApprovals} pending`
-                : data.stations.length + " demo stations total"}
+                : data.stations.length + " stations total"}
             />
           </Link>
         </div>
       </div>
       <div className="overview-primary">
         <ChartCard
-          title={data.liveSummary ? "Net session payments" : "Demo revenue"}
+          title={"Net session payments"}
           actions={
             <div className="tabs" role="group" aria-label="Revenue period">
               {periods.map((option) => (
