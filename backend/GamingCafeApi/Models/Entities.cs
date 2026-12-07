@@ -193,7 +193,7 @@ public class DeviceCommand
     public Guid Id { get; set; } = Guid.NewGuid();
     public Guid DeviceId { get; set; }
     public Device? Device { get; set; }
-    public Guid RequestedBy { get; set; }
+    public Guid? RequestedBy { get; set; }
     public User? RequestedByUser { get; set; }
     public string CommandType { get; set; } = string.Empty; // WAKE, SHUTDOWN, RESTART, SLEEP, HIBERNATE, LOCK, GET_STATUS
     public string CommandStatus { get; set; } = "PENDING"; // PENDING, DISPATCHED, ACKNOWLEDGED, SUCCEEDED, FAILED, EXPIRED, CANCELLED
@@ -207,6 +207,10 @@ public class DeviceCommand
     // separately from ErrorMessage so an acknowledgement can be both useful
     // and truthful without overloading a failure field.
     public string? ResultPayload { get; set; }
+    public Guid? CompletionSessionId { get; set; }
+    public long? CompletionDeviceRevision { get; set; }
+    public int CompletionDispatchAttempts { get; set; }
+    public DateTime? CompletionNextAttemptUtc { get; set; }
 
     public ICollection<DeviceCommandLog> CommandLogs { get; set; } = new List<DeviceCommandLog>();
 }

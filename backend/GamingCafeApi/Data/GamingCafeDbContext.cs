@@ -456,6 +456,12 @@ public class GamingCafeDbContext : DbContext
             entity.Property(e => e.CompletedAt).HasColumnName("completed_at");
             entity.Property(e => e.ErrorMessage).HasColumnName("error_message");
             entity.Property(e => e.ResultPayload).HasColumnName("result_payload").HasColumnType("jsonb");
+            entity.Property(e => e.CompletionSessionId).HasColumnName("completion_session_id");
+            entity.Property(e => e.CompletionDeviceRevision).HasColumnName("completion_device_revision");
+            entity.Property(e => e.CompletionDispatchAttempts).HasColumnName("completion_dispatch_attempts").IsConcurrencyToken();
+            entity.Property(e => e.CompletionNextAttemptUtc).HasColumnName("completion_next_attempt_utc");
+            entity.HasOne<GamingSession>().WithMany().HasForeignKey(e => e.CompletionSessionId).OnDelete(DeleteBehavior.Restrict);
+            entity.HasIndex(e => e.CompletionSessionId).IsUnique().HasDatabaseName("uq_device_commands_completion_session");
             if (isNpgsql)
             {
                 entity.Property(e => e.RequestedAt).HasColumnType("timestamptz");

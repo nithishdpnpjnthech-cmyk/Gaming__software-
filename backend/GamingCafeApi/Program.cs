@@ -167,6 +167,7 @@ builder.Services.AddHostedService<DatabaseSchemaStartupGuard>();
 builder.Services.AddHostedService<DeviceTimeoutBackgroundService>();
 builder.Services.AddHostedService<GamingCafe.Api.BackgroundServices.SessionTimerBackgroundService>();
 builder.Services.AddHostedService<CommandLifecycleBackgroundService>();
+builder.Services.AddSingleton<SessionCompletionLockDispatcher>();
 builder.Services.AddHostedService<NotificationOutboxDispatcher>();
 
 // SignalR Hardened for Production WSS

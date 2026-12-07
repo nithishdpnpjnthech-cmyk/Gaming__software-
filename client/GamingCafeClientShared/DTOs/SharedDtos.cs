@@ -122,6 +122,12 @@ public class CommandAckDto
     public DateTime ExecutedAtUtc { get; set; } = DateTime.UtcNow;
 }
 
+public sealed class SessionCompletionLockDto : DeviceCommandDto
+{
+    public Guid SessionId { get; init; }
+    public long DeviceRevision { get; init; }
+}
+
 public class AgentLogDto
 {
     public Guid EventId { get; set; } = Guid.NewGuid();

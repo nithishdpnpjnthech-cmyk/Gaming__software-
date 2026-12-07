@@ -50,7 +50,8 @@ public sealed class DatabaseSchemaCompatibility(GamingCafeDbContext db, IHostEnv
                         AND c.table_name=expected.table_name AND c.column_name=expected.column_name)
                       UNION ALL
                       SELECT 'index', name FROM (VALUES ('uq_single_active_session_per_device'),
-                        ('uq_single_active_session_per_station'),('uq_stations_device'),('pk_session_operations')) AS required(name)
+                        ('uq_single_active_session_per_station'),('uq_stations_device'),('pk_session_operations'),
+                        ('uq_device_commands_completion_session'),('idx_device_commands_completion_due')) AS required(name)
                       WHERE NOT EXISTS (SELECT 1 FROM pg_index i WHERE i.indexrelid=to_regclass(format('%I.%I',current_schema(),name)) AND i.indisvalid)
                       UNION ALL
                       SELECT 'trigger', expected.name FROM (VALUES ('devices','trg_devices_sync_station'),
@@ -70,9 +71,11 @@ public sealed class DatabaseSchemaCompatibility(GamingCafeDbContext db, IHostEnv
                           AND pg_get_constraintdef(c.oid) LIKE '%REJECTED%'
                           AND pg_get_constraintdef(c.oid) LIKE '%EXPIRED%')
                       UNION ALL
-                      SELECT 'column', 'device_commands.result_payload'
+                      SELECT 'column', 'device_commands.' || expected.name
+                      FROM (VALUES ('result_payload'), ('completion_session_id'), ('completion_device_revision'),
+                        ('completion_dispatch_attempts'), ('completion_next_attempt_utc')) AS expected(name)
                       WHERE NOT EXISTS (SELECT 1 FROM information_schema.columns c WHERE c.table_schema=current_schema()
-                        AND c.table_name='device_commands' AND c.column_name='result_payload')
+                        AND c.table_name='device_commands' AND c.column_name=expected.name)
                     ) missing ORDER BY kind,name LIMIT 1
                     """;
                 var missing = await command.ExecuteScalarAsync(ct);

@@ -452,6 +452,9 @@ public class DeviceCommandsController : ControllerBase
             c.CompletedAt,
             c.ErrorMessage,
             c.ResultPayload,
+            c.CompletionSessionId,
+            c.CompletionDispatchAttempts,
+            c.CompletionNextAttemptUtc,
             RequestedByUsername = c.RequestedByUser?.Username
         }));
     }

@@ -390,7 +390,7 @@ public class AgentWorkerService : BackgroundService
         _hubConnection = connection;
 
         // Register handlers for server-dispatched commands
-        connection.On<DeviceCommandDto>("ReceiveCommand", async cmd =>
+        async Task HandleCommandAsync(DeviceCommandDto cmd, Func<Task<CommandAckDto>> execute)
         {
             _logger.LogInformation("Received server command: {CommandType} (ID: {CommandId})", cmd.CommandType, cmd.CommandId);
             if (cmd.CommandId == Guid.Empty || cmd.DeviceId != _configStore.Config.BackendDeviceId)
@@ -401,26 +401,7 @@ public class AgentWorkerService : BackgroundService
             CommandAckDto ack;
             try
             {
-                ack = await _commandJournal.ExecuteOnceAsync(cmd, async () =>
-                {
-                if (!string.Equals(cmd.CommandType, CommandTypes.GetStatus, StringComparison.OrdinalIgnoreCase))
-                    return await _commandExecutor.ExecuteCommandAsync(cmd);
-                var result = new CommandAckDto { CommandId = cmd.CommandId, DeviceId = cmd.DeviceId, ExecutedAtUtc = DateTime.UtcNow,
-                    ResultPayload = BuildStatusObservation(cmd.DeviceId, connection) };
-                try
-                {
-                    bool accepted = await SendHeartbeatAsync(connection, cmd.DeviceId, ct);
-                    result.Status = accepted ? "SUCCEEDED" : "FAILED";
-                    if (!accepted) result.ErrorMessage = "Server rejected the status report.";
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning(ex, "Status refresh failed for {CommandId}.", cmd.CommandId);
-                    result.Status = "FAILED";
-                    result.ErrorMessage = "Unable to send status to server.";
-                }
-                return result;
-                });
+                ack = await _commandJournal.ExecuteOnceAsync(cmd, execute);
             }
             catch (Exception ex)
             {
@@ -431,7 +412,7 @@ public class AgentWorkerService : BackgroundService
             {
                 if (connection.State == HubConnectionState.Connected)
                 {
-                    await connection.InvokeAsync("AcknowledgeCommand", ack);
+                    await connection.InvokeAsync("AcknowledgeCommand", ack, ct);
                     return;
                 }
             }
@@ -451,6 +432,90 @@ public class AgentWorkerService : BackgroundService
             }
 
             _logger.LogWarning("Acknowledgement could not be delivered for {CommandId}", cmd.CommandId);
+        }
+
+        async Task<CommandAckDto> ExecuteOrdinaryCommandAsync(DeviceCommandDto cmd)
+        {
+            if (!string.Equals(cmd.CommandType, CommandTypes.GetStatus, StringComparison.OrdinalIgnoreCase))
+                return await _commandExecutor.ExecuteCommandAsync(cmd);
+            var result = new CommandAckDto { CommandId = cmd.CommandId, DeviceId = cmd.DeviceId, ExecutedAtUtc = DateTime.UtcNow,
+                ResultPayload = BuildStatusObservation(cmd.DeviceId, connection) };
+            try
+            {
+                bool accepted = await SendHeartbeatAsync(connection, cmd.DeviceId, ct);
+                result.Status = accepted ? "SUCCEEDED" : "FAILED";
+                if (!accepted) result.ErrorMessage = "Server rejected the status report.";
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Status refresh failed for {CommandId}.", cmd.CommandId);
+                result.Status = "FAILED";
+                result.ErrorMessage = "Unable to send status to server.";
+            }
+            return result;
+        }
+
+        connection.On<DeviceCommandDto>("ReceiveCommand", async cmd =>
+        {
+            if (!string.Equals(cmd.CommandType, CommandTypes.Unlock, StringComparison.OrdinalIgnoreCase))
+            {
+                await HandleCommandAsync(cmd, () => ExecuteOrdinaryCommandAsync(cmd));
+                return;
+            }
+            // Take the same gate before entering the journal for both lock
+            // and unlock, so newer play can never be unlocked ahead of an
+            // old completion lock that is already executing on this Agent.
+            await _sessionGate.WaitAsync(ct);
+            try { await HandleCommandAsync(cmd, () => ExecuteOrdinaryCommandAsync(cmd)); }
+            finally { _sessionGate.Release(); }
+        });
+
+        connection.On<SessionCompletionLockDto>("ReceiveSessionCompletionLock", async cmd =>
+        {
+            if (cmd.CommandId == Guid.Empty || cmd.DeviceId != _configStore.Config.BackendDeviceId ||
+                cmd.SessionId == Guid.Empty || cmd.CommandType != CommandTypes.Lock) return;
+
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(8));
+            try
+            {
+                await _orderedQueryGate.WaitAsync(timeout.Token);
+                try
+                {
+                    await _sessionGate.WaitAsync(timeout.Token);
+                    try
+                    {
+                        if (!ReferenceEquals(connection, _hubConnection)) return;
+                        var snapshot = await connection.InvokeAsync<OrderedSessionSnapshotDto>("GetOrderedSessionSnapshot", timeout.Token);
+                        if (snapshot is null || snapshot.TemporarilyUnavailable || snapshot.DeviceId != cmd.DeviceId)
+                            return; // Do not journal an execution. Delivery can be retried.
+                        var localId = _identityManager.Identity.LocalDeviceId;
+                        if (localId == Guid.Empty) return;
+                        if (!_orderingLoaded)
+                        {
+                            _ordering = _orderingStore.Load(localId, cmd.DeviceId);
+                            _orderingLoaded = true;
+                        }
+                        var leaseUntil = _maintenance?.ExpiresAtUtc;
+                        var current = CanApplyCompletionLock(cmd, snapshot) &&
+                            (leaseUntil is null || leaseUntil <= DateTimeOffset.UtcNow) &&
+                            IsOrderingCompatible(_ordering, snapshot);
+                        await HandleCommandAsync(cmd, () => current
+                            ? _commandExecutor.ExecuteCommandAsync(cmd)
+                            : Task.FromResult(new CommandAckDto
+                            {
+                                CommandId = cmd.CommandId, DeviceId = cmd.DeviceId, Status = "REJECTED",
+                                ErrorMessage = "Completion lock no longer matches the current idle device revision."
+                            }));
+                    }
+                    finally { _sessionGate.Release(); }
+                }
+                finally { _orderedQueryGate.Release(); }
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                _logger.LogWarning(ex, "Could not verify the current session for completion lock {CommandId}.", cmd.CommandId);
+            }
         });
 
         // Gaming Session lifecycle notifications
@@ -698,6 +763,10 @@ public class AgentWorkerService : BackgroundService
         try { await apply(); }
         finally { _sessionGate.Release(); }
     }
+
+    internal static bool CanApplyCompletionLock(SessionCompletionLockDto command, OrderedSessionSnapshotDto snapshot) =>
+        command.SessionId != Guid.Empty && command.DeviceId == snapshot.DeviceId && !snapshot.TemporarilyUnavailable &&
+        command.DeviceRevision > 0 && command.DeviceRevision == snapshot.DeviceRevision && snapshot.Session is null;
 
     internal static bool IsOrderingCompatible(LockScreen.SessionOrderingStore.Snapshot? previous, OrderedSessionSnapshotDto current)
     {

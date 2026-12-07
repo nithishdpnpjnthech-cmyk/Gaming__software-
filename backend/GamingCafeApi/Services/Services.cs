@@ -1651,12 +1651,11 @@ public class GamingSessionService : IGamingSessionService
         };
         await _sessionRepo.SaveLifecycleAsync(session, sessionEvent, audit, ct);
 
-        // Lock station upon completion & notify Agent
+        // The repository already committed the durable lock intent with completion.
         await _postCommit.RunOrDeferAsync(async () =>
         {
             try
             {
-                await _cmdService.DispatchCommandAsync(session.DeviceId, adminUserId, CommandTypes.Lock, "Session completed", 300, ct);
                 if (_hubContext != null)
                 {
                     await _hubContext.Clients.Group($"device_{session.DeviceId}").SendAsync("SessionEnded", new ClientSessionEndedNotificationDto
@@ -1668,7 +1667,7 @@ public class GamingSessionService : IGamingSessionService
                     }, ct);
                 }
             }
-            catch { }
+            catch (Exception ex) { _logger?.LogWarning(ex, "Session {SessionId} ended but its Agent notification failed.", session.Id); }
         });
 
         return MapToDto(session, session.Device?.DeviceCode ?? "", session.Device?.DisplayName ?? "");
@@ -1713,16 +1712,6 @@ public class GamingSessionService : IGamingSessionService
             OccurredAt = now
         };
         await _sessionRepo.SaveCancellationAsync(session, cancelledInvoices, sessionEvent, audit, ct);
-
-        // Lock station
-        await _postCommit.RunOrDeferAsync(async () =>
-        {
-            try
-            {
-                await _cmdService.DispatchCommandAsync(session.DeviceId, adminUserId, CommandTypes.Lock, "Session cancelled", 300, ct);
-            }
-            catch { }
-        });
 
         return MapToDto(session, session.Device?.DeviceCode ?? "", session.Device?.DisplayName ?? "");
     }
@@ -1940,8 +1929,6 @@ public class GamingSessionService : IGamingSessionService
 
             try
             {
-                await _cmdService.DispatchCommandAsync(session.DeviceId, session.CreatedByUserId ?? Guid.Empty,
-                    CommandTypes.Lock, "Session duration expired", 300, ct);
                 if (_hubContext != null)
                 {
                     await _hubContext.Clients.Group($"device_{session.DeviceId}").SendAsync("SessionExpired", new ClientSessionEndedNotificationDto
@@ -1953,7 +1940,10 @@ public class GamingSessionService : IGamingSessionService
                     }, ct);
                 }
             }
-            catch { }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                _logger?.LogWarning(ex, "Session {SessionId} expired but its Agent notification failed.", session.Id);
+            }
         }
     }
 
