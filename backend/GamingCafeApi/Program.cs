@@ -135,6 +135,7 @@ builder.Services.AddScoped<ISessionRepository, SessionRepository>();
 builder.Services.AddSingleton<IJwtTokenService, JwtTokenService>();
 builder.Services.AddScoped<IAuthService, AuthService>();
 builder.Services.AddScoped<IDeviceService, DeviceService>();
+builder.Services.AddSingleton<IWakeOnLanSender, UdpWakeOnLanSender>();
 builder.Services.AddScoped<IDeviceCommandService, DeviceCommandService>();
 builder.Services.AddScoped<IDashboardService, DashboardService>();
 builder.Services.AddScoped<ITaxConfigurationProvider, TaxConfigurationProvider>();
