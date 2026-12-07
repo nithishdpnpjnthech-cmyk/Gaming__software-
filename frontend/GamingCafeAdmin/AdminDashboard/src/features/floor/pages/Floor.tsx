@@ -16,6 +16,8 @@ import { ExtendForm } from "../../sessions/pages/Sessions";
 import { useCafeUpdate } from "../../../services/cafe";
 import {
   activeFor,
+  hasLiveSessionTime,
+  mayManageSessions,
   mayStartSession,
   start,
 } from "../../../services/sessions";
