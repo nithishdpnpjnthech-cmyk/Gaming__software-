@@ -48,7 +48,7 @@ if (Test-Path -LiteralPath $legacySchema) { Remove-Item -LiteralPath $legacySche
 $developmentSettings = Join-Path $serverOut "appsettings.Development.json"
 if (Test-Path -LiteralPath $developmentSettings) { Remove-Item -LiteralPath $developmentSettings }
 New-Item -ItemType Directory -Path (Join-Path $serverOut "Scripts") -Force | Out-Null
-foreach ($script in @("Install-Server.ps1", "Start-Server.ps1", "Stop-Server.ps1", "Configure-LanTls.ps1", "Test-LanCertificate.ps1", "Backup-Database.ps1", "Restore-Database.ps1")) {
+foreach ($script in @("Install-Server.ps1", "Start-Server.ps1", "Stop-Server.ps1", "Configure-LanTls.ps1", "Test-LanCertificate.ps1", "Backup-Database.ps1", "Restore-Database.ps1", "Grant-ApplicationRole.ps1")) {
     Copy-Item (Join-Path $repoRoot "Deployment\Scripts\$script") (Join-Path $serverOut "Scripts")
 }
 Copy-Item (Join-Path $repoRoot "Deployment\Firewall") (Join-Path $serverOut "Firewall") -Recurse -Force
