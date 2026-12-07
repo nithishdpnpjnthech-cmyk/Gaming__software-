@@ -5,7 +5,7 @@ import { MemoryRouter, useLocation } from 'react-router-dom';
 import { AxiosError } from 'axios';
 import { App } from '../../App';
 import { apiClient } from '../../../../src/services/api';
-import { useAuth } from '../../../../shared-ui/src/store';
+import { useAuth, useToasts } from '../../../../shared-ui/src/store';
 import type { Role } from '../../../../shared-ui/src/types';
 
 vi.mock('../../../../shared-ui/src/BrandLogo', () => ({ BrandLogo: () => null }));
@@ -101,6 +101,7 @@ describe('Remote Commands', () => {
     cleanup();
     vi.useRealTimers();
     useAuth.getState().signOut();
+    useToasts.setState({ messages: [] });
     localStorage.removeItem('gcms_token');
   });
 
@@ -502,5 +503,118 @@ describe('Remote Commands', () => {
     expect(screen.getByText(/Checking current device and session state/)).toBeInTheDocument();
     await act(async () => { finishRefresh(); });
     expect(apiClient.post).not.toHaveBeenCalled();
+  });
+
+  it('hides unsupported commands, hides Wake without a WoL NIC, and hides controls for unapproved devices', async () => {
+    const noWol = { ...first, networkInterfaces: [] };
+    vi.mocked(apiClient.get).mockImplementation(async (url: string) => {
+      if (url === '/devices') return { data: [noWol, pending] };
+      if (url === '/dashboard') throw new Error('Café snapshot unavailable');
+      return { data: [] };
+    });
+    renderCommands(`/remote-commands?device=${noWol.id}`);
+    expect(await screen.findByRole('button', { name: /^Lock\b/ })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^Unlock\b/ })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^Restart\b/ })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^Shut down\b/ })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Wake\b/ })).not.toBeInTheDocument();
+    for (const unsupported of ['Start session', 'Pause session', 'Resume session', 'End session', 'Update session timer']) {
+      expect(screen.queryByRole('button', { name: unsupported })).not.toBeInTheDocument();
+    }
+
+    cleanup();
+    renderCommands(`/remote-commands?device=${pending.id}`);
+    expect(await screen.findByText(/Selected device is not approved/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Lock\b/ })).not.toBeInTheDocument();
+  });
+
+  it('shows device name and command in confirmation, allows cancellation, and prevents duplicate dispatch', async () => {
+    let settle!: () => void;
+    vi.mocked(apiClient.post).mockImplementation(() => new Promise(resolve => {
+      settle = () => resolve({ data: { ...queued, commandType: 'RESTART', commandStatus: 'DISPATCHED' } });
+    }));
+    renderCommands();
+    const restart = await screen.findByRole('button', { name: /^Restart\b/ });
+    await waitFor(() => expect(restart).toBeEnabled());
+
+    fireEvent.click(restart);
+    const dialog = within(await screen.findByRole('dialog', { name: 'Restart' }));
+    expect(dialog.getByText(/Send restart to Station One \(PC-01\)\?/)).toBeInTheDocument();
+    fireEvent.click(dialog.getByRole('button', { name: 'Go back' }));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(apiClient.post).not.toHaveBeenCalled();
+
+    fireEvent.click(restart);
+    const confirmDialog = within(await screen.findByRole('dialog', { name: 'Restart' }));
+    const confirmButton = confirmDialog.getByRole('button', { name: 'Confirm dispatch' });
+    fireEvent.click(confirmButton);
+    fireEvent.click(confirmButton);
+    await waitFor(() => expect(apiClient.post).toHaveBeenCalledTimes(1));
+    await act(async () => { settle(); });
+  });
+
+  it.each([
+    ['PENDING', 'QUEUED', undefined],
+    ['ACKNOWLEDGED', 'DELIVERED', '2026-12-05T10:00:01Z'],
+    ['SUCCEEDED', 'APPLIED', '2026-12-05T10:00:01Z'],
+    ['FAILED', 'FAILED', '2026-12-05T10:00:01Z'],
+    ['EXPIRED', 'EXPIRED', undefined],
+  ] as const)('maps %s to lifecycle label %s and displays device name in history', async (status, lifecycle, acknowledgedAt) => {
+    mockCommandHistory(status, 60_000, {
+      acknowledgedAt,
+      errorMessage: status === 'FAILED' ? 'Exit code 5' : status === 'EXPIRED' ? 'Expired before execution' : undefined,
+    });
+    renderCommands();
+    const row = within(await screen.findByRole('row', { name: /command-1/ }));
+    await waitFor(() => expect(row.getByText(status)).toBeInTheDocument());
+    expect(row.getByText('Station One (PC-01)')).toBeInTheDocument();
+    expect(row.getByText(`Lifecycle: ${lifecycle}`)).toBeInTheDocument();
+    if (status === 'ACKNOWLEDGED') {
+      expect(row.queryByText('SUCCEEDED')).not.toBeInTheDocument();
+      expect(row.queryByText(/APPLIED/)).not.toBeInTheDocument();
+    }
+  });
+
+  it('preserves J03 session countdown during remote command dispatch and never infers applied execution from timer updates', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-05T12:00:00Z'));
+    Object.defineProperty(window, 'matchMedia', {
+      configurable: true,
+      writable: true,
+      value: vi.fn().mockReturnValue({ matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() }),
+    });
+    const startTimeUtc = new Date(Date.now() - 60_000).toISOString();
+    const endTimeUtc = new Date(Date.now() + 90_000).toISOString();
+    vi.mocked(apiClient.get).mockImplementation(async (url: string) => {
+      if (url === '/devices') return { data: [first] };
+      if (url === '/dashboard') return { data: { devices: [] } };
+      if (url === '/sessions/active') {
+        return {
+          data: [{
+            id: 'sess-j03', deviceId: first.id, customerName: 'Aarav', sessionStatus: 'ACTIVE',
+            allocatedDurationMinutes: 3, remainingSeconds: 90, startTimeUtc, endTimeUtc, totalAmount: 100,
+          }],
+        };
+      }
+      if (url === '/sessions') return { data: [] };
+      if (url === '/customers' || url === '/dashboard/session-payments' || url === '/stations') return { data: [] };
+      if (url === '/settings') return { data: {} };
+      return { data: [] };
+    });
+    vi.mocked(apiClient.post).mockResolvedValue({ data: { ...queued, commandType: 'LOCK', commandStatus: 'DISPATCHED' } });
+
+    renderCommands(`/floor/${first.id}`);
+    await advance(50);
+    const details = within(screen.getByRole('complementary', { name: 'Station details' }));
+    expect(details.getByText('00:01:30')).toBeInTheDocument();
+
+    fireEvent.click(details.getByRole('button', { name: 'Lock' }));
+    await advance(50);
+    expect(apiClient.post).toHaveBeenCalledWith(singlePath, expect.objectContaining({ deviceId: first.id, commandType: 'LOCK' }));
+    expect(useToasts.getState().messages.map(message => message.text)).toContain('Dispatch attempted. Check command history for the device outcome.');
+    await advance(2000);
+
+    expect(details.getByText('00:01:28')).toBeInTheDocument();
+    expect(screen.queryByText(/Command applied/i)).not.toBeInTheDocument();
   });
 });

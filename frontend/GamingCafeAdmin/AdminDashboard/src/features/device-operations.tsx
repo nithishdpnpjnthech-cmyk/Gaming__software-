@@ -101,10 +101,25 @@ function AuditTable({ entries }: { entries: AuditLog[] }) {
 const commandProgress = new Map([
   ["PENDING", "Command queued."],
   ["DISPATCHED", "Dispatch attempted. Waiting for a device outcome."],
-
+  ["SUCCEEDED", "Execution result confirmed by agent."],
+  ["FAILED", "Command execution failed."],
+  ["EXPIRED", "Command expired before an execution result was recorded."],
   ["SCHEDULED", "Power action scheduled. Physical completion is unconfirmed."],
   ["UNKNOWN", "Execution outcome is unconfirmed."],
 ]);
+
+function commandLifecycleLabel(status: string, acknowledgedAt?: string | null) {
+  switch (status) {
+    case "PENDING": return "QUEUED";
+    case "DISPATCHED": return "DISPATCHED (awaiting receipt)";
+    case "ACKNOWLEDGED": return acknowledgedAt ? "DELIVERED" : "ACKNOWLEDGED (unverified receipt)";
+    case "SUCCEEDED": return "APPLIED";
+    case "FAILED": return "FAILED";
+    case "EXPIRED": return "EXPIRED";
+    case "SCHEDULED": return "SCHEDULED (physical completion unconfirmed)";
+    default: return status;
+  }
+}
 
 function commandProgressText(status: string, acknowledgedAt?: string | null) {
   if (status === "ACKNOWLEDGED") {
@@ -148,9 +163,10 @@ function CommandEvidence({ command }: { command: CommandEvidenceFields }) {
   </details>;
 }
 
-function HistoryTable({ history }: { history: DeviceCommand[] }) {
+function HistoryTable({ history, deviceName }: { history: DeviceCommand[]; deviceName?: string }) {
   if (!history.length) return <EmptyState title="No command history" detail="Command results will appear here." />;
   return <DataTable rows={history} columns={[
+    { label: "Device", value: () => deviceName || "Unavailable" },
     { label: "Command", value: command => command.commandType },
     { label: "Command ID", value: command => command.id, render: command => <code>{command.id}</code> },
     { label: "Status", value: command => command.commandStatus, render: command => <StatusBadge status={command.commandStatus} /> },
@@ -158,9 +174,11 @@ function HistoryTable({ history }: { history: DeviceCommand[] }) {
     { label: "Requested by", value: command => command.requestedByUsername ?? "Unavailable" },
     { label: "Result", value: command => command.errorMessage ?? "", render: command => {
       const progress = commandProgressText(command.commandStatus, command.acknowledgedAt);
+      const lifecycle = commandLifecycleLabel(command.commandStatus, command.acknowledgedAt);
       return <>
+        <div><small>Lifecycle: {lifecycle}</small></div>
         {command.errorMessage && <div>{command.errorMessage}</div>}
-        {progress && <div>{progress}</div>}
+        {progress && (!command.errorMessage || command.commandStatus !== "FAILED") && <div>{progress}</div>}
         <CommandEvidence command={command} />
       </>;
     } },
@@ -209,7 +227,8 @@ function DeviceDetails({ id, close }: { id: string; close: () => void }) {
           typeof value === "object" ? <pre>{JSON.stringify(value, null, 2)}</pre> : String(value)}</dd></div>)}</dl>}
       <h3>Recent commands</h3>
       <LoadState query={history} />
-      {history.data && <HistoryTable history={history.data} />}
+      {history.data && <HistoryTable history={history.data}
+        deviceName={detail.data ? `${detail.data.displayName} (${detail.data.deviceCode})` : id} />}
       {canManage && <><h3>Recent audit entries</h3><LoadState query={audit} />
         {audit.data && <AuditTable entries={visibleAudit} />}</>}
     </div>
@@ -477,15 +496,21 @@ const catalog = [
 ];
 type CatalogCommand = (typeof catalog)[number];
 type DispatchRow = Awaited<ReturnType<typeof commands.dispatchBulk>>[number] &
-  Pick<CommandEvidenceFields, "requestedAt" | "expiresAt"> & { name: string; online: boolean };
+  Pick<CommandEvidenceFields, "requestedAt" | "expiresAt"> & { commandType?: string; name: string; online: boolean };
+
+function supportsWake(device: Device) {
+  return !Array.isArray(device.networkInterfaces) ||
+    device.networkInterfaces.some(nic => nic.wolEnabled && nic.wolSupported !== false);
+}
 
 function dispatchFailure(error: unknown) {
-  const response = isAxiosError<{ message?: string; errors?: Record<string, string[]> }>(error) ? error.response : undefined;
-  const message = response?.data?.message || Object.values(response?.data?.errors ?? {}).flat().join(" ") || readApiError(error).message;
+  const response = isAxiosError<{ message?: string; title?: string; detail?: string; errors?: Record<string, string[]> }>(error) ? error.response : undefined;
+  const validation = Object.values(response?.data?.errors ?? {}).flat().join(" ");
+  const detail = response?.data?.message || validation || response?.data?.detail || response?.data?.title || readApiError(error).message;
   if (!response || response.status === 408 || response.status >= 500) {
-    return `${message} Dispatch could not be confirmed. Refresh command history to check the outcome before sending again.`;
+    return `${detail} Dispatch could not be confirmed. Refresh command history to check the outcome before sending again.`;
   }
-  return message;
+  return detail;
 }
 
 function DispatchTargetStatus({ row, poll }: { row: DispatchRow; poll: boolean }) {
@@ -493,14 +518,18 @@ function DispatchTargetStatus({ row, poll }: { row: DispatchRow; poll: boolean }
   const result = history.data?.find(command => command.id === row.commandId);
   const status = result?.commandStatus ?? row.commandStatus;
   const message = result ? result.errorMessage : row.message;
-  const progress = status ? commandProgressText(status, result?.acknowledgedAt) : undefined;
+  const acknowledgedAt = result?.acknowledgedAt;
+  const progress = status ? commandProgressText(status, acknowledgedAt) : undefined;
+  const lifecycle = status ? commandLifecycleLabel(status, acknowledgedAt) : undefined;
   return <div className="device-result">
     <strong>{row.name}</strong>
+    <span>{row.commandType}</span>
     <span>{row.online ? "Online at dispatch" : "Offline at dispatch"}</span>
     {status ? <StatusBadge status={status} /> : <span>No command status</span>}
+    {lifecycle && <small>Lifecycle: {lifecycle}</small>}
     {row.commandId && <span>Command ID <code>{row.commandId}</code></span>}
     {message && <small role={!status || status === "FAILED" || status === "REJECTED" ? "alert" : undefined}>{message}</small>}
-    {progress && <small>{progress}</small>}
+    {progress && (!message || status !== "FAILED") && <small>{progress}</small>}
     {row.commandId && <CommandEvidence command={result ?? row} />}
     {history.isError && <button className="secondary" onClick={() => void history.refetch()}>Retry status</button>}
   </div>;
@@ -530,6 +559,9 @@ export function RemoteCommands() {
   const audit = useQuery({ queryKey: keys.audit, queryFn: () => devices.auditLog(100), enabled: canManage && tab === "Activity", retry: false });
   const all = Array.isArray(inventory.data) ? inventory.data.filter(device => !!device) : [];
   const targets = all.filter(device => selected.includes(device.id) && device.registrationStatus === "APPROVED");
+  const historyTarget = all.find(device => device.id === historyDevice);
+  const wakeSupported = targets.some(supportsWake);
+  const supportedCommands = catalog.filter(command => !command.unavailable && (command.type !== "WAKE" || wakeSupported));
   const powerState = usePowerSessionState(canManage && tab === "Commands" && selected.length > 0);
   const powerRestriction = inventory.isError || powerState.isError
     ? `Power command eligibility could not be verified. ${readApiError(inventory.isError ? inventory.error : powerState.error).message}`
@@ -573,7 +605,7 @@ export function RemoteCommands() {
       const details = await deviceOperations.dispatch(chosen.map(device => device.id), command.type, reason.trim() || undefined);
       setResult(details.map(row => {
         const device = chosen.find(target => target.id === row.deviceId);
-        return { ...row, expiresAt: row.expiresAt ?? undefined, name: device?.displayName ?? row.deviceId, online: !!device?.isOnline };
+        return { ...row, commandType: command.type, expiresAt: row.expiresAt ?? undefined, name: device?.displayName ?? row.deviceId, online: !!device?.isOnline };
       }));
       setResultOpen(chosen.length > 1);
     } catch (error) {
@@ -632,13 +664,17 @@ export function RemoteCommands() {
                 onClick={() => { setPowerCheckError(""); void inventory.refetch(); void powerState.refetch(); }}>Refresh power command eligibility</button>
             </div>}
             <FormField label="Reason (optional)"><input value={reason} disabled={busy} onChange={event => setReason(event.target.value)} /></FormField>
-            <div className="device-card-grid">{catalog.map(command => <button key={command.type} type="button" className="secondary device-command"
+            {targets.length > 0 ? <div className="device-card-grid">{supportedCommands.map(command => <button key={command.type} type="button" className="secondary device-command"
               aria-label={command.label} aria-describedby={`command-description-${command.type}`}
-              title={command.unavailable ? command.description : isDisruptivePowerCommand(command.type) ? powerRestriction ?? undefined : undefined}
-              disabled={busy || !targets.length || command.unavailable || (isDisruptivePowerCommand(command.type) && !!powerRestriction)}
+              title={isDisruptivePowerCommand(command.type) ? powerRestriction ?? undefined : undefined}
+              disabled={busy || (isDisruptivePowerCommand(command.type) && !!powerRestriction)}
               onClick={() => command.confirm || targets.length > 1 ? setConfirmation({ command, targets }) : void dispatch(command, targets)}>
               <command.icon size={18} /><span>{command.label}<small id={`command-description-${command.type}`}>{command.description}</small></span>
-            </button>)}</div>
+            </button>)}</div> : <p role="status">
+              {selected.length > 0
+                ? "Selected device is not approved. Remote commands are unavailable for unapproved devices."
+                : "Select an approved device to view supported remote commands."}
+            </p>}
           </> : <p>You don't have permission to dispatch commands. Select a device to view its history.</p>}
           {result.length === 1 && <DispatchTargetStatus row={result[0]} poll={result[0].deviceId !== historyDevice} />}
         </div>
@@ -648,13 +684,17 @@ export function RemoteCommands() {
           {historyDevice && dispatchError == null && <button type="button" className="secondary" disabled={history.isFetching}
             onClick={() => void history.refetch()}>Refresh history</button>}
           <Unavailable title="Cancellation is not supported by the agent">Cancellation unavailable</Unavailable></div>
-        {selected.length === 1 ? <><LoadState query={history} />{history.data && <HistoryTable history={history.data} />}</>
+        {selected.length === 1 ? <><LoadState query={history} />{history.data && <HistoryTable history={history.data}
+          deviceName={historyTarget ? `${historyTarget.displayName} (${historyTarget.deviceCode})` : historyDevice} />}</>
           : result.length > 1 ? result.map(row => <DispatchTargetStatus key={row.deviceId} row={row} poll={!resultOpen} />)
             : <EmptyState title="No dispatch results" detail="Select a device to see its history, or send a batch to see results here." />}
       </div>
     </>}
     {confirmation && <Modal open title={confirmation.command.label} onOpen={open => !open && !busy && setConfirmation(undefined)}>
-      <div className="stack"><p>Send {confirmation.command.label.toLowerCase()} to {confirmation.targets.length} {confirmation.targets.length === 1 ? "device" : "devices"}?</p>
+      <div className="stack"><p>Send {confirmation.command.label.toLowerCase()} to{" "}
+        {confirmation.targets.length === 1
+          ? `${confirmation.targets[0].displayName} (${confirmation.targets[0].deviceCode})`
+          : `${confirmation.targets.length} devices (${confirmation.targets.map(target => `${target.displayName} (${target.deviceCode})`).join(", ")})`}?</p>
         {isDisruptivePowerCommand(confirmation.command.type) && powerRestriction && <p role="status">{powerRestriction}</p>}
         <div className="row"><button className="secondary" disabled={busy} onClick={() => setConfirmation(undefined)}>Go back</button>
           <button className="primary" disabled={busy || (isDisruptivePowerCommand(confirmation.command.type) && !!powerRestriction)}
