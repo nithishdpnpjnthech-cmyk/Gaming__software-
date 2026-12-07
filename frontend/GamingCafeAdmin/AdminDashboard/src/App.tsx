@@ -458,7 +458,7 @@ function Dashboard() {
       key={branch}
       groups={groups}
       unread={data?.notices.filter((notice) => !notice.read).length ?? 0}
-      onQuickStart={data ? () => setStarting(true) : undefined}
+      onQuickStart={data && canStart ? () => setStarting(true) : undefined}
       quickActions={quickActions}
       searchItems={searchItems}
       user={user ?? undefined}

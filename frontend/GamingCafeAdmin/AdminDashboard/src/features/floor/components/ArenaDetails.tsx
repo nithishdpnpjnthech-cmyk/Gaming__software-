@@ -368,6 +368,15 @@ function Live({ item, props }: { item: ArenaStation; props: Props }) {
         </button>
         <button
           className="secondary"
+          onClick={() => props.onAction("transfer")}
+        >
+          Transfer
+        </button>
+        <button className="secondary" onClick={() => props.onAction("message")}>
+          Message
+        </button>
+        {props.canDispatchCommands && <button
+          className="secondary"
           disabled={props.busy || session.awaitingCheckout}
           onClick={() => props.onChange("lock")}
         >
