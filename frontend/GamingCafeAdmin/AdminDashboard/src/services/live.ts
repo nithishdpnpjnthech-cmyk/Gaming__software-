@@ -1,16 +1,16 @@
 import { deviceOperationsKeys } from "./device-operations";
-import { devices } from "../../../src/services/devices";
-import { routes } from "../../../src/services/routes";
 import { useToasts } from "../../../shared-ui/src/store";
 import { useEffect, useRef, useState } from "react";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import type { HubConnection } from "@microsoft/signalr";
 import { getSignalRConnection, paymentEvents, startSignalR, subscribeSignalRState } from "../../../src/services/signalr";
 import { apiClient } from "../../../src/services/api";
+import { readApiError, sessionActionError } from "../../../src/services/api-error";
 import type { DashboardSummary, Device, GamingSession } from "../../../src/types";
 import type { Cafe, Session, StationType } from "../types";
 import { floorLayout } from "../../../shared-ui/src/floor";
 import axios from "axios";
+import { deadlineFrom, steadyDeadline } from "../../../src/services/session-clock";
 
 /** Events that change what the dashboard shows and need a reload of the live data. */
 export const refreshEvents = [
@@ -28,7 +28,12 @@ export const refreshEvents = [
 export const REFRESH_EVERY_MS = 3000;
 
 type HeartbeatEvent = { deviceId?: string; timestamp?: string };
-type ActiveSessionEvent = { id: string; sessionStatus?: string; endTimeUtc?: string | null; remainingSeconds?: number };
+type ActiveSessionEvent = {
+  id: string;
+  sessionStatus?: string;
+  remainingSeconds?: number;
+  allocatedDurationMinutes?: number;
+};
 
 /**
  * A heartbeat only moves the station's "last heartbeat" time, so patch it into the
@@ -53,23 +58,38 @@ export function applyHeartbeat(cafe: Cafe, event: HeartbeatEvent): { cafe: Cafe;
 }
 
 /**
- * The server re-sends every active session every 2 s for kiosk countdowns. The
- * dashboard counts down locally, so reload only when a session started, ended,
- * was paused/resumed or got a new end time.
+ * The server re-sends every active session every 2 s (ActiveSessionsUpdated). Timers are
+ * patched from it straight away, so pause, resume and extend show without a reload and the
+ * floor counts the same time as the PC. A full reload is only asked for when a session
+ * started, ended, was paused/resumed or got more minutes (amounts and station status change).
+ * A session the server no longer lists is shown as ended at once.
  */
-export function activeSessionsChanged(cafe: Cafe, active: ActiveSessionEvent[]) {
-  const cached = cafe.sessions.filter(s => s.state !== "Ended");
-  if (cached.length !== active.length) return true;
-  const byId = new Map(cached.map(s => [s.id, s]));
-  return active.some(next => {
-    const mine = byId.get(next.id);
-    if (!mine) return true;
-    if ((next.sessionStatus === "PAUSED") !== (mine.state === "Paused")) return true;
-    if (next.sessionStatus === "PAUSED" && typeof next.remainingSeconds === "number" &&
-        mine.remaining !== next.remainingSeconds * 1000) return true;
-    const ends = next.endTimeUtc ? Date.parse(next.endTimeUtc) : NaN;
-    return !Number.isNaN(ends) && Math.abs(ends - mine.ends) > 1000;
+export function applyActiveSessions(cafe: Cafe, active: ActiveSessionEvent[], receivedAt = Date.now()): { cafe: Cafe; refresh: boolean } {
+  const live = new Map(active
+    .filter(next => next && (next.sessionStatus === "ACTIVE" || next.sessionStatus === "PAUSED"))
+    .map(next => [next.id, next]));
+  const shown = cafe.sessions.filter(s => s.state !== "Ended");
+  let refresh = shown.length !== live.size || shown.some(s => !live.has(s.id));
+  let touched = false;
+  const sessions = cafe.sessions.map(mine => {
+    if (mine.state === "Ended") return mine;
+    const next = live.get(mine.id);
+    if (!next) {
+      touched = true;
+      return { ...mine, state: "Ended" as const, remaining: 0 };
+    }
+    const state = next.sessionStatus === "PAUSED" ? "Paused" as const : "Active" as const;
+    const plannedMs = typeof next.allocatedDurationMinutes === "number" ? next.allocatedDurationMinutes * 60_000 : mine.plannedMs;
+    if (state !== mine.state || plannedMs !== mine.plannedMs) refresh = true;
+    const deadline = deadlineFrom(next.remainingSeconds, receivedAt);
+    if (!Number.isFinite(deadline)) return mine;
+    const ends = state === mine.state ? steadyDeadline(mine.ends, deadline) : deadline;
+    const remaining = deadline - receivedAt;
+    if (state === mine.state && ends === mine.ends && (state === "Active" || remaining === mine.remaining) && plannedMs === mine.plannedMs) return mine;
+    touched = true;
+    return { ...mine, state, ends, remaining, plannedMs };
   });
+  return { cafe: touched ? { ...cafe, sessions } : cafe, refresh };
 }
 
 /** Runs `run` soon after the first call, then at most once per `wait` ms. */
@@ -136,9 +156,16 @@ export function subscribeToLiveUpdates(hub: HubConnection, cache: QueryClient, s
       if (reload) invalidateDevices();
     };
     const onActiveSessions = (active: ActiveSessionEvent[]) => {
-      const changed = cache.getQueriesData<Cafe>({ queryKey: ["cafe"] })
-        .some(([, data]) => data && activeSessionsChanged(data, Array.isArray(active) ? active : []));
-      if (changed) invalidate();
+      if (disposed || !Array.isArray(active)) return;
+      let reload = false;
+      const receivedAt = Date.now();
+      cache.setQueriesData<Cafe>({ queryKey: ["cafe"] }, data => {
+        if (!data) return data;
+        const result = applyActiveSessions(data, active, receivedAt);
+        reload ||= result.refresh;
+        return result.cafe;
+      });
+      if (reload) invalidate();
     };
     const change = (value: string) => { if (!disposed) setState(value); };
     const presence = ["DeviceConnected", "DeviceDisconnected", "DeviceStatusChanged"];
@@ -156,6 +183,8 @@ export function subscribeToLiveUpdates(hub: HubConnection, cache: QueryClient, s
       if (value === "Connected") {
         if (recoveringConnection) invalidateCommandHistory();
         recoveringConnection = false;
+        // Reload the authoritative session state after a (re)connect; timers re-anchor to it.
+        void cache.invalidateQueries({ queryKey: ["session-manager", "active"] });
         invalidateEnrollment();
       }
     };
@@ -209,16 +238,10 @@ interface StationRecord {
   isActive: boolean;
 }
 
-const stationTypeLabels: Record<string, StationType> = {
-  PC_STANDARD: "PC",
-  PC_HIGH_END: "PC",
-  PS5: "PS5",
-  XBOX: "Xbox",
-  VIP: "VIP room",
-};
-
-export function floorType(stationType: string | undefined): StationType {
-  return (stationType && stationTypeLabels[stationType]) || "PC";
+// Only Windows PCs running the client agent can register, so every floor station is a PC.
+// Old PS5/XBOX/VIP station rows stay in the database unchanged; the floor just shows them as PCs.
+export function floorType(_stationType?: string): StationType {
+  return "PC";
 }
 
 export async function loadLiveCafe(data: Cafe): Promise<Cafe> {
@@ -240,18 +263,29 @@ export async function loadLiveCafe(data: Cafe): Promise<Cafe> {
       .map(station => [station.deviceId as string, station]),
   );
   const all = new Map([...sessions.data, ...active.data].map(session => [session.id, session]));
+  // Count down from the server's remainingSeconds, not endTimeUtc: the browser clock may differ from the server and the PC.
+  const receivedAt = Date.now();
+  const shownById = new Map(data.sessions.map(session => [session.id, session]));
   const maintenanceStations = new Set((summary.data.devices ?? []).filter(device => device.isInMaintenance).map(device => device.id));
-  const records: Session[] = [...all.values()].map(session => ({
-    id: session.id,
-    station: session.deviceId,
-    member: session.customerName,
-    started: Date.parse(session.startTimeUtc ?? session.createdAt),
-    ends: Date.parse(session.endTimeUtc ?? session.actualEndTimeUtc ?? session.createdAt),
-    mode: "Prepaid",
-    state: session.sessionStatus === "ACTIVE" ? "Active" : session.sessionStatus === "PAUSED" ? "Paused" : "Ended",
-    remaining: session.remainingSeconds * 1000,
-    amount: session.totalAmount,
-  }));
+  const records: Session[] = [...all.values()].map(session => {
+    const state = session.sessionStatus === "ACTIVE" ? "Active" : session.sessionStatus === "PAUSED" ? "Paused" : "Ended";
+    const deadline = state === "Ended" ? NaN : deadlineFrom(session.remainingSeconds, receivedAt);
+    const shown = shownById.get(session.id);
+    return {
+      id: session.id,
+      station: session.deviceId,
+      member: session.customerName,
+      started: Date.parse(session.startTimeUtc ?? session.createdAt),
+      ends: Number.isFinite(deadline)
+        ? (shown?.state === state ? steadyDeadline(shown.ends, deadline) : deadline)
+        : Date.parse(session.endTimeUtc ?? session.actualEndTimeUtc ?? session.createdAt),
+      plannedMs: Number.isFinite(session.allocatedDurationMinutes) ? session.allocatedDurationMinutes * 60_000 : undefined,
+      mode: "Prepaid",
+      state,
+      remaining: Math.max(0, session.remainingSeconds) * 1000,
+      amount: session.totalAmount,
+    };
+  });
   const stations: Cafe["stations"] = devices.data.filter(device => device.registrationStatus === "APPROVED").map(device => ({
     id: device.id,
     name: stationByDevice.get(device.id)?.displayName || device.displayName || device.deviceCode,
@@ -331,11 +365,9 @@ export function useSessionAction() {
   const [busy, setBusy] = useState(false);
   const submitting = useRef(false);
   async function act(path: string, payload?: object, onSuccess?: () => void) {
-    return run(() => apiClient.post(path, payload), onSuccess);
+    return run(() => apiClient.post(path, payload), onSuccess, path);
   }
-  async function run(request: () => Promise<unknown>, onSuccess?: () => void) {
-    if (submitting.current) return;
-    submitting.current = true;
+  async function run(request: () => Promise<unknown>, onSuccess?: () => void, path?: string) {
     setBusy(true);
     try {
       await request();
@@ -345,8 +377,10 @@ export function useSessionAction() {
     } catch (error) {
       const body = axios.isAxiosError(error) ? error.response?.data : undefined;
       const validation = body?.errors && typeof body.errors === "object" ? Object.values(body.errors).flat().filter((item): item is string => typeof item === "string").join(" ") : "";
-      const message = typeof body?.message === "string" ? body.message : validation || (typeof body?.title === "string" ? body.title : "The action could not be completed. Check your permissions and station state.");
-      notify(message);
+      const info = readApiError(error);
+      const message = info.network ? info.message
+        : typeof body?.message === "string" ? body.message : validation || (typeof body?.title === "string" ? body.title : "The action could not be completed. Check your permissions and station state.");
+      notify(path ? sessionActionError(path, message) : message);
     } finally {
       submitting.current = false;
       setBusy(false);

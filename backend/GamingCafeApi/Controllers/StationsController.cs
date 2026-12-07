@@ -74,8 +74,10 @@ public class StationsController(GamingCafeDbContext db) : ControllerBase
     public async Task<IActionResult> ReviewType(Guid id, ReviewStationTypeRequest request, CancellationToken ct)
     {
         var stationType = request.StationType.Trim().ToUpperInvariant();
-        if (stationType is not ("PC_STANDARD" or "PC_HIGH_END" or "PS5" or "XBOX" or "VIP"))
-            return BadRequest(new { message = "Select a supported station type." });
+        // Only Windows PCs running the client agent can be stations. Old PS5/XBOX rows stay
+        // in the database (the column still allows them) but they can't be chosen again.
+        if (stationType is not ("PC_STANDARD" or "PC_HIGH_END" or "VIP"))
+            return BadRequest(new { message = "Select a supported station type. Only Windows PC station types are supported." });
 
         var station = await db.Stations.SingleOrDefaultAsync(value => value.Id == id, ct);
         if (station is null) return NotFound();

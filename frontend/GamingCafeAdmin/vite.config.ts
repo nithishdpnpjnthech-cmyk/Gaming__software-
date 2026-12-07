@@ -21,6 +21,16 @@ export default defineConfig(({ mode }) => {
         target,
         changeOrigin: true,
         secure: true,
+        // When the API is not running, answer 502 like a real gateway (Vite's default is an empty 500),
+        // so the app says "Can't reach the server" instead of "The server returned an error".
+        configure: proxy => {
+          proxy.on('error', (_error, _request, response) => {
+            if ('writeHead' in response && !response.headersSent) {
+              response.writeHead(502, { 'Content-Type': 'text/plain' });
+              response.end();
+            }
+          });
+        },
       },
 
       '/hubs': {

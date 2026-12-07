@@ -24,6 +24,31 @@ public sealed class MaintenanceAccess(
     private static readonly string LeasePath = Path.Combine(Store, "lease.json");
     private static readonly string Outbox = Path.Combine(Store, "outbox");
 
+    private string _store = Store;
+    private string _credential = Credential;
+    private string _enforcement = Enforcement;
+    private string _recoveryTest = RecoveryTest;
+    private string _throttle = Throttle;
+    private string _leasePath = LeasePath;
+    private string _outbox = Outbox;
+    private Action _ensureStorage = EnsureStorage;
+
+    // Tests supply an isolated directory and validator; the public constructor
+    // always uses the production ACL-validated ProgramData store.
+    internal MaintenanceAccess(IAgentConfigurationStore configuration, IDeviceIdentityManager identity,
+        ILogger<MaintenanceAccess> logger, string dataDirectory, Action ensureStorage)
+        : this(configuration, identity, logger)
+    {
+        _store = Path.Combine(dataDirectory, "maintenance");
+        _credential = Path.Combine(_store, "credential.bin");
+        _enforcement = Path.Combine(_store, "enforcement.json");
+        _recoveryTest = Path.Combine(_store, "recovery-test.json");
+        _throttle = Path.Combine(_store, "throttle.json");
+        _leasePath = Path.Combine(_store, "lease.json");
+        _outbox = Path.Combine(_store, "outbox");
+        _ensureStorage = ensureStorage;
+    }
+
     private sealed record RateLimit(int Failures, DateTimeOffset RetryAt);
     private sealed record Lease(Guid EndEventId, DateTimeOffset StartedAt, MaintenanceState State,
         string? CredentialFingerprint = null);
@@ -41,9 +66,9 @@ public sealed class MaintenanceAccess(
     {
         try
         {
-            if (!Directory.Exists(Store)) return;
-            EnsureStorage();
-            if (Read<Lease>(LeasePath) is { } interrupted)
+            if (!Directory.Exists(_store)) return;
+            _ensureStorage();
+            if (Read<Lease>(_leasePath) is { } interrupted)
                 RecordEnd(interrupted, "INTERRUPTED");
         }
         catch
@@ -57,11 +82,11 @@ public sealed class MaintenanceAccess(
     {
         try
         {
-            EnsureStorage();
-            if (File.Exists(LeasePath)) return null;
+            _ensureStorage();
+            if (File.Exists(_leasePath)) return null;
 
             var now = DateTimeOffset.UtcNow;
-            var rate = Read<RateLimit>(Throttle) ?? new RateLimit(0, DateTimeOffset.MinValue);
+            var rate = Read<RateLimit>(_throttle) ?? new RateLimit(0, DateTimeOffset.MinValue);
             if (now < rate.RetryAt)
             {
                 if (_lastThrottledRetryAt != rate.RetryAt)
@@ -74,9 +99,24 @@ public sealed class MaintenanceAccess(
 
             var failures = Math.Clamp(rate.Failures, 0, 4) + 1;
             var delay = failures == 5 ? TimeSpan.FromMinutes(5) : TimeSpan.FromSeconds(1 << failures);
-            Write(Throttle, new RateLimit(failures == 5 ? 0 : failures, now + delay));
+            Write(_throttle, new RateLimit(failures == 5 ? 0 : failures, now + delay));
 
-            var encrypted = ReadCredential();
+            // A changed configuration must not reassign a protected enrolled
+            // identity to a different backend device for local recovery.
+            var protectedIdentity = identity.Identity;
+            var protectedDevice = protectedIdentity.BackendDeviceId;
+            var configuredDevice = configuration.Config.BackendDeviceId;
+            var deviceConflict = protectedDevice is Guid enrolled && enrolled != Guid.Empty &&
+                configuredDevice is Guid configured && configured != Guid.Empty && enrolled != configured;
+            var serverConflict = !string.IsNullOrEmpty(protectedIdentity.BackendServerUrl) &&
+                !string.Equals(protectedIdentity.BackendServerUrl, configuration.Config.ServerBaseUrl, StringComparison.OrdinalIgnoreCase);
+            if (deviceConflict || serverConflict)
+            {
+                Record("AUTH_FAILURE", now);
+                return null;
+            }
+
+            var encrypted = ReadCredentialAt(_credential);
             if (encrypted == null || !Verify(password, encrypted))
             {
                 Record("AUTH_FAILURE", now);
@@ -87,9 +127,9 @@ public sealed class MaintenanceAccess(
             _duration = TimeSpan.FromMinutes(Math.Clamp(configuration.Config.MaintenanceTimeoutMinutes, 1, 240));
             var lease = new Lease(Guid.NewGuid(), now, new MaintenanceState(now + _duration),
                 Convert.ToHexString(SHA256.HashData(encrypted)));
-            File.Delete(Throttle);
+            File.Delete(_throttle);
             Record("AUTH_SUCCESS", now, startedAt: now);
-            Write(LeasePath, lease);
+            Write(_leasePath, lease);
             _started = Stopwatch.GetTimestamp();
             Volatile.Write(ref _lease, lease);
             return lease.State;
@@ -110,8 +150,8 @@ public sealed class MaintenanceAccess(
         try
         {
             RecordEnd(lease, reason);
-            if (reason == "MANUAL_RELOCK" && !File.Exists(Enforcement) && lease.CredentialFingerprint is { } fingerprint)
-                Write(RecoveryTest, fingerprint);
+            if (reason == "MANUAL_RELOCK" && !File.Exists(_enforcement) && lease.CredentialFingerprint is { } fingerprint)
+                Write(_recoveryTest, fingerprint);
         }
         catch
         {
@@ -127,7 +167,7 @@ public sealed class MaintenanceAccess(
             : Stopwatch.GetElapsedTime(_started);
         Record(reason, now, lease.EndEventId, lease.StartedAt,
             Math.Max(0, (long)elapsed.TotalSeconds));
-        File.Delete(LeasePath);
+        File.Delete(_leasePath);
     }
 
     private void Record(string type, DateTimeOffset timestamp, Guid? eventId = null,
@@ -143,9 +183,9 @@ public sealed class MaintenanceAccess(
 
     public IEnumerable<MaintenanceAuditEvent> PendingEvents()
     {
-        if (!Directory.Exists(Outbox)) yield break;
-        EnsureStorage();
-        foreach (var path in Directory.EnumerateFiles(Outbox, "*.json"))
+        if (!Directory.Exists(_outbox)) yield break;
+        _ensureStorage();
+        foreach (var path in Directory.EnumerateFiles(_outbox, "*.json"))
         {
             if (Read<MaintenanceAuditEvent>(path) is { } entry)
                 yield return entry;
@@ -154,12 +194,14 @@ public sealed class MaintenanceAccess(
 
     public void Acknowledge(Guid id) => File.Delete(AuditPath(id));
 
-    private static string AuditPath(Guid id) => Path.Combine(Outbox, $"{id:N}.json");
+    private string AuditPath(Guid id) => Path.Combine(_outbox, $"{id:N}.json");
 
-    private static byte[]? ReadCredential()
+    private static byte[]? ReadCredential() => ReadCredentialAt(Credential);
+
+    private static byte[]? ReadCredentialAt(string path)
     {
-        if (!File.Exists(Credential)) return null;
-        using var file = new FileStream(Credential, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+        if (!File.Exists(path)) return null;
+        using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
         if (file.Length is < 1 or > 4096) return null;
         var encrypted = new byte[(int)file.Length];
         file.ReadExactly(encrypted);
@@ -351,7 +393,11 @@ public sealed class MaintenanceAccess(
     {
         if ((directory.Attributes & FileAttributes.ReparsePoint) != 0)
             throw new IOException("Maintenance storage must be a local directory.");
-        var security = directory.GetAccessControl();
+        ValidateDirectorySecurity(directory.GetAccessControl());
+    }
+
+    private static void ValidateDirectorySecurity(DirectorySecurity security)
+    {
         if (security.GetOwner(typeof(SecurityIdentifier)) is not SecurityIdentifier owner ||
             (!owner.Equals(SystemSid) && !owner.Equals(AdminSid)))
             throw new IOException("Maintenance storage must have a trusted owner.");

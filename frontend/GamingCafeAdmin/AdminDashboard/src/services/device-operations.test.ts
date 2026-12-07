@@ -18,4 +18,12 @@ describe("command status display", () => {
     expect(commandDispatchNotice("LOCK", "FAILED", "Access denied")).toBe("Access denied");
     expect(commandDispatchNotice("LOCK", "PENDING")).toMatch(/offline.*queued/i);
   });
+
+  it("reports unconfirmed and terminal outcomes without claiming completion", () => {
+    expect(commandDispatchNotice("SHUTDOWN", "SCHEDULED")).toMatch(/unconfirmed/i);
+    expect(commandDispatchNotice("WAKE", "UNKNOWN", "Device reconnected; effect unverified.")).toMatch(/unverified/i);
+    expect(commandDispatchNotice("LOCK", "EXPIRED")).toMatch(/expired/i);
+    expect(commandDispatchNotice("LOCK", "REJECTED")).toMatch(/rejected/i);
+    expect(commandDispatchNotice("SLEEP", "UNSUPPORTED")).toMatch(/unsupported/i);
+  });
 });

@@ -110,6 +110,7 @@ if (!useInMemory)
     try
     {
         var databaseSettings = new NpgsqlConnectionStringBuilder(connectionString);
+        DatabaseTargetGuard.ValidateApplicationConnection(databaseSettings);
         if (builder.Environment.IsProduction() && databaseSettings.SslMode != SslMode.VerifyFull)
             throw new InvalidOperationException("Production PostgreSQL connections require SSL Mode=VerifyFull.");
     }
@@ -272,6 +273,7 @@ builder.Services.AddAuthorization(options =>
     options.AddPolicy("RequireAdminRole", policy => policy.RequireRole("SUPER_ADMIN", "ADMIN"));
     options.AddPolicy("RequireDeviceRole", policy => policy.RequireRole("Device"));
 });
+builder.Services.AddSingleton<Microsoft.AspNetCore.Authorization.IAuthorizationMiddlewareResultHandler, CommandAuthorizationAuditHandler>();
 
 // CORS (Restricted to configured Admin Dashboard origins)
 var allowedOrigins = builder.Configuration.GetSection("AllowedCorsOrigins").Get<string[]>()

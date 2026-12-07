@@ -23,8 +23,6 @@ public class BusinessModulesController(
         return Guid.TryParse(raw, out var id) ? id : throw new UnauthorizedAccessException("User identity missing.");
     }
 
-    private ActionResult Handle(Func<Task<ActionResult>> run) => throw new NotImplementedException();
-
     // --- Cash Drawer ---
     [HttpGet("cash-drawer/current")]
     public async Task<IActionResult> GetCurrentShift(CancellationToken ct) =>

@@ -546,8 +546,9 @@ describe('Session Manager', () => {
       return { data: resumed };
     });
     fireEvent.click(screen.getByRole('button', { name: 'Resume' }));
-    await advance(1010);
-    expect(screen.getByText('00:00:07')).toBeVisible();
+    // Counts from the 8 s the server sent at resume, not from endTimeUtc.
+    await advance(2000);
+    expect(screen.getByText('00:00:06')).toBeVisible();
 
     fireEvent.click(screen.getByRole('button', { name: /^Extend$/ }));
     await advance(10);
@@ -559,9 +560,10 @@ describe('Session Manager', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Confirm & Extend' }));
     await advance(1010);
     expect(apiClient.post).toHaveBeenLastCalledWith('/sessions/sess-1/extend', { additionalMinutes: 30 });
-    expect(screen.getByText('00:30:07')).toBeVisible();
+    // 1807 s from the server, about 1 s ago.
+    expect(screen.getByText('00:30:06')).toBeVisible();
 
-    vi.setSystemTime(Date.parse(extended.endTimeUtc));
+    vi.setSystemTime(Date.now() + 1_807_000);
     await advance(1000);
     expect(screen.getByText('00:00:00')).toBeVisible();
     expect(screen.getByRole('button', { name: 'Pause' })).toBeDisabled();
@@ -573,21 +575,36 @@ describe('Session Manager', () => {
     expect(screen.getByText('No active sessions.')).toBeVisible();
   });
 
-  it('keeps the server countdown across a browser remount and a second view', async () => {
+  it('shows the server remaining time even when the browser clock is wrong, and applies the 2 s push at once', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-12-05T12:00:00Z'));
-    responses['/sessions/active'] = [{ ...activeSession, remainingSeconds: 3600,
-      endTimeUtc: new Date(Date.now() + 20_000).toISOString() }];
     const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+    // Browser clock 10 minutes behind the server: endTimeUtc gives 40 min, the server (and the PC) say 30 min.
+    const skewed = { ...activeSession, remainingSeconds: 1800, endTimeUtc: new Date(Date.now() + 2_400_000).toISOString() };
+    responses['/sessions/active'] = [skewed];
     renderSessions();
     await advance(10);
-    expect(screen.getByText('00:00:20')).toBeInTheDocument();
+    expect(screen.getByText('00:30:00')).toBeVisible();
+
+    // Extend on another admin screen: the push carries the new time; no page refresh needed.
+    const extended = { ...skewed, remainingSeconds: 3600, allocatedDurationMinutes: 90 };
+    responses['/sessions/active'] = [extended];
+    act(() => { hubHandlers.get('ActiveSessionsUpdated')!([extended]); });
+    await advance(10);
+    expect(screen.getByText('01:00:00')).toBeVisible();
+
+    // Pause from the PC side: timer stops at the server value.
+    const paused = { ...extended, sessionStatus: 'PAUSED', remainingSeconds: 3500 };
+    responses['/sessions/active'] = [paused];
+    act(() => { hubHandlers.get('ActiveSessionsUpdated')!([paused]); });
     await advance(5000);
-    cleanup();
-    renderSessions();
-    renderSessions();
+    expect(screen.getByText('00:58:20')).toBeVisible();
+
+    // Server completed it: gone from the active list at once.
+    responses['/sessions/active'] = [];
+    act(() => { hubHandlers.get('ActiveSessionsUpdated')!([]); });
     await advance(10);
-    expect(screen.getAllByText('00:00:15')).toHaveLength(2);
+    expect(screen.queryByText('Aarav')).not.toBeInTheDocument();
   });
 
   it('hides legacy and shell Start Session from Staff even through the legacy new-session link', async () => {

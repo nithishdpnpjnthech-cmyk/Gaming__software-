@@ -13,25 +13,30 @@ export function readApiError(error: unknown) {
     return { message: error instanceof Error ? error.message : "The request failed.", network: false };
   }
   const response = error.response;
-  if (!response) {
-    return { message: "Can't reach the server", correlationId: undefined, network: true, status: undefined };
-  }
-  const validation = Object.values(response.data?.errors ?? {}).flat().filter(Boolean).join(" ");
-  const serverMessage = response.data?.message || validation || response.data?.detail || response.data?.title;
-  const fallbackByStatus =
-    response.status === 401 ? "Your session has expired or you are unauthorized. Sign in again."
-      : response.status === 403 ? "You don't have permission for this action"
-      : response.status === 404 ? "The requested device, session, or command was not found."
-      : response.status === 409 ? "The request conflicted with the current server state. Refresh and try again."
-      : response.status === 400 || response.status === 422 ? "Validation failed. Check the request values and try again."
-      : response.status >= 500 ? "The server is currently unavailable. Try again shortly."
-      : "The server returned an error.";
+  // A proxy or gateway in front of the API answers 502/503/504 when the API itself is down.
+  const unreachable = !response || ([502, 503, 504].includes(response.status) && !response.data?.message);
   return {
-    message: response.status === 403 ? "You don't have permission for this action" : (serverMessage || fallbackByStatus),
-    correlationId: response.data?.correlationId,
-    network: false,
-    status: response.status,
+    message: unreachable ? "Can't reach the server" : response.status === 403
+      ? "You don't have permission for this action"
+      : response.data?.message || "The server returned an error.",
+    correlationId: response?.data?.correlationId,
+    network: unreachable,
   };
+}
+
+const sessionActions: [RegExp, string][] = [
+  [/\/pause$/, "pause the session"],
+  [/\/resume$/, "resume the session"],
+  [/\/end$/, "end the session"],
+  [/\/extend$/, "extend the session"],
+  [/\/start$/, "start the session"],
+  [/\/review$/, "review the extension request"],
+];
+
+/** "Could not pause the session. Can't reach the server." Says which session action failed and why. */
+export function sessionActionError(path: string, reason: string) {
+  const action = sessionActions.find(([pattern]) => pattern.test(path))?.[1] ?? "update the session";
+  return `Could not ${action}. ${reason.trim().replace(/\.+$/, "")}.`;
 }
 
 export function readLoginError(error: unknown): string {

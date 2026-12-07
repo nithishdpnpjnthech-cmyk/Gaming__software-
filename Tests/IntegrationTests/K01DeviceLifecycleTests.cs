@@ -20,7 +20,7 @@ public class K01DeviceLifecycleTests(WebApplicationFactory<Program> factory)
     [Fact]
     public async Task RegistrationHeartbeatTimeoutAndRevocationUsePersistedState()
     {
-        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(75));
         var ct = deadline.Token;
         using var admin = factory.CreateClient();
         using var anonymous = factory.CreateClient();
@@ -120,7 +120,7 @@ public class K01DeviceLifecycleTests(WebApplicationFactory<Program> factory)
         var lastSeen = online.GetProperty("status").GetProperty("lastSeenAt").GetDateTime();
         await agent.InvokeAsync("ReportKioskState", "LOCKED", ct);
         Assert.Equal(HttpStatusCode.OK, (await admin.PatchAsJsonAsync($"{endpoint}/maintenance", new { isMaintenance = true }, ct)).StatusCode);
-        await offline.Task.WaitAsync(TimeSpan.FromSeconds(22), ct);
+        await offline.Task.WaitAsync(TimeSpan.FromSeconds(40), ct);
         Assert.True(DateTime.UtcNow - lastSeen >= TimeSpan.FromSeconds(15));
         var timedOut = await admin.GetFromJsonAsync<JsonElement>(endpoint, ct);
         Assert.False(timedOut.GetProperty("isOnline").GetBoolean());

@@ -4,27 +4,6 @@ import axios from "axios";
 import { layoutsApi, type LayoutStation } from "../../../services/layouts";
 
 const empty = { name: "", x: 0, y: 0, width: 10, height: 10 };
-type LocalStation = { name?: string; x?: number; y?: number; width?: number; height?: number };
-function readLocalLayoutStations(): { name: string; x: number; y: number; width: number; height: number }[] {
-  try {
-    const raw = localStorage.getItem("gcms-cafe-v1");
-    if (!raw) return [];
-    const parsed = JSON.parse(raw) as { stations?: LocalStation[] };
-    if (!Array.isArray(parsed.stations)) return [];
-    return parsed.stations
-      .filter((s) => typeof s?.name === "string" && s.name.trim().length > 0)
-      .map((s, idx) => ({
-        name: s.name!.trim().slice(0, 100),
-        x: Number.isFinite(s.x) && (s.x ?? 0) >= 0 ? Number(s.x) : (idx % 6) * 14,
-        y: Number.isFinite(s.y) && (s.y ?? 0) >= 0 ? Number(s.y) : Math.floor(idx / 6) * 14,
-        width: Number.isFinite(s.width) && (s.width ?? 0) > 0 ? Number(s.width) : 10,
-        height: Number.isFinite(s.height) && (s.height ?? 0) > 0 ? Number(s.height) : 10,
-      }));
-  } catch {
-    return [];
-  }
-}
-
 export function ServerLayoutEditor({ selectedId, onSelect, close }: {
   selectedId: string; onSelect: (id: string) => void; close: () => void;
 }) {
@@ -39,7 +18,6 @@ export function ServerLayoutEditor({ selectedId, onSelect, close }: {
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const [resizing, setResizing] = useState<{ startX: number; startY: number; startW: number; startH: number } | null>(null);
-  const localStations = readLocalLayoutStations();
   const station = detail.data?.stations.find(s => s.id === stationId);
 
   useEffect(() => {
@@ -94,27 +72,6 @@ export function ServerLayoutEditor({ selectedId, onSelect, close }: {
     <form className="row" onSubmit={e => { e.preventDefault(); if (layoutName.trim()) void run(async () => { const layout = await layoutsApi.create(layoutName.trim()); onSelect(layout.id); setStationId(""); setForm(empty); }, "Layout created on the server."); }}>
       <label>New layout name <input required maxLength={100} value={layoutName} onChange={e => setLayoutName(e.target.value)} /></label><button disabled={busy}>Create layout</button>
     </form>
-    {localStations.length > 0 && <div className="row">
-      <button type="button" disabled={busy} onClick={() => void run(async () => {
-        const created = await layoutsApi.create(`Imported Local Layout (${new Date().toISOString().slice(0, 10)})`);
-        let rev = 1;
-        let imported = 0;
-        let skipped = 0;
-        for (const st of localStations) {
-          try {
-            await layoutsApi.addStation(created.id, { ...st, revision: rev });
-            rev += 1;
-            imported += 1;
-          } catch {
-            skipped += 1;
-          }
-        }
-        onSelect(created.id);
-        setStationId("");
-        setForm(empty);
-        if (skipped > 0) throw new Error(`Imported ${imported} stations; skipped ${skipped} invalid or overlapping local stations.`);
-      }, `Imported ${localStations.length} local stations into a new server layout without altering browser storage.`)}>Import local layout ({localStations.length} stations)</button>
-    </div>}
     {selectedId && detail.isError && <p role="alert">This layout could not be loaded. <button onClick={() => void detail.refetch()}>Retry</button></p>}
     {detail.data && <>
       <p>Revision {detail.data.revision}. Select a station to edit it, or add a new station.</p>

@@ -1,6 +1,8 @@
 export const roles = ["Owner", "Manager", "Cashier"] as const;
 export type Role = (typeof roles)[number];
-export const stationTypes = ["PC", "PS5", "Xbox", "VIP room"] as const;
+// The floor only shows Windows PCs registered through the client agent.
+// Console and room station types that may still exist in the database are shown as PCs.
+export const stationTypes = ["PC"] as const;
 export type StationType = (typeof stationTypes)[number];
 export type Status =
   "Available" | "In Use" | "Reserved" | "Maintenance" | "Offline";
@@ -97,7 +99,7 @@ export interface Game {
   id: string;
   name: string;
   category: string;
-  platform: StationType;
+  platform: string;
   status: string;
   color: string;
 }

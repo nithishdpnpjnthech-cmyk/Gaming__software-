@@ -3,11 +3,9 @@ import { roles, type Role } from "../../../shared-ui/src/types";
 import type { Cafe, Session, Invoice } from "../types";
 import {
   minute,
-  hourly,
   quote,
   round,
   payments,
-  usage,
   type EndPayload,
 } from "./session-billing";
 export { minute };
@@ -68,61 +66,6 @@ export function start(
     amount,
   });
   target.status = "In Use";
-}
-function setTiming(s: Session) {
-  s.rate = hourly(s);
-  s.plannedMs ??= Math.max(minute, s.ends - s.started);
-}
-export function pauseSession(data: Cafe, id: string, now = Date.now()) {
-  const s = managed(data, id);
-  if (
-    s.state !== "Active" ||
-    s.awaitingCheckout ||
-    (s.mode === "Prepaid" && s.ends <= now)
-  )
-    throw new Error("This session cannot be paused.");
-  setTiming(s);
-  s.usedMs = usage(s, now);
-  s.remaining = Math.max(0, s.ends - now);
-  s.state = "Paused";
-}
-export function resumeSession(data: Cafe, id: string, now = Date.now()) {
-  const s = managed(data, id);
-  if (s.state !== "Paused") throw new Error("This session is not paused.");
-  setTiming(s);
-  s.usedMs = usage(s, now);
-  s.billingStarted = now;
-  s.ends = now + (s.remaining ?? 0);
-  s.remaining = undefined;
-  s.state = "Active";
-}
-export function extendSession(
-  data: Cafe,
-  id: string,
-  extra: number,
-  now = Date.now(),
-) {
-  const s = managed(data, id);
-  if (!Number.isInteger(extra) || extra < 1 || extra > 720)
-    throw new Error("Enter 1 to 720 additional minutes.");
-  setTiming(s);
-  if (s.state === "Paused") {
-    s.usedMs = usage(s, now);
-    s.remaining = (s.remaining ?? 0) + extra * minute;
-  } else {
-    if (s.mode === "Prepaid" && s.ends <= now) {
-      s.usedMs = usage(s, now);
-      s.billingStarted = now;
-    }
-    s.ends = Math.max(s.ends, now) + extra * minute;
-  }
-  s.plannedMs = (s.plannedMs ?? 0) + extra * minute;
-  s.amount = round(s.amount + (hourly(s) * extra) / 60);
-  if (s.awaitingCheckout) {
-    const station = data.stations.find((station) => station.id === s.station);
-    if (station) station.locked = false;
-    s.awaitingCheckout = false;
-  }
 }
 export function endSession(
   data: Cafe,

@@ -1,12 +1,10 @@
 import { useState, useLayoutEffect, useRef, type MouseEvent } from "react";
 import { motion, useReducedMotion, type MotionStyle } from "framer-motion";
 import {
-  Armchair,
   CircleSlash,
   Clock3,
   Coffee,
   DoorOpen,
-  Gamepad2,
   Maximize,
   Minus,
   Monitor,
@@ -16,13 +14,12 @@ import {
   Wrench,
   Square,
 } from "lucide-react";
-import { money } from "../../../../../shared-ui/src/ui";
 import type { FloorZone } from "../../../../../shared-ui/src/floor";
 import {
   initials,
-  roomNames,
   roomSpan,
-  specs,
+  connectivity,
+  sessionState,
   stationLabel,
   type ArenaStation,
 } from "./arena";
@@ -33,16 +30,11 @@ export function StationIcon({
   station: ArenaStation;
   size?: number;
 }) {
-  const Icon =
-    station.type === "PC"
-      ? Monitor
-      : station.type === "VIP room"
-        ? Armchair
-        : Gamepad2;
+  void station;
+  const Icon = Monitor;
   return <Icon size={size} aria-hidden="true" />;
 }
 function Furniture({ item }: { item: ArenaStation }) {
-  const console = item.type === "Xbox" || item.type === "PS5";
   const Status =
     item.status === "Reserved"
       ? Clock3
@@ -65,31 +57,15 @@ function Furniture({ item }: { item: ArenaStation }) {
         />
         <rect
           className="arena-monitor"
-          x={console ? 24 : 33}
+          x="33"
           y="11"
-          width={console ? 52 : 34}
+          width="34"
           height="8"
           rx="2"
         />
         <path className="arena-keyboard" d="M40 27h20m-16 5h12" />
-        {console ? (
-          <>
-            <rect
-              className="arena-chair"
-              x="24"
-              y="47"
-              width="52"
-              height="20"
-              rx="6"
-            />
-            <path className="arena-back" d="M28 62h44m-44 0v-7m44 7v-7" />
-          </>
-        ) : (
-          <>
-            <circle className="arena-chair" cx="50" cy="55" r="11" />
-            <path className="arena-back" d="M38 58a12 12 0 0 0 24 0" />
-          </>
-        )}
+        <circle className="arena-chair" cx="50" cy="55" r="11" />
+        <path className="arena-back" d="M38 58a12 12 0 0 0 24 0" />
         {item.status === "In Use" && (
           <circle
             className="arena-time-ring"
@@ -119,13 +95,11 @@ export function ArenaTile({
   selected,
   onPick,
   onStop,
-  showRate = true,
 }: {
   item: ArenaStation;
   selected: boolean;
   onPick: (event: MouseEvent) => void;
   onStop: (id: string) => void;
-  showRate?: boolean;
 }) {
   const reduced = useReducedMotion();
   return (
@@ -135,9 +109,10 @@ export function ArenaTile({
         className="arena-desk-button"
         data-state={item.status}
         data-late={item.late || undefined}
+        data-online={item.connection?.online === true}
         data-arena-station={item.id}
         aria-pressed={selected}
-        aria-label={stationLabel(item) + ", " + item.status + (item.late ? ", heartbeat late" : "")}
+        aria-label={`${stationLabel(item)}, ${item.status}, connection ${connectivity(item)}, ${sessionState(item) === "No session" ? "no session" : "session " + sessionState(item)}`}
         onClick={onPick}
         initial={reduced ? false : { opacity: 0, scale: 0.94 }}
         animate={{ opacity: 1, scale: 1 }}
@@ -155,8 +130,8 @@ export function ArenaTile({
             {stationLabel(item)} · {item.status}
           </strong>
           {item.late && <span className="arena-late-note">Heartbeat late</span>}
-          <span>{specs(item)}</span>
-          {showRate && <span>{money(item.zone?.rate ?? 120)}/hr</span>}
+          <span>Connection: {connectivity(item)}</span>
+          <span>Session: {sessionState(item)}</span>
           {item.status === "In Use" && item.session && (
             <>
               <span>
@@ -195,14 +170,12 @@ export function ArenaPlan({
   selected,
   onPick,
   onStop,
-  showRates = true,
 }: {
   zones: FloorZone[];
   stations: ArenaStation[];
   selected: string[];
   onPick: (id: string, event: MouseEvent) => void;
   onStop: (id: string) => void;
-  showRates?: boolean;
 }) {
   const root = useRef<HTMLDivElement>(null);
   const [walkway, setWalkway] = useState({ width: 1, height: 1, path: "" });
@@ -305,19 +278,7 @@ export function ArenaPlan({
               }}
             >
               <div className="arena-room-label">
-                <strong>
-                  {zone.title === roomNames[zone.id] ||
-                  ![
-                    "VIP rooms",
-                    "PS5 lounge",
-                    "Xbox lounge",
-                    "High-end PCs",
-                    "Standard PCs",
-                  ].includes(zone.title)
-                    ? zone.title
-                    : (roomNames[zone.id] ?? zone.title)}
-                </strong>
-                {showRates && <small>{money(zone.rate)}/hr</small>}
+                <strong>{zone.title}</strong>
               </div>
               <div className="arena-furniture-grid">
                 {zone.rows
@@ -328,7 +289,6 @@ export function ArenaPlan({
                       <ArenaTile
                         key={item.id}
                         item={item}
-                        showRate={showRates}
                         selected={selected.includes(item.id)}
                         onPick={(event) => onPick(item.id, event)}
                         onStop={onStop}

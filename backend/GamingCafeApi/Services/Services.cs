@@ -1606,6 +1606,28 @@ public class GamingSessionService : IGamingSessionService
         }
         await _sessionRepo.SaveExtensionAsync(session, extensionRequest, extInvoice, sessionEvent, audit, ct);
 
+        // Send the new remaining time to the PC now instead of waiting for the next timer tick.
+        try
+        {
+            if (_hubContext != null)
+            {
+                await _hubContext.Clients.Group($"device_{session.DeviceId}").SendAsync("SessionUpdated", new ClientSessionNotificationDto
+                {
+                    SessionId = session.Id,
+                    DeviceId = session.DeviceId,
+                    CustomerName = session.CustomerName,
+                    SessionStatus = session.SessionStatus,
+                    AllocatedDurationMinutes = session.AllocatedDurationMinutes,
+                    ElapsedSeconds = session.ElapsedSeconds,
+                    RemainingSeconds = remaining,
+                    StartTimeUtc = session.StartTimeUtc,
+                    EndTimeUtc = session.EndTimeUtc,
+                    PausedAtUtc = session.PausedAtUtc
+                }, ct);
+            }
+        }
+        catch { }
+
         return MapToDto(session, session.Device?.DeviceCode ?? "", session.Device?.DisplayName ?? "");
     }
 
