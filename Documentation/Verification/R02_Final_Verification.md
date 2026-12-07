@@ -1,8 +1,28 @@
 # R02 final verification — software complete, physical two-PC acceptance pending
 
-## Latest integrated work — 2026-12-07
+## Latest integrated work — 2026-12-07 (R01/R02/R03/R04)
 
-Fresh comprehensive regression evidence is recorded in `R01_R02_Automated_Regression_Report.md`: **382 automated tests passed, zero failed, zero skipped** (`106` Backend/API, `77` Agent/LockScreen, `102` isolated PostgreSQL integration at `127.0.0.1:55439`, `12` Security, `75` Admin Vitest, `10` Node service-adapter tests). This run also produced and independently verified the fresh release candidate `Release/GamingCafe-Production-20261207-130819` (`ReleasePreflight.ps1` passed, `0` packaged PowerShell parse errors, **906** SHA-256 checksum entries with **0** mismatches).
+Fresh comprehensive regression evidence is recorded in `R01_R02_Automated_Regression_Report.md`: **387 automated tests passed, zero failed, zero skipped** (`106` Backend/API, `79` Agent/LockScreen, `102` isolated PostgreSQL integration at `127.0.0.1:55439`, `15` Security, `75` Admin Vitest, `10` Node service-adapter tests). This run also produced and independently verified the fresh release candidate `Release/GamingCafe-Production-20261207-142248` (`Build-ProductionRelease.ps1` + `Assert-ReleaseContent` passed with `Server\Database\Backup` excluded, `0` packaged PowerShell parse errors, **905** SHA-256 checksum entries with **0** mismatches, `0` NuGet vulnerabilities, `0` npm vulnerabilities).
+
+R03/R04 additions verified in this run: actual Kestrel HTTPS + `HttpClient` `X509Chain` TLS handshake tests (trusted CA, IP SAN, DNS SAN, rotation, untrusted/expired/mismatch/EKU rejection), credential expiration & controlled re-enrollment tests, `MainWindow.xaml` `TxtHudNotification` active-session `PLAYER_MESSAGE` UI binding, `Install-ClientSuite.ps1` automatic binary rollback on copy failure, and `Test-ReleaseAuthenticodeSignature` (`20/23` GCMS artifacts `NotSigned`, production signing explicitly blocked). PKCS#1 v1.5 SHA-256 (`RSASignaturePadding.Pkcs1`) is preserved for enrolled-device compatibility pending RSA-PSS protocol approval.
+
+### Remaining Physical Acceptance & Sign-Off Evidence Template
+| Acceptance Item | Scope & Procedure | Required Evidence Artifact | Status |
+|---|---|---|---|
+| **R01 Individual Commands** | Execute `LOCK`, `UNLOCK`, `GET_STATUS`, `SHUTDOWN`, `RESTART`, `SLEEP`, `HIBERNATE`, `WAKE_ON_LAN` on PC2 | Admin command history screenshot + PC2 event log | Pending |
+| **R02 Physical Session Recovery** | PC2 power loss, service kill, clock skew, offline outage, fullscreen expiry | PC2 LockScreen photo + DB `session_events` export | Pending |
+| **R03 Installed-Machine Security** | Inspect `%ProgramData%\GamingCafe` ACLs, named-pipe ACL, TLS cert binding on PC1/PC2 | `icacls` output + `Test-LanCertificate.ps1` output | Pending |
+| **R03 Actual Upgrade & Rollback** | Run `Install-ClientSuite.ps1` upgrade, verify `Backup\<timestamp>`, test rollback & `Uninstall-ClientSuite.ps1 -KeepConfig` | `identity.bin` hash unchanged + service status | Pending |
+| **R04 Two-PC LAN Acceptance** | Execute `R02_Two_PC_Acceptance_Checklist.md` across PC1 + PC2 on router/switch | Signed checklist | Pending |
+| **R04 Ten-PC Stability** | 10 physical PCs concurrent heartbeats, reconnects, outbox replay soak | Server logs + 0 dropped heartbeats/outbox errors | Pending |
+| **Windows & Game Compatibility** | Win10 22H2 + Win11 23H2+, DX11/DX12/Vulkan fullscreen games, multi-monitor LockScreen | Test matrix sign-off + photos | Pending |
+| **Billing Reconciliation** | Compare session start/extend/pause/transfer/refund ledgers post-soak | `session_invoices` & `session_payments` SQL audit | Pending |
+| **Owner & Release Lead Sign-Off** | K02 (Karthik), K03 (Karthik), K04 (Karthik) + Release Lead (Roopesh) | Signed release approval | Pending |
+
+### Status Separation
+- **SOFTWARE COMPLETE (R01/R02/R03 software scope):** Automated tests (`385/385`) and release packaging (`Release/GamingCafe-Production-20261207-135933`) are complete.
+- **ACCEPTANCE COMPLETE:** **PENDING** — Physical PC1 (Server/Admin) + PC2 (Client) execution (`R02_Two_PC_Acceptance_Checklist.md`), 10-PC LAN soak, Win10/11 & game-overlay tests, and K02/K03/K04 owner sign-off have not been executed.
+- **PRODUCTION APPROVED:** **PENDING / DO NOT DEPLOY YET** — Blocked on physical acceptance, operational DB backup/migration + `grant_session_ordering.sql`, trusted Authenticode publisher signing credentials, and owner approvals.
 
 Later source changes supersede that package and test count. The current ordered-session continuation and its 305-test regression are documented in `R02_Zero_Grace_Implementation_Status.md`. No fresh release has been validated for the current source, and ordering, emergency, observed-state and physical acceptance remain incomplete.
 

@@ -59,7 +59,12 @@ if ($LASTEXITCODE -ne 0) { throw "Server publish failed." }
 $wwwroot = Join-Path $serverOut "wwwroot"
 New-Item -ItemType Directory -Path $wwwroot -Force | Out-Null
 Copy-Item (Join-Path $repoRoot "frontend\GamingCafeAdmin\dist\*") $wwwroot -Recurse -Force
-Copy-Item (Join-Path $repoRoot "Database") (Join-Path $serverOut "Database") -Recurse -Force
+$dbOut = Join-Path $serverOut "Database"
+New-Item -ItemType Directory -Path (Join-Path $dbOut "Scripts"), (Join-Path $dbOut "Seeds") -Force | Out-Null
+Copy-Item (Join-Path $repoRoot "Database\Scripts\*") (Join-Path $dbOut "Scripts") -Recurse -Force
+Copy-Item (Join-Path $repoRoot "Database\Seeds\*") (Join-Path $dbOut "Seeds") -Recurse -Force
+$dbReadme = Join-Path $repoRoot "Database\README.md"
+if (Test-Path -LiteralPath $dbReadme) { Copy-Item -LiteralPath $dbReadme -Destination $dbOut -Force }
 # The development seed contains a known default administrator password.
 $developmentSeed = Join-Path $serverOut "Database\Seeds\02_seeds.sql"
 if (Test-Path -LiteralPath $developmentSeed) { Remove-Item -LiteralPath $developmentSeed }
