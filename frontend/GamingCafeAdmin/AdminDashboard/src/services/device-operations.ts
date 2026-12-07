@@ -46,6 +46,77 @@ export function commandDispatchNotice(type: string, status?: string | null, mess
   return "Command dispatched. Waiting for the agent.";
 }
 
+export function formatDeviceLockState(device: {
+  isOnline?: boolean;
+  isMaintenance?: boolean;
+  desiredKioskState?: string;
+  observedKioskState?: string;
+  lockState?: string;
+  latestCompletionLock?: { commandStatus: string; dispatchAttempts: number; errorMessage?: string | null } | null;
+}): string {
+  const explicit = device.lockState?.toUpperCase();
+  if (explicit === "MAINTENANCE" || device.isMaintenance) return "Maintenance mode";
+  if (explicit === "RETRY_EXHAUSTED") return "Retry exhausted";
+  if (explicit === "LOCK_PENDING") return "Lock pending";
+  if (explicit === "LOCK_DISPATCHED") return "Lock dispatched, unconfirmed";
+  if (explicit === "LOCK_FAILED") return "Lock execution failed";
+  if (explicit === "LOCK_SUPERSEDED") return "Lock superseded";
+  if (explicit === "OBSERVED_UNKNOWN") return device.isOnline === false ? "Agent offline; observation unknown" : "Observation unavailable or stale";
+  if (explicit === "STATE_MISMATCH") return "Kiosk state mismatch";
+  if (explicit === "LOCKED") return device.isOnline === false ? "Agent offline; observation unknown" : "Observed locked";
+  if (explicit === "UNLOCKED") return device.isOnline === false ? "Agent offline; observation unknown" : "Unlocked";
+
+  const latest = device.latestCompletionLock;
+  if (latest?.commandStatus === "UNKNOWN" || latest?.commandStatus === "FAILED") {
+    if (latest.dispatchAttempts >= 5) return "Retry exhausted";
+  }
+  if (latest?.commandStatus === "CANCELLED") return "Lock superseded";
+  if (latest && (device.desiredKioskState ?? "LOCKED") === "LOCKED") {
+    if (latest.commandStatus === "PENDING") return "Lock pending";
+    if (latest.commandStatus === "DISPATCHED") {
+      return latest.dispatchAttempts > 0 && /failed|recoverable/i.test(latest.errorMessage ?? "")
+        ? "Lock execution failed"
+        : "Lock dispatched, unconfirmed";
+    }
+    if (latest.commandStatus === "FAILED" || latest.commandStatus === "REJECTED") return "Lock execution failed";
+    if (latest.commandStatus === "SUCCEEDED" && device.isOnline !== false && device.observedKioskState === "LOCKED") return "Observed locked";
+  }
+
+  if (device.isOnline === false) return "Agent offline; observation unknown";
+  if (device.observedKioskState === "LOCKED") {
+    return (device.desiredKioskState ?? "LOCKED") === "LOCKED" ? "Observed locked" : "Kiosk state mismatch";
+  }
+  if (device.observedKioskState === "UNLOCKED") {
+    return device.desiredKioskState === "UNLOCKED" ? "Unlocked" : "Kiosk state mismatch";
+  }
+  return "Observation unavailable or stale";
+}
+
+export function formatCompletionCommandProgress(command: {
+  commandStatus: string;
+  completionSessionId?: string | null;
+  completionDispatchAttempts?: number;
+  errorMessage?: string | null;
+  resultPayload?: string | null;
+}): string | undefined {
+  if (!command.completionSessionId) return undefined;
+  if (command.commandStatus === "PENDING") return "Lock pending.";
+  if (command.commandStatus === "DISPATCHED") {
+    return (command.completionDispatchAttempts ?? 0) > 0 && /failed|recoverable/i.test(command.errorMessage ?? "")
+      ? "Recoverable failure; retry scheduled."
+      : "Command dispatched; awaiting observed lock confirmation.";
+  }
+  if (command.commandStatus === "SUCCEEDED") return "Observed locked.";
+  if (command.commandStatus === "FAILED" || command.commandStatus === "REJECTED") return "Lock execution failed.";
+  if (command.commandStatus === "UNKNOWN") {
+    return (command.completionDispatchAttempts ?? 0) >= 5
+      ? "Retry exhausted; lock confirmation timed out."
+      : "Observation unavailable or stale.";
+  }
+  if (command.commandStatus === "CANCELLED") return "Superseded by newer session.";
+  return undefined;
+}
+
 export const deviceOperations = {
   pending: devices.pending,
   async review(id: string, decision: "approve" | "reject", enrollmentRevision?: number) {

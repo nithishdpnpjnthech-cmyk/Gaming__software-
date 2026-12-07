@@ -66,6 +66,20 @@ public class AgentHub : Hub, IAgentHubServer
 
     public override async Task OnConnectedAsync()
     {
+        try
+        {
+            await InitializeConnectionAsync();
+        }
+        catch
+        {
+            _agentConnections.Remove(Context.ConnectionId);
+            _connections.Remove(Context.ConnectionId, out _);
+            throw;
+        }
+    }
+
+    private async Task InitializeConnectionAsync()
+    {
         Context.Items[HeartbeatStateKey] = new HeartbeatState();
         var user = Context.User;
         if (DeviceEnrollment.IsDevice(user))
@@ -102,9 +116,17 @@ public class AgentHub : Hub, IAgentHubServer
                     _db.DeviceStatuses.Add(status);
                 }
                 status.ObservationEpoch = Context.ConnectionId;
+                var nowReconnect = DateTime.UtcNow;
+                var pendingCompletionLocks = await _db.DeviceCommands
+                    .Where(c => c.DeviceId == deviceId && c.CompletionSessionId != null &&
+                                (c.CommandStatus == "PENDING" || c.CommandStatus == "DISPATCHED") &&
+                                c.CompletionDispatchAttempts < 5 && c.ExpiresAt > nowReconnect &&
+                                c.CompletionNextAttemptUtc > nowReconnect)
+                    .ToListAsync(Context.ConnectionAborted);
+                foreach (var pendingLock in pendingCompletionLocks)
+                    pendingLock.CompletionNextAttemptUtc = nowReconnect;
                 await _db.SaveChangesAsync(Context.ConnectionAborted);
             }
-            _connections.Add(Context.ConnectionId, deviceId, Context.Abort);
             if (transaction != null) await transaction.CommitAsync(Context.ConnectionAborted);
 
             // An authenticated reconnection observes the Agent online, but it
@@ -160,15 +182,6 @@ public class AgentHub : Hub, IAgentHubServer
 
             _logger.LogInformation("Device {DeviceCode} ({DeviceId}) connected to AgentHub.", device.DeviceCode, deviceId);
 
-            // Notify Admin Dashboard
-            await Clients.Group("AdminDashboard").SendAsync("DeviceConnected", new
-            {
-                deviceId,
-                deviceCode = device.DeviceCode,
-                ipAddress = remoteIp,
-                timestamp = DateTime.UtcNow
-            });
-
             // Recover pending non-expired commands on reconnect
             var pendingCommands = await _commandRepo.GetPendingCommandsForDeviceAsync(deviceId);
             foreach (var cmd in pendingCommands)
@@ -183,6 +196,16 @@ public class AgentHub : Hub, IAgentHubServer
                     ExpiresAtUtc = cmd.ExpiresAt
                 });
             }
+
+            Context.ConnectionAborted.ThrowIfCancellationRequested();
+            _connections.Add(Context.ConnectionId, deviceId, Context.Abort);
+            await Clients.Group("AdminDashboard").SendAsync("DeviceConnected", new
+            {
+                deviceId,
+                deviceCode = device.DeviceCode,
+                ipAddress = remoteIp,
+                timestamp = DateTime.UtcNow
+            });
         }
         else if (user?.IsInRole("SUPER_ADMIN") == true || user?.IsInRole("ADMIN") == true ||
                  user?.IsInRole("STAFF") == true)
@@ -551,6 +574,9 @@ public class AgentHub : Hub, IAgentHubServer
     [Authorize(Roles = "Device")]
     public async Task AcknowledgeCommand(CommandAckDto ack)
     {
+        if (ack == null || ack.CommandId == Guid.Empty)
+            throw new HubException("Command acknowledgement was not accepted.");
+
         var user = Context.User;
         var deviceIdClaim = user?.FindFirstValue("device_id") ?? user?.FindFirstValue(ClaimTypes.NameIdentifier);
 
@@ -566,7 +592,8 @@ public class AgentHub : Hub, IAgentHubServer
             Context.Abort();
             return;
         }
-        if (!await _commandService.AcknowledgeCommandAsync(ack))
+        ack.ObservationEpoch = Context.ConnectionId;
+        if (!await _commandService.AcknowledgeCommandAsync(ack, Context.ConnectionAborted))
         {
             _logger.LogWarning("Rejected invalid command acknowledgement for {CommandId}.", ack.CommandId);
             return;

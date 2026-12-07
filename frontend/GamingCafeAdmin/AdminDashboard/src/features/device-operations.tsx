@@ -6,7 +6,7 @@ import { isAxiosError } from "axios";
 import { DataTable, Drawer, EmptyState, FormField, Modal, PageHeading, QueryState, StatusBadge } from "../../../shared-ui/src/ui";
 import { useAuth, useToasts } from "../../../shared-ui/src/store";
 import { devices, type PendingDevice } from "../../../src/services/devices";
-import { commandDispatchNotice, deviceOperations, deviceOperationsKeys as keys, devicePresenceNotice, deviceReviewError, refreshDeviceReview, shouldPollCommand } from "../services/device-operations";
+import { commandDispatchNotice, deviceOperations, deviceOperationsKeys as keys, devicePresenceNotice, deviceReviewError, formatCompletionCommandProgress, formatDeviceLockState, refreshDeviceReview, shouldPollCommand } from "../services/device-operations";
 import { useAuth as useBackendAuth } from "../../../src/contexts/AuthContext";
 import { commands } from "../../../src/services/commands";
 import { readApiError } from "../../../src/services/api-error";
@@ -146,11 +146,16 @@ function HistoryTable({ history }: { history: DeviceCommand[] }) {
     { label: "Status", value: command => command.commandStatus, render: command => <StatusBadge status={command.commandStatus} /> },
     { label: "Requested at", value: command => command.requestedAt, render: command => <CommandTimestamp value={command.requestedAt} /> },
     { label: "Requested by", value: command => command.requestedByUsername ?? "Unavailable" },
-    { label: "Result", value: command => command.errorMessage ?? "", render: command => <>
-      {command.errorMessage && <div>{command.errorMessage}</div>}
-      {commandProgress.has(command.commandStatus) && <div>{commandProgress.get(command.commandStatus)}</div>}
-      <CommandEvidence command={command} />
-    </> },
+    { label: "Result", value: command => command.errorMessage ?? "", render: command => {
+      const completionProgress = formatCompletionCommandProgress(command);
+      return <>
+        {command.errorMessage && <div>{command.errorMessage}</div>}
+        {(completionProgress ?? commandProgress.get(command.commandStatus)) && (
+          <div>{completionProgress ?? commandProgress.get(command.commandStatus)}</div>
+        )}
+        <CommandEvidence command={command} />
+      </>;
+    } },
   ]} />;
 }
 
@@ -408,6 +413,7 @@ export function DeviceApproval() {
     {tab !== "Pending" && inventory.data && <DataTable rows={displayed} columns={[
       { label: "Display name", value: device => device.displayName },
       { label: "Presence", value: presence, render: device => <span><i className={device.isOnline ? "device-dot online" : "device-dot"} />{presence(device)}</span> },
+      { label: "Kiosk lock", value: device => formatDeviceLockState(device) },
       { label: "Registration", value: device => device.registrationStatus, render: device => <StatusBadge status={device.registrationStatus} /> },
       { label: "Last seen", value: device => time(device.status?.lastSeenAt) },
       { label: "Agent", value: device => device.agentVersion ?? "Unavailable" },

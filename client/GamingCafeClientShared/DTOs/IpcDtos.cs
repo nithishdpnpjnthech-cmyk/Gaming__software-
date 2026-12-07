@@ -9,6 +9,7 @@ public class LockScreenIpcMessage
     public string? PayloadJson { get; set; }
     public Guid? CorrelationId { get; set; }
     public bool? Succeeded { get; set; }
+    public LockScreenObservationSnapshot? Observation { get; set; }
     public DateTime TimestampUtc { get; set; } = DateTime.UtcNow;
     public Guid RequestId { get; set; }
 }
@@ -16,7 +17,7 @@ public class LockScreenIpcMessage
 public sealed record MaintenanceState(DateTimeOffset ExpiresAtUtc);
 
 public sealed record LockScreenObservationSnapshot(string State, bool AdministrativeLock, bool CompanionConnected,
-    DateTime ObservedAtUtc);
+    DateTime ObservedAtUtc, bool OverlayVerified = false, string? Source = null);
 
 public sealed record MaintenanceAuditEvent(
     Guid EventId, Guid LocalDeviceId, string DeviceCode, Guid? DeviceId,

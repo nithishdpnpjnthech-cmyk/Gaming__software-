@@ -62,6 +62,9 @@ internal sealed class SessionCompletionLockDispatcher(
                 """).SingleOrDefaultAsync(ct);
             var occupied = await db.GamingSessions.AnyAsync(s => s.DeviceId == command.DeviceId &&
                 (s.SessionStatus == "ACTIVE" || s.SessionStatus == "PAUSED"), ct);
+            var sessionRevision = await db.Database.SqlQuery<long>($"""
+                SELECT session_revision AS "Value" FROM gaming_sessions WHERE id = {command.CompletionSessionId}
+                """).SingleOrDefaultAsync(ct);
             if (revision != command.CompletionDeviceRevision || occupied)
                 Finish(db, command, "CANCELLED", "Superseded by a newer session or device assignment.", now);
             else if (device.RegistrationStatus != "APPROVED" || DeviceState.IsInMaintenance(device, now))
@@ -87,31 +90,32 @@ internal sealed class SessionCompletionLockDispatcher(
 
             await db.SaveChangesAsync(ct);
             await transaction.CommitAsync(ct);
-        }
 
-        if (connectionId is null) return;
-        try
-        {
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeout.CancelAfter(TimeSpan.FromSeconds(4));
-            await hub.Clients.Client(connectionId).SendAsync(MethodName, new SessionCompletionLockDto
+            if (connectionId is null) return;
+            try
             {
-                CommandId = command.Id, DeviceId = command.DeviceId, SessionId = command.CompletionSessionId!.Value,
-                DeviceRevision = command.CompletionDeviceRevision!.Value, CommandType = command.CommandType,
-                Reason = command.Reason, ExpiresAtUtc = command.ExpiresAt
-            }, timeout.Token);
-        }
-        catch (Exception ex) when (!ct.IsCancellationRequested)
-        {
-            logger.LogWarning(ex, "Completion lock {CommandId} delivery attempt {Attempt} failed.",
-                command.Id, command.CompletionDispatchAttempts);
-            command.ErrorMessage = $"Delivery attempt {command.CompletionDispatchAttempts} failed; retry is scheduled.";
-            AddLog(db, command, "DISPATCHED", command.ErrorMessage, DateTime.UtcNow);
-            try { await db.SaveChangesAsync(ct); }
-            catch (DbUpdateConcurrencyException)
-            {
-                // A concurrent acknowledgement or newer attempt owns the outcome.
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                timeout.CancelAfter(TimeSpan.FromSeconds(4));
+                await hub.Clients.Client(connectionId).SendAsync(MethodName, new SessionCompletionLockDto
+                {
+                    CommandId = command.Id, DeviceId = command.DeviceId, SessionId = command.CompletionSessionId!.Value,
+                    DeviceRevision = command.CompletionDeviceRevision!.Value, SessionRevision = sessionRevision,
+                    CommandType = command.CommandType, Reason = command.Reason, ExpiresAtUtc = command.ExpiresAt
+                }, timeout.Token);
             }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                logger.LogWarning(ex, "Completion lock {CommandId} delivery attempt {Attempt} failed.",
+                    command.Id, command.CompletionDispatchAttempts);
+                command.ErrorMessage = $"Delivery attempt {command.CompletionDispatchAttempts} failed; retry is scheduled.";
+                AddLog(db, command, "DISPATCHED", command.ErrorMessage, DateTime.UtcNow);
+                try { await db.SaveChangesAsync(ct); }
+                catch (DbUpdateConcurrencyException)
+                {
+                    // A concurrent acknowledgement or newer attempt owns the outcome.
+                }
+            }
+            return;
         }
     }
 
@@ -120,6 +124,16 @@ internal sealed class SessionCompletionLockDispatcher(
         command.CommandStatus = status;
         command.CompletedAt = now;
         command.ErrorMessage = error;
+        command.ResultPayload ??= System.Text.Json.JsonSerializer.Serialize(new
+        {
+            commandId = command.Id,
+            sessionId = command.CompletionSessionId,
+            deviceRevision = command.CompletionDeviceRevision,
+            terminalStatus = status,
+            retryExhausted = status == "UNKNOWN" && command.CompletionDispatchAttempts >= MaxAttempts,
+            attempts = command.CompletionDispatchAttempts,
+            recordedAtUtc = now
+        });
         AddLog(db, command, status, error, now);
         DeviceNotifications.Enqueue(db, "SESSION_COMPLETION_LOCK_OUTCOME", "AdminDashboard", "CommandAcknowledged",
             new { commandId = command.Id, deviceId = command.DeviceId });

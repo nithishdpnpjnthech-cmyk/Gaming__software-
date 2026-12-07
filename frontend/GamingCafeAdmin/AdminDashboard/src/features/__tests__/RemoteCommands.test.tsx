@@ -470,4 +470,43 @@ describe('Remote Commands', () => {
     await act(async () => { finishRefresh(); });
     expect(apiClient.post).not.toHaveBeenCalled();
   });
+
+  it('distinguishes completion lock visibility states in Device Approval and Command History', async () => {
+    const completionDevices = [
+      { ...first, id: 'd-pending', displayName: 'PC Pending', deviceCode: 'PC-11', lockState: 'LOCK_PENDING' },
+      { ...first, id: 'd-dispatched', displayName: 'PC Dispatched', deviceCode: 'PC-12', lockState: 'LOCK_DISPATCHED' },
+      { ...first, id: 'd-observed', displayName: 'PC Observed', deviceCode: 'PC-13', lockState: 'LOCKED', observedKioskState: 'LOCKED' },
+      { ...first, id: 'd-unlocked', displayName: 'PC Unlocked', deviceCode: 'PC-13U', lockState: 'UNLOCKED', desiredKioskState: 'UNLOCKED', observedKioskState: 'UNLOCKED' },
+      { ...first, id: 'd-failed', displayName: 'PC Failed', deviceCode: 'PC-14', lockState: 'LOCK_FAILED' },
+      { ...first, id: 'd-exhausted', displayName: 'PC Exhausted', deviceCode: 'PC-15', lockState: 'RETRY_EXHAUSTED' },
+      { ...first, id: 'd-superseded', displayName: 'PC Superseded', deviceCode: 'PC-16', lockState: 'LOCK_SUPERSEDED' },
+      { ...first, id: 'd-mismatch', displayName: 'PC Mismatch', deviceCode: 'PC-16M', lockState: 'STATE_MISMATCH' },
+      { ...second, id: 'd-offline', displayName: 'PC Offline', deviceCode: 'PC-17', lockState: 'OBSERVED_UNKNOWN' },
+      { ...first, id: 'd-stale', displayName: 'PC Unavailable', deviceCode: 'PC-18', lockState: 'OBSERVED_UNKNOWN' },
+      { ...first, id: 'd-maint', displayName: 'PC Maintenance', deviceCode: 'PC-19', isMaintenance: true, lockState: 'MAINTENANCE' },
+    ];
+    vi.mocked(apiClient.get).mockImplementation(async (url: string) => {
+      if (url === '/devices') return { data: completionDevices };
+      if (url === '/dashboard') throw new Error('Snapshot unavailable');
+      return { data: [] };
+    });
+    renderCommands('/devices');
+    fireEvent.click(await screen.findByRole('button', { name: /^Approved/ }));
+    for (const label of [
+      'Lock pending',
+      'Lock dispatched, unconfirmed',
+      'Observed locked',
+      'Unlocked',
+      'Lock execution failed',
+      'Retry exhausted',
+      'Lock superseded',
+      'Kiosk state mismatch',
+      'Agent offline; observation unknown',
+      'Observation unavailable or stale',
+    ]) {
+      expect(await screen.findByText(label)).toBeInTheDocument();
+    }
+    fireEvent.change(screen.getByLabelText('Filter table'), { target: { value: 'PC Maintenance' } });
+    expect(await screen.findByText('Maintenance mode')).toBeInTheDocument();
+  });
 });

@@ -18,6 +18,18 @@ export interface NetworkInterface {
   wolSupported?: boolean;
 }
 
+export interface LatestCompletionLock {
+  commandId: string;
+  completionSessionId: string;
+  completionDeviceRevision?: number | null;
+  commandStatus: string;
+  dispatchAttempts: number;
+  nextAttemptUtc?: string | null;
+  errorMessage?: string | null;
+  completedAt?: string | null;
+  expiresAt: string;
+}
+
 export interface Device {
   id: string;
   deviceCode: string;
@@ -34,6 +46,8 @@ export interface Device {
   desiredKioskState?: string;
   observedKioskState?: string;
   kioskStateUpdatedAtUtc?: string;
+  lockState?: string;
+  latestCompletionLock?: LatestCompletionLock | null;
   createdAt: string;
   updatedAt: string;
   isOnline?: boolean;
@@ -92,6 +106,10 @@ export interface DeviceCommand {
   completedAt?: string;
   errorMessage?: string;
   resultPayload?: string;
+  completionSessionId?: string | null;
+  completionDeviceRevision?: number | null;
+  completionDispatchAttempts?: number;
+  completionNextAttemptUtc?: string | null;
   requestedByUsername?: string;
 }
 

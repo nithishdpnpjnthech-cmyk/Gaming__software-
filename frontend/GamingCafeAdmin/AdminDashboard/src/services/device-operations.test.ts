@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { commandDispatchNotice, shouldPollCommand } from "./device-operations";
+import { commandDispatchNotice, formatCompletionCommandProgress, formatDeviceLockState, shouldPollCommand } from "./device-operations";
 
 describe("command status display", () => {
   it("keeps polling scheduled and dispatched commands briefly past expiry", () => {
@@ -17,5 +17,33 @@ describe("command status display", () => {
     expect(commandDispatchNotice("LOCK", "SUCCEEDED")).toBe("Command completed.");
     expect(commandDispatchNotice("LOCK", "FAILED", "Access denied")).toBe("Access denied");
     expect(commandDispatchNotice("LOCK", "PENDING")).toMatch(/offline.*queued/i);
+  });
+
+  it("distinguishes all required Task 7 device lock and completion states", () => {
+    expect(formatDeviceLockState({ isOnline: true, lockState: "LOCK_PENDING" })).toBe("Lock pending");
+    expect(formatDeviceLockState({ isOnline: true, lockState: "LOCK_DISPATCHED" })).toBe("Lock dispatched, unconfirmed");
+    expect(formatDeviceLockState({ isOnline: true, lockState: "LOCK_FAILED" })).toBe("Lock execution failed");
+    expect(formatDeviceLockState({ isOnline: true, lockState: "RETRY_EXHAUSTED" })).toBe("Retry exhausted");
+    expect(formatDeviceLockState({ isOnline: true, lockState: "LOCK_SUPERSEDED" })).toBe("Lock superseded");
+    expect(formatDeviceLockState({ isOnline: true, lockState: "LOCKED" })).toBe("Observed locked");
+    expect(formatDeviceLockState({ isOnline: true, lockState: "UNLOCKED" })).toBe("Unlocked");
+    expect(formatDeviceLockState({ isOnline: true, lockState: "OBSERVED_UNKNOWN" })).toBe("Observation unavailable or stale");
+    expect(formatDeviceLockState({ isOnline: true, lockState: "STATE_MISMATCH" })).toBe("Kiosk state mismatch");
+    expect(formatDeviceLockState({ isOnline: false, observedKioskState: "LOCKED", lockState: "LOCKED" })).toBe("Agent offline; observation unknown");
+    expect(formatDeviceLockState({ isOnline: true, isMaintenance: true })).toBe("Maintenance mode");
+
+    expect(formatCompletionCommandProgress({ completionSessionId: "s1", commandStatus: "PENDING" })).toBe("Lock pending.");
+    expect(formatCompletionCommandProgress({ completionSessionId: "s1", commandStatus: "DISPATCHED", completionDispatchAttempts: 1, errorMessage: "Awaiting Agent acknowledgement" }))
+      .toBe("Command dispatched; awaiting observed lock confirmation.");
+    expect(formatCompletionCommandProgress({ completionSessionId: "s1", commandStatus: "DISPATCHED", completionDispatchAttempts: 1, errorMessage: "Recoverable lock failure on attempt 1" }))
+      .toBe("Recoverable failure; retry scheduled.");
+    expect(formatCompletionCommandProgress({ completionSessionId: "s1", commandStatus: "SUCCEEDED" })).toBe("Observed locked.");
+    expect(formatCompletionCommandProgress({ completionSessionId: "s1", commandStatus: "FAILED" })).toBe("Lock execution failed.");
+    expect(formatCompletionCommandProgress({ completionSessionId: "s1", commandStatus: "UNKNOWN", completionDispatchAttempts: 5 }))
+      .toBe("Retry exhausted; lock confirmation timed out.");
+    expect(formatCompletionCommandProgress({ completionSessionId: "s1", commandStatus: "UNKNOWN", completionDispatchAttempts: 1 }))
+      .toBe("Observation unavailable or stale.");
+    expect(formatCompletionCommandProgress({ completionSessionId: "s1", commandStatus: "CANCELLED" }))
+      .toBe("Superseded by newer session.");
   });
 });

@@ -46,6 +46,8 @@ public partial class MainWindow : Window
                     _maintenanceWindow?.SetAdminLink(false);
                 }
                 RefreshUi();
+                if (connected)
+                    _ = SendKioskObservationAsync();
             });
         };
 
@@ -66,9 +68,12 @@ public partial class MainWindow : Window
                     if (_stateMachine.UiState is CompanionUiState.Active or CompanionUiState.Paused)
                         _maintenanceWindow?.Close();
                     RefreshUi();
+                    _ = SendKioskObservationAsync();
                 }
             });
         };
+
+        _ipcClient.ObservationProvider = _ => CaptureObservedUiSnapshot();
 
         _ipcClient.OnCommandReceived += async msg => await Dispatcher.InvokeAsync(() =>
         {
@@ -82,6 +87,27 @@ public partial class MainWindow : Window
         _ipcClient.Start();
         RefreshUi();
     }
+
+    private LockScreenObservationSnapshot CaptureObservedUiSnapshot()
+    {
+        bool overlayLocked = _stateMachine.UiState is CompanionUiState.Locked or CompanionUiState.Expired or CompanionUiState.Paused
+            && LockOverlayPanel.Visibility == Visibility.Visible
+            && WindowState == WindowState.Maximized
+            && Topmost;
+        bool hudActive = _stateMachine.UiState == CompanionUiState.Active
+            && ActiveHudPanel.Visibility == Visibility.Visible
+            && LockOverlayPanel.Visibility == Visibility.Collapsed;
+        string state = overlayLocked ? "LOCKED" : hudActive ? "UNLOCKED" : "UNKNOWN";
+        return new LockScreenObservationSnapshot(state, false, true, DateTime.UtcNow, overlayLocked, "LOCKSCREEN_UI");
+    }
+
+    private Task SendKioskObservationAsync() =>
+        _ipcClient.SendMessageAsync(new LockScreenIpcMessage
+        {
+            MessageType = "KIOSK_OBSERVATION",
+            Observation = CaptureObservedUiSnapshot(),
+            TimestampUtc = DateTime.UtcNow
+        });
 
     private void RefreshUi()
     {
