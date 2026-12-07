@@ -152,8 +152,7 @@ export const SessionsPage: React.FC = () => {
     hub.on('ActiveSessionsUpdated', onActiveSessions);
     const unsubscribe = subscribeSignalRState(state => {
       if (state !== 'Connected') return;
-      refreshDevices();
-      refreshExtensions();
+      refreshActive();
       refreshHistory();
     });
     void startSignalR();

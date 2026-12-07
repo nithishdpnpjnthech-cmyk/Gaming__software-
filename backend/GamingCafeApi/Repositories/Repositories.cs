@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.EntityFrameworkCore;
@@ -328,14 +329,14 @@ public class CommandRepository : ICommandRepository
 
     public async Task<List<DeviceCommand>> GetPendingCommandsForDeviceAsync(Guid deviceId, CancellationToken ct = default)
         => await _db.DeviceCommands
-            .Where(c => c.DeviceId == deviceId && c.CommandStatus == "PENDING" && c.ExpiresAt > DateTime.UtcNow)
+            .Where(c => c.DeviceId == deviceId && c.CompletionSessionId == null && c.CommandStatus == "PENDING" && c.ExpiresAt > DateTime.UtcNow)
             .OrderBy(c => c.RequestedAt)
             .ToListAsync(ct);
 
     public async Task<List<DeviceCommand>> GetUnresolvedCommandsForDeviceAsync(Guid deviceId, CancellationToken ct = default)
         => await _db.DeviceCommands
-            .Where(c => c.DeviceId == deviceId && c.CommandType != "WAKE" &&
-                (c.CommandStatus == "PENDING" || c.CommandStatus == "DISPATCHED" || c.CommandStatus == "ACKNOWLEDGED") && c.ExpiresAt > DateTime.UtcNow)
+            .Where(c => c.DeviceId == deviceId && c.CompletionSessionId == null && c.CommandType != "WAKE" &&
+                (c.CommandStatus == "PENDING" || c.CommandStatus == "DISPATCHED") && c.ExpiresAt > DateTime.UtcNow)
             .OrderBy(c => c.RequestedAt)
             .ToListAsync(ct);
 
@@ -622,7 +623,7 @@ public class SessionRepository : ISessionRepository
         _db.SessionEvents.Add(sessionEvent);
         if (audit != null) _db.AuditLogs.Add(audit);
 
-        try { await _db.SaveChangesAsync(ct); }
+        try { await SaveLifecycleChangesAsync(session, sessionEvent, ct); }
         catch (DbUpdateConcurrencyException ex)
         {
             // Remove this failed write so a timer batch can continue with other sessions.
@@ -651,8 +652,84 @@ public class SessionRepository : ISessionRepository
         foreach (var invoice in invoices) _db.Entry(invoice).State = EntityState.Modified;
         _db.SessionEvents.Add(sessionEvent);
         _db.AuditLogs.Add(audit);
-        try { await _db.SaveChangesAsync(ct); }
+        try { await SaveLifecycleChangesAsync(session, sessionEvent, ct); }
         catch (DbUpdateConcurrencyException ex) { throw new SessionConflictException("Session or billing changed; refresh and retry cancellation.", ex); }
+    }
+
+    private async Task SaveLifecycleChangesAsync(GamingSession session, SessionEvent sessionEvent, CancellationToken ct)
+    {
+        var reason = sessionEvent.EventType switch
+        {
+            "SESSION_TERMINATED" => "Session completed",
+            "SESSION_CANCELLED" => "Session cancelled",
+            "SESSION_EXPIRED" => "Session duration expired",
+            _ => null
+        };
+        if (reason is null)
+        {
+            await _db.SaveChangesAsync(ct);
+            return;
+        }
+
+        // Keyed HTTP requests already own a transaction. The completed session
+        // update also locks the device watermark until this transaction commits.
+        var postgres = _db.Database.IsNpgsql();
+        await using var transaction = postgres && _db.Database.CurrentTransaction is null
+            ? await _db.Database.BeginTransactionAsync(ct) : null;
+        await _db.SaveChangesAsync(ct);
+        var revision = postgres
+            ? await _db.Database.SqlQuery<long>($"""
+                SELECT revision AS "Value" FROM device_session_revisions WHERE device_id = {session.DeviceId}
+                """).SingleAsync(ct)
+            : 0;
+        var now = DateTime.UtcNow;
+        var command = new DeviceCommand
+        {
+            DeviceId = session.DeviceId,
+            RequestedBy = sessionEvent.TriggeredByUserId ?? session.CreatedByUserId,
+            CommandType = "LOCK",
+            CommandStatus = "PENDING",
+            Reason = reason,
+            RequestedAt = now,
+            ExpiresAt = now.AddHours(24),
+            ErrorMessage = "Waiting for an eligible Agent connection.",
+            CompletionSessionId = session.Id,
+            CompletionDeviceRevision = revision,
+            CompletionNextAttemptUtc = now
+        };
+        command.CommandLogs.Add(new DeviceCommandLog
+        {
+            CommandId = command.Id, EventType = "CREATED", Details = "Session completion lock queued.", EventTime = now
+        });
+        _db.DeviceCommands.Add(command);
+        // The terminal write already owns the session row. Invoice issuance
+        // through an extension also updates that row, so membership is stable
+        // here without locking invoices or reading mutable settlement totals.
+        var invoiceIds = await _db.SessionInvoices.Where(invoice => invoice.SessionId == session.Id)
+            .OrderBy(invoice => invoice.Id).Select(invoice => invoice.Id).ToArrayAsync(ct);
+        var completionReason = reason;
+        if (sessionEvent.EventType is "SESSION_TERMINATED" or "SESSION_CANCELLED" &&
+            sessionEvent.EventData is { } payload)
+        {
+            using var details = JsonDocument.Parse(payload);
+            if (details.RootElement.TryGetProperty("reason", out var value) && value.ValueKind == JsonValueKind.String)
+                completionReason = value.GetString() ?? reason;
+        }
+        _db.Set<SessionInvoiceFinalization>().Add(new SessionInvoiceFinalization
+        {
+            SessionId = session.Id,
+            SessionEventId = sessionEvent.Id,
+            TerminalStatus = session.SessionStatus,
+            Reason = completionReason,
+            CompletedAtUtc = session.ActualEndTimeUtc!.Value,
+            FinalizedAtUtc = now,
+            InvoiceIds = invoiceIds,
+            ActorUserId = sessionEvent.TriggeredByUserId,
+            CorrelationId = command.Id
+        });
+        await _db.SaveChangesAsync(ct);
+        if (transaction is not null)
+            await transaction.CommitAsync(ct);
     }
 
     public async Task<List<SessionPackage>> GetActivePackagesAsync(CancellationToken ct = default)

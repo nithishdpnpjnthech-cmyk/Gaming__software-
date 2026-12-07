@@ -31,21 +31,26 @@ public class SessionTimerBackgroundService : BackgroundService
     {
         if (!await ServerStartup.WaitAsync(_lifetime, stoppingToken)) return;
         _logger.LogInformation("SessionTimerBackgroundService started. Monitoring active gaming session timers...");
-        var sentEmptySnapshot = false;
-
         while (!stoppingToken.IsCancellationRequested)
         {
             try
             {
+                // Sync and expire sessions whose allocated duration has concluded
+                await using (var expiryScope = _scopeFactory.CreateAsyncScope())
+                {
+                    var expiry = expiryScope.ServiceProvider.GetRequiredService<IGamingSessionService>();
+                    await expiry.SyncSessionTimersAsync(stoppingToken);
+                }
+
+                // Read committed snapshots without reusing tracked entities from expiry.
                 await using var scope = _scopeFactory.CreateAsyncScope();
                 var sessionService = scope.ServiceProvider.GetRequiredService<IGamingSessionService>();
                 var hubContext = scope.ServiceProvider.GetRequiredService<IHubContext<AgentHub>>();
-
-                // Sync and expire sessions whose allocated duration has concluded
-                await sessionService.SyncSessionTimersAsync(stoppingToken);
-
-                // Broadcast live active session timers to connected clients and Admin Dashboard
                 var activeSessions = await sessionService.GetActiveSessionsAsync(stoppingToken);
+                // An idle snapshot repairs stale membership even if no active
+                // snapshot was sent between a start and a completion.
+                await hubContext.Clients.Group("AdminDashboard").SendAsync(AgentHub.ActiveSessionsUpdated, activeSessions, stoppingToken);
+
                 foreach (var session in activeSessions)
                 {
                     // Push timer sync to specific PC client group
@@ -62,15 +67,6 @@ public class SessionTimerBackgroundService : BackgroundService
                         EndTimeUtc = session.EndTimeUtc,
                         PausedAtUtc = session.PausedAtUtc
                     }, stoppingToken);
-                }
-
-                // Broadcast summary to AdminDashboard
-                // An empty snapshot is a state change too: clients must learn when the
-                // last active session has expired or ended.
-                if (activeSessions.Count > 0 || !sentEmptySnapshot)
-                {
-                    await hubContext.Clients.Group("AdminDashboard").SendAsync("ActiveSessionsUpdated", activeSessions, stoppingToken);
-                    sentEmptySnapshot = activeSessions.Count == 0;
                 }
 
                 // High-precision server evaluation every 2 seconds

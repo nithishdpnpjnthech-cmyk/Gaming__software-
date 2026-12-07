@@ -41,6 +41,7 @@ public sealed class ArenaActionsService(
             throw new InvalidOperationException("Destination PC already has an active or paused session.");
 
         var fromDeviceId = session.DeviceId;
+        var fromDevice = await db.Devices.FirstOrDefaultAsync(d => d.Id == fromDeviceId, ct);
         var now = DateTime.UtcNow;
         int remainingSeconds = session.SessionStatus == "PAUSED" && session.EndTimeUtc.HasValue && session.PausedAtUtc.HasValue
             ? Math.Max(0, (int)(session.EndTimeUtc.Value - session.PausedAtUtc.Value).TotalSeconds)
@@ -50,6 +51,8 @@ public sealed class ArenaActionsService(
 
         session.DeviceId = targetDeviceId;
         session.UpdatedAt = now;
+        if (fromDevice != null) fromDevice.DesiredKioskState = "LOCKED";
+        targetDevice.DesiredKioskState = session.SessionStatus == "ACTIVE" ? "UNLOCKED" : "LOCKED";
 
         var transfer = new SessionTransfer
         {

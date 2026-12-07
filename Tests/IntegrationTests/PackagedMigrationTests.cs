@@ -41,6 +41,9 @@ public sealed class PackagedMigrationTests
     private const string SessionRevision = "20261206160000_SessionRevision";
     private const string DeviceSessionRevision = "20261206170000_DeviceSessionRevision";
     private const string SessionTransferEvent = "20261206180000_SessionTransferEvent";
+    private const string SessionOperationIdempotency = "20261207120000_SessionOperationIdempotency";
+    private const string DurableSessionCompletionLock = "20261207130000_DurableSessionCompletionLock";
+    private const string SessionInvoiceFinalization = "20261207140000_SessionInvoiceFinalization";
 
     [BranchFoundationFact]
     public Task RestrictedRole_SessionOrderingRequiresOnlyExplicitTablePrivileges() => InScratchSchemaAsync(async db =>
@@ -371,7 +374,7 @@ public sealed class PackagedMigrationTests
     public Task FreshInstall_UsesPackagedSchemaAndApprovalTrigger() => InScratchSchemaAsync(async db =>
     {
         await db.Database.MigrateAsync();
-        Assert.Equal(new[] { Initial, Branch, Station, Revision, K01, BusinessModules, CommandLifecycle, CommandObservation, SessionRevision, DeviceSessionRevision, SessionTransferEvent }, await db.Database.GetAppliedMigrationsAsync());
+        Assert.Equal(new[] { Initial, Branch, Station, Revision, K01, BusinessModules, CommandLifecycle, CommandObservation, SessionRevision, DeviceSessionRevision, SessionTransferEvent, SessionOperationIdempotency, DurableSessionCompletionLock, SessionInvoiceFinalization }, await db.Database.GetAppliedMigrationsAsync());
         await using (var command = db.Database.GetDbConnection().CreateCommand())
         {
             command.CommandText = "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'device_commands'::regclass AND conname = 'device_commands_command_status_check'";
@@ -383,6 +386,81 @@ public sealed class PackagedMigrationTests
         }
         await AssertApprovalTriggerAsync(db);
         Assert.Empty(await db.Database.GetPendingMigrationsAsync());
+    });
+
+    [BranchFoundationFact]
+    public Task SessionOperationMigration_EnforcesScopedKeyAndCanBeReapplied() => InScratchSchemaAsync(async db =>
+    {
+        var migrator = db.GetService<IMigrator>();
+        await migrator.MigrateAsync(SessionTransferEvent);
+        await migrator.MigrateAsync(SessionOperationIdempotency);
+        var caller = Guid.NewGuid();
+        var otherCaller = Guid.NewGuid();
+        Task InsertAsync(Guid user, string operation) => db.Database.ExecuteSqlInterpolatedAsync($"""
+            INSERT INTO session_operations
+                (caller_id, operation, idempotency_key, request_fingerprint, status_code, response_body, created_at_utc)
+            VALUES ({user}, {operation}, 'same-key', repeat('A', 64), 200, 'null', now())
+            """);
+        await InsertAsync(caller, "start");
+        await InsertAsync(otherCaller, "start");
+        await InsertAsync(caller, "pause");
+        var conflict = await Assert.ThrowsAsync<PostgresException>(() => InsertAsync(caller, "start"));
+        Assert.Equal(PostgresErrorCodes.UniqueViolation, conflict.SqlState);
+        Assert.Equal("pk_session_operations", conflict.ConstraintName);
+        await migrator.MigrateAsync(SessionTransferEvent);
+        Assert.False(await db.Database.SqlQueryRaw<bool>(
+            "SELECT to_regclass('session_operations') IS NOT NULL AS \"Value\"").SingleAsync());
+        await migrator.MigrateAsync(SessionOperationIdempotency);
+        Assert.Empty(await db.Set<SessionOperation>().ToListAsync());
+        await InsertAsync(caller, "start");
+        Assert.Single(await db.Set<SessionOperation>().ToListAsync());
+    });
+
+    [BranchFoundationFact]
+    public Task FinalizationMigrationPreservesLedgerAndEnforcesUniqueness() => InScratchSchemaAsync(async db =>
+    {
+        var migrator = db.GetService<IMigrator>();
+        await migrator.MigrateAsync(DurableSessionCompletionLock);
+        var device = Guid.NewGuid();
+        var session = Guid.NewGuid();
+        var invoice = Guid.NewGuid();
+        await db.Database.ExecuteSqlInterpolatedAsync($"""
+            INSERT INTO devices (id, device_code, display_name, registration_status)
+            VALUES ({device}, 'TASK6-HISTORY', 'Task 6 historical PC', 'APPROVED');
+            INSERT INTO gaming_sessions (id, device_id, customer_name, session_status, applied_rate_name,
+                applied_hourly_rate, allocated_duration_minutes, gst_percentage_snapshot, total_amount)
+            VALUES ({session}, {device}, 'Historical Guest', 'COMPLETED', 'Standard', 60, 60, 18, 42.50);
+            INSERT INTO session_events (session_id, device_id, event_type) VALUES ({session}, {device}, 'SESSION_TERMINATED');
+            INSERT INTO session_invoices (id, session_id, invoice_number, subtotal, total_amount, invoice_status)
+            VALUES ({invoice}, {session}, 'TASK6-HISTORICAL', 42.50, 42.50, 'PAID');
+            INSERT INTO session_payments (invoice_id, session_id, amount, payment_status, idempotency_key)
+            VALUES ({invoice}, {session}, 42.50, 'PAID', 'task6-upgrade-payment');
+            """);
+        Task<string> LedgerAsync() => db.Database.SqlQuery<string>($"""
+            SELECT (to_jsonb(i)::text || to_jsonb(p)::text) AS "Value"
+            FROM session_invoices i JOIN session_payments p ON p.invoice_id = i.id WHERE i.id = {invoice}
+            """).SingleAsync();
+        Task InsertAsync() => db.Database.ExecuteSqlInterpolatedAsync($"""
+            INSERT INTO session_invoice_finalizations (id, session_id, session_event_id, terminal_status,
+                reason, completed_at_utc, finalized_at_utc, billing_policy, invoice_ids, correlation_id)
+            SELECT {Guid.NewGuid()}, {session}, id, 'COMPLETED', 'TEST', now(), now(), 'purchased-duration-v1',
+                ARRAY[{invoice}]::uuid[], {Guid.NewGuid()} FROM session_events WHERE session_id = {session}
+            """);
+        var before = await LedgerAsync();
+        await migrator.MigrateAsync(SessionInvoiceFinalization);
+        Assert.Equal(before, await LedgerAsync());
+        Assert.Equal(0L, await db.Database.SqlQueryRaw<long>("SELECT count(*) AS \"Value\" FROM session_invoice_finalizations").SingleAsync());
+        await migrator.MigrateAsync(DurableSessionCompletionLock);
+        Assert.Equal(before, await LedgerAsync());
+        await migrator.MigrateAsync(SessionInvoiceFinalization);
+        Assert.Equal(before, await LedgerAsync());
+        Assert.Equal(0L, await db.Database.SqlQueryRaw<long>("SELECT count(*) AS \"Value\" FROM session_invoice_finalizations").SingleAsync());
+        await InsertAsync();
+        var conflict = await Assert.ThrowsAsync<PostgresException>(() => InsertAsync());
+        Assert.Equal("uq_session_invoice_finalizations_session", conflict.ConstraintName);
+        var downgrade = await Assert.ThrowsAsync<PostgresException>(() => migrator.MigrateAsync(DurableSessionCompletionLock));
+        Assert.Contains("would discard session invoice finalization history", downgrade.MessageText);
+        Assert.Equal(before, await LedgerAsync());
     });
 
     [BranchFoundationFact]
@@ -440,7 +518,7 @@ public sealed class PackagedMigrationTests
         await db.Database.MigrateAsync();
         await db.Database.MigrateAsync();
 
-        Assert.Equal(new[] { Initial, Branch, Station, Revision, K01, BusinessModules, CommandLifecycle, CommandObservation, SessionRevision, DeviceSessionRevision, SessionTransferEvent }, await db.Database.GetAppliedMigrationsAsync());
+        Assert.Equal(new[] { Initial, Branch, Station, Revision, K01, BusinessModules, CommandLifecycle, CommandObservation, SessionRevision, DeviceSessionRevision, SessionTransferEvent, SessionOperationIdempotency, DurableSessionCompletionLock, SessionInvoiceFinalization }, await db.Database.GetAppliedMigrationsAsync());
         var session = await db.GamingSessions.SingleAsync(row => row.DeviceId == historical);
         Assert.Equal(42.50m, session.TotalAmount);
         Assert.Equal(historical, session.StationId);

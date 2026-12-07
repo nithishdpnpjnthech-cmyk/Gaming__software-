@@ -21,8 +21,23 @@ public sealed class CommandJournal
         public string CommandType { get; set; } = "";
         public string? Reason { get; set; }
         public DateTime ExpiresAtUtc { get; set; }
+        public Guid? SessionId { get; set; }
+        public long? DeviceRevision { get; set; }
+        public long? SessionRevision { get; set; }
+        public bool Acknowledged { get; set; }
         public CommandAckDto? Result { get; set; }
     }
+
+    public sealed record PendingAckEntry(
+        Guid CommandId,
+        Guid DeviceId,
+        string CommandType,
+        string? Reason,
+        DateTime ExpiresAtUtc,
+        Guid? SessionId,
+        long? DeviceRevision,
+        long? SessionRevision,
+        CommandAckDto? Result);
 
     public async Task<CommandAckDto> ExecuteOnceAsync(DeviceCommandDto command, Func<Task<CommandAckDto>> execute)
     {
@@ -64,6 +79,155 @@ public sealed class CommandJournal
             return entry.Result;
         }
         catch { _entries = null; throw; }
+        finally { _gate.Release(); }
+    }
+
+    public async Task<CommandAckDto> ExecuteCompletionLockOnceAsync(SessionCompletionLockDto command, Func<Task<CommandAckDto>> execute)
+    {
+        if (command.CommandId == Guid.Empty || command.DeviceId == Guid.Empty ||
+            command.SessionId == Guid.Empty || command.DeviceRevision <= 0 ||
+            string.IsNullOrWhiteSpace(command.CommandType))
+            throw new ArgumentException("Invalid completion lock command identity.");
+
+        await _gate.WaitAsync();
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
+            await using var processLock = new FileStream(_path + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            _entries = null;
+            await LoadAsync();
+
+            if (_entries!.TryGetValue(command.CommandId, out var existing))
+            {
+                if (existing.DeviceId != command.DeviceId || existing.CommandType != command.CommandType ||
+                    existing.Reason != command.Reason || existing.ExpiresAtUtc != command.ExpiresAtUtc ||
+                    (existing.SessionId.HasValue && existing.SessionId != command.SessionId) ||
+                    (existing.DeviceRevision.HasValue && existing.DeviceRevision != command.DeviceRevision))
+                    throw new InvalidDataException("Completion lock Command ID was reused with different correlation data.");
+
+                if (existing.Result is { Status: "SUCCEEDED" or "CANCELLED" or "REJECTED" or "EXPIRED" })
+                    return existing.Result;
+
+                // Interrupted (Result == null) or transient IPC failure (FAILED/UNKNOWN)
+                // can safely re-verify/apply idempotent idle locking at the same revision.
+                existing.SessionId = command.SessionId;
+                existing.DeviceRevision = command.DeviceRevision;
+                existing.SessionRevision = command.SessionRevision;
+                existing.Result = null;
+                existing.Acknowledged = false;
+                await SaveAsync();
+                try
+                {
+                    existing.Result = command.ExpiresAtUtc <= DateTime.UtcNow
+                        ? new CommandAckDto
+                        {
+                            CommandId = command.CommandId, DeviceId = command.DeviceId,
+                            SessionId = command.SessionId, DeviceRevision = command.DeviceRevision, SessionRevision = command.SessionRevision,
+                            Status = "EXPIRED", ErrorMessage = "Command expired before execution.", ExecutedAtUtc = DateTime.UtcNow
+                        }
+                        : await execute();
+                    if (existing.Result.CommandId != command.CommandId || existing.Result.DeviceId != command.DeviceId)
+                        throw new InvalidDataException("Executor returned a mismatched acknowledgement.");
+                }
+                catch (Exception)
+                {
+                    existing.Result = new CommandAckDto
+                    {
+                        CommandId = command.CommandId, DeviceId = command.DeviceId,
+                        SessionId = command.SessionId, DeviceRevision = command.DeviceRevision, SessionRevision = command.SessionRevision,
+                        Status = "UNKNOWN", ErrorMessage = "Completion lock execution was interrupted or could not be verified; outcome is unknown.",
+                        ExecutedAtUtc = DateTime.UtcNow
+                    };
+                }
+                await SaveAsync();
+                return existing.Result;
+            }
+
+            var entry = new Entry
+            {
+                DeviceId = command.DeviceId,
+                CommandType = command.CommandType,
+                Reason = command.Reason,
+                ExpiresAtUtc = command.ExpiresAtUtc,
+                SessionId = command.SessionId,
+                DeviceRevision = command.DeviceRevision,
+                SessionRevision = command.SessionRevision
+            };
+            _entries.Add(command.CommandId, entry);
+            await SaveAsync();
+            try
+            {
+                entry.Result = command.ExpiresAtUtc <= DateTime.UtcNow
+                    ? new CommandAckDto
+                    {
+                        CommandId = command.CommandId, DeviceId = command.DeviceId,
+                        SessionId = command.SessionId, DeviceRevision = command.DeviceRevision, SessionRevision = command.SessionRevision,
+                        Status = "EXPIRED", ErrorMessage = "Command expired before execution.", ExecutedAtUtc = DateTime.UtcNow
+                    }
+                    : await execute();
+                if (entry.Result.CommandId != command.CommandId || entry.Result.DeviceId != command.DeviceId)
+                    throw new InvalidDataException("Executor returned a mismatched acknowledgement.");
+            }
+            catch (Exception)
+            {
+                entry.Result = new CommandAckDto
+                {
+                    CommandId = command.CommandId, DeviceId = command.DeviceId,
+                    SessionId = command.SessionId, DeviceRevision = command.DeviceRevision, SessionRevision = command.SessionRevision,
+                    Status = "UNKNOWN", ErrorMessage = "Completion lock execution was interrupted or could not be verified; outcome is unknown.",
+                    ExecutedAtUtc = DateTime.UtcNow
+                };
+            }
+            await SaveAsync();
+            return entry.Result;
+        }
+        catch { _entries = null; throw; }
+        finally { _gate.Release(); }
+    }
+
+    public async Task MarkAcknowledgedAsync(Guid commandId)
+    {
+        if (commandId == Guid.Empty) return;
+        await _gate.WaitAsync();
+        try
+        {
+            if (!File.Exists(_path)) return;
+            await using var processLock = new FileStream(_path + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            _entries = null;
+            await LoadAsync();
+            if (_entries!.TryGetValue(commandId, out var entry) && !entry.Acknowledged)
+            {
+                entry.Acknowledged = true;
+                await SaveAsync();
+            }
+        }
+        finally { _gate.Release(); }
+    }
+
+    public async Task<IReadOnlyList<PendingAckEntry>> GetPendingAcknowledgementsAsync(Guid deviceId)
+    {
+        if (deviceId == Guid.Empty) return Array.Empty<PendingAckEntry>();
+        await _gate.WaitAsync();
+        try
+        {
+            if (!File.Exists(_path)) return Array.Empty<PendingAckEntry>();
+            await using var processLock = new FileStream(_path + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            _entries = null;
+            await LoadAsync();
+            return _entries!
+                .Where(pair => pair.Value.DeviceId == deviceId && !pair.Value.Acknowledged)
+                .Select(pair => new PendingAckEntry(
+                    pair.Key,
+                    pair.Value.DeviceId,
+                    pair.Value.CommandType,
+                    pair.Value.Reason,
+                    pair.Value.ExpiresAtUtc,
+                    pair.Value.SessionId,
+                    pair.Value.DeviceRevision,
+                    pair.Value.SessionRevision,
+                    pair.Value.Result))
+                .ToArray();
+        }
         finally { _gate.Release(); }
     }
 

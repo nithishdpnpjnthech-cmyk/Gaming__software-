@@ -68,44 +68,65 @@ public class DevicesController : ControllerBase
         var devices = await _deviceService.GetAllDevicesAsync(status, ct);
         var cutoff = await GetHeartbeatCutoffAsync();
         var now = DateTime.UtcNow;
-        var dtos = devices.Select(d => new
+        var latestLocks = new Dictionary<Guid, DeviceCommand>();
+        if (_db != null && devices.Count > 0)
         {
-            d.Id,
-            d.DeviceCode,
-            d.DisplayName,
-            d.Hostname,
-            d.HardwareFingerprintHash,
-            d.AgentVersion,
-            d.RegistrationStatus,
-            d.ApprovedBy,
-            ApprovedByUsername = d.ApprovedByUser?.Username,
-            d.ApprovedAt,
-            IsMaintenance = DeviceState.IsInMaintenance(d, now),
-            d.MaintenanceUntilUtc,
-            d.MaintenanceReason,
-            d.DesiredKioskState,
-            d.ObservedKioskState,
-            d.KioskStateUpdatedAtUtc,
-            d.CreatedAt,
-            d.UpdatedAt,
-            IsOnline = DeviceConnectivity.IsOnline(d, cutoff),
-            Status = d.Status == null ? null : new
+            var ids = devices.Select(d => d.Id).ToArray();
+            var completionCommands = await _db.DeviceCommands.AsNoTracking()
+                .Where(c => ids.Contains(c.DeviceId) && c.CompletionSessionId != null)
+                .OrderByDescending(c => c.RequestedAt)
+                .ToListAsync(ct);
+            foreach (var cmd in completionCommands)
+                latestLocks.TryAdd(cmd.DeviceId, cmd);
+        }
+
+        var dtos = devices.Select(d =>
+        {
+            var isOnline = DeviceConnectivity.IsOnline(d, cutoff);
+            var isMaintenance = DeviceState.IsInMaintenance(d, now);
+            latestLocks.TryGetValue(d.Id, out var latestLock);
+            var lockState = DeviceState.ComputeLockVisibilityState(d, isOnline, isMaintenance, latestLock, cutoff);
+            return new
             {
-                d.Status.LastSeenAt,
-                d.Status.LastIpAddress,
-                d.Status.ReportedPowerState,
-                d.Status.LastStatusChangeAt
-            },
-            NetworkInterfaces = d.NetworkInterfaces.Select(n => new
-            {
-                n.InterfaceName,
-                n.MacAddress,
-                n.IpAddress,
-                n.SubnetCidr,
-                n.IsPrimary,
-                n.WolEnabled,
-                n.WolSupported
-            })
+                d.Id,
+                d.DeviceCode,
+                d.DisplayName,
+                d.Hostname,
+                d.HardwareFingerprintHash,
+                d.AgentVersion,
+                d.RegistrationStatus,
+                d.ApprovedBy,
+                ApprovedByUsername = d.ApprovedByUser?.Username,
+                d.ApprovedAt,
+                IsMaintenance = isMaintenance,
+                d.MaintenanceUntilUtc,
+                d.MaintenanceReason,
+                d.DesiredKioskState,
+                d.ObservedKioskState,
+                d.KioskStateUpdatedAtUtc,
+                LockState = lockState,
+                LatestCompletionLock = DeviceState.ToSummary(latestLock),
+                d.CreatedAt,
+                d.UpdatedAt,
+                IsOnline = isOnline,
+                Status = d.Status == null ? null : new
+                {
+                    d.Status.LastSeenAt,
+                    d.Status.LastIpAddress,
+                    d.Status.ReportedPowerState,
+                    d.Status.LastStatusChangeAt
+                },
+                NetworkInterfaces = d.NetworkInterfaces.Select(n => new
+                {
+                    n.InterfaceName,
+                    n.MacAddress,
+                    n.IpAddress,
+                    n.SubnetCidr,
+                    n.IsPrimary,
+                    n.WolEnabled,
+                    n.WolSupported
+                })
+            };
         });
 
         return Ok(dtos);
@@ -128,8 +149,15 @@ public class DevicesController : ControllerBase
         if (device == null) return NotFound();
 
         var telemetry = _db == null ? null : await _db.Set<DeviceTelemetry>().FindAsync([id], HttpContext.RequestAborted);
+        var latestLock = _db == null ? null : await _db.DeviceCommands.AsNoTracking()
+            .Where(c => c.DeviceId == id && c.CompletionSessionId != null)
+            .OrderByDescending(c => c.RequestedAt)
+            .FirstOrDefaultAsync(HttpContext.RequestAborted);
         var seconds = Math.Clamp(configuration?.GetValue<int?>("Telemetry:FreshnessSeconds") ?? 15, 1, 86400);
         var now = DateTime.UtcNow;
+        var cutoff = await GetHeartbeatCutoffAsync();
+        var isOnline = DeviceConnectivity.IsOnline(device, cutoff);
+        var isMaintenance = DeviceState.IsInMaintenance(device, now);
         return Ok(new
         {
             device.Id,
@@ -142,16 +170,18 @@ public class DevicesController : ControllerBase
             device.ApprovedBy,
             ApprovedByUsername = device.ApprovedByUser?.Username,
             device.ApprovedAt,
-            IsMaintenance = DeviceState.IsInMaintenance(device, now),
+            IsMaintenance = isMaintenance,
             device.MaintenanceUntilUtc,
             Telemetry = DeviceState.Telemetry(telemetry, now, seconds),
             device.MaintenanceReason,
             device.DesiredKioskState,
             device.ObservedKioskState,
             device.KioskStateUpdatedAtUtc,
+            LockState = DeviceState.ComputeLockVisibilityState(device, isOnline, isMaintenance, latestLock, cutoff),
+            LatestCompletionLock = DeviceState.ToSummary(latestLock),
             device.CreatedAt,
             device.UpdatedAt,
-            IsOnline = DeviceConnectivity.IsOnline(device, await GetHeartbeatCutoffAsync()),
+            IsOnline = isOnline,
             Status = device.Status == null ? null : new
             {
                 device.Status.LastSeenAt,
@@ -471,6 +501,10 @@ public class DeviceCommandsController : ControllerBase
             c.CompletedAt,
             c.ErrorMessage,
             c.ResultPayload,
+            c.CompletionSessionId,
+            c.CompletionDeviceRevision,
+            c.CompletionDispatchAttempts,
+            c.CompletionNextAttemptUtc,
             RequestedByUsername = c.RequestedByUser?.Username
         }));
     }

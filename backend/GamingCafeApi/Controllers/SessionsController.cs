@@ -30,6 +30,7 @@ public class SessionsController : ControllerBase
 
     [Authorize(Roles = "SUPER_ADMIN,ADMIN")]
     [HttpPost("start")]
+    [SessionIdempotency("start")]
     public async Task<ActionResult<GamingSessionDto>> StartSession([FromBody] StartSessionRequestDto request)
     {
         try
@@ -83,6 +84,7 @@ public class SessionsController : ControllerBase
     }
 
     [HttpPost("{id:guid}/pause")]
+    [SessionIdempotency("pause")]
     public async Task<ActionResult<GamingSessionDto>> PauseSession(Guid id)
     {
         try
@@ -106,6 +108,7 @@ public class SessionsController : ControllerBase
     }
 
     [HttpPost("{id:guid}/resume")]
+    [SessionIdempotency("resume")]
     public async Task<ActionResult<GamingSessionDto>> ResumeSession(Guid id)
     {
         try
@@ -129,6 +132,7 @@ public class SessionsController : ControllerBase
     }
 
     [HttpPost("{id:guid}/extend")]
+    [SessionIdempotency("extend")]
     public async Task<ActionResult<GamingSessionDto>> ExtendSession(Guid id, [FromBody] ExtendSessionRequestDto request)
     {
         try
@@ -156,6 +160,7 @@ public class SessionsController : ControllerBase
     }
 
     [HttpPost("{id:guid}/end")]
+    [SessionIdempotency("end")]
     public async Task<ActionResult<GamingSessionDto>> EndSession(Guid id, [FromQuery] string reason = "ADMIN_ENDED")
     {
         try
@@ -176,6 +181,7 @@ public class SessionsController : ControllerBase
 
     [Authorize(Roles = "SUPER_ADMIN,ADMIN")]
     [HttpPost("{id:guid}/cancel")]
+    [SessionIdempotency("cancel")]
     public async Task<ActionResult<GamingSessionDto>> CancelSession(Guid id, [FromQuery] string reason = "ADMIN_CANCELLED")
     {
         try

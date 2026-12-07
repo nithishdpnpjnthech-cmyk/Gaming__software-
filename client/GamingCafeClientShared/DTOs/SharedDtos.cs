@@ -116,10 +116,23 @@ public class CommandAckDto
 {
     public Guid CommandId { get; set; }
     public Guid DeviceId { get; set; }
-    public string Status { get; set; } = string.Empty; // ACKNOWLEDGED, SUCCEEDED, FAILED
+    public string Status { get; set; } = string.Empty; // ACKNOWLEDGED, SUCCEEDED, FAILED, CANCELLED, REJECTED, EXPIRED, UNKNOWN
     public string? ErrorMessage { get; set; }
     public string? ResultPayload { get; set; }
     public DateTime ExecutedAtUtc { get; set; } = DateTime.UtcNow;
+    public Guid? SessionId { get; set; }
+    public long? DeviceRevision { get; set; }
+    public long? SessionRevision { get; set; }
+    public string? ObservationEpoch { get; set; }
+    public string? ObservedKioskState { get; set; }
+    public DateTime? ObservedAtUtc { get; set; }
+}
+
+public sealed class SessionCompletionLockDto : DeviceCommandDto
+{
+    public Guid SessionId { get; init; }
+    public long DeviceRevision { get; init; }
+    public long? SessionRevision { get; init; }
 }
 
 public class AgentLogDto

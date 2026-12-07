@@ -24,6 +24,7 @@ namespace GamingCafe.Api.Hubs;
 [Authorize]
 public class AgentHub : Hub, IAgentHubServer
 {
+    internal const string ActiveSessionsUpdated = "ActiveSessionsUpdated";
     private sealed class HeartbeatState
     {
         public readonly System.Threading.SemaphoreSlim Gate = new(1, 1);
@@ -39,6 +40,7 @@ public class AgentHub : Hub, IAgentHubServer
     private readonly ILogger<AgentHub> _logger;
     private readonly DeviceConnectionTracker _connections;
     private readonly GamingCafeDbContext? _db;
+    private readonly IGamingSessionService? _sessions;
 
     public AgentHub(
         IDeviceRepository deviceRepo,
@@ -48,7 +50,8 @@ public class AgentHub : Hub, IAgentHubServer
         ILogger<AgentHub> logger,
         DeviceConnectionTracker? connections = null,
         AgentConnections? agentConnections = null,
-        GamingCafeDbContext? db = null)
+        GamingCafeDbContext? db = null,
+        IGamingSessionService? sessions = null)
     {
         _deviceRepo = deviceRepo;
         _commandRepo = commandRepo;
@@ -58,9 +61,24 @@ public class AgentHub : Hub, IAgentHubServer
         _connections = connections ?? new DeviceConnectionTracker();
         _agentConnections = agentConnections ?? new AgentConnections();
         _db = db;
+        _sessions = sessions;
     }
 
     public override async Task OnConnectedAsync()
+    {
+        try
+        {
+            await InitializeConnectionAsync();
+        }
+        catch
+        {
+            _agentConnections.Remove(Context.ConnectionId);
+            _connections.Remove(Context.ConnectionId, out _);
+            throw;
+        }
+    }
+
+    private async Task InitializeConnectionAsync()
     {
         Context.Items[HeartbeatStateKey] = new HeartbeatState();
         var user = Context.User;
@@ -98,9 +116,17 @@ public class AgentHub : Hub, IAgentHubServer
                     _db.DeviceStatuses.Add(status);
                 }
                 status.ObservationEpoch = Context.ConnectionId;
+                var nowReconnect = DateTime.UtcNow;
+                var pendingCompletionLocks = await _db.DeviceCommands
+                    .Where(c => c.DeviceId == deviceId && c.CompletionSessionId != null &&
+                                (c.CommandStatus == "PENDING" || c.CommandStatus == "DISPATCHED") &&
+                                c.CompletionDispatchAttempts < 5 && c.ExpiresAt > nowReconnect &&
+                                c.CompletionNextAttemptUtc > nowReconnect)
+                    .ToListAsync(Context.ConnectionAborted);
+                foreach (var pendingLock in pendingCompletionLocks)
+                    pendingLock.CompletionNextAttemptUtc = nowReconnect;
                 await _db.SaveChangesAsync(Context.ConnectionAborted);
             }
-            _connections.Add(Context.ConnectionId, deviceId, Context.Abort);
             if (transaction != null) await transaction.CommitAsync(Context.ConnectionAborted);
 
             // An authenticated reconnection observes the Agent online, but it
@@ -156,15 +182,6 @@ public class AgentHub : Hub, IAgentHubServer
 
             _logger.LogInformation("Device {DeviceCode} ({DeviceId}) connected to AgentHub.", device.DeviceCode, deviceId);
 
-            // Notify Admin Dashboard
-            await Clients.Group("AdminDashboard").SendAsync("DeviceConnected", new
-            {
-                deviceId,
-                deviceCode = device.DeviceCode,
-                ipAddress = remoteIp,
-                timestamp = DateTime.UtcNow
-            });
-
             // Recover pending non-expired commands on reconnect
             var pendingCommands = await _commandRepo.GetPendingCommandsForDeviceAsync(deviceId);
             foreach (var cmd in pendingCommands)
@@ -179,12 +196,28 @@ public class AgentHub : Hub, IAgentHubServer
                     ExpiresAtUtc = cmd.ExpiresAt
                 });
             }
+
+            Context.ConnectionAborted.ThrowIfCancellationRequested();
+            _connections.Add(Context.ConnectionId, deviceId, Context.Abort);
+            await Clients.Group("AdminDashboard").SendAsync("DeviceConnected", new
+            {
+                deviceId,
+                deviceCode = device.DeviceCode,
+                ipAddress = remoteIp,
+                timestamp = DateTime.UtcNow
+            });
         }
         else if (user?.IsInRole("SUPER_ADMIN") == true || user?.IsInRole("ADMIN") == true ||
                  user?.IsInRole("STAFF") == true)
         {
             // Admin connection
             await Groups.AddToGroupAsync(Context.ConnectionId, "AdminDashboard");
+            if (_sessions is not null)
+            {
+                var ct = Context.ConnectionAborted;
+                var active = await _sessions.GetActiveSessionsAsync(ct);
+                await Clients.Caller.SendAsync(ActiveSessionsUpdated, active, ct);
+            }
             AdminConnections.TryAdd(Context.ConnectionId, 0);
             _logger.LogInformation("Admin user {User} joined AdminDashboard group.", Context.User?.Identity?.Name);
         }
@@ -545,6 +578,9 @@ public class AgentHub : Hub, IAgentHubServer
     [Authorize(Roles = "Device")]
     public async Task AcknowledgeCommand(CommandAckDto ack)
     {
+        if (ack == null || ack.CommandId == Guid.Empty)
+            throw new HubException("Command acknowledgement was not accepted.");
+
         var user = Context.User;
         var deviceIdClaim = user?.FindFirstValue("device_id") ?? user?.FindFirstValue(ClaimTypes.NameIdentifier);
 
@@ -563,7 +599,8 @@ public class AgentHub : Hub, IAgentHubServer
             Context.Abort();
             return;
         }
-        if (!await _commandService.AcknowledgeCommandAsync(ack))
+        ack.ObservationEpoch = Context.ConnectionId;
+        if (!await _commandService.AcknowledgeCommandAsync(ack, Context.ConnectionAborted))
         {
             _logger.LogWarning("Rejected invalid command acknowledgement for {CommandId}.", ack.CommandId);
             await _logRepo.AddSecurityEventAsync(new SecurityEvent { DeviceId = deviceId,
