@@ -154,10 +154,7 @@ export function HistoryTable({ history }: { history: DeviceCommand[] }) {
   ]} />;
 }
 
-const unresolvedCommandStatuses = new Set(["PENDING", "DISPATCHED", "SCHEDULED"]);
 const commandHistoryIntervalMs = 3000;
-// The backend expiry worker can persist the terminal result after expiresAt.
-const commandExpiryGraceMs = 30_000;
 
 function useHistory(id: string, poll = true) {
   return useQuery({
@@ -501,6 +498,7 @@ export function RemoteCommands() {
   const dispatching = useRef(false);
   const canManage = useCanManage();
   const cache = useQueryClient();
+  const notify = useToasts(s => s.notify);
   const historyDevice = selected.length === 1 ? selected[0] : "";
   const history = useHistory(historyDevice);
   const audit = useQuery({ queryKey: keys.audit, queryFn: () => devices.auditLog(100), enabled: canManage && tab === "Activity", retry: false });

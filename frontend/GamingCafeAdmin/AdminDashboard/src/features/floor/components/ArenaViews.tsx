@@ -5,9 +5,8 @@ import {
   EmptyState,
   SessionTimer,
   StatusBadge,
-  money,
 } from "../../../../../shared-ui/src/ui";
-import { initials, stationLabel, type ArenaStation } from "./arena";
+import { connectivity, initials, sessionState, stationLabel, type ArenaStation } from "./arena";
 import { StationIcon } from "./ArenaPlan";
 export function ArenaViews({
   view,
@@ -39,12 +38,13 @@ export function ArenaViews({
         rows={items}
         columns={[
           { label: "Station", value: stationLabel },
-          { label: "Type", value: (s) => s.type },
           {
             label: "Status",
             value: (s) => s.status,
             render: (s) => <StatusBadge status={s.status} />,
           },
+          { label: "Connection", value: connectivity },
+          { label: "Session", value: sessionState },
           {
             label: "Member",
             value: (s) => s.member?.name ?? s.session?.member ?? "—",
@@ -54,11 +54,6 @@ export function ArenaViews({
             value: (s) => s.remaining,
             render: (s) =>
               s.session ? Math.ceil(s.remaining / 60000) + "m" : "—",
-          },
-          {
-            label: "Rate",
-            value: (s) => s.zone?.rate ?? 120,
-            render: (s) => money(s.zone?.rate ?? 120) + "/hr",
           },
         ]}
         actions={(s) => (
@@ -99,10 +94,10 @@ export function ArenaViews({
             <StatusBadge status={item.status} />
           </div>
           <h2>{stationLabel(item)}</h2>
-          <small>
-            {item.type} · {money(item.zone?.rate ?? 120)}/hr
-          </small>
-          {item.late && <small className="arena-late-note" role="status">Heartbeat late</small>}
+          <dl className="arena-facts arena-states">
+            <div><dt>Connection</dt><dd data-connection={connectivity(item)}>{connectivity(item)}</dd></div>
+            <div><dt>Session</dt><dd>{sessionState(item)}</dd></div>
+          </dl>
           {item.session && item.status === "In Use" && (
             <>
               <div className="row">

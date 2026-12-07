@@ -15,13 +15,10 @@ import { ExtendForm } from "../../sessions/pages/Sessions";
 import { useCafeUpdate } from "../../../services/cafe";
 import {
   activeFor,
-  cleanExpired,
   mayStartSession,
-  pauseSession,
-  resumeSession,
   start,
 } from "../../../services/sessions";
-import type { Cafe, StationType, Status } from "../../../types";
+import type { Cafe, Status } from "../../../types";
 
 import { useAuth } from "../../../../../shared-ui/src/store";
 import { useClock } from "../../../../../shared-ui/src/ui";
@@ -30,7 +27,6 @@ import {
   overlaps,
   type FloorSelection,
 } from "../../../../../shared-ui/src/floor";
-import { LayoutEditor } from "../components/LayoutEditor";
 import { ServerLayoutEditor } from "../components/ServerLayoutEditor";
 import { ServerArenaPlan } from "../components/ServerArenaPlan";
 import { useQuery } from "@tanstack/react-query";
@@ -53,10 +49,6 @@ import {
 } from "../components/arena";
 import "../arena.css";
 const viewNames = ["Floor Plan", "Cards", "List"] as const;
-const stationTypes: ("All" | StationType)[] = [
-  "All",
-  "PC",
-];
 export function Floor({ data }: { data: Cafe }) {
   const navigate = useNavigate();
   const { stationId: id = "" } = useParams();
@@ -72,7 +64,6 @@ export function Floor({ data }: { data: Cafe }) {
   const [view, setView] = useState<(typeof viewNames)[number]>(() =>
     window.matchMedia("(max-width: 680px)").matches ? "Cards" : "Floor Plan",
   );
-  const [type, setType] = useState<StationType | "All">("All");
   const [status, setStatus] = useState<Status | "All">("All");
   const [slot, setSlot] = useState("");
   const [hours, setHours] = useState(1);
@@ -167,7 +158,7 @@ export function Floor({ data }: { data: Cafe }) {
   );
   const selectionItems = selected.filter((s) => s.status === "Available");
   const seatPrices = Object.fromEntries(
-    selectionItems.map((s) => [s.id, (s.zone?.rate ?? 120) * hours]),
+    selectionItems.map((s) => [s.id, (s.zone?.rate ?? 0) * hours]),
   );
   const subtotal = Object.values(seatPrices).reduce((a, b) => a + b, 0);
   const selection: FloorSelection = {
@@ -179,12 +170,8 @@ export function Floor({ data }: { data: Cafe }) {
     slot,
     total: Math.round(subtotal * (100 + data.settings.tax)) / 100,
   };
-  // Only offer types that exist on this floor; a type that disappears falls back to All.
-  const presentTypes = stationTypes.filter(
-    (value) => value === "All" || data.stations.some((s) => s.type === value),
-  );
-  const activeType = presentTypes.includes(type) ? type : "All";
-  const typed = items.filter((s) => activeType === "All" || s.type === activeType);
+  // Every floor station is a registered Windows PC, so there is no type filter.
+  const typed = items;
   const visible = typed.filter((s) => status === "All" || s.status === status);
   function clear() {
     setExtra([]);
@@ -284,7 +271,7 @@ export function Floor({ data }: { data: Cafe }) {
           booking.member,
           duration * 60,
           "Prepaid",
-          (zoneByStation.get(id)?.rate ?? 120) * duration,
+          (zoneByStation.get(id)?.rate ?? 0) * duration,
         );
         booking.state = "Checked in";
       },
@@ -301,7 +288,7 @@ export function Floor({ data }: { data: Cafe }) {
         description="Live stations and sessions from the server."
       />
       {editing ? (
-        data.liveSummary ? <ServerLayoutEditor selectedId={selectedLayout} onSelect={setChosenLayout} close={() => setEditing(false)} /> : <LayoutEditor data={data} close={() => setEditing(false)} />
+        <ServerLayoutEditor selectedId={selectedLayout} onSelect={setChosenLayout} close={() => setEditing(false)} />
       ) : (
         <>
           {data.liveSummary && <div className="row">
@@ -345,25 +332,6 @@ export function Floor({ data }: { data: Cafe }) {
                 ))}
               </div>
             </div>
-            <div className="row spread">
-              <div className="row arena-chips" aria-label="Station type">
-                {presentTypes.map((value) => (
-                  <button
-                    key={value}
-                    className="secondary"
-                    aria-pressed={activeType === value}
-                    onClick={() => setType(value)}
-                  >
-                    {value === "VIP room" ? "VIP" : value}{" "}
-                    <small>
-                      {value === "All"
-                        ? data.stations.length
-                        : data.stations.filter((s) => s.type === value).length}
-                    </small>
-                  </button>
-                ))}
-              </div>
-            </div>
             <div className="row arena-chips" aria-label="Station status filter">
               {(["All", ...statuses] as const).map((value) => (
                 <button
@@ -384,11 +352,17 @@ export function Floor({ data }: { data: Cafe }) {
           </section>
           <div className="arena-main">
             <div className="arena-primary stack">
-              {view === "Floor Plan" ? (
+              {!data.stations.length ? (
+                <section className="panel">
+                  <EmptyState
+                    title="No PCs registered"
+                    detail="Only approved Windows PCs running the client agent appear here. Approve a PC in Devices to add it to the floor."
+                  />
+                </section>
+              ) : view === "Floor Plan" ? (
                 visible.length ? (
                   serverLayout.data ? <ServerArenaPlan layout={serverLayout.data} stations={visible} selected={selectedIds} onPick={pick} onStop={stop} /> : <ArenaPlan
                     zones={zones}
-                    showRates={!data.liveSummary}
                     stations={visible}
                     selected={selectedIds}
                     onPick={pick}

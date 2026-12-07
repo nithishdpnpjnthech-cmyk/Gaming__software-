@@ -5,13 +5,30 @@ export function readApiError(error: unknown) {
     return { message: error instanceof Error ? error.message : "The request failed.", network: false };
   }
   const response = error.response;
+  // A proxy or gateway in front of the API answers 502/503/504 when the API itself is down.
+  const unreachable = !response || ([502, 503, 504].includes(response.status) && !response.data?.message);
   return {
-    message: !response ? "Can't reach the server" : response.status === 403
+    message: unreachable ? "Can't reach the server" : response.status === 403
       ? "You don't have permission for this action"
       : response.data?.message || "The server returned an error.",
     correlationId: response?.data?.correlationId,
-    network: !response,
+    network: unreachable,
   };
+}
+
+const sessionActions: [RegExp, string][] = [
+  [/\/pause$/, "pause the session"],
+  [/\/resume$/, "resume the session"],
+  [/\/end$/, "end the session"],
+  [/\/extend$/, "extend the session"],
+  [/\/start$/, "start the session"],
+  [/\/review$/, "review the extension request"],
+];
+
+/** "Could not pause the session. Can't reach the server." Says which session action failed and why. */
+export function sessionActionError(path: string, reason: string) {
+  const action = sessionActions.find(([pattern]) => pattern.test(path))?.[1] ?? "update the session";
+  return `Could not ${action}. ${reason.trim().replace(/\.+$/, "")}.`;
 }
 
 export function readLoginError(error: unknown): string {

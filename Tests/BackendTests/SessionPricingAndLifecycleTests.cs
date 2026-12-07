@@ -263,6 +263,41 @@ public class SessionPricingAndLifecycleTests
     }
 
     [Fact]
+    public async Task Extend_SendsNewRemainingTimeToThePcRightAway()
+    {
+        var (db, pricing, sessions, devices, commands, logs) = CreateContext();
+        var device = new Device { Id = Guid.NewGuid(), DeviceCode = "PC-EXTEND", DisplayName = "Test", RegistrationStatus = "APPROVED" };
+        db.Devices.Add(device);
+        await db.SaveChangesAsync();
+        var commandService = new DeviceCommandService(commands, devices, logs);
+        var admin = Guid.NewGuid();
+        var sent = new System.Collections.Generic.List<(string Group, object? Payload)>();
+        var clients = new Mock<IHubClients>();
+        clients.Setup(x => x.Group(It.IsAny<string>())).Returns((string group) =>
+        {
+            var proxy = new Mock<IClientProxy>();
+            proxy.Setup(x => x.SendCoreAsync("SessionUpdated", It.IsAny<object?[]>(), It.IsAny<CancellationToken>()))
+                .Callback((string _, object?[] args, CancellationToken _) => sent.Add((group, args[0])))
+                .Returns(Task.CompletedTask);
+            return proxy.Object;
+        });
+        var hub = new Mock<IHubContext<AgentHub>>();
+        hub.Setup(x => x.Clients).Returns(clients.Object);
+        var service = new GamingSessionService(sessions, devices, pricing, logs, commandService, hub.Object);
+        var session = await service.StartSessionAsync(new Shared.DTOs.StartSessionRequestDto { DeviceId = device.Id, CustomerName = "Test", DurationMinutes = 60, PricingType = "HOURLY" }, admin);
+
+        var extended = await service.ExtendSessionAsync(session.Id, new Shared.DTOs.ExtendSessionRequestDto { AdditionalMinutes = 30 }, admin);
+
+        sent.Should().ContainSingle();
+        sent[0].Group.Should().Be($"device_{device.Id}");
+        var payload = sent[0].Payload.Should().BeOfType<Shared.DTOs.ClientSessionNotificationDto>().Subject;
+        payload.SessionId.Should().Be(session.Id);
+        payload.AllocatedDurationMinutes.Should().Be(90);
+        payload.RemainingSeconds.Should().Be(extended.RemainingSeconds);
+        payload.RemainingSeconds.Should().BeGreaterThan(89 * 60);
+    }
+
+    [Fact]
     public async Task ExtensionApproval_WhenSessionEnded_LeavesRequestPendingAndCreatesNoInvoice()
     {
         var (db, pricing, sessions, devices, commands, logs) = CreateContext();

@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
-import { seed } from "../mock-data/cafe";
+import { seed } from "../test-fixtures/cafe";
 import { loadLiveCafe } from "./live";
 import { apiClient } from "../../../src/services/api";
 
@@ -56,7 +56,7 @@ describe("live floor mapping", () => {
     expect(never.status).toBe("Offline");
   });
 
-  it("uses the linked station's name and type, and falls back to the device without one", async () => {
+  it("uses the linked station's name, shows every PC as a PC, and falls back to the device without one", async () => {
     vi.mocked(apiClient.get).mockImplementation(async (path: string) => ({ data: path === "/devices" ? [
       { id: "pc-1", displayName: "SIM-PC-01", registrationStatus: "APPROVED", isOnline: true },
       { id: "pc-2", displayName: "Console box", registrationStatus: "APPROVED", isOnline: true },
@@ -69,7 +69,8 @@ describe("live floor mapping", () => {
     const stations = (await loadLiveCafe(seed())).stations;
     expect(stations.map(s => [s.name, s.type])).toEqual([
       ["Front row 1", "PC"],
-      ["PS5 lounge", "PS5"],
+      // An old PS5 station row stays in the database but the agent device is still a Windows PC.
+      ["PS5 lounge", "PC"],
       ["DEV-3", "PC"],
     ]);
   });
