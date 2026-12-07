@@ -1,6 +1,8 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
-import { seed } from "../mock-data/cafe";
-import { activeSessionsChanged, applyHeartbeat, refreshEvents, throttle } from "./live";
+import { seed } from "../test-fixtures/cafe";
+import { QueryClient } from "@tanstack/react-query";
+import type { HubConnection } from "@microsoft/signalr";
+import { applyActiveSessions, applyHeartbeat, refreshEvents, subscribeToLiveUpdates, throttle } from "./live";
 import type { Cafe } from "../types";
 
 vi.mock("../../../src/services/api", () => ({ apiClient: { get: vi.fn() }, API_BASE: "https://test.invalid" }));
@@ -13,7 +15,7 @@ const cafe = (): Cafe => {
     { id: "pc-2", name: "Station 2", type: "PC", status: "Offline", connection: { online: false } },
   ];
   data.sessions = [
-    { id: "s-1", station: "pc-1", member: "Asha", started: Date.parse(at) - 600_000, ends: Date.parse("2026-12-03T07:00:00Z"), mode: "Prepaid", state: "Active", remaining: 0, amount: 0 },
+    { id: "s-1", station: "pc-1", member: "Asha", started: Date.parse(at) - 600_000, ends: Date.parse("2026-12-03T07:00:00Z"), plannedMs: 70 * 60_000, mode: "Prepaid", state: "Active", remaining: 0, amount: 0 },
     { id: "s-0", station: "pc-2", member: "Old", started: 0, ends: 0, mode: "Prepaid", state: "Ended", remaining: 0, amount: 0 },
   ] as Cafe["sessions"];
   return data;
@@ -38,17 +40,71 @@ describe("live events", () => {
     expect(applyHeartbeat(cafe(), { deviceId: "pc-9", timestamp: at }).refresh).toBe(true);
   });
 
-  it("ignores the repeated 2-second session snapshot when nothing changed", () => {
-    expect(activeSessionsChanged(cafe(), [{ id: "s-1", sessionStatus: "ACTIVE", endTimeUtc: "2026-12-03T07:00:00Z" }])).toBe(false);
+  // The browser clock (Date.now) is never compared with endTimeUtc: only remainingSeconds as received counts.
+  const now = Date.parse(at);
+  const same = { id: "s-1", sessionStatus: "ACTIVE", remainingSeconds: 3600, allocatedDurationMinutes: 70 };
+
+  it("keeps the same data when the 2-second snapshot only differs by network delay", () => {
+    const data = cafe();
+    const result = applyActiveSessions(data, [{ ...same, remainingSeconds: 3599.6 }], now);
+    expect(result.refresh).toBe(false);
+    expect(result.cafe).toBe(data);
   });
 
-  it("reloads when a session starts, ends, pauses or is extended", () => {
-    const same = { id: "s-1", sessionStatus: "ACTIVE", endTimeUtc: "2026-12-03T07:00:00Z" };
-    expect(activeSessionsChanged(cafe(), [same, { id: "s-2", sessionStatus: "ACTIVE" }])).toBe(true);
-    expect(activeSessionsChanged(cafe(), [])).toBe(true);
-    expect(activeSessionsChanged(cafe(), [{ ...same, sessionStatus: "PAUSED" }])).toBe(true);
-    expect(activeSessionsChanged(cafe(), [{ ...same, endTimeUtc: "2026-12-03T07:30:00Z" }])).toBe(true);
-    expect(activeSessionsChanged(cafe(), [{ ...same, deviceId: "pc-2" }])).toBe(true);
+  it("follows the server time, not the browser clock, when they differ", () => {
+    // Browser clock 5 minutes behind the server: server says 55 min left, endTimeUtc would say 60.
+    const result = applyActiveSessions(cafe(), [{ ...same, remainingSeconds: 3300 }], now);
+    expect(result.refresh).toBe(false);
+    expect(result.cafe.sessions[0].ends - now).toBe(3_300_000);
+  });
+
+  it("pause freezes the time, resume and extend re-anchor it at once", () => {
+    const paused = applyActiveSessions(cafe(), [{ ...same, sessionStatus: "PAUSED", remainingSeconds: 1200 }], now);
+    expect(paused.refresh).toBe(true);
+    expect(paused.cafe.sessions[0]).toMatchObject({ state: "Paused", remaining: 1_200_000 });
+
+    const later = now + 600_000;
+    const resumed = applyActiveSessions(paused.cafe, [{ ...same, remainingSeconds: 1200 }], later);
+    expect(resumed.cafe.sessions[0]).toMatchObject({ state: "Active", ends: later + 1_200_000 });
+
+    const extended = applyActiveSessions(resumed.cafe, [{ ...same, remainingSeconds: 3000, allocatedDurationMinutes: 100 }], later);
+    expect(extended.refresh).toBe(true);
+    expect(extended.cafe.sessions[0]).toMatchObject({ ends: later + 3_000_000, plannedMs: 100 * 60_000 });
+  });
+
+  it("drops a session the server no longer lists and reloads on start or end", () => {
+    const ended = applyActiveSessions(cafe(), [], now);
+    expect(ended.refresh).toBe(true);
+    expect(ended.cafe.sessions[0].state).toBe("Ended");
+    expect(applyActiveSessions(cafe(), [same, { id: "s-2", sessionStatus: "ACTIVE", remainingSeconds: 60 }], now).refresh).toBe(true);
+    expect(applyActiveSessions(cafe(), [{ ...same, sessionStatus: "COMPLETED" }], now).cafe.sessions[0].state).toBe("Ended");
+  });
+});
+
+describe("live feed subscription", () => {
+  it("one handler per event, removed on unmount, and a reconnect reloads session state", () => {
+    const handlers = new Map<string, Set<unknown>>();
+    const hub = {
+      state: "Connected",
+      on: (event: string, handler: unknown) => { handlers.set(event, (handlers.get(event) ?? new Set()).add(handler)); },
+      off: (event: string, handler: unknown) => { handlers.get(event)?.delete(handler); },
+    } as unknown as HubConnection;
+    const cache = new QueryClient();
+    const invalidate = vi.spyOn(cache, "invalidateQueries");
+    let emit: (state: string) => void = () => {};
+    const lifecycle = { subscribe: (listener: (state: string) => void) => { emit = listener; return () => {}; }, start: async () => {} };
+
+    const first = subscribeToLiveUpdates(hub, cache, () => {}, lifecycle);
+    first();
+    const second = subscribeToLiveUpdates(hub, cache, () => {}, lifecycle);
+    expect(handlers.get("ActiveSessionsUpdated")?.size).toBe(1);
+    expect([...handlers.values()].every(set => set.size === 1)).toBe(true);
+
+    emit("Reconnecting");
+    emit("Connected");
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["session-manager", "active"] });
+    second();
+    expect([...handlers.values()].every(set => set.size === 0)).toBe(true);
   });
 });
 

@@ -424,11 +424,13 @@ public class DeviceCommandsController : ControllerBase
 {
     private readonly IDeviceCommandService _commandService;
     private readonly IDeviceRepository _deviceRepository;
+    private readonly ILogRepository? _logRepository;
 
-    public DeviceCommandsController(IDeviceCommandService commandService, IDeviceRepository deviceRepository)
+    public DeviceCommandsController(IDeviceCommandService commandService, IDeviceRepository deviceRepository, ILogRepository? logRepository = null)
     {
         _commandService = commandService;
         _deviceRepository = deviceRepository;
+        _logRepository = logRepository;
     }
 
     public record DispatchCommandRequest(Guid DeviceId, string CommandType, string? Reason, int ExpirySeconds = 300);
@@ -496,7 +498,12 @@ public class DeviceCommandsController : ControllerBase
     {
         if (DeviceEnrollment.IsDevice(User) &&
             (!Guid.TryParse(User.FindFirstValue("device_id"), out var deviceId) || deviceId != ack.DeviceId))
+        {
+            if (_logRepository != null && Guid.TryParse(User.FindFirstValue("device_id"), out var authenticatedDevice))
+                await _logRepository.AddSecurityEventAsync(new SecurityEvent { DeviceId = authenticatedDevice,
+                    EventType = "COMMAND_ACK_IDENTITY_MISMATCH", Outcome = "DENIED", Details = $"Command {ack.CommandId} acknowledgement identity mismatch." });
             return Forbid();
+        }
 
         var device = await _deviceRepository.GetByIdAsync(ack.DeviceId);
         var thumbprint = User.FindFirstValue("thumbprint");
@@ -506,7 +513,13 @@ public class DeviceCommandsController : ControllerBase
             return Forbid();
 
         var success = await _commandService.AcknowledgeCommandAsync(ack);
-        if (!success) return NotFound();
+        if (!success)
+        {
+            if (_logRepository != null)
+                await _logRepository.AddSecurityEventAsync(new SecurityEvent { DeviceId = ack.DeviceId,
+                    EventType = "COMMAND_ACK_REJECTED", Outcome = "DENIED", Details = $"Command {ack.CommandId} acknowledgement rejected." });
+            return NotFound();
+        }
         return Ok(new { message = "Command acknowledged." });
     }
 }

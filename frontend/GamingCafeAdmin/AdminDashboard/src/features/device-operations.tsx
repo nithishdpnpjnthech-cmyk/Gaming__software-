@@ -138,7 +138,7 @@ function CommandEvidence({ command }: { command: CommandEvidenceFields }) {
   </details>;
 }
 
-function HistoryTable({ history }: { history: DeviceCommand[] }) {
+export function HistoryTable({ history }: { history: DeviceCommand[] }) {
   if (!history.length) return <EmptyState title="No command history" detail="Command results will appear here." />;
   return <DataTable rows={history} columns={[
     { label: "Command", value: command => command.commandType },
@@ -159,10 +159,7 @@ function HistoryTable({ history }: { history: DeviceCommand[] }) {
   ]} />;
 }
 
-const unresolvedCommandStatuses = new Set(["PENDING", "DISPATCHED", "SCHEDULED"]);
 const commandHistoryIntervalMs = 3000;
-// The backend expiry worker can persist the terminal result after expiresAt.
-const commandExpiryGraceMs = 30_000;
 
 function useHistory(id: string, poll = true) {
   return useQuery({
@@ -170,8 +167,8 @@ function useHistory(id: string, poll = true) {
     enabled: !!id,
     queryFn: () => commands.history(id),
     retry: false,
-    refetchInterval: query => refresh || query.state.data?.some(command =>
-      shouldPollCommand(command.commandStatus, command.expiresAt)) ? 3000 : false,
+    refetchInterval: query => poll && query.state.data?.some(command =>
+      shouldPollCommand(command.commandStatus, command.expiresAt)) ? commandHistoryIntervalMs : false,
   });
 }
 
@@ -488,6 +485,7 @@ function DispatchTargetStatus({ row, poll }: { row: DispatchRow; poll: boolean }
 }
 
 export function RemoteCommands() {
+  const notify = useToasts(s => s.notify);
   const inventory = useDevices();
   const [params] = useSearchParams();
   const preselect = params.get("device") ?? "";
@@ -506,6 +504,7 @@ export function RemoteCommands() {
   const dispatching = useRef(false);
   const canManage = useCanManage();
   const cache = useQueryClient();
+  const notify = useToasts(s => s.notify);
   const historyDevice = selected.length === 1 ? selected[0] : "";
   const history = useHistory(historyDevice);
   const audit = useQuery({ queryKey: keys.audit, queryFn: () => devices.auditLog(100), enabled: canManage && tab === "Activity", retry: false });

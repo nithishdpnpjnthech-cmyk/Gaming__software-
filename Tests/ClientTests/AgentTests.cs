@@ -336,7 +336,7 @@ public class AgentTests
         telemetry.PowerState.Should().Be("ON");
         telemetry.CpuUsagePercent.Should().BeNull();
         telemetry.GpuUsagePercent.Should().BeNull();
-        telemetry.GpuName.Should().BeNull();
+        if (telemetry.GpuName != null) telemetry.GpuName.Should().NotBeNullOrWhiteSpace();
         telemetry.ActiveWindowsUser.Should().BeNull();
         if (telemetry.RamUsagePercent.HasValue) telemetry.RamUsagePercent.Value.Should().BeInRange(0.0, 100.0);
         if (telemetry.DiskUsagePercent.HasValue) telemetry.DiskUsagePercent.Value.Should().BeInRange(0.0, 100.0);

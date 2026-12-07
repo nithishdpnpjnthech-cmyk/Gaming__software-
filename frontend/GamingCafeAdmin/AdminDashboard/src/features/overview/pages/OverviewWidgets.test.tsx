@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach } from "vitest";
 import { render, screen } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
-import { seed } from "../../../mock-data/cafe";
+import { seed } from "../../../test-fixtures/cafe";
 import { liveAttention, NeedsAttention } from "./OverviewWidgets";
 import { useAuth } from "../../../../../shared-ui/src/store";
 import type { Cafe } from "../../../types";

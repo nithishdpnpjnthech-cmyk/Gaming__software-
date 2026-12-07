@@ -7,6 +7,8 @@ using GamingCafe.Api.Hubs;
 using GamingCafe.Api.Interfaces;
 using GamingCafe.Api.Models;
 using GamingCafe.Api.Services;
+using GamingCafe.Api.Repositories;
+using GamingCafe.Shared.DTOs;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
@@ -17,6 +19,17 @@ namespace GamingCafe.IntegrationTests;
 [Collection("Branch and station migrations")]
 public sealed class PackagedMigrationTests
 {
+    private sealed class BarrierPricing(IPricingEngine inner, TaskCompletionSource entered, TaskCompletionSource release) : IPricingEngine
+    {
+        public async Task<PriceCalculationResultDto> CalculateSessionPriceAsync(string pricingType, int durationMinutes,
+            Guid? packageId = null, decimal discountAmount = 0, DateTime? calculationTimeUtc = null, CancellationToken ct = default)
+        {
+            var result = await inner.CalculateSessionPriceAsync(pricingType, durationMinutes, packageId, discountAmount, calculationTimeUtc, ct);
+            entered.TrySetResult();
+            await release.Task.WaitAsync(ct);
+            return result;
+        }
+    }
     private const string Initial = "20261202120000_InitialPostgreSqlSchema";
     private const string Branch = "20261203120000_BranchFoundation";
     private const string Station = "20261203121000_StationFoundation";
@@ -92,6 +105,134 @@ public sealed class PackagedMigrationTests
         }
         await Execute("RESET ROLE");
         await tx.RollbackAsync(); // also removes the temporary test role and its grants
+    });
+
+    [BranchFoundationFact]
+    public Task ExtensionCrossingExpiry_UsesLifecycleServicesAndPreservesPaidLedger() => InScratchSchemaAsync(async db =>
+    {
+        await db.Database.MigrateAsync();
+        var device = Guid.NewGuid(); var session = Guid.NewGuid(); var admin = Guid.NewGuid();
+        var deadline = DateTime.UtcNow.AddMinutes(2);
+        await db.Database.ExecuteSqlInterpolatedAsync($"""
+            INSERT INTO devices (id, device_code, display_name, registration_status) VALUES ({device}, 'EXPIRY-RACE', 'Expiry race', 'APPROVED');
+            INSERT INTO gaming_sessions (id, device_id, customer_name, session_status, applied_rate_name, applied_hourly_rate,
+                allocated_duration_minutes, gst_percentage_snapshot, total_amount, start_time_utc, end_time_utc)
+            VALUES ({session}, {device}, 'Paid guest', 'ACTIVE', 'Test', 60, 60, 18, 42.50,
+                {deadline.AddHours(-1)}, {deadline});
+            """);
+        await new SystemSettingsRepository(db).SetSettingValueAsync("billing.tax_percent", "18");
+        if (!await db.SessionRates.AnyAsync(x => x.IsActive))
+        {
+            db.SessionRates.Add(new SessionRate { Name = "Race rate", HourlyRate = 60, IsActive = true, IsDefault = true });
+            await db.SaveChangesAsync();
+        }
+        var invoice = new SessionInvoice { SessionId = session, InvoiceNumber = $"RACE-{Guid.NewGuid():N}", Subtotal = 36,
+            TaxAmount = 6.5m, TaxPercentageSnapshot = 18, TotalAmount = 42.5m, InvoiceStatus = "PAID" };
+        db.SessionInvoices.Add(invoice);
+        db.SessionPayments.Add(new SessionPayment { SessionId = session, InvoiceId = invoice.Id, Amount = 42.5m });
+        await db.SaveChangesAsync();
+        async Task<string> Ledger() => System.Text.Json.JsonSerializer.Serialize(new {
+            Invoices = await db.Database.SqlQuery<string>($"SELECT COALESCE(jsonb_agg(to_jsonb(i) ORDER BY i.id), '[]'::jsonb)::text AS \"Value\" FROM session_invoices i WHERE i.session_id = {session}").SingleAsync(),
+            Payments = await db.Database.SqlQuery<string>($"SELECT COALESCE(jsonb_agg(to_jsonb(p) ORDER BY p.id), '[]'::jsonb)::text AS \"Value\" FROM session_payments p WHERE p.session_id = {session}").SingleAsync()
+        });
+        var before = await Ledger();
+        var options = new DbContextOptionsBuilder<GamingCafeDbContext>().UseNpgsql(db.Database.GetDbConnection().ConnectionString).Options;
+        await using var extensionDb = new GamingCafeDbContext(options);
+        await using var expiryDb = new GamingCafeDbContext(options);
+        var repo = new SessionRepository(extensionDb);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gatedPrice = new BarrierPricing(new PricingEngine(repo, new SystemSettingsRepository(extensionDb)), entered, release);
+        var extension = new GamingSessionService(repo, new DeviceRepository(extensionDb), gatedPrice, new LogRepository(extensionDb), Mock.Of<IDeviceCommandService>());
+        var expiry = new GamingSessionService(new SessionRepository(expiryDb), new DeviceRepository(expiryDb),
+            Mock.Of<IPricingEngine>(), new LogRepository(expiryDb), Mock.Of<IDeviceCommandService>());
+        deadline = DateTime.UtcNow.AddSeconds(5);
+        await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE gaming_sessions SET start_time_utc = {deadline.AddHours(-1)}, end_time_utc = {deadline} WHERE id = {session}");
+        var pending = extension.ExtendSessionAsync(session, new ExtendSessionRequestDto { AdditionalMinutes = 15 }, admin);
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            var wait = deadline - DateTime.UtcNow + TimeSpan.FromMilliseconds(200);
+            if (wait > TimeSpan.Zero) await Task.Delay(wait);
+            await expiry.SyncSessionTimersAsync();
+        }
+        finally { release.TrySetResult(); }
+        await Assert.ThrowsAsync<SessionConflictException>(() => pending);
+        var final = await db.GamingSessions.AsNoTracking().SingleAsync(x => x.Id == session);
+        Assert.Equal("COMPLETED", final.SessionStatus);
+        Assert.Equal(60, final.AllocatedDurationMinutes);
+        Assert.Equal(42.50m, final.TotalAmount);
+        Assert.Equal(before, await Ledger());
+        Assert.Equal(1, await db.SessionEvents.CountAsync(x => x.SessionId == session && x.EventType == "SESSION_EXPIRED"));
+        Assert.Equal(0, await db.SessionEvents.CountAsync(x => x.SessionId == session && x.EventType == "EXTENSION_APPROVED"));
+
+        // Reverse the ordering: hold a real timer's already-read snapshot,
+        // commit a paid extension, then let the stale expiry attempt continue.
+        var secondDevice = Guid.NewGuid(); var secondSession = Guid.NewGuid();
+        db.Users.Add(new User { Id = admin, Username = $"race-{admin:N}", PasswordHash = "unused" });
+        await db.SaveChangesAsync();
+        var oldDeadline = DateTime.UtcNow.AddSeconds(6);
+        await db.Database.ExecuteSqlInterpolatedAsync($"""
+            INSERT INTO devices (id, device_code, display_name, registration_status) VALUES ({secondDevice}, 'EXTEND-WINS', 'Extension race', 'APPROVED');
+            INSERT INTO gaming_sessions (id, device_id, customer_name, session_status, applied_rate_name, applied_hourly_rate,
+                allocated_duration_minutes, gst_percentage_snapshot, total_amount, start_time_utc, end_time_utc)
+            VALUES ({secondSession}, {secondDevice}, 'Paid guest', 'ACTIVE', 'Test', 60, 60, 18, 42.50,
+                {oldDeadline.AddHours(-1)}, {oldDeadline});
+            """);
+        var paidInvoice = new SessionInvoice { SessionId = secondSession, InvoiceNumber = $"RACE-{Guid.NewGuid():N}",
+            Subtotal = 36, TaxAmount = 6.5m, TaxPercentageSnapshot = 18, TotalAmount = 42.5m, InvoiceStatus = "PAID" };
+        db.SessionInvoices.Add(paidInvoice);
+        var paidPayment = new SessionPayment { SessionId = secondSession, InvoiceId = paidInvoice.Id, Amount = 42.5m };
+        db.SessionPayments.Add(paidPayment);
+        await db.SaveChangesAsync();
+        async Task<string> OriginalPaidRows() => System.Text.Json.JsonSerializer.Serialize(new {
+            Invoice = await db.Database.SqlQuery<string>($"SELECT to_jsonb(i)::text AS \"Value\" FROM session_invoices i WHERE i.id = {paidInvoice.Id}").SingleAsync(),
+            Payment = await db.Database.SqlQuery<string>($"SELECT to_jsonb(p)::text AS \"Value\" FROM session_payments p WHERE p.id = {paidPayment.Id}").SingleAsync()
+        });
+        var originalPaidRows = await OriginalPaidRows();
+        await using var timerDb = new GamingCafeDbContext(options);
+        await using var winnerDb = new GamingCafeDbContext(options);
+        var realTimerRepo = new SessionRepository(timerDb);
+        var timerRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resumeTimer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gatedTimerRepo = new Mock<ISessionRepository>();
+        gatedTimerRepo.Setup(x => x.GetActiveSessionsAsync(It.IsAny<CancellationToken>())).Returns(async (CancellationToken ct) => {
+            var rows = await realTimerRepo.GetActiveSessionsAsync(ct);
+            timerRead.TrySetResult();
+            await resumeTimer.Task.WaitAsync(ct);
+            return rows;
+        });
+        gatedTimerRepo.Setup(x => x.SaveLifecycleAsync(It.IsAny<GamingSession>(), It.IsAny<SessionEvent>(), It.IsAny<AuditLog?>(), It.IsAny<CancellationToken>()))
+            .Returns((GamingSession row, SessionEvent evt, AuditLog? audit, CancellationToken ct) => realTimerRepo.SaveLifecycleAsync(row, evt, audit, ct));
+        var timer = new GamingSessionService(gatedTimerRepo.Object, new DeviceRepository(timerDb), Mock.Of<IPricingEngine>(),
+            new LogRepository(timerDb), Mock.Of<IDeviceCommandService>());
+        var winnerRepo = new SessionRepository(winnerDb);
+        var winner = new GamingSessionService(winnerRepo, new DeviceRepository(winnerDb),
+            new PricingEngine(winnerRepo, new SystemSettingsRepository(winnerDb)), new LogRepository(winnerDb), Mock.Of<IDeviceCommandService>());
+        oldDeadline = DateTime.UtcNow.AddSeconds(6);
+        await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE gaming_sessions SET start_time_utc = {oldDeadline.AddHours(-1)}, end_time_utc = {oldDeadline} WHERE id = {secondSession}");
+        var timerTask = timer.SyncSessionTimersAsync();
+        try
+        {
+            await timerRead.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            var extended = await winner.ExtendSessionAsync(secondSession, new ExtendSessionRequestDto { AdditionalMinutes = 15 }, admin);
+            Assert.Equal(75, extended.AllocatedDurationMinutes);
+            var oldRemaining = oldDeadline - DateTime.UtcNow + TimeSpan.FromMilliseconds(200);
+            if (oldRemaining > TimeSpan.Zero) await Task.Delay(oldRemaining);
+        }
+        finally { resumeTimer.TrySetResult(); }
+        await timerTask;
+        gatedTimerRepo.Verify(x => x.SaveLifecycleAsync(It.Is<GamingSession>(row => row.Id == secondSession),
+            It.IsAny<SessionEvent>(), It.IsAny<AuditLog?>(), It.IsAny<CancellationToken>()), Times.Once);
+        var survived = await db.GamingSessions.AsNoTracking().SingleAsync(x => x.Id == secondSession);
+        Assert.Equal("ACTIVE", survived.SessionStatus);
+        Assert.Equal(75, survived.AllocatedDurationMinutes);
+        Assert.True(survived.EndTimeUtc > DateTime.UtcNow);
+        Assert.Equal(1, await db.SessionEvents.CountAsync(x => x.SessionId == secondSession && x.EventType == "EXTENSION_APPROVED"));
+        Assert.Equal(0, await db.SessionEvents.CountAsync(x => x.SessionId == secondSession && x.EventType == "SESSION_EXPIRED"));
+        Assert.Equal(2, await db.SessionInvoices.CountAsync(x => x.SessionId == secondSession));
+        Assert.Equal(1, await db.SessionPayments.CountAsync(x => x.SessionId == secondSession));
+        Assert.Equal(originalPaidRows, await OriginalPaidRows());
     });
 
     [BranchFoundationFact]

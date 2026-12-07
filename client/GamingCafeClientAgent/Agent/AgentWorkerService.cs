@@ -32,6 +32,9 @@ public class AgentWorkerService : BackgroundService
     private readonly SemaphoreSlim _connectionStatusGate = new(1);
     private AgentBackendConnectionState? _backendConnectionState;
     private HubConnection? _hubConnection;
+    // Optional connection factory is set only by in-process integration tests.
+    private Func<HubConnection>? _connectionFactory = null;
+    private Func<OrderedSessionSnapshotDto, CancellationToken, Task>? _snapshotReceived = null;
     private string? _currentJwtToken;
     private DateTimeOffset? _lastMaintenanceNotificationAt;
     private DateTime _tokenExpiresAtUtc = DateTime.MinValue;
@@ -380,7 +383,7 @@ public class AgentWorkerService : BackgroundService
 
         await RetireConnectionAsync();
 
-        var connection = new HubConnectionBuilder()
+        var connection = _connectionFactory?.Invoke() ?? new HubConnectionBuilder()
             .WithUrl(_configStore.Config.HubUrl, options =>
             {
                 options.AccessTokenProvider = () => Task.FromResult(_currentJwtToken);
@@ -939,6 +942,7 @@ public class AgentWorkerService : BackgroundService
             catch (Exception ex) when (ex is not HubException and not OperationCanceledException &&
                 connection.State != HubConnectionState.Connected && !ct.IsCancellationRequested)
             { throw new SessionQueryUnavailableException(); }
+            if (_snapshotReceived is { } barrier) await barrier(snapshot, ct);
             var elapsedSeconds = (int)Math.Ceiling(System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds);
             await _sessionGate.WaitAsync(ct);
             try
@@ -1155,23 +1159,7 @@ public class AgentWorkerService : BackgroundService
             }
 
             if (_maintenance is { } maintenance)
-            {
-                try
-                {
-                    var pending = maintenance.PendingEvents().Take(12).ToArray();
-                    using var sync = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                    sync.CancelAfter(TimeSpan.FromSeconds(4));
-                    maintenance.AdminLinkConnected = await _hubConnection.InvokeAsync<bool>(
-                        "SyncMaintenanceAudit", pending, sync.Token);
-                    foreach (var entry in pending)
-                        maintenance.Acknowledge(entry.EventId);
-                }
-                catch (Exception) when (!ct.IsCancellationRequested)
-                {
-                    maintenance.AdminLinkConnected = false;
-                    _logger.LogDebug("Maintenance audit synchronization will retry.");
-                }
-            }
+                await SyncMaintenanceAuditAsync(_hubConnection, maintenance, ct);
 
             int baseIntervalMs = Math.Max(1000, _configStore.Config.HeartbeatIntervalSeconds * 1000);
             // Introduce jitter (+/- 500ms) to prevent LAN-wide micro-thundering-herd synchronization
@@ -1181,6 +1169,23 @@ public class AgentWorkerService : BackgroundService
         }
         if (_maintenance is { } disconnected)
             disconnected.AdminLinkConnected = false;
+    }
+
+    private async Task SyncMaintenanceAuditAsync(HubConnection connection, MaintenanceAccess maintenance, CancellationToken ct)
+    {
+        try
+        {
+            var pending = maintenance.PendingEvents().Take(12).ToArray();
+            using var sync = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            sync.CancelAfter(TimeSpan.FromSeconds(4));
+            maintenance.AdminLinkConnected = await connection.InvokeAsync<bool>("SyncMaintenanceAudit", pending, sync.Token);
+            foreach (var entry in pending) maintenance.Acknowledge(entry.EventId);
+        }
+        catch (Exception) when (!ct.IsCancellationRequested)
+        {
+            maintenance.AdminLinkConnected = false;
+            _logger.LogDebug("Maintenance audit synchronization will retry.");
+        }
     }
 
     private async Task<bool> SendHeartbeatAsync(HubConnection connection, Guid deviceId, CancellationToken ct)

@@ -111,6 +111,7 @@
                     <TextBlock x:Name="TxtHudIpcStatus" Text="Agent IPC: Connecting" FontSize="11" Foreground="#CBD5E1" />
                     <TextBlock x:Name="TxtHudBackendStatus" Text="Backend: Unavailable" FontSize="11" Foreground="#CBD5E1" />
                     <TextBlock x:Name="TxtHudConnectionGuidance" Visibility="Collapsed" FontSize="11" Foreground="#FCD34D" TextWrapping="Wrap" />
+                    <TextBlock x:Name="TxtHudNotification" Visibility="Collapsed" FontSize="11" Foreground="#93C5FD" TextWrapping="Wrap" Margin="0,2,0,2" />
                     <TextBlock x:Name="TxtHudTimer" Text="00:00:00" FontSize="22" FontFamily="Consolas" FontWeight="Black" Foreground="#10B981" />
                 </StackPanel>
                 <Button Grid.Column="1" Content="+30m" Click="BtnExtend_Click"

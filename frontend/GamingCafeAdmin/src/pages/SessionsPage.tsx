@@ -2,17 +2,18 @@ import React, { useState, useEffect, useRef } from 'react';
 import { useLocation } from 'react-router-dom';
 import { useIsFetching, useMutation, useMutationState, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useAuth } from '../contexts/AuthContext';
-import { readApiError } from '../services/api-error';
+import { readApiError, sessionActionError } from '../services/api-error';
 import { apiClient } from '../services/api';
 import { devices as deviceService } from '../services/devices';
 import { getSignalRConnection, paymentEvents, startSignalR, subscribeSignalRState } from '../services/signalr';
 import { SessionTimer, Tabs } from '../../shared-ui/src/ui';
 import { SessionHistory, sessionHistoryKey } from './SessionHistory';
 import { readActiveSessions, useStartSessionCheck } from '../services/operational-state';
+import { mergeActiveSessions, type TimedSession } from '../services/session-clock';
 import { Device, GamingSession, SessionPackage, SessionExtensionRequest } from '../types';
 import { 
   Play, Pause, PlayCircle, Clock, PlusCircle, XCircle, 
-  RefreshCw, CheckCircle2, AlertCircle, ShieldAlert, DollarSign,
+  RefreshCw, CheckCircle2, ShieldAlert,
   Laptop, User as UserIcon
 } from 'lucide-react';
 
@@ -21,16 +22,6 @@ const devicesKey = [...managerKey, 'devices'] as const;
 const activeKey = [...managerKey, 'active'] as const;
 const extensionsKey = [...managerKey, 'extensions'] as const;
 const manualExtendKey = [...managerKey, 'manual-extend'] as const;
-
-function sessionsChanged(previous: GamingSession[] | undefined, current: GamingSession[]) {
-  if (!previous || previous.length !== current.length) return true;
-  const byId = new Map(previous.map(session => [session.id, session]));
-  return current.some(session => {
-    const before = byId.get(session.id);
-    return !before || before.deviceId !== session.deviceId ||
-      before.sessionStatus !== session.sessionStatus || before.endTimeUtc !== session.endTimeUtc;
-  });
-}
 
 export const SessionsPage: React.FC = () => {
   const location = useLocation();
@@ -47,7 +38,9 @@ export const SessionsPage: React.FC = () => {
     select: devices => devices.filter(device => device.registrationStatus === 'APPROVED'),
   });
   const activeQuery = useQuery({
-    queryKey: activeKey, queryFn: readActiveSessions,
+    queryKey: activeKey,
+    // Timers count down from the server's remainingSeconds as received, not from endTimeUtc.
+    queryFn: async () => mergeActiveSessions(cache.getQueryData<TimedSession[]>(activeKey), await readActiveSessions()).sessions,
     enabled: canManage, refetchInterval: 4000,
   });
   const packagesQuery = useQuery({
@@ -64,7 +57,7 @@ export const SessionsPage: React.FC = () => {
   const activeSessions = activeQuery.data ?? [];
   const packages = packagesQuery.data ?? [];
   const extensionRequests = extensionsQuery.data ?? [];
-  const stations = new Map<string, { device?: Device; session?: GamingSession }>();
+  const stations = new Map<string, { device?: Device; session?: TimedSession }>();
   devices.forEach(device => stations.set(device.id, { device }));
   activeSessions.forEach(session => stations.set(session.deviceId, { ...stations.get(session.deviceId), session }));
   const [selectedDeviceId, setSelectedDeviceId] = useState('');
@@ -122,13 +115,18 @@ export const SessionsPage: React.FC = () => {
       refreshExtensions();
       refreshHistory();
     };
-    let previousSnapshot: GamingSession[] | undefined;
+    // The server sends every active session every 2 s. Patch this page's list from it so
+    // pause, resume, extend and end show at once; completed or expired sessions drop out.
+    let previousSnapshot: TimedSession[] | undefined;
     const onActiveSessions = (sessions: GamingSession[]) => {
       if (!Array.isArray(sessions)) return;
-      const cached = cache.getQueryData<GamingSession[]>(activeKey);
-      if (sessionsChanged(cached, sessions)) refreshActive();
-      if (sessionsChanged(previousSnapshot, sessions)) refreshHistory();
-      previousSnapshot = sessions;
+      const receivedAt = Date.now();
+      const cached = cache.getQueryData<TimedSession[]>(activeKey);
+      const merged = mergeActiveSessions(cached, sessions, receivedAt);
+      if (cached) cache.setQueryData(activeKey, merged.sessions);
+      if (merged.changed) refreshActive();
+      if (mergeActiveSessions(previousSnapshot, sessions, receivedAt).changed) refreshHistory();
+      previousSnapshot = merged.sessions;
     };
     const deviceEvents = ['DeviceConnected', 'DeviceDisconnected', 'DeviceStatusChanged', 'DeviceMaintenanceChanged', 'DeviceEnrollmentChanged'];
     deviceEvents.forEach(event => hub.on(event, refreshDevices));
@@ -178,7 +176,7 @@ export const SessionsPage: React.FC = () => {
     return () => request.abort();
   }, [isExtendModalOpen, extendMinutes]);
 
-  const runSessionAction = async (request: () => Promise<unknown>, onSuccess?: () => void) => {
+  const runSessionAction = async (request: () => Promise<unknown>, onSuccess: (() => void) | undefined, path: string) => {
     if (!canManage || submitting.current) return;
     submitting.current = true;
     setBusy(true);
@@ -193,14 +191,15 @@ export const SessionsPage: React.FC = () => {
         cache.invalidateQueries({ queryKey: extensionsKey }),
       ]);
     } catch (error) {
-      setActionError(readApiError(error).message);
+      // Name the action that failed; the timer keeps the last state the server confirmed.
+      setActionError(sessionActionError(path, readApiError(error).message));
     } finally {
       submitting.current = false;
       setBusy(false);
     }
   };
   const submit = (path: string, body?: object, onSuccess?: () => void) =>
-    runSessionAction(() => apiClient.post(path, body), onSuccess);
+    runSessionAction(() => apiClient.post(path, body), onSuccess, path);
 
   const handleStartSession = (e: React.FormEvent) => {
     e.preventDefault();
@@ -224,7 +223,7 @@ export const SessionsPage: React.FC = () => {
       setCustomerPhone('');
       setCustomer(null);
       setSelectedDeviceId('');
-    });
+    }, '/sessions/start');
   };
 
   const handleEndSession = (sessionId: string) => {
@@ -245,7 +244,7 @@ export const SessionsPage: React.FC = () => {
     void runSessionAction(() => extendSession({ sessionId, additionalMinutes: extendMinutes }), () => {
       setIsExtendModalOpen(false);
       setExtendSessionTarget(null);
-    });
+    }, '/sessions/' + sessionId + '/extend');
   };
 
   if (!canManage) return <p role="alert">Session Manager is unavailable for your role.</p>;
@@ -314,7 +313,7 @@ export const SessionsPage: React.FC = () => {
         {[...stations].map(([id, { device, session }]) => {
           const isOccupied = !!session;
           const isPaused = session?.sessionStatus === 'PAUSED';
-          const deadline = Date.parse(session?.endTimeUtc ?? '');
+          const deadline = session?.deadline ?? NaN;
           const paused = isPaused && typeof session?.remainingSeconds === 'number' && Number.isFinite(session.remainingSeconds)
             ? session.remainingSeconds * 1000 : undefined;
 

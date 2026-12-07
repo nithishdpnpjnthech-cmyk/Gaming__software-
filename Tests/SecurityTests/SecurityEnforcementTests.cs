@@ -133,6 +133,67 @@ public class SecurityEnforcementTests
     }
 
     [Fact]
+    public async Task Security_ExpiredCredentials_AreRejected_And_ControlledReEnrollment_Succeeds()
+    {
+        var (db, authService, deviceService, _, _) = SetupEnvironment();
+        var adminId = Guid.NewGuid();
+
+        var reg = await deviceService.RegisterDeviceAsync(new DeviceRegistrationRequestDto
+        {
+            DeviceCode = "PC-LIFECYCLE",
+            DisplayName = "Lifecycle Station",
+            CertificateThumbprint = "THUMB_ORIGINAL"
+        });
+        await deviceService.ApproveDeviceAsync(reg.BackendDeviceId, adminId);
+
+        // Expire the issued credential directly in isolated DB
+        var cred = db.DeviceCredentials.Single(c => c.DeviceId == reg.BackendDeviceId && c.CredentialStatus == "ACTIVE");
+        cred.ExpiresAt = DateTime.UtcNow.AddMinutes(-5);
+        await db.SaveChangesAsync();
+
+        var expiredChallenge = await authService.CreateDeviceChallengeAsync(new DeviceAuthChallengeRequestDto
+        {
+            DeviceId = reg.BackendDeviceId,
+            DeviceCode = "PC-LIFECYCLE",
+            CertificateThumbprint = "THUMB_ORIGINAL"
+        });
+        expiredChallenge.Should().BeNull("Expired device credentials must be rejected.");
+
+        // Revoking prevents hijacking the same DeviceCode with a different key; controlled re-enrollment uses a fresh device code + admin approval
+        await deviceService.RevokeDeviceAsync(reg.BackendDeviceId, adminId);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => deviceService.RegisterDeviceAsync(new DeviceRegistrationRequestDto
+        {
+            DeviceCode = "PC-LIFECYCLE",
+            DisplayName = "Lifecycle Station",
+            CertificateThumbprint = "THUMB_RENEWED"
+        }));
+
+        var reEnroll = await deviceService.RegisterDeviceAsync(new DeviceRegistrationRequestDto
+        {
+            DeviceCode = "PC-LIFECYCLE-RENEWED",
+            DisplayName = "Lifecycle Station",
+            CertificateThumbprint = "THUMB_RENEWED"
+        });
+        reEnroll.BackendDeviceId.Should().NotBe(reg.BackendDeviceId);
+        await deviceService.ApproveDeviceAsync(reEnroll.BackendDeviceId, adminId);
+
+        // Old thumbprint still rejected; new thumbprint succeeds
+        (await authService.CreateDeviceChallengeAsync(new DeviceAuthChallengeRequestDto
+        {
+            DeviceId = reg.BackendDeviceId,
+            DeviceCode = "PC-LIFECYCLE",
+            CertificateThumbprint = "THUMB_ORIGINAL"
+        })).Should().BeNull();
+
+        (await authService.CreateDeviceChallengeAsync(new DeviceAuthChallengeRequestDto
+        {
+            DeviceId = reEnroll.BackendDeviceId,
+            DeviceCode = "PC-LIFECYCLE-RENEWED",
+            CertificateThumbprint = "THUMB_RENEWED"
+        })).Should().NotBeNull();
+    }
+
+    [Fact]
     public void Security_DeviceToken_DoesNotHaveAdminClaims()
     {
         var (_, _, _, _, jwt) = SetupEnvironment();

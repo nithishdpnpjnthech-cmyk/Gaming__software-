@@ -8,7 +8,7 @@ import { commands } from "../../../../../src/services/commands";
 import { useAuth, useToasts } from "../../../../../shared-ui/src/store";
 import type { Device } from "../../../../../src/types";
 import { DeviceApproval, PendingPcReviewPanel } from "../../device-operations";
-import { seed } from "../../../mock-data/cafe";
+import { seed } from "../../../test-fixtures/cafe";
 import { deviceOperationsKeys } from "../../../services/device-operations";
 import { Floor } from "./Floor";
 
@@ -77,6 +77,15 @@ describe("Floor operational entry points", () => {
     expect(details.getByRole("button", { name: "Start session" })).toBeInTheDocument();
     act(() => useAuth.getState().signIn("operator", "Cashier"));
     expect(details.queryByRole("button", { name: "Start session" })).not.toBeInTheDocument();
+  });
+
+  it("hides lock controls from cashiers without hiding session actions", () => {
+    showStation(true);
+    const details = within(screen.getByRole("complementary", { name: "Station details" }));
+    expect(details.getByRole("button", { name: "Lock" })).toBeInTheDocument();
+    act(() => useAuth.getState().signIn("operator", "Cashier"));
+    expect(details.queryByRole("button", { name: "Lock" })).not.toBeInTheDocument();
+    expect(details.getByRole("button", { name: "End session" })).toBeInTheDocument();
   });
 
   it.each([

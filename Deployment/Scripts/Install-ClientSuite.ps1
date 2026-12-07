@@ -99,13 +99,35 @@ Set-Acl -LiteralPath $dataDir -AclObject $dataAcl
 & $agentSourceExe --stage-lockscreen
 if ($LASTEXITCODE -ne 0) { throw 'Could not prepare staged Lock Screen installation.' }
 
-Get-ChildItem -Path $agentSourceDir -File | ForEach-Object {
-    Copy-Item -Path $_.FullName -Destination (Join-Path $agentInstallDir $_.Name) -Force
+$backupDir = $null
+if ((Test-Path $agentInstallDir) -or (Test-Path $lockInstallDir)) {
+    $backupDir = Join-Path (Join-Path $baseInstallDir "Backup") (Get-Date -Format "yyyyMMdd-HHmmss")
+    New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
+    if (Test-Path $agentInstallDir) { Copy-Item -Path $agentInstallDir -Destination (Join-Path $backupDir "Agent") -Recurse -Force }
+    if (Test-Path $lockInstallDir) { Copy-Item -Path $lockInstallDir -Destination (Join-Path $backupDir "LockScreen") -Recurse -Force }
+    Write-Host "[OK] Backed up existing client binaries to $backupDir (identity.bin and agent_config.json preserved)." -ForegroundColor Cyan
 }
-Get-ChildItem -Path $lockSourceDir -File | ForEach-Object {
-    Copy-Item -Path $_.FullName -Destination (Join-Path $lockInstallDir $_.Name) -Force
+
+try {
+    Get-ChildItem -Path $agentSourceDir -File | ForEach-Object {
+        Copy-Item -Path $_.FullName -Destination (Join-Path $agentInstallDir $_.Name) -Force
+    }
+    Get-ChildItem -Path $lockSourceDir -File | ForEach-Object {
+        Copy-Item -Path $_.FullName -Destination (Join-Path $lockInstallDir $_.Name) -Force
+    }
+    Write-Host "[OK] Deployed Agent to $agentInstallDir and LockScreen to $lockInstallDir" -ForegroundColor Green
 }
-Write-Host "[OK] Deployed Agent to $agentInstallDir and LockScreen to $lockInstallDir" -ForegroundColor Green
+catch {
+    Write-Warning "Client deployment failed: $($_.Exception.Message). Attempting automatic rollback from $backupDir..."
+    if ($backupDir -and (Test-Path $backupDir)) {
+        $bakAgent = Join-Path $backupDir "Agent"
+        $bakLock = Join-Path $backupDir "LockScreen"
+        if (Test-Path $bakAgent) { Copy-Item -Path "$bakAgent\*" -Destination $agentInstallDir -Recurse -Force }
+        if (Test-Path $bakLock) { Copy-Item -Path "$bakLock\*" -Destination $lockInstallDir -Recurse -Force }
+        Write-Warning "Rolled back Agent and LockScreen binaries from $backupDir (identity.bin and agent_config.json untouched)."
+    }
+    throw
+}
 
 # 3. Write agent_config.json
 if ((Test-Path $configPath) -and -not $ForceOverwriteConfig) {

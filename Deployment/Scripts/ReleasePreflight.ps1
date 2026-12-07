@@ -57,8 +57,15 @@ function Assert-ReleaseContent {
 
     $issues = foreach ($file in Get-ChildItem -LiteralPath $Root -Recurse -Force -File) {
         $relativePath = $file.FullName.Substring($Root.Length + 1)
-        if ($file.Name -match '^(?:02_seeds\.sql|03_session_schema\.sql|identity\.bin|secrets\.json|appsettings\.(?:development|local|[^.]+\.local)\.json)$|^\.env(?:\.|$)|\.(?:key|pfx|p12|snk|ppk|jks|keystore)$') {
-            "$relativePath (forbidden configuration, seed, or key file)"
+        if ($relativePath -match '(?i)(?:^|[\\/])Backup(?:[\\/]|$)' -or
+            $relativePath -match '(?i)(?:^|[\\/])Logs[\\/].+' -or
+            ($file.Extension -eq '.sql' -and $file.Name -match '(?i)(?:backup|dump|pre_phase)')) {
+            "$relativePath (prohibited backup, dump, or operational log artifact)"
+            continue
+        }
+        if ($file.Name -match '^(?:02_seeds\.sql|03_session_schema\.sql|identity\.bin|credential\.bin|administrative_lock\.bin|session_ordering\.bin|throttle\.json|maintenance_outbox\.json|secrets\.json|appsettings\.(?:development|local|[^.]+\.local)\.json)$|^\.env(?:\.|$)|\.(?:key|pfx|p12|snk|ppk|jks|keystore|bak|dump|dmp|bkf)$' -or
+            $file.Name -match '(?i)\.sql\.(?:gz|zip)$') {
+            "$relativePath (forbidden configuration, seed, backup, credential, or key file)"
             continue
         }
         if ($file.Extension -notmatch '^\.(?:json|jsonc|xml|config|ini|toml|ya?ml|env|properties|conf|cfg|ps1|psm1|psd1|bat|cmd|sh|sql|js|mjs|cjs|html?|css|map|md|txt|csv|pem|crt|cer)$') { continue }
@@ -220,4 +227,29 @@ foreach (var handle in metadata.ManifestResources)
             throw "Embedded migration '$script' differs from the packaged SQL file. Rebuild from one source snapshot."
         }
     }
+}
+
+function Test-ReleaseAuthenticodeSignature {
+    param(
+        [Parameter(Mandatory = $true)][string]$Root,
+        [switch]$RequireSigned
+    )
+
+    $targets = Get-ChildItem -LiteralPath $Root -Recurse -File | Where-Object {
+        $_.Extension -in @('.exe', '.ps1')
+    }
+    $results = foreach ($file in $targets) {
+        $sig = Get-AuthenticodeSignature -LiteralPath $file.FullName
+        [pscustomobject]@{
+            RelativePath = $file.FullName.Substring($Root.Length + 1)
+            Status = [string]$sig.Status
+            Signer = if ($sig.SignerCertificate) { $sig.SignerCertificate.Subject } else { $null }
+        }
+    }
+    $invalid = @($results | Where-Object { $_.Status -ne 'Valid' })
+    if ($RequireSigned -and $invalid.Count -gt 0) {
+        $summary = ($invalid | Select-Object -First 10 | ForEach-Object { "$($_.RelativePath): $($_.Status)" }) -join "`n"
+        throw "Authenticode signature verification failed for $($invalid.Count) release artifact(s):`n$summary"
+    }
+    return $results
 }

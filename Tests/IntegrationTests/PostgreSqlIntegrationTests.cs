@@ -57,7 +57,8 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
         using var scope = _factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
         var jwt = scope.ServiceProvider.GetRequiredService<IJwtTokenService>();
-        var deviceId = Guid.NewGuid(); var firstId = Guid.NewGuid(); var secondId = Guid.NewGuid();
+        var deviceId = Guid.NewGuid(); var firstId = Guid.NewGuid(); var secondId = Guid.NewGuid(); var thirdId = Guid.NewGuid();
+        var adminId = Guid.Parse("00000000-0000-0000-0000-000000000100");
         var localId = Guid.NewGuid(); var thumb = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
         var device = new Device { Id = deviceId, DeviceCode = $"ORDER-{deviceId:N}"[..15], DisplayName = "Ordering test", RegistrationStatus = "APPROVED",
             Credentials = [new DeviceCredential { CertificateThumbprint = thumb, CredentialStatus = "ACTIVE" }] };
@@ -79,7 +80,8 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
         ipc.Setup(x => x.BroadcastMessageAsync(It.IsAny<string>(), It.IsAny<object?>()))
             .Callback<string, object?>((type, payload) => messages.Add((type, payload as LockScreenTimeSyncPayload)))
             .Returns(Task.CompletedTask);
-        ipc.Setup(x => x.HasTrustedSessionAsync(It.IsAny<Guid>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        ipc.Setup(x => x.HasTrustedSessionAsync(It.IsAny<Guid>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((Guid id, CancellationToken _) => id != Guid.Empty);
         using var worker = new AgentWorkerService(config.Object, identity.Object, Mock.Of<IApiClient>(), Mock.Of<IHardwareMonitor>(),
             Mock.Of<ICommandExecutor>(), ipc.Object, NullLogger<AgentWorkerService>.Instance, orderingStoreDirectory: directory.FullName);
         typeof(AgentWorkerService).GetField("_hubConnection", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(worker, connection);
@@ -115,6 +117,11 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
             await connection.StartAsync(ct);
             await InvokeWorker("RecoverSessionAsync", connection, ct);
             Assert.Equal("UNLOCK", messages[^1].Type);
+            var beforeForeignNotification = messages.Count;
+            await InvokeWorker("ReconcileNotificationAsync", connection,
+                new ClientSessionNotificationDto { DeviceId = Guid.NewGuid(), SessionId = firstId, SessionStatus = "ACTIVE", RemainingSeconds = 9999 }, ct);
+            Assert.Equal(beforeForeignNotification, messages.Count);
+            Assert.Equal(paidBefore, await BillingSnapshot());
             await Task.WhenAll(Enumerable.Range(0, 8).Select(_ =>
                 connection.InvokeAsync<OrderedSessionSnapshotDto>("GetOrderedSessionSnapshot", ct)));
             await Task.WhenAll(Enumerable.Range(0, 4).Select(_ =>
@@ -143,14 +150,70 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
                 Assert.True(localLock.GetObservation().AdministrativeLock);
                 Assert.Equal(paidBefore, await BillingSnapshot());
             }
+            await connection.StopAsync(ct);
+            var messagesBeforeOutage = messages.Count;
+            await InvokeWorker("RecoverSessionAsync", connection, ct);
+            Assert.Equal(messagesBeforeOutage, messages.Count); // trusted entitlement is retained during transport loss
+            Assert.Equal(paidBefore, await BillingSnapshot());
+            Assert.Equal(ledgerBeforeAudit, await LedgerSnapshot());
+            var interruptedWrite = Path.Combine(directory.FullName, $"session-ordering.bin.{Guid.NewGuid():N}.tmp");
+            await File.WriteAllBytesAsync(interruptedWrite, [1, 2, 3], ct);
+            using (var offlineRestart = new AgentWorkerService(config.Object, identity.Object, Mock.Of<IApiClient>(), Mock.Of<IHardwareMonitor>(),
+                Mock.Of<ICommandExecutor>(), ipc.Object, NullLogger<AgentWorkerService>.Instance, orderingStoreDirectory: directory.FullName))
+            {
+                typeof(AgentWorkerService).GetField("_hubConnection", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(offlineRestart, connection);
+                await (Task)typeof(AgentWorkerService).GetMethod("RecoverSessionAsync", BindingFlags.Instance | BindingFlags.NonPublic)!
+                    .Invoke(offlineRestart, [connection, ct])!;
+                Assert.Equal("LOCK", messages[^1].Type);
+                Assert.Equal(paidBefore, await BillingSnapshot());
+                Assert.Equal(ledgerBeforeAudit, await LedgerSnapshot());
+            }
+            File.Delete(interruptedWrite);
+            await connection.StartAsync(ct);
+            await InvokeWorker("RecoverSessionAsync", connection, ct);
+            Assert.Equal("TIMESYNC", messages[^1].Type);
+            Assert.Equal(firstId, messages[^1].Payload!.SessionId);
+            Assert.Equal(paidBefore, await BillingSnapshot());
             var oldRecord = await File.ReadAllBytesAsync(Path.Combine(directory.FullName, "session-ordering.bin"), ct);
-            await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE gaming_sessions SET session_status = 'PAUSED', paused_at_utc = now() WHERE id = {firstId}", ct);
+            await File.WriteAllBytesAsync(Path.Combine(directory.FullName, "session-ordering.bin"), [1, 2, 3], ct);
+            using (var failedRecovery = new AgentWorkerService(config.Object, identity.Object, Mock.Of<IApiClient>(), Mock.Of<IHardwareMonitor>(),
+                Mock.Of<ICommandExecutor>(), ipc.Object, NullLogger<AgentWorkerService>.Instance, orderingStoreDirectory: directory.FullName))
+            {
+                typeof(AgentWorkerService).GetField("_hubConnection", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(failedRecovery, connection);
+                await (Task)typeof(AgentWorkerService).GetMethod("RecoverSessionAsync", BindingFlags.Instance | BindingFlags.NonPublic)!
+                    .Invoke(failedRecovery, [connection, ct])!;
+                Assert.Equal("LOCK", messages[^1].Type);
+                Assert.Equal(paidBefore, await BillingSnapshot());
+                Assert.Equal(ledgerBeforeAudit, await LedgerSnapshot());
+            }
+            var wrongDeviceRecord = JsonSerializer.SerializeToUtf8Bytes(new { FormatVersion = 1, LocalDeviceId = Guid.NewGuid(),
+                BackendDeviceId = deviceId, DeviceRevision = 1L, SessionId = (Guid?)firstId, SessionRevision = 1L, State = "ACTIVE" });
+            await File.WriteAllBytesAsync(Path.Combine(directory.FullName, "session-ordering.bin"),
+                ProtectedData.Protect(wrongDeviceRecord, null, DataProtectionScope.LocalMachine), ct);
+            using (var wrongIdentityRecovery = new AgentWorkerService(config.Object, identity.Object, Mock.Of<IApiClient>(), Mock.Of<IHardwareMonitor>(),
+                Mock.Of<ICommandExecutor>(), ipc.Object, NullLogger<AgentWorkerService>.Instance, orderingStoreDirectory: directory.FullName))
+            {
+                typeof(AgentWorkerService).GetField("_hubConnection", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(wrongIdentityRecovery, connection);
+                await (Task)typeof(AgentWorkerService).GetMethod("RecoverSessionAsync", BindingFlags.Instance | BindingFlags.NonPublic)!
+                    .Invoke(wrongIdentityRecovery, [connection, ct])!;
+                Assert.Equal("LOCK", messages[^1].Type);
+                Assert.Equal(paidBefore, await BillingSnapshot());
+                Assert.Equal(ledgerBeforeAudit, await LedgerSnapshot());
+            }
+            await File.WriteAllBytesAsync(Path.Combine(directory.FullName, "session-ordering.bin"), oldRecord, ct);
+            var lifecycle = scope.ServiceProvider.GetRequiredService<IGamingSessionService>();
+            var paused = await lifecycle.PauseSessionAsync(firstId, adminId, ct);
             await InvokeWorker("RecoverSessionAsync", connection, ct);
             Assert.Equal("PAUSE", messages[^1].Type);
-            await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE gaming_sessions SET session_status = 'ACTIVE', paused_at_utc = NULL WHERE id = {firstId}", ct);
+            await InvokeWorker("ReconcileNotificationAsync", connection,
+                new ClientSessionNotificationDto { DeviceId = deviceId, SessionId = firstId, SessionStatus = "ACTIVE", RemainingSeconds = 3600 }, ct);
+            Assert.Equal("PAUSE", messages[^1].Type); // delayed start/resume is only a hint
+            Assert.InRange(messages[^1].Payload!.RemainingSeconds, 0, paused.RemainingSeconds);
+            await lifecycle.ResumeSessionAsync(firstId, adminId, ct);
             await InvokeWorker("ReconcileNotificationAsync", connection, new ClientSessionNotificationDto { DeviceId = deviceId, SessionId = firstId, SessionStatus = "PAUSED" }, ct);
             Assert.Equal("UNLOCK", messages[^1].Type);
-            await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE gaming_sessions SET session_status = 'COMPLETED' WHERE id = {firstId}", ct);
+            await lifecycle.EndSessionAsync(firstId, adminId, ct: ct);
+            Assert.Equal(ledgerBeforeAudit, await LedgerSnapshot());
             await InsertSession(secondId);
             var transferInvoice = new SessionInvoice { SessionId = secondId, InvoiceNumber = $"TEST-{Guid.NewGuid():N}",
                 Subtotal = 36, TaxAmount = 6.50m, TaxPercentageSnapshot = 18, TotalAmount = 42.50m, InvoiceStatus = "PAID" };
@@ -189,12 +252,42 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
             }).Build();
             await destinationConnection.StartAsync(ct);
             var arena = scope.ServiceProvider.GetRequiredService<ArenaActionsService>();
-            var adminId = Guid.Parse("00000000-0000-0000-0000-000000000100");
-            await Task.WhenAll(
-                arena.TransferSessionAsync(secondId, destinationId, "Integration transfer", adminId, ct),
-                InvokeWorker("RecoverSessionAsync", connection, ct));
+            var snapshotField = typeof(AgentWorkerService).GetField("_snapshotReceived", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            var transferSnapshot = new TaskCompletionSource<OrderedSessionSnapshotDto>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var transferRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var transferHintArrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var transferHintDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var transferSubscription = connection.On<ClientSessionEndedNotificationDto>("SessionEnded", async hint => {
+                if (hint.DeviceId != deviceId || hint.SessionId != secondId) return;
+                try {
+                    var reconciliation = InvokeWorker("ReconcileEndedNotificationAsync", connection, hint, ct);
+                    transferHintArrived.TrySetResult();
+                    await reconciliation;
+                    transferHintDone.TrySetResult();
+                }
+                catch (Exception ex) { transferHintArrived.TrySetException(ex); transferHintDone.TrySetException(ex); }
+            });
+            snapshotField.SetValue(worker, (Func<OrderedSessionSnapshotDto, CancellationToken, Task>)(async (snapshot, token) => {
+                transferSnapshot.TrySetResult(snapshot);
+                await transferRelease.Task.WaitAsync(token);
+            }));
+            var beforeTransferResponse = messages.Count;
+            var oldTransferResponse = InvokeWorker("RecoverSessionAsync", connection, ct);
+            try
+            {
+                Assert.Equal(secondId, (await transferSnapshot.Task.WaitAsync(TimeSpan.FromSeconds(10), ct)).Session?.SessionId);
+                snapshotField.SetValue(worker, null);
+                await arena.TransferSessionAsync(secondId, destinationId, "Integration transfer", adminId, ct);
+                await transferHintArrived.Task.WaitAsync(TimeSpan.FromSeconds(10), ct);
+                transferRelease.TrySetResult();
+                await Task.WhenAll(oldTransferResponse, transferHintDone.Task);
+            }
+            finally { snapshotField.SetValue(worker, null); transferRelease.TrySetResult(); }
+            transferSubscription.Dispose();
+            Assert.DoesNotContain(messages.Skip(beforeTransferResponse), message => message.Type == "UNLOCK");
+            Assert.Equal("LOCK", messages[^1].Type);
             await InvokeWorker("ReconcileNotificationAsync", connection,
-                new ClientSessionNotificationDto { DeviceId = deviceId, SessionId = secondId, SessionStatus = "ACTIVE" }, ct);
+                new ClientSessionNotificationDto { DeviceId = deviceId, SessionId = secondId, SessionStatus = "ACTIVE", RemainingSeconds = 3600 }, ct);
             Assert.Equal("LOCK", messages[^1].Type);
             var transferred = await destinationConnection.InvokeAsync<OrderedSessionSnapshotDto>("GetOrderedSessionSnapshot", ct);
             Assert.Equal(secondId, transferred.Session?.SessionId);
@@ -202,18 +295,102 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
             await arena.TransferSessionAsync(secondId, deviceId, "Integration transfer back", adminId, ct);
             Assert.Equal(2, await db.SessionTransfers.CountAsync(x => x.SessionId == secondId, ct));
             await InvokeWorker("RecoverSessionAsync", connection, ct);
-            await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE gaming_sessions SET start_time_utc = now() - interval '1 hour', end_time_utc = now() - interval '1 second' WHERE id = {secondId}", ct);
-            await InvokeWorker("ReconcileNotificationAsync", connection,
-                new ClientSessionNotificationDto { DeviceId = deviceId, SessionId = secondId, SessionStatus = "ACTIVE", RemainingSeconds = 3600 }, ct);
-            Assert.Equal("LOCK", messages[^1].Type);
-            await Task.WhenAll(
-                db.Database.ExecuteSqlInterpolatedAsync($"UPDATE gaming_sessions SET session_status = 'COMPLETED' WHERE id = {secondId}", ct),
-                InvokeWorker("RecoverSessionAsync", connection, ct));
-            await InvokeWorker("ReconcileNotificationAsync", connection,
-                new ClientSessionNotificationDto { DeviceId = deviceId, SessionId = secondId, SessionStatus = "ACTIVE" }, ct);
+            var snapshotCaptured = new TaskCompletionSource<OrderedSessionSnapshotDto>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseSnapshot = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var endHintArrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var endHintDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var endSubscription = connection.On<ClientSessionEndedNotificationDto>("SessionEnded", async hint => {
+                if (hint.DeviceId != deviceId || hint.SessionId != secondId) return;
+                try {
+                    var reconciliation = InvokeWorker("ReconcileEndedNotificationAsync", connection, hint, ct);
+                    endHintArrived.TrySetResult();
+                    await reconciliation;
+                    endHintDone.TrySetResult();
+                }
+                catch (Exception ex) { endHintArrived.TrySetException(ex); endHintDone.TrySetException(ex); }
+            });
+            snapshotField.SetValue(worker, (Func<OrderedSessionSnapshotDto, CancellationToken, Task>)(async (snapshot, token) => {
+                snapshotCaptured.TrySetResult(snapshot);
+                await releaseSnapshot.Task.WaitAsync(token);
+            }));
+            var beforeStagedResponse = messages.Count;
+            var oldResponse = InvokeWorker("RecoverSessionAsync", connection, ct);
+            try
+            {
+                var captured = await snapshotCaptured.Task.WaitAsync(TimeSpan.FromSeconds(10), ct);
+                Assert.Equal(secondId, captured.Session?.SessionId);
+                snapshotField.SetValue(worker, null);
+                using var terminationScope = _factory.Services.CreateScope();
+                await connection.StopAsync(ct);
+                await connection.StartAsync(ct);
+                await terminationScope.ServiceProvider.GetRequiredService<IGamingSessionService>()
+                    .EndSessionAsync(secondId, adminId, ct: ct);
+                await endHintArrived.Task.WaitAsync(TimeSpan.FromSeconds(10), ct);
+                releaseSnapshot.TrySetResult();
+                await Task.WhenAll(oldResponse, endHintDone.Task);
+            }
+            finally { snapshotField.SetValue(worker, null); releaseSnapshot.TrySetResult(); }
+            endSubscription.Dispose();
+            Assert.DoesNotContain(messages.Skip(beforeStagedResponse), message => message.Type == "UNLOCK");
             Assert.Equal("LOCK", messages[^1].Type);
             Assert.Equal(ledgerBefore, await LedgerSnapshot());
-            Assert.Equal(2, await db.GamingSessions.CountAsync(x => x.DeviceId == deviceId, ct));
+            await InsertSession(thirdId);
+            await InvokeWorker("RecoverSessionAsync", connection, ct);
+            Assert.Equal(thirdId, messages[^1].Payload!.SessionId);
+            var retiredSnapshot = new TaskCompletionSource<OrderedSessionSnapshotDto>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var retiredRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            snapshotField.SetValue(worker, (Func<OrderedSessionSnapshotDto, CancellationToken, Task>)(async (snapshot, token) => {
+                retiredSnapshot.TrySetResult(snapshot);
+                await retiredRelease.Task.WaitAsync(token);
+            }));
+            var beforeRetiredResponse = messages.Count;
+            var pendingRetiredResponse = InvokeWorker("RecoverSessionAsync", connection, ct);
+            await using (var newerConnection = new HubConnectionBuilder().WithUrl("https://localhost/hubs/agent", options => {
+                options.Transports = HttpTransportType.LongPolling;
+                options.HttpMessageHandlerFactory = _ => _factory.Server.CreateHandler();
+                options.AccessTokenProvider = () => Task.FromResult<string?>(jwt.GenerateDeviceToken(device, thumb));
+            }).Build())
+            {
+                try
+                {
+                    Assert.Equal(thirdId, (await retiredSnapshot.Task.WaitAsync(TimeSpan.FromSeconds(10), ct)).Session?.SessionId);
+                    await newerConnection.StartAsync(ct);
+                    typeof(AgentWorkerService).GetField("_hubConnection", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(worker, newerConnection);
+                    snapshotField.SetValue(worker, null);
+                    retiredRelease.TrySetResult();
+                    await pendingRetiredResponse;
+                    Assert.Equal(beforeRetiredResponse, messages.Count);
+                    await InvokeWorker("RecoverSessionAsync", newerConnection, ct);
+                    Assert.Equal("TIMESYNC", messages[^1].Type);
+                    Assert.Equal(thirdId, messages[^1].Payload!.SessionId);
+                }
+                finally
+                {
+                    snapshotField.SetValue(worker, null);
+                    retiredRelease.TrySetResult();
+                    typeof(AgentWorkerService).GetField("_hubConnection", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(worker, connection);
+                }
+            }
+            await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE gaming_sessions SET start_time_utc = now() - interval '1 hour', end_time_utc = now() - interval '1 second' WHERE id = {thirdId}", ct);
+            await InvokeWorker("ReconcileNotificationAsync", connection,
+                new ClientSessionNotificationDto { DeviceId = deviceId, SessionId = thirdId, SessionStatus = "ACTIVE", RemainingSeconds = 3600 }, ct);
+            Assert.Equal("LOCK", messages[^1].Type);
+            await connection.StopAsync(ct);
+            using var endingScope = _factory.Services.CreateScope();
+            var endingService = endingScope.ServiceProvider.GetRequiredService<IGamingSessionService>();
+            var endAttempt = Record.ExceptionAsync(() => endingService.EndSessionAsync(thirdId, adminId, ct: ct));
+            await Task.WhenAll(endAttempt, connection.StartAsync(ct));
+            Assert.True(await endAttempt is null or SessionConflictException);
+            using (var verifiedScope = _factory.Services.CreateScope())
+            {
+                var verifiedService = verifiedScope.ServiceProvider.GetRequiredService<IGamingSessionService>();
+                Assert.Equal("COMPLETED", (await verifiedService.EndSessionAsync(thirdId, adminId, ct: ct)).SessionStatus);
+            }
+            await InvokeWorker("ReconcileNotificationAsync", connection,
+                new ClientSessionNotificationDto { DeviceId = deviceId, SessionId = thirdId, SessionStatus = "ACTIVE" }, ct);
+            Assert.Equal("LOCK", messages[^1].Type);
+            Assert.Equal(ledgerBefore, await LedgerSnapshot());
+            Assert.Equal(3, await db.GamingSessions.CountAsync(x => x.DeviceId == deviceId, ct));
             Assert.Equal(2, await db.SessionInvoices.CountAsync(x => x.SessionId == firstId || x.SessionId == secondId, ct));
             Assert.Equal(2, await db.SessionPayments.CountAsync(x => x.SessionId == firstId || x.SessionId == secondId, ct));
         }
@@ -222,6 +399,130 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
             await connection.StopAsync();
             // The real ledger prohibits deleting payments. Keep these synthetic,
             // uniquely named records in the explicitly isolated test database.
+            directory.Delete(true);
+        }
+    }
+
+    [Theory]
+    [InlineData("PAUSED")]
+    [InlineData("ACTIVE")]
+    [InlineData("COMPLETED")]
+    public async Task MaintenanceOutbox_ActualOfflineLeaseSurvivesRestartAndRetriesIdempotently(string sessionStatus)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(40));
+        var ct = timeout.Token;
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+        var jwt = scope.ServiceProvider.GetRequiredService<IJwtTokenService>();
+        var deviceId = Guid.NewGuid(); var localId = Guid.NewGuid();
+        var thumb = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+        var device = new Device { Id = deviceId, DeviceCode = $"MAINT-OUT-{deviceId:N}"[..18], DisplayName = "Maintenance outbox",
+            RegistrationStatus = "APPROVED", Credentials = [new DeviceCredential { CertificateThumbprint = thumb, CredentialStatus = "ACTIVE" }] };
+        db.Devices.Add(device);
+        await db.SaveChangesAsync(ct);
+        var sessionId = Guid.NewGuid();
+        await db.Database.ExecuteSqlInterpolatedAsync($"""
+            INSERT INTO gaming_sessions (id, device_id, customer_name, session_status, applied_rate_name,
+                applied_hourly_rate, allocated_duration_minutes, gst_percentage_snapshot, total_amount,
+                start_time_utc, end_time_utc, paused_at_utc)
+            VALUES ({sessionId}, {deviceId}, 'Maintenance paid guest', {sessionStatus}, 'Test', 60, 60, 18, 42.50,
+                CASE WHEN {sessionStatus} = 'COMPLETED' THEN now() - interval '1 hour' ELSE now() END,
+                CASE WHEN {sessionStatus} = 'COMPLETED' THEN now() - interval '1 second' ELSE now() + interval '1 hour' END,
+                CASE WHEN {sessionStatus} = 'PAUSED' THEN now() ELSE NULL END)
+            """, ct);
+        var invoice = new SessionInvoice { SessionId = sessionId, InvoiceNumber = $"TEST-{Guid.NewGuid():N}",
+            Subtotal = 36, TaxAmount = 6.50m, TaxPercentageSnapshot = 18, TotalAmount = 42.50m, InvoiceStatus = "PAID" };
+        db.SessionInvoices.Add(invoice);
+        db.SessionPayments.Add(new SessionPayment { SessionId = sessionId, InvoiceId = invoice.Id, Amount = 42.50m });
+        await db.SaveChangesAsync(ct);
+        async Task<string> PaidState() => JsonSerializer.Serialize(new {
+            Session = await db.Database.SqlQuery<string>($"SELECT to_jsonb(g)::text AS \"Value\" FROM gaming_sessions g WHERE g.id = {sessionId}").SingleAsync(ct),
+            Invoices = await db.Database.SqlQuery<string>($"SELECT COALESCE(jsonb_agg(to_jsonb(i) ORDER BY i.id), '[]'::jsonb)::text AS \"Value\" FROM session_invoices i WHERE i.session_id = {sessionId}").SingleAsync(ct),
+            Payments = await db.Database.SqlQuery<string>($"SELECT COALESCE(jsonb_agg(to_jsonb(p) ORDER BY p.id), '[]'::jsonb)::text AS \"Value\" FROM session_payments p WHERE p.session_id = {sessionId}").SingleAsync(ct)
+        });
+        var paidBefore = await PaidState();
+        var directory = Directory.CreateTempSubdirectory("gcms-maintenance-outbox-");
+        var store = Path.Combine(directory.FullName, "maintenance");
+        var outbox = Path.Combine(store, "outbox");
+        void Ensure() { Directory.CreateDirectory(store); Directory.CreateDirectory(outbox); }
+        Ensure();
+        const string password = "integration-maintenance-password";
+        var raw = new byte[49]; raw[0] = 1;
+        RandomNumberGenerator.Fill(raw.AsSpan(1, 16));
+        Rfc2898DeriveBytes.Pbkdf2(password, raw.AsSpan(1, 16), raw.AsSpan(17), 600_000, HashAlgorithmName.SHA256);
+        await File.WriteAllBytesAsync(Path.Combine(store, "credential.bin"), ProtectedData.Protect(raw, null, DataProtectionScope.LocalMachine), ct);
+        CryptographicOperations.ZeroMemory(raw);
+        var config = new Mock<IAgentConfigurationStore>();
+        config.SetupGet(x => x.Config).Returns(new AgentConfig { BackendDeviceId = deviceId, MaintenanceTimeoutMinutes = 1 });
+        var identity = new Mock<IDeviceIdentityManager>();
+        identity.SetupGet(x => x.Identity).Returns(new DeviceIdentityData { LocalDeviceId = localId, DeviceCode = device.DeviceCode, BackendDeviceId = deviceId });
+        MaintenanceAccess NewAccess() => (MaintenanceAccess)Activator.CreateInstance(typeof(MaintenanceAccess),
+            BindingFlags.Instance | BindingFlags.NonPublic, null,
+            [config.Object, identity.Object, NullLogger<MaintenanceAccess>.Instance, directory.FullName, (Action)Ensure], null)!;
+        var maintenance = NewAccess();
+        var ipc = new Mock<ILockScreenIpcServer>();
+        using var worker = new AgentWorkerService(config.Object, identity.Object, Mock.Of<IApiClient>(), Mock.Of<IHardwareMonitor>(),
+            Mock.Of<ICommandExecutor>(), ipc.Object, NullLogger<AgentWorkerService>.Instance, maintenance: maintenance,
+            orderingStoreDirectory: directory.FullName);
+        await using var connection = new HubConnectionBuilder().WithUrl("https://localhost/hubs/agent", options => {
+            options.Transports = HttpTransportType.LongPolling;
+            options.HttpMessageHandlerFactory = _ => _factory.Server.CreateHandler();
+            options.AccessTokenProvider = () => Task.FromResult<string?>(jwt.GenerateDeviceToken(device, thumb));
+        }).Build();
+        async Task Sync(MaintenanceAccess access) => await (Task)typeof(AgentWorkerService)
+            .GetMethod("SyncMaintenanceAuditAsync", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(worker, [connection, access, ct])!;
+        using var localServer = (LockScreenIpcServer)Activator.CreateInstance(typeof(LockScreenIpcServer),
+            BindingFlags.Instance | BindingFlags.NonPublic, null,
+            [NullLogger<LockScreenIpcServer>.Instance, $"gcms-{Guid.NewGuid():N}", false, maintenance, directory.FullName], null)!;
+        var handler = typeof(LockScreenIpcServer).GetMethod("HandleIncomingMessageAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        async Task Handle(LockScreenIpcMessage message) => await (Task)handler.Invoke(localServer, [message, true])!;
+        try
+        {
+            if (sessionStatus is "ACTIVE" or "PAUSED")
+                await localServer.BroadcastMessageAsync(sessionStatus == "ACTIVE" ? "UNLOCK" : "PAUSE",
+                    new LockScreenTimeSyncPayload { SessionId = sessionId, SessionStatus = sessionStatus,
+                        RemainingSeconds = 3600, AllocatedDurationMinutes = 60 });
+            if (sessionStatus == "ACTIVE")
+            {
+                await Handle(new LockScreenIpcMessage { MessageType = "MAINTENANCE_AUTH", PayloadJson = JsonSerializer.Serialize(password) });
+                Assert.Null(maintenance.ExpiresAtUtc);
+                Assert.True(await localServer.HasTrustedSessionAsync(sessionId, ct));
+                // Model loss of trusted remaining time without waiting for an hour.
+                typeof(LockScreenIpcServer).GetField("_customerDeadline", BindingFlags.Instance | BindingFlags.NonPublic)!
+                    .SetValue(localServer, Environment.TickCount64 - 1);
+            }
+            await Handle(new LockScreenIpcMessage { MessageType = "MAINTENANCE_AUTH", PayloadJson = JsonSerializer.Serialize(password) });
+            Assert.NotNull(maintenance.ExpiresAtUtc);
+            await Handle(new LockScreenIpcMessage { MessageType = "MAINTENANCE_RELOCK" });
+            Assert.Null(maintenance.ExpiresAtUtc);
+            Assert.Equal(sessionStatus == "PAUSED", await localServer.HasTrustedSessionAsync(sessionId, ct));
+            var offline = maintenance.PendingEvents().ToArray();
+            Assert.Contains(offline, x => x.EventType == "AUTH_SUCCESS" && !x.AdminLinkConnected);
+            Assert.Contains(offline, x => x.EventType == "MANUAL_RELOCK");
+            await Sync(maintenance); // disconnected transport must retain every record
+            Assert.Equal(offline.Length, maintenance.PendingEvents().Count());
+            var saved = Directory.GetFiles(outbox, "*.json").ToDictionary(path => Path.GetFileName(path)!, File.ReadAllBytes);
+            var restarted = NewAccess();
+            restarted.Recover();
+            Assert.Equal(offline.Length, restarted.PendingEvents().Count());
+            await connection.StartAsync(ct);
+            await Sync(restarted);
+            Assert.Empty(restarted.PendingEvents());
+            foreach (var file in saved) await File.WriteAllBytesAsync(Path.Combine(outbox, file.Key!), file.Value, ct);
+            await Sync(restarted); // replay the identical durable records after a lost acknowledgement
+            Assert.Empty(restarted.PendingEvents());
+            var count = await db.Database.SqlQuery<int>($"SELECT count(*)::int AS \"Value\" FROM maintenance_audit_events WHERE device_id = {deviceId}").SingleAsync(ct);
+            Assert.Equal(offline.Length, count);
+            Assert.Equal(paidBefore, await PaidState());
+            Assert.Equal(1, await db.GamingSessions.CountAsync(x => x.DeviceId == deviceId, ct));
+            Assert.Equal(1, await db.SessionInvoices.CountAsync(x => x.SessionId == sessionId, ct));
+            Assert.Equal(1, await db.SessionPayments.CountAsync(x => x.SessionId == sessionId, ct));
+        }
+        finally
+        {
+            await connection.StopAsync();
+            await db.Database.ExecuteSqlInterpolatedAsync($"DELETE FROM maintenance_audit_events WHERE device_id = {deviceId}");
+            // Payment records are immutable; retain only synthetic rows in the isolated test database.
             directory.Delete(true);
         }
     }
@@ -877,6 +1178,231 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
             await db.Stations.Where(s => s.DeviceId == device.Id).ExecuteDeleteAsync();
             await db.Devices.Where(d => d.Id == device.Id).ExecuteDeleteAsync();
             await cleanup.CommitAsync();
+        }
+    }
+
+    [Fact]
+    public async Task PostgreSql_PausedSession_RealIpcRestart_BackendOutage_And_InterruptedOrdering_PreserveBilling()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        var ct = deadline.Token;
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+        var jwt = scope.ServiceProvider.GetRequiredService<IJwtTokenService>();
+        var sessions = scope.ServiceProvider.GetRequiredService<IGamingSessionService>();
+        var billing = scope.ServiceProvider.GetRequiredService<BillingService>();
+        var settings = scope.ServiceProvider.GetRequiredService<ISystemSettingsRepository>();
+        var previousTax = await settings.GetSettingValueAsync("billing.tax_percent");
+        await settings.SetSettingValueAsync("billing.tax_percent", "18");
+        var adminId = Guid.Parse("00000000-0000-0000-0000-000000000100");
+        var deviceId = Guid.NewGuid();
+        var localId = Guid.NewGuid();
+        var thumb = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+
+        var device = new Device
+        {
+            Id = deviceId,
+            DeviceCode = $"PAUSED-{deviceId:N}"[..15],
+            DisplayName = "Paused IPC Test",
+            RegistrationStatus = "APPROVED",
+            Credentials = [new DeviceCredential { CertificateThumbprint = thumb, CredentialStatus = "ACTIVE" }]
+        };
+        db.Devices.Add(device);
+        await db.SaveChangesAsync(ct);
+
+        var started = await sessions.StartSessionAsync(new StartSessionRequestDto
+        {
+            DeviceId = deviceId,
+            CustomerName = "Paused Gamer",
+            PricingType = "HOURLY",
+            DurationMinutes = 60
+        }, adminId, ct);
+        var invoice = await db.SessionInvoices.FirstAsync(i => i.SessionId == started.Id, ct);
+        await billing.ConfirmCashAsync(invoice.Id, invoice.TotalAmount, $"cash-{started.Id:N}", adminId, ct);
+        var paused = await sessions.PauseSessionAsync(started.Id, adminId, ct);
+        paused.SessionStatus.Should().Be("PAUSED");
+
+        async Task<(string Status, decimal Total, int Invoices, decimal Paid)> SnapshotAsync()
+        {
+            using var s = _factory.Services.CreateScope();
+            var d = s.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+            var row = await d.GamingSessions.AsNoTracking().FirstAsync(x => x.Id == started.Id, ct);
+            var invCount = await d.SessionInvoices.AsNoTracking().CountAsync(x => x.SessionId == started.Id, ct);
+            var paidSum = await d.SessionPayments.AsNoTracking()
+                .Where(p => p.SessionId == started.Id && p.PaymentStatus == "PAID")
+                .SumAsync(p => p.Amount, ct);
+            return (row.SessionStatus, row.TotalAmount, invCount, paidSum);
+        }
+
+        var before = await SnapshotAsync();
+        var directory = Directory.CreateTempSubdirectory("gcms-paused-ipc-");
+        await using var connection = new HubConnectionBuilder().WithUrl("https://localhost/hubs/agent", options =>
+        {
+            options.Transports = HttpTransportType.LongPolling;
+            options.HttpMessageHandlerFactory = _ => _factory.Server.CreateHandler();
+            options.AccessTokenProvider = () => Task.FromResult<string?>(jwt.GenerateDeviceToken(device, thumb));
+        }).Build();
+
+        try
+        {
+            await connection.StartAsync(ct);
+
+            // 1. Actual LockScreenIpcServer receives PAUSE and retains trusted paused entitlement
+            using var ipc1 = new LockScreenIpcServer(NullLogger<LockScreenIpcServer>.Instance, $"gcms-{Guid.NewGuid():N}");
+            ipc1.Start();
+            await ipc1.BroadcastMessageAsync("PAUSE", new LockScreenTimeSyncPayload
+            {
+                SessionId = started.Id,
+                CustomerName = started.CustomerName,
+                RemainingSeconds = paused.RemainingSeconds,
+                AllocatedDurationMinutes = paused.AllocatedDurationMinutes,
+                SessionStatus = "PAUSED"
+            });
+            (await ipc1.HasTrustedSessionAsync(started.Id, ct)).Should().BeTrue();
+            ipc1.Stop();
+
+            // 2. Simulate interrupted/corrupted protected ordering write before Agent + IPC restart
+            var orderFile = Path.Combine(directory.FullName, "ordering.bin");
+            File.WriteAllText(orderFile, "{corrupt-protected-ordering");
+            File.WriteAllText(orderFile + ".tmp", "interrupted-write");
+
+            using var ipc2 = new LockScreenIpcServer(NullLogger<LockScreenIpcServer>.Instance, $"gcms-{Guid.NewGuid():N}");
+            ipc2.Start();
+            var config = new Mock<IAgentConfigurationStore>();
+            config.SetupGet(x => x.Config).Returns(new AgentConfig { BackendDeviceId = deviceId });
+            var identity = new Mock<IDeviceIdentityManager>();
+            identity.SetupGet(x => x.Identity).Returns(new DeviceIdentityData { LocalDeviceId = localId, BackendDeviceId = deviceId });
+            using var worker = new AgentWorkerService(config.Object, identity.Object, Mock.Of<IApiClient>(), Mock.Of<IHardwareMonitor>(),
+                Mock.Of<ICommandExecutor>(), ipc2, NullLogger<AgentWorkerService>.Instance, orderingStoreDirectory: directory.FullName);
+            typeof(AgentWorkerService).GetField("_hubConnection", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(worker, connection);
+
+            var recover = typeof(AgentWorkerService).GetMethod("RecoverSessionAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            await (Task)recover.Invoke(worker, [connection, ct])!;
+            (await ipc2.HasTrustedSessionAsync(started.Id, ct)).Should().BeTrue();
+            var retained = (LockScreenTimeSyncPayload?)typeof(LockScreenIpcServer)
+                .GetField("_lastEntitlement", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(ipc2);
+            retained!.SessionStatus.Should().Be("PAUSED");
+
+            // 3. Simulate backend/database outage during reconciliation (broken/stopped connection)
+            await connection.StopAsync(ct);
+            await (Task)recover.Invoke(worker, [connection, ct])!;
+            ipc2.Stop();
+
+            (await SnapshotAsync()).Should().Be(before);
+        }
+        finally
+        {
+            await connection.StopAsync();
+            if (previousTax != null) await settings.SetSettingValueAsync("billing.tax_percent", previousTax);
+            else { var row = await db.SystemSettings.FindAsync("billing.tax_percent"); if (row != null) { db.SystemSettings.Remove(row); await db.SaveChangesAsync(); } }
+            directory.Delete(true);
+        }
+    }
+
+    [Fact]
+    public async Task RealSignalR_ExtensionVersusExpiry_And_LostLifecycleNotifications_ReconcileSafely()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        var ct = deadline.Token;
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+        var jwt = scope.ServiceProvider.GetRequiredService<IJwtTokenService>();
+        var sessions = scope.ServiceProvider.GetRequiredService<IGamingSessionService>();
+        var settings = scope.ServiceProvider.GetRequiredService<ISystemSettingsRepository>();
+        var previousTax2 = await settings.GetSettingValueAsync("billing.tax_percent");
+        await settings.SetSettingValueAsync("billing.tax_percent", "18");
+        var adminId = Guid.Parse("00000000-0000-0000-0000-000000000100");
+        var deviceId = Guid.NewGuid();
+        var thumb = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+
+        var device = new Device
+        {
+            Id = deviceId,
+            DeviceCode = $"RACE-{deviceId:N}"[..15],
+            DisplayName = "SignalR Race Test",
+            RegistrationStatus = "APPROVED",
+            Credentials = [new DeviceCredential { CertificateThumbprint = thumb, CredentialStatus = "ACTIVE" }]
+        };
+        db.Devices.Add(device);
+        await db.SaveChangesAsync(ct);
+
+        var started = await sessions.StartSessionAsync(new StartSessionRequestDto
+        {
+            DeviceId = deviceId,
+            CustomerName = "Race Gamer",
+            PricingType = "HOURLY",
+            DurationMinutes = 60
+        }, adminId, ct);
+
+        var directory = Directory.CreateTempSubdirectory("gcms-signalr-race-");
+        await using var connection = new HubConnectionBuilder().WithUrl("https://localhost/hubs/agent", options =>
+        {
+            options.Transports = HttpTransportType.LongPolling;
+            options.HttpMessageHandlerFactory = _ => _factory.Server.CreateHandler();
+            options.AccessTokenProvider = () => Task.FromResult<string?>(jwt.GenerateDeviceToken(device, thumb));
+        }).Build();
+
+        var config = new Mock<IAgentConfigurationStore>();
+        config.SetupGet(x => x.Config).Returns(new AgentConfig { BackendDeviceId = deviceId });
+        var identity = new Mock<IDeviceIdentityManager>();
+        identity.SetupGet(x => x.Identity).Returns(new DeviceIdentityData { LocalDeviceId = Guid.NewGuid(), BackendDeviceId = deviceId });
+        var ipc = new Mock<ILockScreenIpcServer>();
+        var messages = new List<(string Type, LockScreenTimeSyncPayload? Payload)>();
+        ipc.Setup(x => x.BroadcastMessageAsync(It.IsAny<string>(), It.IsAny<object?>()))
+            .Callback<string, object?>((type, payload) => messages.Add((type, payload as LockScreenTimeSyncPayload)))
+            .Returns(Task.CompletedTask);
+        ipc.Setup(x => x.HasTrustedSessionAsync(It.IsAny<Guid>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((Guid id, CancellationToken _) => id == started.Id);
+
+        using var worker = new AgentWorkerService(config.Object, identity.Object, Mock.Of<IApiClient>(), Mock.Of<IHardwareMonitor>(),
+            Mock.Of<ICommandExecutor>(), ipc.Object, NullLogger<AgentWorkerService>.Instance, orderingStoreDirectory: directory.FullName);
+        typeof(AgentWorkerService).GetField("_hubConnection", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(worker, connection);
+        var recover = typeof(AgentWorkerService).GetMethod("RecoverSessionAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
+
+        try
+        {
+            await connection.StartAsync(ct);
+            await (Task)recover.Invoke(worker, [connection, ct])!;
+
+            // 1. Lost lifecycle notification: pause while disconnected, then reconnect & reconcile
+            await connection.StopAsync(ct);
+            await sessions.PauseSessionAsync(started.Id, adminId, ct);
+            await connection.StartAsync(ct);
+            await (Task)recover.Invoke(worker, [connection, ct])!;
+            messages[^1].Type.Should().Be("PAUSE");
+            messages[^1].Payload!.SessionId.Should().Be(started.Id);
+
+            // 2. Resume and race ExtendSessionAsync vs EndSessionAsync, then reconcile over real SignalR
+            await sessions.ResumeSessionAsync(started.Id, adminId, ct);
+            using var s1 = _factory.Services.CreateScope();
+            using var s2 = _factory.Services.CreateScope();
+            var svc1 = s1.ServiceProvider.GetRequiredService<IGamingSessionService>();
+            var svc2 = s2.ServiceProvider.GetRequiredService<IGamingSessionService>();
+
+            var extendTask = svc1.ExtendSessionAsync(started.Id, new ExtendSessionRequestDto { AdditionalMinutes = 30, PaymentMethod = "CASH" }, adminId, ct);
+            var endTask = svc2.EndSessionAsync(started.Id, adminId, "ADMIN_ENDED", ct);
+            await Task.WhenAll(
+                extendTask.ContinueWith(_ => { }, ct),
+                endTask.ContinueWith(_ => { }, ct));
+
+            await (Task)recover.Invoke(worker, [connection, ct])!;
+            var finalDbSession = await db.GamingSessions.AsNoTracking().FirstAsync(x => x.Id == started.Id, ct);
+            if (finalDbSession.SessionStatus == "COMPLETED")
+            {
+                messages[^1].Type.Should().Be("LOCK");
+            }
+            else
+            {
+                finalDbSession.SessionStatus.Should().Be("ACTIVE");
+                messages[^1].Type.Should().BeOneOf("UNLOCK", "TIMESYNC");
+            }
+        }
+        finally
+        {
+            await connection.StopAsync();
+            if (previousTax2 != null) await settings.SetSettingValueAsync("billing.tax_percent", previousTax2);
+            else { var row = await db.SystemSettings.FindAsync("billing.tax_percent"); if (row != null) { db.SystemSettings.Remove(row); await db.SaveChangesAsync(); } }
+            directory.Delete(true);
         }
     }
 }

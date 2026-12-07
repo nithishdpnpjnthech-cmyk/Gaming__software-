@@ -116,6 +116,9 @@ public partial class MainWindow : Window
         TxtSessionStatus.Text = _stateMachine.SessionStatusText;
         TxtEnrollmentStatus.Text = $"Enrollment: {_stateMachine.EnrollmentStatusText}";
         TxtNotificationBanner.Text = _stateMachine.NotificationMessage;
+        bool hasCounterMessage = _stateMachine.NotificationMessage.StartsWith("Counter message:", StringComparison.Ordinal);
+        TxtHudNotification.Text = hasCounterMessage ? _stateMachine.NotificationMessage : string.Empty;
+        TxtHudNotification.Visibility = hasCounterMessage ? Visibility.Visible : Visibility.Collapsed;
 
         string timeText = _stateMachine.FormatRemainingTime();
         TxtRemainingTime.Text = timeText;
@@ -146,7 +149,7 @@ public partial class MainWindow : Window
             ActiveHudPanel.Visibility = maintenance ? Visibility.Collapsed : Visibility.Visible;
             WindowState = WindowState.Normal;
             Width = 260;
-            Height = guidance == null ? 108 : 152;
+            Height = 108 + (guidance == null ? 0 : 44) + (hasCounterMessage ? 44 : 0);
             Left = SystemParameters.WorkArea.Right - Width - 16;
             Top = SystemParameters.WorkArea.Top + 16;
             Topmost = true;

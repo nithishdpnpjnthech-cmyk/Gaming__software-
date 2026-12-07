@@ -54,6 +54,7 @@ public sealed class StationMigrationTests : IAsyncLifetime
         // Apply the actual migration SQL to this disposable scratch schema.
         foreach (var operation in new K01LayoutsAndTelemetry().UpOperations.OfType<SqlOperation>())
             await ExecuteAsync(_db, operation.Sql);
+        await ExecuteAsync(_db, PostgreSqlMigrationSql.Load("GamingCafe.Api.Database.Migrations.16_auth_refresh_and_branch_scope.sql"));
     }
 
     public async Task DisposeAsync()
@@ -311,6 +312,10 @@ public sealed class StationMigrationTests : IAsyncLifetime
                 AND details->'before'->>'StationType' = 'PC_STANDARD'
                 AND details->'after'->>'StationType' = 'VIP'
             """));
+
+        using var consoleReview = await client.PatchAsJsonAsync($"/api/stations/{Idle}/type", new { stationType = "PS5" });
+        Assert.Equal(HttpStatusCode.BadRequest, consoleReview.StatusCode);
+        Assert.Equal("VIP", await ScalarAsync(_db, $"SELECT station_type FROM stations WHERE id = '{Idle}'"));
 
         await ExecuteAsync(_db, $"UPDATE devices SET registration_status = 'REVOKED' WHERE id = '{Idle}'");
         Assert.Equal(1L, await ScalarAsync(_db, $"SELECT count(*) FROM stations WHERE id = '{Idle}' AND device_id IS NULL"));

@@ -30,6 +30,7 @@
     <EmbeddedResource Include="..\..\Database\Scripts\13_session_revision.sql" Link="Database\Migrations\13_session_revision.sql" />
     <EmbeddedResource Include="..\..\Database\Scripts\14_device_session_revision.sql" Link="Database\Migrations\14_device_session_revision.sql" />
     <EmbeddedResource Include="..\..\Database\Scripts\15_session_transfer_event.sql" Link="Database\Migrations\15_session_transfer_event.sql" />
+    <EmbeddedResource Include="..\..\Database\Scripts\16_auth_refresh_and_branch_scope.sql" Link="Database\Migrations\16_auth_refresh_and_branch_scope.sql" />
   </ItemGroup>
 
   <ItemGroup>
