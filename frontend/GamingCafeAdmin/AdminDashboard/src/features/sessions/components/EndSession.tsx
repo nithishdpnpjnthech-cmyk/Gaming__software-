@@ -45,6 +45,7 @@ function Checkout({ ids, close }: { ids: string[]; close: () => void }) {
       submitting.current = false;
       setBusy(false);
       void cache.invalidateQueries({ queryKey: ["cafe"] });
+      void cache.invalidateQueries({ queryKey: ["session-manager"] });
     }
   }
   return <Modal title="End session" open onOpen={open => { if (!open && !busy) close(); }}>

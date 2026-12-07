@@ -256,6 +256,19 @@ describe('Session Manager', () => {
     expect(apiClient.post).not.toHaveBeenCalled();
   });
 
+  it('shows the actual active session ID and timestamps returned by the API', async () => {
+    const started = '2026-12-07T10:00:00Z';
+    const session = { ...activeSession, startTimeUtc: started };
+    responses['/sessions/active'] = [session];
+    const format = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'medium' });
+    renderSessions();
+    expect(await screen.findByText(session.id)).toBeVisible();
+    expect(screen.getByText(format.format(new Date(started)))).toBeVisible();
+    expect(screen.getByText(format.format(new Date(session.endTimeUtc)))).toBeVisible();
+    expect(screen.getByText(session.customerName)).toBeVisible();
+    expect(screen.getByText('PARTIALLY PAID', { exact: false })).toBeVisible();
+  });
+
   it('keeps active sessions visible through supporting failures and retries the failed request', async () => {
     responses['/sessions/packages'] = new Error('Pricing packages unavailable');
     responses['/sessions/extension-requests/pending'] = new Error('Extensions unavailable');
@@ -434,6 +447,77 @@ describe('Session Manager', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Pause' }));
     expect(await screen.findByRole('alert')).toHaveTextContent('This session can no longer be changed');
     expect(apiClient.post).not.toHaveBeenCalled();
+  });
+
+  it.each(['ACTIVE', 'COMPLETED', 'zero remaining', 'refresh failure'])(
+    'does not dispatch Resume when the confirmation snapshot reports %s',
+    async outcome => {
+      responses['/sessions/active'] = [{ ...activeSession, sessionStatus: 'PAUSED', remainingSeconds: 120 }];
+      responses['/sessions/sess-1'] = outcome === 'refresh failure'
+        ? new Error('Session lookup failed')
+        : {
+            ...activeSession,
+            sessionStatus: outcome === 'zero remaining' ? 'PAUSED' : outcome,
+            remainingSeconds: outcome === 'zero remaining' ? 0 : 120,
+          };
+      renderSessions();
+      fireEvent.click(await screen.findByRole('button', { name: 'Resume' }));
+      expect(await screen.findByRole('alert')).toHaveTextContent(
+        outcome === 'refresh failure' ? 'Session lookup failed' : 'This session can no longer be changed',
+      );
+      expect(apiClient.post).not.toHaveBeenCalled();
+    },
+  );
+
+  it('disables Resume and Extend for a paused session with zero remaining time while leaving End enabled', async () => {
+    responses['/sessions/active'] = [{ ...activeSession, sessionStatus: 'PAUSED', remainingSeconds: 0 }];
+    renderSessions();
+    expect(await screen.findByRole('button', { name: 'Resume' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /^Extend$/ })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'End' })).toBeEnabled();
+  });
+
+  it.each([
+    [403, 'You don\'t have permission for this action'],
+    [404, 'Session not found.'],
+    [409, 'Session state conflict.'],
+    [0, 'Can\'t reach the server'],
+  ])('surfaces %s errors on Resume, End, and Extend without fake success', async (status, expectedMessage) => {
+    const makeError = () => {
+      const err = new AxiosError('Request failed');
+      if (status > 0) Object.assign(err, { response: { status, data: { message: expectedMessage } } });
+      return err;
+    };
+
+    // Resume failure
+    responses['/sessions/active'] = [{ ...activeSession, sessionStatus: 'PAUSED', remainingSeconds: 120 }];
+    responses['/sessions/sess-1'] = { ...activeSession, sessionStatus: 'PAUSED', remainingSeconds: 120 };
+    vi.mocked(apiClient.post).mockRejectedValueOnce(makeError());
+    renderSessions();
+    fireEvent.click(await screen.findByRole('button', { name: 'Resume' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(expectedMessage);
+    expect(screen.getByText('PAUSED')).toBeVisible();
+    cleanup();
+
+    // End failure
+    responses['/sessions/active'] = [activeSession];
+    responses['/sessions/sess-1'] = activeSession;
+    vi.mocked(apiClient.post).mockRejectedValueOnce(makeError());
+    renderSessions();
+    fireEvent.click(await screen.findByRole('button', { name: 'End' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(expectedMessage);
+    expect(screen.getByText('ACTIVE')).toBeVisible();
+    cleanup();
+
+    // Extend failure keeps modal open and shows error
+    vi.mocked(apiClient.post).mockRejectedValueOnce(makeError());
+    renderSessions();
+    fireEvent.click(await screen.findByRole('button', { name: /^Extend$/ }));
+    const confirm = screen.getByRole('button', { name: 'Confirm & Extend' });
+    await waitFor(() => expect(confirm).toBeEnabled());
+    fireEvent.click(confirm);
+    expect(await screen.findByRole('alert')).toHaveTextContent(expectedMessage);
+    expect(confirm).toBeInTheDocument();
   });
 
   it('counts down to the server deadline, freezes when paused, resumes, extends, and expires', async () => {

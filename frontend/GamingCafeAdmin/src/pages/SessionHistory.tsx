@@ -12,7 +12,7 @@ const limits = [25, 50, 100];
 const unavailable = '—';
 const dateTime = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'medium' });
 
-function formatTime(value?: string | null) {
+export function formatSessionTime(value?: string | null) {
   const timestamp = value ? Date.parse(value) : NaN;
   return Number.isFinite(timestamp) ? dateTime.format(timestamp) : unavailable;
 }
@@ -28,8 +28,8 @@ const columns: Column<GamingSession>[] = [
   { label: 'Customer', value: session => session.customerName || unavailable },
   { label: 'Device / station', value: session => session.deviceDisplayName || session.deviceCode || session.deviceId || unavailable },
   { label: 'Lifecycle status', value: session => session.sessionStatus || unavailable },
-  { label: 'Actual start time', value: session => session.startTimeUtc ?? '', render: session => formatTime(session.startTimeUtc) },
-  { label: 'Actual end time', value: session => session.actualEndTimeUtc ?? '', render: session => formatTime(session.actualEndTimeUtc) },
+  { label: 'Actual start time', value: session => session.startTimeUtc ?? '', render: session => formatSessionTime(session.startTimeUtc) },
+  { label: 'Actual end time', value: session => session.actualEndTimeUtc ?? '', render: session => formatSessionTime(session.actualEndTimeUtc) },
   { label: 'Elapsed duration', value: session => session.elapsedSeconds ?? '', render: session => formatElapsed(session.elapsedSeconds) },
   { label: 'Total amount', value: session => session.totalAmount ?? '', render: session => Number.isFinite(session.totalAmount) ? money(session.totalAmount) : unavailable },
   { label: 'Payment status', value: session => session.paymentStatus?.replace(/_/g, ' ') || unavailable },

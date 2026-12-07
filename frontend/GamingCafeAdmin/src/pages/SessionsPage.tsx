@@ -7,7 +7,7 @@ import { apiClient } from '../services/api';
 import { devices as deviceService } from '../services/devices';
 import { getSignalRConnection, paymentEvents, startSignalR, subscribeSignalRState } from '../services/signalr';
 import { SessionTimer, Tabs, useClock } from '../../shared-ui/src/ui';
-import { SessionHistory, sessionHistoryKey } from './SessionHistory';
+import { formatSessionTime, SessionHistory, sessionHistoryKey } from './SessionHistory';
 import { canActOnSession, verifySessionAction } from '../services/session-actions';
 import { readActiveSessions, useStartSessionCheck } from '../services/operational-state';
 import { Device, GamingSession, SessionPackage, SessionExtensionRequest } from '../types';
@@ -357,7 +357,9 @@ export const SessionsPage: React.FC = () => {
           const isOccupied = !!session;
           const isPaused = session?.sessionStatus === 'PAUSED';
           const deadline = Date.parse(session?.endTimeUtc ?? '');
-          const canChangeTime = activeQuery.isSuccess && canActOnSession(session, 'extend', now);
+          const canPause = activeQuery.isSuccess && canActOnSession(session, 'pause', now);
+          const canResume = activeQuery.isSuccess && canActOnSession(session, 'resume', now);
+          const canExtend = activeQuery.isSuccess && canActOnSession(session, 'extend', now);
           const paused = isPaused && typeof session?.remainingSeconds === 'number' && Number.isFinite(session.remainingSeconds)
             ? session.remainingSeconds * 1000 : undefined;
 
@@ -407,6 +409,11 @@ export const SessionsPage: React.FC = () => {
                       </span>
                     </div>
 
+                    <dl className="space-y-1 text-xs text-slate-300">
+                      <div><dt className="inline font-semibold">Session ID: </dt><dd className="inline break-all">{session.id}</dd></div>
+                      <div><dt className="inline font-semibold">Started: </dt><dd className="inline">{formatSessionTime(session.startTimeUtc)}</dd></div>
+                      <div><dt className="inline font-semibold">Scheduled end: </dt><dd className="inline">{formatSessionTime(session.endTimeUtc)}</dd></div>
+                    </dl>
                     {/* Remaining Timer Badge */}
                     <div className="bg-slate-950 border border-slate-800 rounded-xl p-3 text-center">
                       <div className="text-xs uppercase tracking-wider text-slate-400 font-bold mb-1">Time Remaining</div>
@@ -436,7 +443,7 @@ export const SessionsPage: React.FC = () => {
                   <div className="grid grid-cols-3 gap-2">
                     {isPaused ? (
                       <button 
-                        disabled={busy || !canChangeTime}
+                        disabled={busy || !canResume}
                         onClick={() => handleTransition(session, 'resume')}
                         className="flex items-center justify-center gap-1.5 py-2 px-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold transition shadow"
                         title="Resume Session & Unlock PC"
@@ -445,7 +452,7 @@ export const SessionsPage: React.FC = () => {
                       </button>
                     ) : (
                       <button 
-                        disabled={busy || !canChangeTime}
+                        disabled={busy || !canPause}
                         onClick={() => handleTransition(session, 'pause')}
                         className="flex items-center justify-center gap-1.5 py-2 px-2 bg-amber-600 hover:bg-amber-500 text-white rounded-xl text-xs font-bold transition shadow"
                         title="Pause Session & Lock PC"
@@ -454,7 +461,7 @@ export const SessionsPage: React.FC = () => {
                       </button>
                     )}
                     <button 
-                      disabled={busy || !canChangeTime || pendingExtensions.includes(session.id)}
+                      disabled={busy || !canExtend || pendingExtensions.includes(session.id)}
                       onClick={() => { setActionError(''); setExtendSessionTarget(session); setIsExtendModalOpen(true); }}
                       className="flex items-center justify-center gap-1.5 py-2 px-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-xs font-bold transition shadow"
                       title="Add Duration"

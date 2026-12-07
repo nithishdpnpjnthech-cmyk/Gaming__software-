@@ -340,6 +340,7 @@ export function useSessionAction() {
     try {
       await request();
       void cache.invalidateQueries({ queryKey: ["cafe"] });
+      void cache.invalidateQueries({ queryKey: ["session-manager"] });
       onSuccess?.();
     } catch (error) {
       const body = axios.isAxiosError(error) ? error.response?.data : undefined;
