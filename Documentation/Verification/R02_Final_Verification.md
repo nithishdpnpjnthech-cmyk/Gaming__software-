@@ -1,8 +1,8 @@
-# R02 final verification — work in progress, not accepted
+# R02 final verification — software complete, physical two-PC acceptance pending
 
-## Latest integrated work — 2026-12-06
+## Latest integrated work — 2026-12-07
 
-Fresh regression evidence is recorded in `R01_R02_Automated_Regression_Report.md`: 294 automated tests passed, with zero failed and zero skipped. This run also produced the new checksum-verified package `Release/GamingCafe-Production-20261206-143748`; it contains the server, migration bundle, Agent, LockScreen and setup artifacts. It was built without stopping or deploying the backend.
+Fresh comprehensive regression evidence is recorded in `R01_R02_Automated_Regression_Report.md`: **382 automated tests passed, zero failed, zero skipped** (`106` Backend/API, `77` Agent/LockScreen, `102` isolated PostgreSQL integration at `127.0.0.1:55439`, `12` Security, `75` Admin Vitest, `10` Node service-adapter tests). This run also produced and independently verified the fresh release candidate `Release/GamingCafe-Production-20261207-130819` (`ReleasePreflight.ps1` passed, `0` packaged PowerShell parse errors, **906** SHA-256 checksum entries with **0** mismatches).
 
 Later source changes supersede that package and test count. The current ordered-session continuation and its 305-test regression are documented in `R02_Zero_Grace_Implementation_Status.md`. No fresh release has been validated for the current source, and ordering, emergency, observed-state and physical acceptance remain incomplete.
 

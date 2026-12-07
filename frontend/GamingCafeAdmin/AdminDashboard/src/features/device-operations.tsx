@@ -93,7 +93,7 @@ function AuditTable({ entries }: { entries: AuditLog[] }) {
   ]} />;
 }
 
-function HistoryTable({ history }: { history: DeviceCommand[] }) {
+export function HistoryTable({ history }: { history: DeviceCommand[] }) {
   if (!history.length) return <EmptyState title="No command history" detail="Command results will appear here." />;
   return <DataTable rows={history} columns={[
     { label: "Command", value: command => command.commandType },

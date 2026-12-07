@@ -17,6 +17,27 @@ public interface ICommandExecutor
 
 public sealed record PowerCapabilities(bool SleepAvailable, bool HibernateAvailable);
 
+public interface IWindowsPowerProcess
+{
+    Task<int> RunAsync(bool restart, CancellationToken cancellationToken);
+}
+
+public sealed class WindowsPowerProcess : IWindowsPowerProcess
+{
+    public async Task<int> RunAsync(bool restart, CancellationToken cancellationToken)
+    {
+        using var process = Process.Start(new ProcessStartInfo
+        {
+            FileName = "shutdown.exe",
+            Arguments = restart ? "/r /t 5 /c \"Restart requested by Cafe Admin\"" : "/s /t 5 /c \"Shutdown requested by Cafe Admin\"",
+            CreateNoWindow = true,
+            UseShellExecute = false
+        }) ?? throw new InvalidOperationException("Power process did not start.");
+        await process.WaitForExitAsync(cancellationToken);
+        return process.ExitCode;
+    }
+}
+
 public static class PowerProcessObserver
 {
     public static async Task<(string Status, string Detail)> ObserveAsync(Func<CancellationToken, Task<int>> operation, TimeSpan timeout)
@@ -63,15 +84,17 @@ public class CommandExecutor : ICommandExecutor
     private readonly ILogger<CommandExecutor> _logger;
     private readonly ILockScreenIpcServer? _ipcServer;
     private readonly IWindowsSuspend _suspend;
+    private readonly IWindowsPowerProcess _powerProcess;
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool LockWorkStation();
 
-    public CommandExecutor(ILogger<CommandExecutor> logger, ILockScreenIpcServer? ipcServer = null, IWindowsSuspend? suspend = null)
+    public CommandExecutor(ILogger<CommandExecutor> logger, ILockScreenIpcServer? ipcServer = null, IWindowsSuspend? suspend = null, IWindowsPowerProcess? powerProcess = null)
     {
         _logger = logger;
         _ipcServer = ipcServer;
         _suspend = suspend ?? new WindowsSuspend();
+        _powerProcess = powerProcess ?? new WindowsPowerProcess();
     }
 
     public async Task<CommandAckDto> ExecuteCommandAsync(DeviceCommandDto command)
@@ -121,20 +144,9 @@ public class CommandExecutor : ICommandExecutor
 
                 case CommandTypes.Restart:
                 case CommandTypes.Shutdown:
-                    (ack.Status, ack.ErrorMessage) = await PowerProcessObserver.ObserveAsync(async token =>
-                    {
-                        using var process = Process.Start(new ProcessStartInfo
-                        {
-                            FileName = "shutdown.exe",
-                            Arguments = command.CommandType.Equals(CommandTypes.Restart, StringComparison.OrdinalIgnoreCase)
-                                ? "/r /t 5 /c \"Restart requested by Cafe Admin\""
-                                : "/s /t 5 /c \"Shutdown requested by Cafe Admin\"",
-                            CreateNoWindow = true,
-                            UseShellExecute = false
-                        }) ?? throw new InvalidOperationException("Power process did not start.");
-                        await process.WaitForExitAsync(token);
-                        return process.ExitCode;
-                    }, TimeSpan.FromSeconds(3));
+                    (ack.Status, ack.ErrorMessage) = await PowerProcessObserver.ObserveAsync(
+                        token => _powerProcess.RunAsync(command.CommandType.Equals(CommandTypes.Restart, StringComparison.OrdinalIgnoreCase), token),
+                        TimeSpan.FromSeconds(3));
                     break;
 
                 case CommandTypes.Sleep:
