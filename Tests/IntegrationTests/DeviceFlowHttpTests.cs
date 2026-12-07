@@ -562,6 +562,107 @@ public sealed class DeviceFlowHttpTests(WebApplicationFactory<Program> factory)
         Assert.Equal(new[] { commandId }, events.ToArray());
     }
 
+    [Theory]
+    [InlineData("SUCCEEDED", null)]
+    [InlineData("FAILED", "Agent execution failed")]
+    public async Task AgentReceipt_IsDurableAndIdempotentAcrossReconnectWithoutCompletingCommand(string status, string? error)
+    {
+        var (id, admin) = await SeedAsync(RegistrationStatuses.Approved);
+        using var browser = Client(UserToken(admin));
+        using var agent = Client(DeviceToken(id));
+        var historyUrl = $"/api/devices/commands/{id}";
+        using var dispatch = await browser.PostAsJsonAsync("/api/devices/commands/dispatch",
+            new { deviceId = id, commandType = CommandTypes.GetStatus });
+        dispatch.EnsureSuccessStatusCode();
+        using var result = await dispatch.Content.ReadFromJsonAsync<JsonDocument>();
+        var commandId = result!.RootElement.GetProperty("commandId").GetGuid();
+        Assert.Equal("PENDING", result.RootElement.GetProperty("commandStatus").GetString());
+        var receipt = new CommandAckDto { DeviceId = id, CommandId = commandId, Status = "ACKNOWLEDGED" };
+        using var premature = await agent.PostAsJsonAsync("/api/devices/commands/ack", receipt);
+        Assert.Equal(HttpStatusCode.NotFound, premature.StatusCode);
+
+        await using var device = Connect(DeviceToken(id), negotiate: true);
+        var delivered = new TaskCompletionSource<DeviceCommandDto>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var subscription = device.On<DeviceCommandDto>("ReceiveCommand", cmd => { delivered.TrySetResult(cmd); });
+        await device.StartAsync();
+        Assert.Equal(commandId, (await delivered.Task.WaitAsync(TimeSpan.FromSeconds(5))).CommandId);
+        using (var dispatched = await GetAsync(browser, historyUrl))
+        {
+            var row = Assert.Single(dispatched.RootElement.EnumerateArray());
+            Assert.Equal("DISPATCHED", row.GetProperty("commandStatus").GetString());
+            Assert.Equal(JsonValueKind.Null, row.GetProperty("acknowledgedAt").ValueKind);
+        }
+
+        await device.InvokeAsync("AcknowledgeCommand", receipt);
+        using var duplicate = await agent.PostAsJsonAsync("/api/devices/commands/ack", receipt);
+        duplicate.EnsureSuccessStatusCode();
+        using (var acknowledged = await GetAsync(browser, historyUrl))
+        {
+            var row = Assert.Single(acknowledged.RootElement.EnumerateArray());
+            Assert.Equal("ACKNOWLEDGED", row.GetProperty("commandStatus").GetString());
+            Assert.NotEqual(default, row.GetProperty("acknowledgedAt").GetDateTime());
+            Assert.Equal(JsonValueKind.Null, row.GetProperty("completedAt").ValueKind);
+        }
+
+        await device.StopAsync();
+        await using var reconnect = Connect(DeviceToken(id), negotiate: true);
+        var replayed = new TaskCompletionSource<DeviceCommandDto>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var replay = reconnect.On<DeviceCommandDto>("ReceiveCommand", cmd => { replayed.TrySetResult(cmd); });
+        await reconnect.StartAsync();
+        await reconnect.InvokeAsync("ReplayOutstandingCommands");
+        Assert.Equal(commandId, (await replayed.Task.WaitAsync(TimeSpan.FromSeconds(5))).CommandId);
+        var completion = new CommandAckDto { DeviceId = id, CommandId = commandId, Status = status, ErrorMessage = error };
+        await reconnect.InvokeAsync("AcknowledgeCommand", completion);
+        using var final = await GetAsync(browser, historyUrl);
+        var outcome = Assert.Single(final.RootElement.EnumerateArray());
+        Assert.Equal(status, outcome.GetProperty("commandStatus").GetString());
+        Assert.Equal(error, outcome.GetProperty("errorMessage").GetString());
+        Assert.NotEqual(default, outcome.GetProperty("acknowledgedAt").GetDateTime());
+        Assert.NotEqual(default, outcome.GetProperty("completedAt").GetDateTime());
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+        Assert.Single(db.DeviceCommandLogs, log => log.CommandId == commandId && log.EventType == "ACKNOWLEDGED");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CommandDeadline_ExpiresWithoutAcceptingLateSuccess(bool received)
+    {
+        var (id, admin) = await SeedAsync(RegistrationStatuses.Approved);
+        var command = new DeviceCommand
+        {
+            DeviceId = id, RequestedBy = admin.Id, CommandType = CommandTypes.GetStatus,
+            CommandStatus = received ? "ACKNOWLEDGED" : "DISPATCHED",
+            RequestedAt = DateTime.UtcNow.AddMinutes(-2),
+            DispatchedAt = DateTime.UtcNow.AddMinutes(-1),
+            ExpiresAt = DateTime.UtcNow.AddSeconds(-1)
+        };
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+        db.DeviceCommands.Add(command);
+        if (received)
+            db.DeviceCommandLogs.Add(new DeviceCommandLog
+            {
+                CommandId = command.Id, EventType = "ACKNOWLEDGED", Details = DeviceCommandLog.AgentReceipt
+            });
+        await db.SaveChangesAsync();
+
+        using var agent = Client(DeviceToken(id));
+        var success = new CommandAckDto { DeviceId = id, CommandId = command.Id, Status = "SUCCEEDED" };
+        using var rejected = await agent.PostAsJsonAsync("/api/devices/commands/ack", success);
+        Assert.Equal(HttpStatusCode.NotFound, rejected.StatusCode);
+        using var browser = Client(UserToken(admin));
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        while (true)
+        {
+            using var history = await browser.GetFromJsonAsync<JsonDocument>($"/api/devices/commands/{id}", deadline.Token);
+            var row = Assert.Single(history!.RootElement.EnumerateArray());
+            if (row.GetProperty("commandStatus").GetString() == "EXPIRED") break;
+            await Task.Delay(100, deadline.Token);
+        }
+    }
+
     [Fact]
     public async Task WakeDispatch_ReconnectionObservesDeviceWithoutClaimingPacketCausedPowerOn()
     {
@@ -598,14 +699,21 @@ public sealed class DeviceFlowHttpTests(WebApplicationFactory<Program> factory)
     [Fact]
     public async Task SingleDispatch_ReportsOfflineAndWakeUsesItsOwnPath()
     {
-        var (id, admin) = await SeedAsync(RegistrationStatuses.Approved);
-        using var client = Client(UserToken(admin));
+        const string queued = "Device offline; command is queued until the agent reconnects.";
         foreach (var (type, status, reason) in new[]
         {
-            (CommandTypes.GetStatus, "PENDING", "Device offline; command is queued until the agent reconnects."),
+            (CommandTypes.GetStatus, "PENDING", queued),
+            (CommandTypes.Lock, "PENDING", queued),
+            (CommandTypes.Unlock, "PENDING", queued),
+            (CommandTypes.Restart, "PENDING", queued),
+            (CommandTypes.Shutdown, "PENDING", queued),
+            (CommandTypes.Sleep, "PENDING", queued),
+            (CommandTypes.Hibernate, "PENDING", queued),
             (CommandTypes.Wake, "FAILED", "No Wake-on-LAN-enabled network interface is configured.")
         })
         {
+            var (id, admin) = await SeedAsync(RegistrationStatuses.Approved);
+            using var client = Client(UserToken(admin));
             using var response = await client.PostAsJsonAsync("/api/devices/commands/dispatch",
                 new { deviceId = id, commandType = type });
             response.EnsureSuccessStatusCode();
@@ -855,6 +963,254 @@ public sealed class DeviceFlowHttpTests(WebApplicationFactory<Program> factory)
         Assert.Equal("SUCCEEDED", (await db.DeviceCommands.FindAsync(terminal.Id))!.CommandStatus);
         Assert.Single(db.DeviceCommandLogs, log => log.CommandId == stuck.Id && log.EventType == "FAILED");
         await transaction.RollbackAsync();
+    }
+
+    [Fact]
+    public async Task Tasks11To20_EnforcesRoleMatrixErrorsPowerSessionIsolationAndK03R01Lifecycle()
+    {
+        var (deviceId, admin) = await SeedAsync(RegistrationStatuses.Approved);
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+        await new GamingCafe.Api.Repositories.SystemSettingsRepository(db).SetSettingValueAsync("billing.tax_percent", "18");
+
+        using var anonymous = factory.CreateClient();
+        using var superAdmin = Client(UserToken(admin, "SUPER_ADMIN"));
+        using var staff = Client(UserToken(admin, "STAFF"));
+        using var agentHttp = Client(DeviceToken(deviceId));
+
+        // K04 / Task 11: Unauthorized (401) & Forbidden (403) enforcement on API routes
+        Assert.Equal(HttpStatusCode.Unauthorized, (await anonymous.GetAsync($"/api/devices/commands/{deviceId}")).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await anonymous.PostAsJsonAsync("/api/devices/commands/dispatch",
+            new { deviceId, commandType = CommandTypes.GetStatus })).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await anonymous.PostAsJsonAsync("/api/devices/commands/dispatch-bulk",
+            new { deviceIds = new[] { deviceId }, commandType = CommandTypes.GetStatus })).StatusCode);
+
+        Assert.Equal(HttpStatusCode.Forbidden, (await staff.PostAsJsonAsync("/api/devices/commands/dispatch",
+            new { deviceId, commandType = CommandTypes.Lock })).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await agentHttp.GetAsync($"/api/devices/commands/{deviceId}")).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await agentHttp.PostAsJsonAsync("/api/devices/commands/dispatch",
+            new { deviceId, commandType = CommandTypes.Lock })).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await staff.GetAsync($"/api/devices/commands/{deviceId}")).StatusCode);
+
+        // Task 15: 404 NotFound for unknown device ID on both GET and POST dispatch
+        var missingDevice = Guid.NewGuid();
+        Assert.Equal(HttpStatusCode.NotFound, (await superAdmin.GetAsync($"/api/devices/commands/{missingDevice}")).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await superAdmin.PostAsJsonAsync("/api/devices/commands/dispatch",
+            new { deviceId = missingDevice, commandType = CommandTypes.GetStatus })).StatusCode);
+
+        // Task 18 (K02): Active session conflicts (409) with disruptive power command, but permits non-disruptive GET_STATUS
+        using var startRes = await superAdmin.PostAsJsonAsync("/api/sessions/start", new StartSessionRequestDto
+        {
+            DeviceId = deviceId, CustomerName = "K02 Guard", DurationMinutes = 30
+        });
+        startRes.EnsureSuccessStatusCode();
+        var session = await startRes.Content.ReadFromJsonAsync<GamingSessionDto>();
+        Assert.NotNull(session);
+        Assert.Equal(HttpStatusCode.Conflict, (await superAdmin.PostAsJsonAsync("/api/devices/commands/dispatch",
+            new { deviceId, commandType = CommandTypes.Restart })).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await superAdmin.PostAsJsonAsync("/api/devices/commands/dispatch",
+            new { deviceId, commandType = CommandTypes.GetStatus })).StatusCode);
+
+        // End session, then verify Task 16/K02: unresolved RESTART blocks second SHUTDOWN (409) and blocks new session start (400)
+        (await superAdmin.PostAsync($"/api/sessions/{session!.Id}/end", null)).EnsureSuccessStatusCode();
+        using var restartRes = await superAdmin.PostAsJsonAsync("/api/devices/commands/dispatch",
+            new { deviceId, commandType = CommandTypes.Restart, reason = "A02 lifecycle test" });
+        restartRes.EnsureSuccessStatusCode();
+        using var restartDoc = await restartRes.Content.ReadFromJsonAsync<JsonDocument>();
+        var restartId = restartDoc!.RootElement.GetProperty("commandId").GetGuid();
+        Assert.Equal("PENDING", restartDoc.RootElement.GetProperty("commandStatus").GetString());
+
+        Assert.Equal(HttpStatusCode.Conflict, (await superAdmin.PostAsJsonAsync("/api/devices/commands/dispatch",
+            new { deviceId, commandType = CommandTypes.Shutdown })).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await superAdmin.PostAsJsonAsync("/api/sessions/start", new StartSessionRequestDto
+        {
+            DeviceId = deviceId, CustomerName = "Blocked By Power", DurationMinutes = 30
+        })).StatusCode);
+
+        // Task 19 & 20 (K03/R01): Device reconnect replays PENDING -> DISPATCHED -> ACKNOWLEDGED -> SUCCEEDED with JSON payload
+        await using var hub = Connect(DeviceToken(deviceId));
+        var replayed = new TaskCompletionSource<DeviceCommandDto>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var sub = hub.On<DeviceCommandDto>("ReceiveCommand", cmd =>
+        {
+            if (cmd.CommandId == restartId) replayed.TrySetResult(cmd);
+        });
+        await hub.StartAsync();
+        var deliveredCmd = await replayed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal("RESTART", deliveredCmd.CommandType);
+
+        await hub.InvokeAsync("AcknowledgeCommand", new CommandAckDto
+        {
+            DeviceId = deviceId,
+            CommandId = restartId,
+            Status = "ACKNOWLEDGED"
+        });
+        using (var midHistory = await GetAsync(staff, $"/api/devices/commands/{deviceId}"))
+        {
+            var midRow = midHistory.RootElement.EnumerateArray().Single(r => r.GetProperty("id").GetGuid() == restartId);
+            Assert.Equal("ACKNOWLEDGED", midRow.GetProperty("commandStatus").GetString());
+            Assert.NotEqual(JsonValueKind.Null, midRow.GetProperty("acknowledgedAt").ValueKind);
+            Assert.Equal(JsonValueKind.Null, midRow.GetProperty("completedAt").ValueKind);
+        }
+
+        const string payload = "{\"exitCode\":0,\"scheduled\":false}";
+        await hub.InvokeAsync("AcknowledgeCommand", new CommandAckDto
+        {
+            DeviceId = deviceId,
+            CommandId = restartId,
+            Status = "SUCCEEDED",
+            ResultPayload = payload
+        });
+        using (var doneHistory = await GetAsync(staff, $"/api/devices/commands/{deviceId}"))
+        {
+            var doneRow = doneHistory.RootElement.EnumerateArray().Single(r => r.GetProperty("id").GetGuid() == restartId);
+            Assert.Equal("SUCCEEDED", doneRow.GetProperty("commandStatus").GetString());
+            Assert.NotEqual(JsonValueKind.Null, doneRow.GetProperty("completedAt").ValueKind);
+            using var parsedPayload = JsonDocument.Parse(doneRow.GetProperty("resultPayload").GetString()!);
+            Assert.Equal(0, parsedPayload.RootElement.GetProperty("exitCode").GetInt32());
+            Assert.False(parsedPayload.RootElement.GetProperty("scheduled").GetBoolean());
+        }
+    }
+
+    [Fact]
+    public async Task Task25_FailingCommandEndToEndAcceptance_AgentExecutorJournalToPostgresAndDistinctTerminalStatuses()
+    {
+        var (deviceId, admin) = await SeedAsync(RegistrationStatuses.Approved);
+        using var adminClient = Client(UserToken(admin, "ADMIN"));
+        using var staffClient = Client(UserToken(admin, "STAFF"));
+        var journalDir = Directory.CreateTempSubdirectory("gcms-t25-journal-");
+        try
+        {
+            // 1. Admin submits LOCK while device is offline (queued as PENDING)
+            using var dispatchRes = await adminClient.PostAsJsonAsync("/api/devices/commands/dispatch",
+                new { deviceId, commandType = CommandTypes.Lock, reason = "Task 25 acceptance check" });
+            dispatchRes.EnsureSuccessStatusCode();
+            using var dispatchDoc = await dispatchRes.Content.ReadFromJsonAsync<JsonDocument>();
+            var lockId = dispatchDoc!.RootElement.GetProperty("commandId").GetGuid();
+            Assert.Equal("PENDING", dispatchDoc.RootElement.GetProperty("commandStatus").GetString());
+
+            // 2. Real Agent journal + CommandExecutor (LockScreen IPC unavailable) + SignalR AgentHub
+            var suspendMock = new Moq.Mock<GamingCafe.ClientAgent.Commands.IWindowsSuspend>();
+            suspendMock.Setup(s => s.IsAllowed(true)).Returns(false);
+            var executor = new GamingCafe.ClientAgent.Commands.CommandExecutor(
+                Microsoft.Extensions.Logging.Abstractions.NullLogger<GamingCafe.ClientAgent.Commands.CommandExecutor>.Instance,
+                ipcServer: null,
+                suspend: suspendMock.Object);
+            var journal = new GamingCafe.ClientAgent.Commands.CommandJournal(journalDir.FullName);
+
+            var lockDelivered = new TaskCompletionSource<DeviceCommandDto>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var hibernateDelivered = new TaskCompletionSource<DeviceCommandDto>(TaskCreationOptions.RunContinuationsAsynchronously);
+            await using var hub = Connect(DeviceToken(deviceId));
+            using var sub = hub.On<DeviceCommandDto>("ReceiveCommand", cmd =>
+            {
+                if (cmd.CommandId == lockId) lockDelivered.TrySetResult(cmd);
+                else hibernateDelivered.TrySetResult(cmd);
+            });
+            await hub.StartAsync();
+
+            var receivedLock = await lockDelivered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var executorRuns = 0;
+
+            // 3. Journal acknowledges receipt BEFORE execution; receipt is NOT treated as success
+            var releaseExecution = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var receiptSent = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var runTask = journal.ExecuteOnceAsync(receivedLock, async () =>
+            {
+                Interlocked.Increment(ref executorRuns);
+                await hub.InvokeAsync("AcknowledgeCommand", new CommandAckDto
+                {
+                    CommandId = receivedLock.CommandId,
+                    DeviceId = receivedLock.DeviceId,
+                    Status = "ACKNOWLEDGED"
+                });
+                receiptSent.TrySetResult();
+                await releaseExecution.Task;
+                return await executor.ExecuteCommandAsync(receivedLock);
+            });
+
+            await receiptSent.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            using (var midDoc = await GetAsync(staffClient, $"/api/devices/commands/{deviceId}"))
+            {
+                var row = midDoc.RootElement.EnumerateArray().Single(r => r.GetProperty("id").GetGuid() == lockId);
+                Assert.Equal("ACKNOWLEDGED", row.GetProperty("commandStatus").GetString());
+                Assert.NotEqual(JsonValueKind.Null, row.GetProperty("acknowledgedAt").ValueKind);
+                Assert.Equal(JsonValueKind.Null, row.GetProperty("completedAt").ValueKind);
+            }
+
+            // 4-5. Agent executes failing LOCK and backend persists FAILED + real error details
+            releaseExecution.TrySetResult();
+            var failedAck = await runTask;
+            Assert.Equal("FAILED", failedAck.Status);
+            Assert.Equal("Lock screen communication is unavailable.", failedAck.ErrorMessage);
+            await hub.InvokeAsync("AcknowledgeCommand", failedAck);
+
+            using (var failDoc = await GetAsync(staffClient, $"/api/devices/commands/{deviceId}"))
+            {
+                var row = failDoc.RootElement.EnumerateArray().Single(r => r.GetProperty("id").GetGuid() == lockId);
+                Assert.Equal("FAILED", row.GetProperty("commandStatus").GetString());
+                Assert.Equal("Lock screen communication is unavailable.", row.GetProperty("errorMessage").GetString());
+                Assert.NotEqual(JsonValueKind.Null, row.GetProperty("acknowledgedAt").ValueKind);
+                Assert.NotEqual(JsonValueKind.Null, row.GetProperty("completedAt").ValueKind);
+            }
+
+            // 7. Distinct UNSUPPORTED, REJECTED, and EXPIRED statuses in PostgreSQL
+            using var unsupRes = await adminClient.PostAsJsonAsync("/api/devices/commands/dispatch",
+                new { deviceId, commandType = CommandTypes.Hibernate });
+            unsupRes.EnsureSuccessStatusCode();
+            using var unsupDoc = await unsupRes.Content.ReadFromJsonAsync<JsonDocument>();
+            var unsupId = unsupDoc!.RootElement.GetProperty("commandId").GetGuid();
+            var receivedHibernate = await hibernateDelivered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var unsupAck = await journal.ExecuteOnceAsync(receivedHibernate, () => executor.ExecuteCommandAsync(receivedHibernate));
+            Assert.Equal("UNSUPPORTED", unsupAck.Status);
+            await hub.InvokeAsync("AcknowledgeCommand", unsupAck);
+
+            using var rejRes = await adminClient.PostAsJsonAsync("/api/devices/commands/dispatch",
+                new { deviceId, commandType = CommandTypes.Unlock });
+            rejRes.EnsureSuccessStatusCode();
+            using var rejDoc = await rejRes.Content.ReadFromJsonAsync<JsonDocument>();
+            var rejId = rejDoc!.RootElement.GetProperty("commandId").GetGuid();
+            await hub.InvokeAsync("AcknowledgeCommand", new CommandAckDto
+            {
+                CommandId = rejId, DeviceId = deviceId, Status = "REJECTED", ErrorMessage = "Policy rejected"
+            });
+
+            using var expScope = factory.Services.CreateScope();
+            var expDb = expScope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+            var expId = Guid.NewGuid();
+            expDb.DeviceCommands.Add(new DeviceCommand
+            {
+                Id = expId, DeviceId = deviceId, RequestedBy = admin.Id, CommandType = CommandTypes.GetStatus,
+                CommandStatus = "DISPATCHED", RequestedAt = DateTime.UtcNow.AddMinutes(-10),
+                DispatchedAt = DateTime.UtcNow.AddMinutes(-10), ExpiresAt = DateTime.UtcNow.AddMinutes(-5)
+            });
+            await expDb.SaveChangesAsync();
+            using var expAgent = Client(DeviceToken(deviceId));
+            Assert.Equal(HttpStatusCode.NotFound, (await expAgent.PostAsJsonAsync("/api/devices/commands/ack",
+                new CommandAckDto { CommandId = expId, DeviceId = deviceId, Status = "SUCCEEDED" })).StatusCode);
+            Assert.Equal(HttpStatusCode.OK, (await expAgent.PostAsJsonAsync("/api/devices/commands/ack",
+                new CommandAckDto { CommandId = expId, DeviceId = deviceId, Status = "EXPIRED", ErrorMessage = "Expired before execution." })).StatusCode);
+
+            using (var distinctDoc = await GetAsync(staffClient, $"/api/devices/commands/{deviceId}"))
+            {
+                var statuses = distinctDoc.RootElement.EnumerateArray().ToDictionary(
+                    r => r.GetProperty("id").GetGuid(),
+                    r => r.GetProperty("commandStatus").GetString());
+                Assert.Equal("FAILED", statuses[lockId]);
+                Assert.Equal("UNSUPPORTED", statuses[unsupId]);
+                Assert.Equal("REJECTED", statuses[rejId]);
+                Assert.Equal("EXPIRED", statuses[expId]);
+            }
+
+            // 8. Reconnect + journal replay does not re-execute or alter FAILED state
+            await hub.InvokeAsync("ReplayOutstandingCommands");
+            var replayAck = await journal.ExecuteOnceAsync(receivedLock, () =>
+            {
+                Interlocked.Increment(ref executorRuns);
+                return executor.ExecuteCommandAsync(receivedLock);
+            });
+            Assert.Equal("FAILED", replayAck.Status);
+            Assert.Equal(1, executorRuns);
+        }
+        finally { journalDir.Delete(true); }
     }
 
     private static async Task<JsonDocument> GetAsync(HttpClient client, string route)

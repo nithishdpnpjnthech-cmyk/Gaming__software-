@@ -24,12 +24,15 @@ public sealed class SchemaCompatibilityTests
         await using (var create = new NpgsqlCommand($"CREATE SCHEMA {schema}", admin)) await create.ExecuteNonQueryAsync();
         try
         {
-            config.SearchPath = $"{schema},public";
+            config.SearchPath = schema;
             var options = new DbContextOptionsBuilder<GamingCafeDbContext>().UseNpgsql(config.ConnectionString).Options;
             var environment = new Mock<IHostEnvironment>();
             environment.SetupGet(e => e.EnvironmentName).Returns("Development");
             await using var db = new GamingCafeDbContext(options);
             var checker = new DatabaseSchemaCompatibility(db, environment.Object, NullLogger<DatabaseSchemaCompatibility>.Instance);
+            Assert.Empty(await db.Database.GetAppliedMigrationsAsync());
+            Assert.NotEmpty(await db.Database.GetPendingMigrationsAsync());
+
             var pending = await checker.CheckAsync();
             Assert.False(pending.Compatible);
             Assert.Contains("migration", pending.Message, StringComparison.OrdinalIgnoreCase);

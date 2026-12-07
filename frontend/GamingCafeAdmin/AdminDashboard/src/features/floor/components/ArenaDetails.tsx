@@ -1,3 +1,4 @@
+import { hasLiveSessionTime } from "../../../services/sessions";
 import { hourly, usage, minute } from "../../../services/session-billing";
 import { useState } from "react";
 import { motion } from "framer-motion";
@@ -335,8 +336,8 @@ function Live({ item, props }: { item: ArenaStation; props: Props }) {
           paused={session.state === "Paused" ? session.remaining : undefined}
         />
         <small>
-          {session.awaitingCheckout
-            ? "Time expired. Extend or end this session."
+          {!hasLiveSessionTime(session, props.now)
+            ? "Time is unavailable or expired. End this session if it is still open."
             : session.state === "Paused"
               ? "Paused"
               : "Time remaining"}
@@ -358,12 +359,12 @@ function Live({ item, props }: { item: ArenaStation; props: Props }) {
         </div>
       </dl>
       <div className="arena-action-grid">
-        <button className="secondary" onClick={() => props.onAction("extend")}>
+        <button className="secondary" disabled={props.busy || !hasLiveSessionTime(session, props.now)} onClick={() => props.onAction("extend")}>
           Extend
         </button>
         <button
           className="secondary"
-          disabled={props.busy || session.awaitingCheckout}
+          disabled={props.busy || !hasLiveSessionTime(session, props.now)}
           onClick={() => props.onChange("pause")}
         >
           {session.state === "Paused" ? "Resume" : "Pause"}

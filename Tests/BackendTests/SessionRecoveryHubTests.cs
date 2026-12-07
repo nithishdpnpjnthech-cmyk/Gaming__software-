@@ -72,6 +72,7 @@ public class SessionRecoveryHubTests
         var commands = new Mock<ICommandRepository>();
         var command = new DeviceCommand { Id = Guid.NewGuid(), DeviceId = id, CommandType = "LOCK", ExpiresAt = DateTime.UtcNow.AddMinutes(1) };
         commands.Setup(x => x.GetUnresolvedCommandsForDeviceAsync(id, It.IsAny<CancellationToken>())).ReturnsAsync(new List<DeviceCommand> { command });
+        commands.Setup(x => x.MarkDispatchedAsync(command, It.IsAny<CancellationToken>())).ReturnsAsync(true);
         var context = new Mock<HubCallerContext>();
         context.Setup(x => x.User).Returns(new ClaimsPrincipal(new ClaimsIdentity(new[] { new Claim("device_id", id.ToString()), new Claim("thumbprint", thumbprint) }, "test")));
         var proxy = new Mock<ISingleClientProxy>();
@@ -83,6 +84,7 @@ public class SessionRecoveryHubTests
         { Context = context.Object, Clients = clients.Object };
         await hub.ReplayOutstandingCommands();
         commands.Verify(x => x.GetUnresolvedCommandsForDeviceAsync(id, It.IsAny<CancellationToken>()), Times.Once);
+        commands.Verify(x => x.MarkDispatchedAsync(command, It.IsAny<CancellationToken>()), Times.Once);
         proxy.Verify(x => x.SendCoreAsync("ReceiveCommand", It.Is<object?[]>(args => args.Length == 1 && ((DeviceCommandDto)args[0]!).DeviceId == id), It.IsAny<CancellationToken>()), Times.Once);
         device.RegistrationStatus = "REVOKED";
         await FluentActions.Invoking(() => hub.ReplayOutstandingCommands()).Should().ThrowAsync<HubException>();

@@ -705,7 +705,7 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
         var sessions = scope.ServiceProvider.GetRequiredService<IGamingSessionService>();
         var settings = new SystemSettingsRepository(db);
         await settings.SetSettingValueAsync("billing.tax_percent", "18");
-        var adminId = Guid.Parse("00000000-0000-0000-0000-000000000100");
+        var adminId = (await IntegrationTestUser.CreateAsync(db)).Id;
         var deviceId = Guid.NewGuid();
         db.Devices.Add(new Device
         {
@@ -846,8 +846,8 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
 
         reg.RegistrationStatus.Should().Be("PENDING");
 
-        // 2. Approve device (using seeded admin ID)
-        var adminId = Guid.Parse("00000000-0000-0000-0000-000000000100");
+        // 2. Approve device as a persisted administrator
+        var adminId = (await IntegrationTestUser.CreateAsync(db)).Id;
         bool approved = await deviceService.ApproveDeviceAsync(reg.BackendDeviceId, adminId);
         approved.Should().BeTrue();
 
@@ -983,7 +983,8 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
         using var client = _factory.CreateClient();
         using var scope = _factory.Services.CreateScope();
         var jwt = scope.ServiceProvider.GetRequiredService<IJwtTokenService>();
-        var admin = new User { Id = Guid.Parse("00000000-0000-0000-0000-000000000100"), Username = "admin" };
+        var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+        var admin = await IntegrationTestUser.CreateAsync(db);
         var request = new SaveCustomerRequest($"Customer {Guid.NewGuid():N}", "+91 9876543210", "customer@example.test");
 
         (await client.GetAsync("/api/customers")).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
@@ -1080,7 +1081,7 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
         {
             var svc1 = new BillingService(db1);
             var svc2 = new BillingService(db2);
-            var staff = Guid.Parse("00000000-0000-0000-0000-000000000100");
+            var staff = (await IntegrationTestUser.CreateAsync(db1)).Id;
 
             var t1 = svc1.ConfirmCashAsync(invoiceId, 50m, $"key-a-{Guid.NewGuid():N}", staff, default);
             var t2 = svc2.ConfirmCashAsync(invoiceId, 50m, $"key-b-{Guid.NewGuid():N}", staff, default);
@@ -1164,7 +1165,7 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
 
         try
         {
-            var adminId = Guid.Parse("00000000-0000-0000-0000-000000000100");
+            var adminId = (await IntegrationTestUser.CreateAsync(db)).Id;
             bool ok = await deviceService.SetMaintenanceModeAsync(device.Id, true, "GPU fan check", adminId);
             ok.Should().BeTrue();
             var reloaded = await db.Devices.AsNoTracking().FirstAsync(d => d.Id == device.Id);

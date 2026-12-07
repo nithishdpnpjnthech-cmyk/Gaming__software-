@@ -681,4 +681,75 @@ public class SessionPricingAndLifecycleTests
         var payments = await sessionRepo.GetPaymentsForSessionAsync(session.Id);
         payments.Should().BeEmpty();
     }
+
+    [Fact]
+    public async Task RemoteCommandsAndAcknowledgements_DoNotAlterActiveOrPausedSessionTimers()
+    {
+        var (db, pricingEngine, sessionRepo, deviceRepo, cmdRepo, logRepo) = CreateContext();
+        var cmdService = new DeviceCommandService(cmdRepo, deviceRepo, logRepo, sessions: sessionRepo);
+        var sessionService = new GamingSessionService(sessionRepo, deviceRepo, pricingEngine, logRepo, cmdService);
+
+        var deviceId = Guid.NewGuid();
+        var adminId = Guid.NewGuid();
+        await db.Users.AddAsync(new User
+        {
+            Id = adminId,
+            Username = "j03-admin",
+            PasswordHash = "hash",
+            IsActive = true
+        });
+        await db.Devices.AddAsync(new Device
+        {
+            Id = deviceId,
+            DeviceCode = "PC-J03",
+            DisplayName = "J03 Station",
+            RegistrationStatus = "APPROVED",
+            CreatedAt = DateTime.UtcNow,
+            UpdatedAt = DateTime.UtcNow
+        });
+        await db.SaveChangesAsync();
+
+        var active = await sessionService.StartSessionAsync(new Shared.DTOs.StartSessionRequestDto
+        {
+            DeviceId = deviceId,
+            CustomerName = "Timer Guard",
+            DurationMinutes = 60,
+            PricingType = "HOURLY"
+        }, adminId);
+
+        var lockCmd = await cmdService.DispatchCommandAsync(deviceId, adminId, "LOCK", "Mid-session lock", 300);
+        var statusCmd = await cmdService.DispatchCommandAsync(deviceId, adminId, "GET_STATUS", "Status probe", 300);
+        lockCmd.Should().NotBeNull();
+        statusCmd.Should().NotBeNull();
+
+        // Simulate DISPATCHED -> ACKNOWLEDGED -> FAILED without touching session timers
+        lockCmd!.CommandStatus = "DISPATCHED";
+        lockCmd.DispatchedAt = DateTime.UtcNow;
+        await db.SaveChangesAsync();
+        (await cmdService.AcknowledgeCommandAsync(new Shared.DTOs.CommandAckDto
+        {
+            CommandId = lockCmd.Id,
+            DeviceId = deviceId,
+            Status = "ACKNOWLEDGED"
+        })).Should().BeTrue();
+        (await cmdService.AcknowledgeCommandAsync(new Shared.DTOs.CommandAckDto
+        {
+            CommandId = lockCmd.Id,
+            DeviceId = deviceId,
+            Status = "FAILED",
+            ErrorMessage = "Lock rejected"
+        })).Should().BeTrue();
+
+        var afterActive = (await sessionService.GetSessionByIdAsync(active.Id))!;
+        afterActive.SessionStatus.Should().Be("ACTIVE");
+        afterActive.EndTimeUtc.Should().Be(active.EndTimeUtc);
+        afterActive.AllocatedDurationMinutes.Should().Be(60);
+
+        var paused = await sessionService.PauseSessionAsync(active.Id, adminId);
+        await cmdService.DispatchCommandAsync(deviceId, adminId, "UNLOCK", "Paused unlock check", 300);
+        var afterPaused = (await sessionService.GetSessionByIdAsync(active.Id))!;
+        afterPaused.SessionStatus.Should().Be("PAUSED");
+        afterPaused.RemainingSeconds.Should().Be(paused.RemainingSeconds);
+        afterPaused.EndTimeUtc.Should().Be(paused.EndTimeUtc);
+    }
 }

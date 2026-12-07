@@ -102,6 +102,7 @@ export interface DeviceCommand {
   reason?: string;
   requestedAt: string;
   expiresAt: string;
+  acknowledgedAt?: string | null;
   dispatchedAt?: string;
   completedAt?: string;
   errorMessage?: string;

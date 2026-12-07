@@ -6,8 +6,9 @@ import { readApiError, sessionActionError } from '../services/api-error';
 import { apiClient } from '../services/api';
 import { devices as deviceService } from '../services/devices';
 import { getSignalRConnection, paymentEvents, startSignalR, subscribeSignalRState } from '../services/signalr';
-import { SessionTimer, Tabs } from '../../shared-ui/src/ui';
-import { SessionHistory, sessionHistoryKey } from './SessionHistory';
+import { SessionTimer, Tabs, useClock } from '../../shared-ui/src/ui';
+import { formatSessionTime, SessionHistory, sessionHistoryKey } from './SessionHistory';
+import { canActOnSession, verifySessionAction } from '../services/session-actions';
 import { readActiveSessions, useStartSessionCheck } from '../services/operational-state';
 import { mergeActiveSessions, type TimedSession } from '../services/session-clock';
 import { Device, GamingSession, SessionPackage, SessionExtensionRequest } from '../types';
@@ -26,6 +27,9 @@ const manualExtendKey = [...managerKey, 'manual-extend'] as const;
 export const SessionsPage: React.FC = () => {
   const location = useLocation();
   const cache = useQueryClient();
+  const now = useClock();
+  const [stationFilter, setStationFilter] = useState('');
+  const [sessionFilter, setSessionFilter] = useState('');
   const refreshing = useIsFetching({ queryKey: managerKey }) > 0;
   const { user } = useAuth();
   const canStartOrReview = !!user?.roles.some(role => role === 'SUPER_ADMIN' || role === 'ADMIN');
@@ -60,6 +64,16 @@ export const SessionsPage: React.FC = () => {
   const stations = new Map<string, { device?: Device; session?: TimedSession }>();
   devices.forEach(device => stations.set(device.id, { device }));
   activeSessions.forEach(session => stations.set(session.deviceId, { ...stations.get(session.deviceId), session }));
+  const visibleStations = [...stations].filter(([, { device, session }]) => {
+    const search = stationFilter.trim().toLowerCase();
+    const matchesStation = [
+      device?.displayName, device?.deviceCode, device?.id,
+      session?.deviceDisplayName, session?.deviceCode, session?.id, session?.customerName,
+    ].some(value => value?.toLowerCase().includes(search));
+    const matchesStatus = !sessionFilter
+      || (sessionFilter === 'IDLE' ? !session : session?.sessionStatus === sessionFilter);
+    return (!search || matchesStation) && matchesStatus;
+  });
   const [selectedDeviceId, setSelectedDeviceId] = useState('');
   const selectedDevice = devices.find(device => device.id === selectedDeviceId);
   const canStartOn = (device: Device) =>
@@ -70,8 +84,10 @@ export const SessionsPage: React.FC = () => {
   const [actionError, setActionError] = useState('');
   const { mutateAsync: extendSession } = useMutation({
     mutationKey: manualExtendKey,
-    mutationFn: ({ sessionId, additionalMinutes }: { sessionId: string; additionalMinutes: number }) =>
-      apiClient.post('/sessions/' + sessionId + '/extend', { additionalMinutes }),
+    mutationFn: async ({ sessionId, additionalMinutes }: { sessionId: string; additionalMinutes: number }) => {
+      await verifySessionAction(sessionId, 'extend');
+      return apiClient.post('/sessions/' + sessionId + '/extend', { additionalMinutes });
+    },
   });
   const pendingExtensions = useMutationState({
     filters: { mutationKey: manualExtendKey, exact: true, status: 'pending' },
@@ -226,15 +242,32 @@ export const SessionsPage: React.FC = () => {
     }, '/sessions/start');
   };
 
+  const handleTransition = (session: GamingSession, action: 'pause' | 'resume') => {
+    if (!activeQuery.isSuccess || !canActOnSession(session, action)) return;
+    void runSessionAction(async () => {
+      await verifySessionAction(session.id, action);
+      return apiClient.post('/sessions/' + session.id + '/' + action, undefined);
+    });
+  };
+
   const handleEndSession = (sessionId: string) => {
-    if (!canManage || submitting.current || !confirm('End this gaming session? The PC will be locked.')) return;
-    void submit('/sessions/' + sessionId + '/end');
+    if (!canManage || submitting.current || !activeQuery.isSuccess ||
+      !canActOnSession(activeSessions.find(session => session.id === sessionId), 'end') ||
+      !confirm('End this gaming session? The PC will be locked.')) return;
+    void runSessionAction(async () => {
+      await verifySessionAction(sessionId, 'end');
+      return apiClient.post('/sessions/' + sessionId + '/end', undefined);
+    });
   };
 
   const handleManualExtend = (e: React.FormEvent) => {
     e.preventDefault();
     if (!extendSessionTarget || extendQuote === null) return;
     const sessionId = extendSessionTarget.id;
+    if (!activeQuery.isSuccess || !canActOnSession(activeSessions.find(session => session.id === sessionId), 'extend')) {
+      setActionError('This session is no longer available to extend. Refresh session data and try again.');
+      return;
+    }
     // Read the shared cache at submission time, before React updates the buttons.
     if (cache.isMutating({
       mutationKey: manualExtendKey,
@@ -308,9 +341,24 @@ export const SessionsPage: React.FC = () => {
         </div>
       )}
 
+      <div className="row">
+        <label>Find station <input type="search" placeholder="Station, customer, or session ID" value={stationFilter} onChange={event => setStationFilter(event.target.value)} /></label>
+        <label>Session state{' '}
+          <select value={sessionFilter} onChange={event => setSessionFilter(event.target.value)}>
+            <option value="">All stations</option>
+            <option value="ACTIVE">Active</option>
+            <option value="PAUSED">Paused</option>
+            <option value="IDLE">No active session</option>
+          </select>
+        </label>
+        <button type="button" className="secondary" disabled={!stationFilter.trim() && !sessionFilter}
+          onClick={() => { setStationFilter(''); setSessionFilter(''); }}>Reset filters</button>
+      </div>
+      {(stationFilter.trim() || sessionFilter) && stations.size > 0 && !visibleStations.length && <p>No stations match these filters.</p>}
+
       {/* Gaming Station Grid */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-5">
-        {[...stations].map(([id, { device, session }]) => {
+        {visibleStations.map(([id, { device, session }]) => {
           const isOccupied = !!session;
           const isPaused = session?.sessionStatus === 'PAUSED';
           const deadline = session?.deadline ?? NaN;
@@ -363,6 +411,11 @@ export const SessionsPage: React.FC = () => {
                       </span>
                     </div>
 
+                    <dl className="space-y-1 text-xs text-slate-300">
+                      <div><dt className="inline font-semibold">Session ID: </dt><dd className="inline break-all">{session.id}</dd></div>
+                      <div><dt className="inline font-semibold">Started: </dt><dd className="inline">{formatSessionTime(session.startTimeUtc)}</dd></div>
+                      <div><dt className="inline font-semibold">Scheduled end: </dt><dd className="inline">{formatSessionTime(session.endTimeUtc)}</dd></div>
+                    </dl>
                     {/* Remaining Timer Badge */}
                     <div className="bg-slate-950 border border-slate-800 rounded-xl p-3 text-center">
                       <div className="text-xs uppercase tracking-wider text-slate-400 font-bold mb-1">Time Remaining</div>
@@ -392,8 +445,8 @@ export const SessionsPage: React.FC = () => {
                   <div className="grid grid-cols-3 gap-2">
                     {isPaused ? (
                       <button 
-                        disabled={busy || session.remainingSeconds <= 0}
-                        onClick={() => void submit('/sessions/' + session.id + '/resume')}
+                        disabled={busy || !canResume}
+                        onClick={() => handleTransition(session, 'resume')}
                         className="flex items-center justify-center gap-1.5 py-2 px-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold transition shadow"
                         title="Resume Session & Unlock PC"
                       >
@@ -401,8 +454,8 @@ export const SessionsPage: React.FC = () => {
                       </button>
                     ) : (
                       <button 
-                        disabled={busy || session.remainingSeconds <= 0}
-                        onClick={() => void submit('/sessions/' + session.id + '/pause')}
+                        disabled={busy || !canPause}
+                        onClick={() => handleTransition(session, 'pause')}
                         className="flex items-center justify-center gap-1.5 py-2 px-2 bg-amber-600 hover:bg-amber-500 text-white rounded-xl text-xs font-bold transition shadow"
                         title="Pause Session & Lock PC"
                       >
@@ -410,7 +463,7 @@ export const SessionsPage: React.FC = () => {
                       </button>
                     )}
                     <button 
-                      disabled={busy || session.remainingSeconds <= 0 || pendingExtensions.includes(session.id)}
+                      disabled={busy || !canExtend || pendingExtensions.includes(session.id)}
                       onClick={() => { setActionError(''); setExtendSessionTarget(session); setIsExtendModalOpen(true); }}
                       className="flex items-center justify-center gap-1.5 py-2 px-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-xs font-bold transition shadow"
                       title="Add Duration"
@@ -418,7 +471,7 @@ export const SessionsPage: React.FC = () => {
                       <PlusCircle className="w-3.5 h-3.5" /> Extend
                     </button>
                     <button 
-                      disabled={busy}
+                      disabled={busy || !activeQuery.isSuccess || !canActOnSession(session, 'end')}
                       onClick={() => handleEndSession(session.id)}
                       className="flex items-center justify-center gap-1.5 py-2 px-2 bg-red-600/80 hover:bg-red-600 text-white rounded-xl text-xs font-bold transition shadow"
                       title="End Session & Release PC"
@@ -616,7 +669,9 @@ export const SessionsPage: React.FC = () => {
                 </button>
                 <button 
                   type="submit"
-                  disabled={busy || extendQuote === null || pendingExtensions.includes(extendSessionTarget.id)}
+                  disabled={busy || extendQuote === null || !activeQuery.isSuccess ||
+                    !canActOnSession(activeSessions.find(session => session.id === extendSessionTarget.id), 'extend', now) ||
+                    pendingExtensions.includes(extendSessionTarget.id)}
                   className="px-5 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-sm font-bold"
                 >
                   Confirm & Extend

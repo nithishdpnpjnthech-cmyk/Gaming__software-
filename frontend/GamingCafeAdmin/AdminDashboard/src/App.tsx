@@ -62,7 +62,7 @@ import {
 } from "./features/sessions/components/EndSession";
 import { ExtendForm } from "./features/sessions/pages/Sessions";
 import { useToasts } from "../../shared-ui/src/store";
-import { mayStartSession, minute } from "./services/sessions";
+import { hasLiveSessionTime, mayStartSession, minute } from "./services/sessions";
 import { EmptyState, useClock } from "../../shared-ui/src/ui";
 import "./admin.css";
 import "./shell.css";
@@ -380,7 +380,7 @@ function Expiration({
                 {s.ends <= now ? "Time expired — awaiting server completion; check server logs if this persists" : "Less than five minutes left"}
               </span>
               <div className="row">
-                <button className="secondary" onClick={() => setExtend(s.id)}>
+                <button className="secondary" disabled={!hasLiveSessionTime(s, now)} onClick={() => setExtend(s.id)}>
                   Extend
                 </button>
                 <button

@@ -39,9 +39,10 @@ public class BulkDeviceCommandTests
         Assert.Equal(2, results.Count);
         var command = Assert.Single(db.DeviceCommands);
         Assert.Equal(admin, command.RequestedBy);
-        Assert.Equal(new(approved.Id, command.Id, "PENDING", "Device offline; command is queued until the agent reconnects."), results[0]);
+        Assert.Equal(new(approved.Id, command.Id, "PENDING", "Device offline; command is queued until the agent reconnects.") { ExpiresAt = command.ExpiresAt }, results[0]);
         Assert.Equal(unavailable, results[1].DeviceId);
         Assert.Null(results[1].CommandId);
+        Assert.Null(results[1].ExpiresAt);
         Assert.NotNull(results[1].Message);
         Assert.Single(db.DeviceCommandLogs);
         Assert.Single(db.AuditLogs);
@@ -60,6 +61,63 @@ public class BulkDeviceCommandTests
         Assert.IsType<BadRequestObjectResult>(await controller.DispatchBulk(
             new([Guid.NewGuid()], "UNKNOWN", null)));
         Assert.Empty(db.DeviceCommands);
+    }
+
+    [Fact]
+    public async Task SingleDeviceCommandsController_ReturnsNotFoundForMissingDevice_ForbidWithoutUserId_AndConflictForSessionOrActivePowerReservation()
+    {
+        using var db = CreateDatabase();
+        var deviceId = Guid.NewGuid();
+        var adminId = Guid.NewGuid();
+        db.Devices.Add(new Device
+        {
+            Id = deviceId,
+            DeviceCode = "PC-A02-CTL",
+            DisplayName = "Controller Check",
+            RegistrationStatus = RegistrationStatuses.Approved
+        });
+        await db.SaveChangesAsync();
+
+        var cmdRepo = new CommandRepository(db);
+        var deviceRepo = new DeviceRepository(db);
+        var logRepo = new LogRepository(db);
+        var sessionRepo = new SessionRepository(db);
+        var service = new DeviceCommandService(cmdRepo, deviceRepo, logRepo, sessions: sessionRepo);
+
+        var anonController = new DeviceCommandsController(service, deviceRepo)
+        {
+            ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() }
+        };
+        Assert.IsType<ForbidResult>(await anonController.DispatchCommand(new(deviceId, CommandTypes.GetStatus, null)));
+
+        var controller = new DeviceCommandsController(service, deviceRepo)
+        {
+            ControllerContext = new ControllerContext
+            {
+                HttpContext = new DefaultHttpContext
+                {
+                    User = new ClaimsPrincipal(new ClaimsIdentity(
+                        [new(ClaimTypes.NameIdentifier, adminId.ToString())], "test"))
+                }
+            }
+        };
+
+        Assert.IsType<NotFoundObjectResult>(await controller.GetCommands(Guid.NewGuid()));
+        Assert.IsType<NotFoundObjectResult>(await controller.DispatchCommand(new(Guid.NewGuid(), CommandTypes.GetStatus, null)));
+
+        Assert.IsType<OkObjectResult>(await controller.DispatchCommand(new(deviceId, CommandTypes.Restart, "Planned restart")));
+        Assert.IsType<ConflictObjectResult>(await controller.DispatchCommand(new(deviceId, CommandTypes.Shutdown, "Duplicate power")));
+
+        db.DeviceCommands.RemoveRange(db.DeviceCommands);
+        db.GamingSessions.Add(new GamingSession
+        {
+            Id = Guid.NewGuid(),
+            DeviceId = deviceId,
+            SessionStatus = SessionStatuses.Active,
+            CustomerName = "Player"
+        });
+        await db.SaveChangesAsync();
+        Assert.IsType<ConflictObjectResult>(await controller.DispatchCommand(new(deviceId, CommandTypes.Restart, "During active session")));
     }
 
     private static GamingCafeDbContext CreateDatabase() => new(

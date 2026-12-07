@@ -184,7 +184,9 @@ public class K01DeviceLifecycleTests(WebApplicationFactory<Program> factory)
         var ct = deadline.Token;
         using var admin = factory.CreateClient();
         var jwt = factory.Services.GetRequiredService<IJwtTokenService>();
-        var user = new User { Id = Guid.Parse("00000000-0000-0000-0000-000000000100"), Username = "admin" };
+        using var actorScope = factory.Services.CreateScope();
+        var actorDb = actorScope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+        var user = await IntegrationTestUser.CreateAsync(actorDb, ct);
         admin.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer",
             jwt.GenerateUserToken(user, ["ADMIN"], []));
 

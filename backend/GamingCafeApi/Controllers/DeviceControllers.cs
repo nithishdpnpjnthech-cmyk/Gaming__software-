@@ -440,7 +440,12 @@ public class DeviceCommandsController : ControllerBase
     public async Task<IActionResult> DispatchCommand([FromBody] DispatchCommandRequest req)
     {
         var adminIdStr = User.FindFirstValue(ClaimTypes.NameIdentifier) ?? User.FindFirstValue("sub");
-        Guid.TryParse(adminIdStr, out var adminId);
+        if (!Guid.TryParse(adminIdStr, out var adminId) || adminId == Guid.Empty)
+            return Forbid();
+
+        var existingDevice = await _deviceRepository.GetByIdAsync(req.DeviceId);
+        if (existingDevice == null)
+            return NotFound(new { message = "Device not found." });
 
         try
         {
@@ -460,6 +465,12 @@ public class DeviceCommandsController : ControllerBase
         {
             return BadRequest(new { message = ex.Message });
         }
+        catch (InvalidOperationException ex) when (
+            ex.Message.Contains("session", StringComparison.OrdinalIgnoreCase) ||
+            ex.Message.Contains("already pending", StringComparison.OrdinalIgnoreCase))
+        {
+            return Conflict(new { message = ex.Message });
+        }
         catch (InvalidOperationException ex)
         {
             return BadRequest(new { message = ex.Message });
@@ -470,6 +481,10 @@ public class DeviceCommandsController : ControllerBase
     [HttpGet("{deviceId:guid}")]
     public async Task<IActionResult> GetCommands(Guid deviceId, [FromQuery] int limit = 50)
     {
+        var device = await _deviceRepository.GetByIdAsync(deviceId);
+        if (device == null)
+            return NotFound(new { message = "Device not found." });
+
         var commands = await _commandService.GetCommandsForDeviceAsync(deviceId, limit);
         return Ok(commands.Select(c => new
         {
@@ -481,6 +496,8 @@ public class DeviceCommandsController : ControllerBase
             c.RequestedAt,
             c.ExpiresAt,
             c.DispatchedAt,
+            AcknowledgedAt = c.CommandLogs.Where(log => log.EventType == "ACKNOWLEDGED" && log.Details == DeviceCommandLog.AgentReceipt)
+                .Select(log => (DateTime?)log.EventTime).Min(),
             c.CompletedAt,
             c.ErrorMessage,
             c.ResultPayload,
@@ -718,7 +735,10 @@ public class HealthController : ControllerBase
 public class BulkDeviceCommandsController(IDeviceCommandService commandService) : ControllerBase
 {
     public record BulkDispatchRequest(Guid[] DeviceIds, string CommandType, string? Reason, int ExpirySeconds = 300);
-    public record BulkDispatchResult(Guid DeviceId, Guid? CommandId, string? CommandStatus, string? Message);
+    public record BulkDispatchResult(Guid DeviceId, Guid? CommandId, string? CommandStatus, string? Message)
+    {
+        public DateTime? ExpiresAt { get; init; }
+    }
 
     [HttpPost("dispatch-bulk")]
     public async Task<IActionResult> DispatchBulk([FromBody] BulkDispatchRequest request)
@@ -744,7 +764,7 @@ public class BulkDeviceCommandsController(IDeviceCommandService commandService) 
                     deviceId, adminId, request.CommandType, request.Reason, request.ExpirySeconds);
                 results.Add(command is null
                     ? new(deviceId, null, null, "Dispatch could not be confirmed.")
-                    : new(deviceId, command.Id, command.CommandStatus, command.ErrorMessage));
+                    : new(deviceId, command.Id, command.CommandStatus, command.ErrorMessage) { ExpiresAt = command.ExpiresAt });
             }
             catch (InvalidOperationException ex)
             {

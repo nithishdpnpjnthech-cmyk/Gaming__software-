@@ -428,21 +428,13 @@ public class AgentWorkerService : BackgroundService
         // Register handlers for server-dispatched commands
         async Task HandleCommandAsync(DeviceCommandDto cmd, Func<Task<CommandAckDto>> execute)
         {
-            _logger.LogInformation("Received server command: {CommandType} (ID: {CommandId})", cmd.CommandType, cmd.CommandId);
-            if (cmd.CommandId == Guid.Empty || cmd.DeviceId != _configStore.Config.BackendDeviceId)
-            {
-                _logger.LogWarning("Rejecting invalid, expired or misdirected command {CommandId}.", cmd.CommandId);
-                return;
-            }
-            CommandAckDto ack;
             try
             {
                 ack = await _commandJournal.ExecuteOnceAsync(cmd, execute);
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "Command journal failed; command {CommandId} will not be executed or acknowledged.", cmd.CommandId);
-                return;
+                _logger.LogDebug(ex, "SignalR acknowledgement failed for {CommandId}", acknowledgement.CommandId);
             }
             ack.ObservationEpoch ??= connection.ConnectionId;
             await DeliverAckAsync(connection, ack);

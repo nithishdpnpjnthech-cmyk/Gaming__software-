@@ -134,7 +134,9 @@ describe('Session Manager', () => {
       '/sessions/extension-requests/pending': [extension], '/sessions/calculate-price': { totalAmount: 50 },
     };
     vi.mocked(apiClient.get).mockImplementation(async (path: string) => {
-      const data = path in responses ? responses[path] : [];
+      const current = Array.isArray(responses['/sessions/active']) ? responses['/sessions/active'] as Array<typeof activeSession> : [];
+      const data = path in responses ? responses[path] :
+        current.find(session => path === '/sessions/' + session.id) ?? [];
       if (data instanceof Error) throw data;
       return { data };
     });
@@ -252,6 +254,19 @@ describe('Session Manager', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('SHUTDOWN command is SCHEDULED');
     expect(confirmStart).toBeDisabled();
     expect(apiClient.post).not.toHaveBeenCalled();
+  });
+
+  it('shows the actual active session ID and timestamps returned by the API', async () => {
+    const started = '2026-12-07T10:00:00Z';
+    const session = { ...activeSession, startTimeUtc: started };
+    responses['/sessions/active'] = [session];
+    const format = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'medium' });
+    renderSessions();
+    expect(await screen.findByText(session.id)).toBeVisible();
+    expect(screen.getByText(format.format(new Date(started)))).toBeVisible();
+    expect(screen.getByText(format.format(new Date(session.endTimeUtc)))).toBeVisible();
+    expect(screen.getByText(session.customerName)).toBeVisible();
+    expect(screen.getByText('PARTIALLY PAID', { exact: false })).toBeVisible();
   });
 
   it('keeps active sessions visible through supporting failures and retries the failed request', async () => {
@@ -381,6 +396,130 @@ describe('Session Manager', () => {
     await waitFor(() => expect(screen.queryByRole('button', { name: 'Confirm & Extend' })).not.toBeInTheDocument());
   });
 
+  it.each(['expired deadline', 'EXPIRED', 'COMPLETED', 'TERMINATED', 'refresh failure'])(
+    'does not dispatch Extend when the confirmation snapshot reports %s',
+    async outcome => {
+      responses['/sessions/sess-1'] = outcome === 'refresh failure' ? new Error('Session refresh failed')
+        : { ...activeSession, ...(outcome === 'expired deadline'
+          ? { endTimeUtc: new Date(Date.now() - 1000).toISOString() }
+          : { sessionStatus: outcome }) };
+      renderSessions();
+      fireEvent.click(await screen.findByRole('button', { name: /^Extend$/ }));
+      const confirm = screen.getByRole('button', { name: 'Confirm & Extend' });
+      await waitFor(() => expect(confirm).toBeEnabled());
+      fireEvent.click(confirm);
+      expect(await screen.findByRole('alert')).toHaveTextContent(
+        outcome === 'refresh failure' ? 'Session refresh failed' : 'This session can no longer be changed',
+      );
+      expect(apiClient.post).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['PAUSED', 'COMPLETED', 'TERMINATED'])(
+    'revalidates End against %s, including a paused session with no playable time',
+    async sessionStatus => {
+      responses['/sessions/sess-1'] = { ...activeSession, sessionStatus, remainingSeconds: 0 };
+      renderSessions();
+      fireEvent.click(await screen.findByRole('button', { name: 'End' }));
+      if (sessionStatus === 'PAUSED') {
+        await waitFor(() => expect(apiClient.post).toHaveBeenCalledWith('/sessions/sess-1/end', undefined));
+      } else {
+        expect(await screen.findByRole('alert')).toHaveTextContent('This session can no longer be changed');
+        expect(apiClient.post).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it('allows Extend when confirmation finds a paused session with remaining time', async () => {
+    responses['/sessions/sess-1'] = { ...activeSession, sessionStatus: 'PAUSED', remainingSeconds: 10 };
+    vi.mocked(apiClient.post).mockResolvedValue({ data: {} });
+    renderSessions();
+    fireEvent.click(await screen.findByRole('button', { name: /^Extend$/ }));
+    const confirm = screen.getByRole('button', { name: 'Confirm & Extend' });
+    await waitFor(() => expect(confirm).toBeEnabled());
+    fireEvent.click(confirm);
+    await waitFor(() => expect(apiClient.post).toHaveBeenCalledWith('/sessions/sess-1/extend', { additionalMinutes: 30 }));
+  });
+
+  it('prevents Pause if the session became paused since the displayed snapshot', async () => {
+    responses['/sessions/sess-1'] = { ...activeSession, sessionStatus: 'PAUSED' };
+    renderSessions();
+    fireEvent.click(await screen.findByRole('button', { name: 'Pause' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('This session can no longer be changed');
+    expect(apiClient.post).not.toHaveBeenCalled();
+  });
+
+  it.each(['ACTIVE', 'COMPLETED', 'zero remaining', 'refresh failure'])(
+    'does not dispatch Resume when the confirmation snapshot reports %s',
+    async outcome => {
+      responses['/sessions/active'] = [{ ...activeSession, sessionStatus: 'PAUSED', remainingSeconds: 120 }];
+      responses['/sessions/sess-1'] = outcome === 'refresh failure'
+        ? new Error('Session lookup failed')
+        : {
+            ...activeSession,
+            sessionStatus: outcome === 'zero remaining' ? 'PAUSED' : outcome,
+            remainingSeconds: outcome === 'zero remaining' ? 0 : 120,
+          };
+      renderSessions();
+      fireEvent.click(await screen.findByRole('button', { name: 'Resume' }));
+      expect(await screen.findByRole('alert')).toHaveTextContent(
+        outcome === 'refresh failure' ? 'Session lookup failed' : 'This session can no longer be changed',
+      );
+      expect(apiClient.post).not.toHaveBeenCalled();
+    },
+  );
+
+  it('disables Resume and Extend for a paused session with zero remaining time while leaving End enabled', async () => {
+    responses['/sessions/active'] = [{ ...activeSession, sessionStatus: 'PAUSED', remainingSeconds: 0 }];
+    renderSessions();
+    expect(await screen.findByRole('button', { name: 'Resume' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /^Extend$/ })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'End' })).toBeEnabled();
+  });
+
+  it.each([
+    [403, 'You don\'t have permission for this action'],
+    [404, 'Session not found.'],
+    [409, 'Session state conflict.'],
+    [0, 'Can\'t reach the server'],
+  ])('surfaces %s errors on Resume, End, and Extend without fake success', async (status, expectedMessage) => {
+    const makeError = () => {
+      const err = new AxiosError('Request failed');
+      if (status > 0) Object.assign(err, { response: { status, data: { message: expectedMessage } } });
+      return err;
+    };
+
+    // Resume failure
+    responses['/sessions/active'] = [{ ...activeSession, sessionStatus: 'PAUSED', remainingSeconds: 120 }];
+    responses['/sessions/sess-1'] = { ...activeSession, sessionStatus: 'PAUSED', remainingSeconds: 120 };
+    vi.mocked(apiClient.post).mockRejectedValueOnce(makeError());
+    renderSessions();
+    fireEvent.click(await screen.findByRole('button', { name: 'Resume' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(expectedMessage);
+    expect(screen.getByText('PAUSED')).toBeVisible();
+    cleanup();
+
+    // End failure
+    responses['/sessions/active'] = [activeSession];
+    responses['/sessions/sess-1'] = activeSession;
+    vi.mocked(apiClient.post).mockRejectedValueOnce(makeError());
+    renderSessions();
+    fireEvent.click(await screen.findByRole('button', { name: 'End' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(expectedMessage);
+    expect(screen.getByText('ACTIVE')).toBeVisible();
+    cleanup();
+
+    // Extend failure keeps modal open and shows error
+    vi.mocked(apiClient.post).mockRejectedValueOnce(makeError());
+    renderSessions();
+    fireEvent.click(await screen.findByRole('button', { name: /^Extend$/ }));
+    const confirm = screen.getByRole('button', { name: 'Confirm & Extend' });
+    await waitFor(() => expect(confirm).toBeEnabled());
+    fireEvent.click(confirm);
+    expect(await screen.findByRole('alert')).toHaveTextContent(expectedMessage);
+    expect(confirm).toBeInTheDocument();
+  });
+
   it('counts down to the server deadline, freezes when paused, resumes, extends, and expires', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-12-05T12:00:00Z'));
@@ -427,6 +566,9 @@ describe('Session Manager', () => {
     vi.setSystemTime(Date.now() + 1_807_000);
     await advance(1000);
     expect(screen.getByText('00:00:00')).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Pause' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /^Extend$/ })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'End' })).toBeEnabled();
     responses['/sessions/active'] = [];
     act(() => { hubHandlers.get('ActiveSessionsUpdated')!([]); });
     await advance(10);
@@ -505,7 +647,30 @@ describe('Session Manager', () => {
     expect(dialog.getByText(/issues an unpaid invoice/)).toBeInTheDocument();
     expect(dialog.queryByText('Payment received')).not.toBeInTheDocument();
     fireEvent.click(dialog.getByRole('button', { name: 'Save' }));
-    expect(apiClient.post).toHaveBeenCalledWith('/sessions/sess-1/extend', { additionalMinutes: 30 });
+    await waitFor(() => expect(apiClient.post).toHaveBeenCalledWith('/sessions/sess-1/extend', { additionalMinutes: 30 }));
+    expect(apiClient.get).toHaveBeenCalledWith('/sessions/sess-1');
+  });
+
+  it('disables expired time changes in legacy Sessions while leaving End available', async () => {
+    localStorage.setItem('gcms_token', 'test-token');
+    useShellAuth.getState().signIn('admin', 'Manager');
+    responses['/sessions/active'] = [{ ...activeSession, endTimeUtc: new Date(Date.now() - 1000).toISOString() }];
+    renderSessions({ app: true, path: '/sessions' });
+    expect(await screen.findByRole('button', { name: 'Pause' })).toBeDisabled();
+    for (const button of screen.getAllByRole('button', { name: 'Extend' })) expect(button).toBeDisabled();
+    expect(screen.getAllByRole('button', { name: 'End session' }).every(button => !(button as HTMLButtonElement).disabled)).toBe(true);
+  });
+
+  it('rechecks legacy checkout after confirmation and keeps the server error visible', async () => {
+    localStorage.setItem('gcms_token', 'test-token');
+    useShellAuth.getState().signIn('admin', 'Manager');
+    responses['/sessions/sess-1'] = new Error('Session refresh failed');
+    renderSessions({ app: true, path: '/sessions' });
+    fireEvent.click(await screen.findByRole('button', { name: 'End session' }));
+    const dialog = within(await screen.findByRole('dialog', { name: 'End session' }));
+    fireEvent.click(dialog.getByRole('button', { name: 'Confirm and end' }));
+    expect(await dialog.findByRole('alert')).toHaveTextContent('Session refresh failed');
+    expect(apiClient.post).not.toHaveBeenCalled();
   });
 
   function openHistory() {
@@ -573,6 +738,19 @@ describe('Session Manager', () => {
     await act(async () => { rejectInitial(new Error('Unfiltered request finished late')); });
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     expect(screen.getByRole('combobox', { name: 'Lifecycle status' })).toHaveValue('CREATED');
+  });
+
+  it('filters station cards by device code and session state', async () => {
+    responses['/sessions/active'] = [activeSession];
+    renderSessions();
+    expect(await screen.findByText('Station 1')).toBeVisible();
+    const search = screen.getByRole('searchbox', { name: 'Find station' });
+    fireEvent.change(search, { target: { value: 'pc-01' } });
+    expect(screen.queryByText('Station 2')).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('Session state'), { target: { value: 'PAUSED' } });
+    expect(screen.getByText('No stations match these filters.')).toBeVisible();
+    fireEvent.change(screen.getByLabelText('Session state'), { target: { value: 'ACTIVE' } });
+    expect(screen.getByText('Station 1')).toBeVisible();
   });
 
   it('keeps Active sessions usable after filtering History', async () => {
@@ -689,5 +867,35 @@ describe('Session Manager', () => {
     responses['/sessions'] = [{ ...activeSession, sessionStatus: 'COMPLETED', paymentStatus: 'PAID' }];
     act(() => { hubHandlers.get('PaymentConfirmed')!(); });
     expect(await screen.findByText('PAID')).toBeInTheDocument();
+  });
+
+  it('filters active stations by session ID, filters idle stations, and filters session history by session ID and device code', async () => {
+    responses['/sessions/active'] = [activeSession];
+    responses['/sessions'] = [
+      { ...activeSession, id: 'sess-alpha', deviceCode: 'PC-01', deviceDisplayName: 'Station 1', sessionStatus: 'COMPLETED' },
+      { ...activeSession, id: 'sess-beta', deviceCode: 'PC-02', deviceDisplayName: 'Station 2', customerName: 'Vikram', sessionStatus: 'CANCELLED' },
+    ];
+    renderSessions();
+    expect(await screen.findByText('Station 1')).toBeVisible();
+
+    const stationSearch = screen.getByRole('searchbox', { name: 'Find station' });
+    fireEvent.change(stationSearch, { target: { value: 'sess-1' } });
+    expect(screen.getByText('Station 1')).toBeVisible();
+    expect(screen.queryByText('Station 2')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Reset filters' }));
+    fireEvent.change(screen.getByLabelText('Session state'), { target: { value: 'IDLE' } });
+    expect(screen.queryByText('Station 1')).not.toBeInTheDocument();
+    expect(screen.getByText('Station 2')).toBeVisible();
+
+    openHistory();
+    expect(await screen.findByText('sess-alpha')).toBeInTheDocument();
+    expect(screen.getByText('sess-beta')).toBeInTheDocument();
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Find session or device' }), { target: { value: 'sess-beta' } });
+    expect(screen.queryByText('sess-alpha')).not.toBeInTheDocument();
+    expect(screen.getByText('sess-beta')).toBeInTheDocument();
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Find session or device' }), { target: { value: 'pc-01' } });
+    expect(screen.getByText('sess-alpha')).toBeInTheDocument();
+    expect(screen.queryByText('sess-beta')).not.toBeInTheDocument();
   });
 });

@@ -357,11 +357,15 @@ public class AgentHub : Hub, IAgentHubServer
             throw new HubException("Device is not authorized.");
         var commands = await _commandRepo.GetUnresolvedCommandsForDeviceAsync(deviceId, Context.ConnectionAborted);
         foreach (var command in commands)
+        {
+            if (command.CommandStatus == "PENDING" && !await _commandRepo.MarkDispatchedAsync(command, Context.ConnectionAborted))
+                continue;
             await Clients.Caller.SendAsync("ReceiveCommand", new DeviceCommandDto
             {
                 CommandId = command.Id, DeviceId = command.DeviceId, CommandType = command.CommandType,
                 Reason = command.Reason, ExpiresAtUtc = command.ExpiresAt
             }, Context.ConnectionAborted);
+        }
     }
 
     [Authorize(Roles = "Device")]

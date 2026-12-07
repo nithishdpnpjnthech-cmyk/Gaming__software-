@@ -335,4 +335,71 @@ public class JwtAndAuthTests
         await act.Should().ThrowAsync<ArgumentException>()
             .WithMessage("*allowed command allowlist*");
     }
+
+    [Fact]
+    public async Task AcknowledgeCommand_EnforcesWakeScheduledAndDistinctFailureRejectedUnsupportedRules()
+    {
+        var options = new DbContextOptionsBuilder<GamingCafeDbContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options;
+        await using var db = new GamingCafeDbContext(options);
+        var deviceId = Guid.NewGuid();
+        var adminId = Guid.NewGuid();
+        db.Devices.Add(new Device { Id = deviceId, DeviceCode = "ACK-UNIT", DisplayName = "ACK Unit" });
+        db.Users.Add(new User { Id = adminId, Username = "ack-admin", PasswordHash = "hash" });
+
+        var wakeCmd = new DeviceCommand
+        {
+            Id = Guid.NewGuid(), DeviceId = deviceId, RequestedBy = adminId,
+            CommandType = CommandTypes.Wake, CommandStatus = "DISPATCHED",
+            DispatchedAt = DateTime.UtcNow, ExpiresAt = DateTime.UtcNow.AddMinutes(2)
+        };
+        var lockCmd = new DeviceCommand
+        {
+            Id = Guid.NewGuid(), DeviceId = deviceId, RequestedBy = adminId,
+            CommandType = CommandTypes.Lock, CommandStatus = "DISPATCHED",
+            DispatchedAt = DateTime.UtcNow, ExpiresAt = DateTime.UtcNow.AddMinutes(2)
+        };
+        var rejectCmd = new DeviceCommand
+        {
+            Id = Guid.NewGuid(), DeviceId = deviceId, RequestedBy = adminId,
+            CommandType = CommandTypes.Unlock, CommandStatus = "DISPATCHED",
+            DispatchedAt = DateTime.UtcNow, ExpiresAt = DateTime.UtcNow.AddMinutes(2)
+        };
+        var unsupCmd = new DeviceCommand
+        {
+            Id = Guid.NewGuid(), DeviceId = deviceId, RequestedBy = adminId,
+            CommandType = CommandTypes.Hibernate, CommandStatus = "DISPATCHED",
+            DispatchedAt = DateTime.UtcNow, ExpiresAt = DateTime.UtcNow.AddMinutes(2)
+        };
+        db.DeviceCommands.AddRange(wakeCmd, lockCmd, rejectCmd, unsupCmd);
+        await db.SaveChangesAsync();
+
+        var service = new DeviceCommandService(new CommandRepository(db), new DeviceRepository(db), new LogRepository(db));
+
+        (await service.AcknowledgeCommandAsync(new CommandAckDto { CommandId = wakeCmd.Id, DeviceId = deviceId, Status = "SUCCEEDED" })).Should().BeFalse();
+        (await service.AcknowledgeCommandAsync(new CommandAckDto { CommandId = lockCmd.Id, DeviceId = deviceId, Status = "SCHEDULED" })).Should().BeFalse();
+
+        (await service.AcknowledgeCommandAsync(new CommandAckDto { CommandId = lockCmd.Id, DeviceId = deviceId, Status = "ACKNOWLEDGED" })).Should().BeTrue();
+        (await db.DeviceCommands.FindAsync(lockCmd.Id))!.CompletedAt.Should().BeNull();
+        (await service.AcknowledgeCommandAsync(new CommandAckDto
+        {
+            CommandId = lockCmd.Id, DeviceId = deviceId, Status = "FAILED", ErrorMessage = "Lock IPC failed"
+        })).Should().BeTrue();
+        var failed = (await db.DeviceCommands.FindAsync(lockCmd.Id))!;
+        failed.CommandStatus.Should().Be("FAILED");
+        failed.ErrorMessage.Should().Be("Lock IPC failed");
+        failed.CompletedAt.Should().NotBeNull();
+        (await service.AcknowledgeCommandAsync(new CommandAckDto { CommandId = lockCmd.Id, DeviceId = deviceId, Status = "SUCCEEDED" })).Should().BeFalse();
+
+        (await service.AcknowledgeCommandAsync(new CommandAckDto
+        {
+            CommandId = rejectCmd.Id, DeviceId = deviceId, Status = "REJECTED", ErrorMessage = "Policy rejected"
+        })).Should().BeTrue();
+        (await service.AcknowledgeCommandAsync(new CommandAckDto
+        {
+            CommandId = unsupCmd.Id, DeviceId = deviceId, Status = "UNSUPPORTED", ErrorMessage = "Power state disabled"
+        })).Should().BeTrue();
+        (await db.DeviceCommands.FindAsync(rejectCmd.Id))!.CommandStatus.Should().Be("REJECTED");
+        (await db.DeviceCommands.FindAsync(unsupCmd.Id))!.CommandStatus.Should().Be("UNSUPPORTED");
+    }
 }

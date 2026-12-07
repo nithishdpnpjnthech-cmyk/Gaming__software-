@@ -321,6 +321,7 @@ public class CommandRepository : ICommandRepository
     public async Task<List<DeviceCommand>> GetByDeviceIdAsync(Guid deviceId, int limit = 50, CancellationToken ct = default)
         => await _db.DeviceCommands
             .Include(c => c.RequestedByUser)
+            .Include(c => c.CommandLogs.Where(log => log.EventType == "ACKNOWLEDGED" && log.Details == DeviceCommandLog.AgentReceipt))
             .Where(c => c.DeviceId == deviceId)
             .OrderByDescending(c => c.RequestedAt)
             .Take(limit)
@@ -358,6 +359,13 @@ public class CommandRepository : ICommandRepository
         if (sessionExists)
             throw new InvalidOperationException("Power commands are disabled while a session is active or reserved.");
 
+        var activePowerReservation = await _db.DeviceCommands.AnyAsync(existing => existing.DeviceId == command.DeviceId &&
+            (existing.CommandType == "SHUTDOWN" || existing.CommandType == "RESTART" || existing.CommandType == "SLEEP" || existing.CommandType == "HIBERNATE") &&
+            existing.ExpiresAt > now &&
+            (existing.CommandStatus == "PENDING" || existing.CommandStatus == "DISPATCHED" || existing.CommandStatus == "ACKNOWLEDGED" || existing.CommandStatus == "SCHEDULED"), ct);
+        if (activePowerReservation)
+            throw new InvalidOperationException("A disruptive power command is already pending or in progress for this device.");
+
         _db.DeviceCommands.Add(command);
         _db.DeviceCommandLogs.Add(log);
         _db.AuditLogs.Add(auditLog);
@@ -368,7 +376,7 @@ public class CommandRepository : ICommandRepository
     private async Task ExpireReservationsAsync(Guid deviceId, DateTime now, CancellationToken ct)
     {
         var reservations = await _db.DeviceCommands.Where(command => command.DeviceId == deviceId &&
-            command.ExpiresAt <= now && (command.CommandStatus == "PENDING" || command.CommandStatus == "DISPATCHED" || command.CommandStatus == "SCHEDULED"))
+            command.ExpiresAt <= now && (command.CommandStatus == "PENDING" || command.CommandStatus == "DISPATCHED" || command.CommandStatus == "ACKNOWLEDGED" || command.CommandStatus == "SCHEDULED"))
             .ToListAsync(ct);
         foreach (var reservation in reservations)
         {
@@ -385,13 +393,15 @@ public class CommandRepository : ICommandRepository
 
     public async Task<bool> MarkDispatchedAsync(DeviceCommand command, CancellationToken ct = default)
     {
+        var now = DateTime.UtcNow;
+        if (command.CommandStatus != "PENDING" || command.ExpiresAt <= now) return false;
         command.CommandStatus = "DISPATCHED";
-        command.DispatchedAt = DateTime.UtcNow;
+        command.DispatchedAt = now;
         return await CompleteCommandAsync(command, new DeviceCommandLog
         {
             CommandId = command.Id,
             EventType = "DISPATCHED",
-            Details = "Delivered a pending command on reconnect",
+            Details = "Dispatch attempted for a pending command on reconnect",
             EventTime = command.DispatchedAt.Value
         }, ct);
     }

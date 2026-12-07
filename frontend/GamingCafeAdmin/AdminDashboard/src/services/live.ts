@@ -1,6 +1,6 @@
 import { deviceOperationsKeys } from "./device-operations";
 import { useToasts } from "../../../shared-ui/src/store";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import type { HubConnection } from "@microsoft/signalr";
 import { getSignalRConnection, paymentEvents, startSignalR, subscribeSignalRState } from "../../../src/services/signalr";
@@ -375,6 +375,7 @@ export function useSessionAction() {
   const cache = useQueryClient();
   const notify = useToasts(s => s.notify);
   const [busy, setBusy] = useState(false);
+  const submitting = useRef(false);
   async function act(path: string, payload?: object, onSuccess?: () => void) {
     return run(() => apiClient.post(path, payload), onSuccess, path);
   }
@@ -393,6 +394,7 @@ export function useSessionAction() {
         : typeof body?.message === "string" ? body.message : validation || (typeof body?.title === "string" ? body.title : "The action could not be completed. Check your permissions and station state.");
       notify(path ? sessionActionError(path, message) : message);
     } finally {
+      submitting.current = false;
       setBusy(false);
     }
   }

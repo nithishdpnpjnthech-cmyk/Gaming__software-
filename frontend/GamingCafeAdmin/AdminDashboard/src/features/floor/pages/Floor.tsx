@@ -1,4 +1,5 @@
 import { commands } from "../../../../../src/services/commands";
+import { verifySessionAction } from "../../../../../src/services/session-actions";
 import { apiClient } from "../../../../../src/services/api";
 import { arenaApi } from "../../../services/modulesApi";
 import { useSessionAction } from "../../../services/live";
@@ -29,7 +30,8 @@ import {
 } from "../../../../../shared-ui/src/floor";
 import { ServerLayoutEditor } from "../components/ServerLayoutEditor";
 import { ServerArenaPlan } from "../components/ServerArenaPlan";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { deviceOperationsKeys } from "../../../services/device-operations";
 import { layoutsApi, layoutRows } from "../../../services/layouts";
 import { GroupBooking, floorStatus } from "../components/GroupBooking";
 
@@ -78,7 +80,8 @@ export function Floor({ data }: { data: Cafe }) {
   const openCheckout = useSessionCheckout((s) => s.open);
   const stop = (sessionId: string) => openCheckout([sessionId]);
   const { save, busy: localBusy } = useCafeUpdate();
-  const { act, run, busy: liveBusy } = useSessionAction();
+  const cache = useQueryClient();
+  const { run, busy: liveBusy } = useSessionAction();
   const busy = localBusy || liveBusy;
   const station = data.stations.find((s) => s.id === id);
   const session = activeFor(data, id);
@@ -92,6 +95,7 @@ export function Floor({ data }: { data: Cafe }) {
           deviceId: station.id, commandType: station.locked ? "UNLOCK" : "LOCK",
           reason: "Floor operator action", expirySeconds: 300,
         });
+        void cache.invalidateQueries({ queryKey: deviceOperationsKeys.history });
         const status = result.commandStatus;
         notify(result.errorMessage || (status === "PENDING" ? "Command queued."
           : status === "DISPATCHED" ? "Dispatch attempted. Check command history for the device outcome."
@@ -100,7 +104,12 @@ export function Floor({ data }: { data: Cafe }) {
       }, close);
       return;
     }
-    void act("/sessions/" + session.id + (session.state === "Paused" ? "/resume" : "/pause"), undefined, close);
+    if (!mayManageSessions() || !hasLiveSessionTime(session)) return;
+    const action = session.state === "Paused" ? "resume" : "pause";
+    void run(async () => {
+      await verifySessionAction(session.id, action);
+      return apiClient.post("/sessions/" + session.id + "/" + action);
+    }, close);
   }
 
   const zones = serverLayout.data ? layoutRows(serverLayout.data, data.stations.map(s => s.id)) : data.floorLayout ?? floorLayout(data.stations);

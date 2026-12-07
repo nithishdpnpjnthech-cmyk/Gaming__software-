@@ -23,7 +23,9 @@ public sealed class K01LayoutTests(WebApplicationFactory<Program> factory) : ICl
         using var staff = factory.CreateClient();
         using var anonymous = factory.CreateClient();
         var jwt = factory.Services.GetRequiredService<IJwtTokenService>();
-        var actor = new User { Id = Guid.Parse("00000000-0000-0000-0000-000000000100"), Username = "admin" };
+        using var actorScope = factory.Services.CreateScope();
+        var actorDb = actorScope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+        var actor = await IntegrationTestUser.CreateAsync(actorDb, ct);
         admin.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", jwt.GenerateUserToken(actor, ["ADMIN"], []));
         staff.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", jwt.GenerateUserToken(actor, ["STAFF"], []));
         var device = new Device { DeviceCode = $"LAYOUT-{Guid.NewGuid():N}", DisplayName = "Layout station", RegistrationStatus = "APPROVED" };
@@ -40,6 +42,9 @@ public sealed class K01LayoutTests(WebApplicationFactory<Program> factory) : ICl
         Assert.Equal(HttpStatusCode.Forbidden, (await staff.PostAsJsonAsync(path, create, ct)).StatusCode);
         var first = await GetCreatedId(await admin.PostAsJsonAsync(path, create, ct), ct);
         var second = await GetCreatedId(await admin.PostAsJsonAsync(path, create, ct), ct);
+        Assert.Equal(2, await actorDb.AuditLogs.CountAsync(log =>
+            log.UserId == actor.Id && log.TargetType == "PcLayout" &&
+            (log.TargetId == first || log.TargetId == second), ct));
         var a = await AddStation(first, 1);
         var b = await AddStation(second, 1);
         var overlap = await admin.PostAsJsonAsync($"{path}/{first}/stations",

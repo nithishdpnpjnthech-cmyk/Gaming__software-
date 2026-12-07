@@ -39,7 +39,7 @@ public sealed class StationMigrationTests : IAsyncLifetime
         Assert.True(config.Host is "127.0.0.1" or "localhost");
         Assert.StartsWith("gcms_branch_stage1_test_", config.Database, StringComparison.Ordinal);
         config.Pooling = false;
-        config.SearchPath = $"{_schema},public";
+        config.SearchPath = _schema;
         _db = new NpgsqlConnection(config.ConnectionString);
         await _db.OpenAsync();
         await ExecuteAsync(_db, $"CREATE SCHEMA {_schema};");
@@ -83,7 +83,11 @@ public sealed class StationMigrationTests : IAsyncLifetime
         Assert.Equal(2L, await ScalarAsync(_db, $"SELECT count(*) FROM stations WHERE id IN ('{Retired}', '{Rejected}') AND device_id IS NULL"));
         await ApplyAsync("07_stations_rollback.sql");
         Assert.Equal(snapshot, await SessionSnapshotAsync());
-        Assert.Equal(true, await ScalarAsync(_db, "SELECT to_regclass('stations') IS NULL"));
+        Assert.Equal(true, await ScalarAsync(_db, $"SELECT to_regclass('{_schema}.stations') IS NULL"));
+        Assert.Equal(0L, await ScalarAsync(_db, """
+            SELECT count(*) FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'gaming_sessions' AND column_name = 'station_id'
+            """));
     }
 
     [BranchFoundationFact]

@@ -1,7 +1,15 @@
 import { isAxiosError } from "axios";
 
+type ApiErrorBody = {
+  message?: string;
+  title?: string;
+  detail?: string;
+  errors?: Record<string, string[]>;
+  correlationId?: string;
+};
+
 export function readApiError(error: unknown) {
-  if (!isAxiosError<{ message?: string; correlationId?: string }>(error)) {
+  if (!isAxiosError<ApiErrorBody>(error)) {
     return { message: error instanceof Error ? error.message : "The request failed.", network: false };
   }
   const response = error.response;

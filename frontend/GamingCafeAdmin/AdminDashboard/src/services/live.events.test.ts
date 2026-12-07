@@ -125,3 +125,41 @@ describe("throttle", () => {
     expect(run).toHaveBeenCalledTimes(2);
   });
 });
+
+describe("J01 SignalR command and device invalidation", () => {
+  afterEach(() => vi.useRealTimers());
+
+  it("invalidates command history and device inventory on CommandAcknowledged, DeviceConnected, and reconnect", async () => {
+    vi.useFakeTimers();
+    const handlers = new Map<string, () => void>();
+    const listeners = new Set<(state: string) => void>();
+    const cache = new QueryClient();
+    const invalidate = vi.spyOn(cache, "invalidateQueries");
+    const hub = {
+      state: "Connected",
+      on: (event: string, cb: () => void) => handlers.set(event, cb),
+      off: vi.fn(),
+      start: vi.fn().mockResolvedValue(undefined),
+    } as unknown as HubConnection;
+
+    const stop = subscribeToLiveUpdates(hub, cache, vi.fn(), {
+      subscribe: listener => { listeners.add(listener); return () => listeners.delete(listener); },
+      start: async () => undefined,
+    });
+
+    handlers.get("CommandAcknowledged")?.();
+    vi.advanceTimersByTime(1100);
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: deviceOperationsKeys.history });
+
+    handlers.get("DeviceConnected")?.();
+    vi.advanceTimersByTime(1100);
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: deviceOperationsKeys.devices });
+
+    invalidate.mockClear();
+    listeners.forEach(l => l("Reconnecting"));
+    listeners.forEach(l => l("Connected"));
+    vi.advanceTimersByTime(1100);
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: deviceOperationsKeys.history });
+    stop();
+  });
+});
