@@ -18,6 +18,7 @@ type PresenceFilter = "ALL" | "ONLINE" | "OFFLINE";
 type SessionFilter = "" | "WITH_SESSION" | "ACTIVE" | "PAUSED" | "CREATED" | "NO_SESSION";
 
 const unsupported = "Not supported by the server yet";
+const unresolvedCommandStatuses = new Set(["PENDING", "DISPATCHED", "ACKNOWLEDGED", "SCHEDULED"]);
 const time = (value?: string | null) => value ? new Date(value).toLocaleString() : "Unavailable";
 const presence = (device: Device) => device.isOnline ? "Online" : "Offline";
 const searchDevice = (device: Device | PendingDevice, term: string, session?: GamingSession) => {
@@ -182,7 +183,7 @@ function CommandEvidence({ command }: { command: CommandEvidenceFields }) {
   </details>;
 }
 
-export function HistoryTable({ history }: { history: DeviceCommand[] }) {
+export function HistoryTable({ history, deviceName }: { history: DeviceCommand[]; deviceName?: string }) {
   if (!history.length) return <EmptyState title="No command history" detail="Command results will appear here." />;
   return <DataTable rows={history} columns={[
     { label: "Device", value: () => deviceName || "Unavailable" },
@@ -563,7 +564,6 @@ export function RemoteCommands() {
   const dispatching = useRef(false);
   const canManage = useCanManage();
   const cache = useQueryClient();
-  const notify = useToasts(s => s.notify);
   const historyDevice = selected.length === 1 ? selected[0] : "";
   const history = useHistory(historyDevice, true, result.find(row => row.deviceId === historyDevice));
   const audit = useQuery({ queryKey: keys.audit, queryFn: () => devices.auditLog(100), enabled: canManage && tab === "Activity", retry: false });

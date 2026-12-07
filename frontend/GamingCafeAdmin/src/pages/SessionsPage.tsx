@@ -247,7 +247,7 @@ export const SessionsPage: React.FC = () => {
     void runSessionAction(async () => {
       await verifySessionAction(session.id, action);
       return apiClient.post('/sessions/' + session.id + '/' + action, undefined);
-    });
+    }, undefined, '/sessions/' + session.id + '/' + action);
   };
 
   const handleEndSession = (sessionId: string) => {
@@ -257,7 +257,7 @@ export const SessionsPage: React.FC = () => {
     void runSessionAction(async () => {
       await verifySessionAction(sessionId, 'end');
       return apiClient.post('/sessions/' + sessionId + '/end', undefined);
-    });
+    }, undefined, '/sessions/' + sessionId + '/end');
   };
 
   const handleManualExtend = (e: React.FormEvent) => {
@@ -361,6 +361,9 @@ export const SessionsPage: React.FC = () => {
         {visibleStations.map(([id, { device, session }]) => {
           const isOccupied = !!session;
           const isPaused = session?.sessionStatus === 'PAUSED';
+          const canResume = activeQuery.isSuccess && canActOnSession(session, 'resume');
+          const canPause = activeQuery.isSuccess && canActOnSession(session, 'pause');
+          const canExtend = activeQuery.isSuccess && canActOnSession(session, 'extend');
           const deadline = session?.deadline ?? NaN;
           const paused = isPaused && typeof session?.remainingSeconds === 'number' && Number.isFinite(session.remainingSeconds)
             ? session.remainingSeconds * 1000 : undefined;

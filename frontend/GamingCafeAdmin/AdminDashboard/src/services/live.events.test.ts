@@ -3,6 +3,7 @@ import { seed } from "../test-fixtures/cafe";
 import { QueryClient } from "@tanstack/react-query";
 import type { HubConnection } from "@microsoft/signalr";
 import { applyActiveSessions, applyHeartbeat, refreshEvents, subscribeToLiveUpdates, throttle } from "./live";
+import { deviceOperationsKeys } from "./device-operations";
 import type { Cafe } from "../types";
 
 vi.mock("../../../src/services/api", () => ({ apiClient: { get: vi.fn() }, API_BASE: "https://test.invalid" }));
