@@ -100,16 +100,80 @@ public class TenAgentConcurrencyTests(WebApplicationFactory<Program> factory)
             Assert.All(hbWave2, ack => Assert.True(ack.Accepted));
 
             // Verify all 10 devices persisted online with 2 heartbeats each
-            using var verifyScope = factory.Services.CreateScope();
-            var db = verifyScope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
-            var ids = devices.Select(d => d.Id).ToList();
-            var persistedCount = await db.DeviceHeartbeats.CountAsync(h => ids.Contains(h.DeviceId), ct);
-            Assert.Equal(agentCount * 2, persistedCount);
+            using (var verifyScope = factory.Services.CreateScope())
+            {
+                var db = verifyScope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+                var ids = devices.Select(d => d.Id).ToList();
+                var persistedCount = await db.DeviceHeartbeats.CountAsync(h => ids.Contains(h.DeviceId), ct);
+                Assert.Equal(agentCount * 2, persistedCount);
+            }
+
+            // Concurrent sessions across all 10 authenticated Agents: start -> pause -> resume -> extend -> end
+            using var rateScope = factory.Services.CreateScope();
+            var rateDb = rateScope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+            var taxSetting = await rateDb.SystemSettings.FirstOrDefaultAsync(s => s.SettingKey == "billing.tax_percent", ct);
+            if (taxSetting == null)
+            {
+                rateDb.SystemSettings.Add(new SystemSetting { SettingKey = "billing.tax_percent", SettingValue = "18" });
+            }
+            else
+            {
+                taxSetting.SettingValue = "18";
+            }
+            await rateDb.SaveChangesAsync(ct);
+            if (!await rateDb.SessionRates.AnyAsync(r => r.IsActive, ct))
+            {
+                rateDb.SessionRates.Add(new SessionRate { Name = $"Sim10Rate-{Guid.NewGuid():N}"[..20], HourlyRate = 100m, IsActive = true });
+                await rateDb.SaveChangesAsync(ct);
+            }
+
+            var sessionIds = new List<Guid>(agentCount);
+            for (int i = 0; i < agentCount; i++)
+            {
+                var startResp = await admin.PostAsJsonAsync("/api/sessions/start", new
+                {
+                    deviceId = devices[i].Id,
+                    customerName = $"SimPlayer-{i + 1}",
+                    pricingType = "HOURLY",
+                    durationMinutes = 60,
+                    paymentMethod = "CASH"
+                }, ct);
+                var startBody = await startResp.Content.ReadAsStringAsync(ct);
+                Assert.True(startResp.StatusCode == HttpStatusCode.OK, $"StartSession failed: {startResp.StatusCode} {startBody}");
+                var started = System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>(startBody);
+                sessionIds.Add(started.GetProperty("id").GetGuid());
+            }
+
+            var pauseResps = await Task.WhenAll(sessionIds.Select(sid => admin.PostAsync($"/api/sessions/{sid}/pause", null, ct)));
+            Assert.All(pauseResps, r => Assert.Equal(HttpStatusCode.OK, r.StatusCode));
+
+            var resumeResps = await Task.WhenAll(sessionIds.Select(sid => admin.PostAsync($"/api/sessions/{sid}/resume", null, ct)));
+            Assert.All(resumeResps, r => Assert.Equal(HttpStatusCode.OK, r.StatusCode));
+
+            var extendResps = await Task.WhenAll(sessionIds.Select(sid => admin.PostAsJsonAsync($"/api/sessions/{sid}/extend", new { additionalMinutes = 30, paymentMethod = "CASH" }, ct)));
+            foreach (var r in extendResps)
+            {
+                var body = await r.Content.ReadAsStringAsync(ct);
+                Assert.True(r.StatusCode == HttpStatusCode.OK, $"Extend failed: {r.StatusCode} {body}");
+            }
+
+            var endResps = await Task.WhenAll(sessionIds.Select(sid => admin.PostAsync($"/api/sessions/{sid}/end", null, ct)));
+            Assert.All(endResps, r => Assert.Equal(HttpStatusCode.OK, r.StatusCode));
+
+            using var finalScope = factory.Services.CreateScope();
+            var finalDb = finalScope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+            var completedCount = await finalDb.GamingSessions.CountAsync(s => sessionIds.Contains(s.Id) && s.SessionStatus == "COMPLETED", ct);
+            var invoiceCount = await finalDb.SessionInvoices.CountAsync(i => sessionIds.Contains(i.SessionId), ct);
+            Assert.Equal(agentCount, completedCount);
+            Assert.True(invoiceCount >= agentCount * 2, $"Expected >= {agentCount * 2} invoices across 10 started+extended sessions, got {invoiceCount}.");
         }
         finally
         {
             foreach (var d in devices)
+            {
                 await d.Hub.DisposeAsync();
+                await admin.PostAsync($"/api/devices/approvals/{d.Id}/revoke", null, CancellationToken.None);
+            }
         }
     }
 }

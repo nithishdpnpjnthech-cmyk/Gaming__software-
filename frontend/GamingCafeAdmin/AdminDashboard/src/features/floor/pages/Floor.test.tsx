@@ -1,9 +1,11 @@
-import { act, fireEvent, getNodeText, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, getNodeText, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { AxiosError } from "axios";
-import { MemoryRouter } from "react-router-dom";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { devices } from "../../../../../src/services/devices";
+import { commands } from "../../../../../src/services/commands";
+import { useAuth, useToasts } from "../../../../../shared-ui/src/store";
 import type { Device } from "../../../../../src/types";
 import { DeviceApproval, PendingPcReviewPanel } from "../../device-operations";
 import { seed } from "../../../mock-data/cafe";
@@ -17,6 +19,7 @@ vi.mock("../../../../../src/contexts/AuthContext", () => ({
 vi.mock("../../../../../src/services/devices", () => ({
   devices: { list: vi.fn(), pending: vi.fn(), review: vi.fn() },
 }));
+vi.mock("../../../../../src/services/commands", () => ({ commands: { dispatch: vi.fn() } }));
 
 const registered = "2026-12-02T03:00:00Z";
 const lastSeen = "2026-12-03T05:00:00Z";
@@ -36,6 +39,84 @@ function statusError(status: number) {
     status, statusText: "Review failed", headers: {}, config: {} as never, data: {},
   });
 }
+
+describe("Floor operational entry points", () => {
+  function showStation(active: boolean) {
+    const cafe = seed();
+    const station = { ...cafe.stations[0], status: active ? "In Use" as const : "Available" as const, locked: false };
+    cafe.stations = [station];
+    cafe.sessions = active ? [{ ...cafe.sessions[0], station: station.id, state: "Active", awaitingCheckout: false, ends: Date.now() + 60_000 }] : [];
+    const cache = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(<QueryClientProvider client={cache}>
+      <MemoryRouter initialEntries={[`/floor/${station.id}`]}>
+        <Routes><Route path="/floor/:stationId" element={<Floor data={cafe} />} /></Routes>
+      </MemoryRouter>
+    </QueryClientProvider>);
+    return station;
+  }
+
+  beforeEach(() => {
+    vi.resetAllMocks();
+    vi.stubGlobal("matchMedia", () => ({
+      matches: true, addListener: vi.fn(), removeListener: vi.fn(), addEventListener: vi.fn(), removeEventListener: vi.fn(),
+    }));
+    useAuth.getState().signIn("operator", "Manager");
+    useToasts.setState({ messages: [] });
+  });
+
+  afterEach(() => {
+    cleanup();
+    useAuth.getState().signOut();
+    useToasts.setState({ messages: [] });
+    vi.unstubAllGlobals();
+  });
+
+  it("shows Start session on an available station only for a permitted role", () => {
+    showStation(false);
+    const details = within(screen.getByRole("complementary", { name: "Station details" }));
+    expect(details.getByRole("button", { name: "Start session" })).toBeInTheDocument();
+    act(() => useAuth.getState().signIn("operator", "Cashier"));
+    expect(details.queryByRole("button", { name: "Start session" })).not.toBeInTheDocument();
+  });
+
+  it("hides lock controls from cashiers without hiding session actions", () => {
+    showStation(true);
+    const details = within(screen.getByRole("complementary", { name: "Station details" }));
+    expect(details.getByRole("button", { name: "Lock" })).toBeInTheDocument();
+    act(() => useAuth.getState().signIn("operator", "Cashier"));
+    expect(details.queryByRole("button", { name: "Lock" })).not.toBeInTheDocument();
+    expect(details.getByRole("button", { name: "End session" })).toBeInTheDocument();
+  });
+
+  it.each([
+    ["FAILED", "The agent could not apply the lock.", "The agent could not apply the lock."],
+    ["DISPATCHED", undefined, "Dispatch attempted. Check command history for the device outcome."],
+  ])("shows the server outcome for a resolved %s dispatch", async (commandStatus, errorMessage, feedback) => {
+    const station = showStation(true);
+    vi.mocked(commands.dispatch).mockResolvedValue({
+      commandId: "command-1", deviceId: station.id, commandType: "LOCK", commandStatus: commandStatus!,
+      requestedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 30_000).toISOString(), errorMessage,
+    });
+    const details = within(screen.getByRole("complementary", { name: "Station details" }));
+    fireEvent.click(details.getByRole("button", { name: "Lock" }));
+    await waitFor(() => expect(useToasts.getState().messages.map(message => message.text)).toEqual([feedback]));
+    expect(commands.dispatch).toHaveBeenCalledTimes(1);
+    expect(details.getByRole("button", { name: "Lock" })).toBeInTheDocument();
+  });
+
+  it("shows the server rejection without changing the station state", async () => {
+    showStation(true);
+    const error = new AxiosError("Rejected", undefined, undefined, undefined, {
+      status: 400, statusText: "Bad Request", headers: {}, config: {} as never, data: { message: "Station no longer approved." },
+    });
+    vi.mocked(commands.dispatch).mockRejectedValue(error);
+    const details = within(screen.getByRole("complementary", { name: "Station details" }));
+    fireEvent.click(details.getByRole("button", { name: "Lock" }));
+    await waitFor(() => expect(useToasts.getState().messages.map(message => message.text)).toEqual(["Station no longer approved."]));
+    expect(commands.dispatch).toHaveBeenCalledTimes(1);
+    expect(details.getByRole("button", { name: "Lock" })).toBeInTheDocument();
+  });
+});
 
 describe("Live floor pending PC reviews", () => {
   beforeEach(() => {

@@ -12,6 +12,14 @@ internal static partial class DatabaseTargetGuard
     [GeneratedRegex("^[A-Za-z0-9_]+$", RegexOptions.CultureInvariant)]
     private static partial Regex SafeDatabaseIdentifierRegex();
 
+    public static void ValidateApplicationConnection(NpgsqlConnectionStringBuilder settings)
+    {
+        if (string.IsNullOrWhiteSpace(settings.Host) || string.IsNullOrWhiteSpace(settings.Username) ||
+            string.IsNullOrWhiteSpace(settings.Database) || settings.Port is < 1 or > 65535)
+            throw new InvalidOperationException("ConnectionStrings:DefaultConnection must explicitly specify a PostgreSQL host, database and username, with a valid port.");
+        ValidateTargetDatabaseName(settings.Database, allowSourceDatabase: true);
+    }
+
     public static string ValidateTargetDatabaseName(string? databaseName, bool allowSourceDatabase = false)
     {
         if (string.IsNullOrWhiteSpace(databaseName))
@@ -85,6 +93,8 @@ internal static partial class DatabaseTargetGuard
             throw new InvalidOperationException("GAMINGCAFE_MIGRATIONS_CONNECTION must specify a database host.");
         if (string.IsNullOrWhiteSpace(builder.Username))
             throw new InvalidOperationException("GAMINGCAFE_MIGRATIONS_CONNECTION must specify a database username.");
+        if (builder.Port is < 1 or > 65535)
+            throw new InvalidOperationException("GAMINGCAFE_MIGRATIONS_CONNECTION must specify a valid port (1-65535).");
 
         var actualDb = ValidateTargetDatabaseName(builder.Database, allowSourceDatabase);
 

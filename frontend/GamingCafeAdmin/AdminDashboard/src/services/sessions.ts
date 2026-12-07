@@ -1,5 +1,5 @@
 import { useAuth } from "../../../shared-ui/src/store";
-import { roles } from "../../../shared-ui/src/types";
+import { roles, type Role } from "../../../shared-ui/src/types";
 import type { Cafe, Session, Invoice } from "../types";
 import {
   minute,
@@ -13,6 +13,7 @@ import {
 export { minute };
 export const activeFor = (data: Cafe, station: string) =>
   data.sessions.find((s) => s.station === station && s.state !== "Ended");
+export const mayStartSession = (role?: Role) => role === "Owner" || role === "Manager";
 export const mayManageSessions = () => {
   const role = useAuth.getState().user?.role;
   return !!role && roles.includes(role);

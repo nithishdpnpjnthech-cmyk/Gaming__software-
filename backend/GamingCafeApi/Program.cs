@@ -110,6 +110,7 @@ if (!useInMemory)
     try
     {
         var databaseSettings = new NpgsqlConnectionStringBuilder(connectionString);
+        DatabaseTargetGuard.ValidateApplicationConnection(databaseSettings);
         if (builder.Environment.IsProduction() && databaseSettings.SslMode != SslMode.VerifyFull)
             throw new InvalidOperationException("Production PostgreSQL connections require SSL Mode=VerifyFull.");
     }

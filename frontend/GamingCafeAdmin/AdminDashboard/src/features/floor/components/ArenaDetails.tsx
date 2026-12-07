@@ -34,7 +34,8 @@ interface Props {
   onClose: () => void;
   onRemove: (id: string) => void;
   onBook: () => void;
-  onStart: (member: string, mode: "Prepaid" | "Postpaid") => void;
+  onStart?: (member: string, mode: "Prepaid" | "Postpaid") => void;
+  canDispatchCommands: boolean;
   onAction: (action: "extend" | "transfer" | "message" | "end") => void;
   onChange: (op: "pause" | "lock") => void;
   onStatus: () => void;
@@ -196,7 +197,7 @@ function Available({
         >
           Book station
         </button>
-      ) : (
+      ) : props.onStart && (
         <>
           <FormField label="Find a member">
             <input
@@ -250,7 +251,7 @@ function Available({
           <button
             className="primary"
             disabled={props.busy || !props.selection.ids.length}
-            onClick={() => props.onStart(member, mode)}
+            onClick={() => props.onStart?.(member, mode)}
           >
             Start session
           </button>
@@ -365,13 +366,13 @@ function Live({ item, props }: { item: ArenaStation; props: Props }) {
         >
           {session.state === "Paused" ? "Resume" : "Pause"}
         </button>
-        <button
+        {props.canDispatchCommands && <button
           className="secondary"
           disabled={props.busy || session.awaitingCheckout}
           onClick={() => props.onChange("lock")}
         >
           {item.locked ? "Unlock" : "Lock"}
-        </button>
+        </button>}
         <button className="primary" onClick={() => props.onAction("end")}>
           End session
         </button>

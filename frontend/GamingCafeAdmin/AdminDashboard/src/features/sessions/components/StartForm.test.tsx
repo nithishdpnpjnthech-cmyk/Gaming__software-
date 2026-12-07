@@ -25,4 +25,19 @@ describe("session start pricing", () => {
     await waitFor(() => expect(screen.getByRole("button", { name: "Start session" })).toBeDisabled());
     expect(vi.mocked(apiClient.get).mock.calls.filter(([path]) => path === "/sessions/calculate-price")).toHaveLength(1);
   });
+
+  it("blocks the shared quick-start and Floor form when a device has a scheduled power command", async () => {
+    vi.mocked(apiClient.get).mockImplementation(async (path: string) => {
+      if (path === "/devices/pc-1") return { data: { id: "pc-1", registrationStatus: "APPROVED", isOnline: true, isMaintenance: false } };
+      if (path === "/devices/commands/pc-1") return { data: [{ deviceId: "pc-1", commandType: "SHUTDOWN", commandStatus: "SCHEDULED" }] };
+      if (path === "/sessions/calculate-price") return { data: { totalAmount: 100 } };
+      return { data: [] };
+    });
+    const cafe = seed();
+    cafe.stations = [{ id: "pc-1", name: "PC 1", type: "PC", status: "Available" }];
+    cafe.sessions = [];
+    render(<QueryClientProvider client={new QueryClient()}><MemoryRouter><StartForm data={cafe} close={() => {}} /></MemoryRouter></QueryClientProvider>);
+    expect(await screen.findByText(/SHUTDOWN command is SCHEDULED/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Start session" })).toBeDisabled();
+  });
 });

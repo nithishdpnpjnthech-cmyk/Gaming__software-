@@ -54,6 +54,7 @@ public sealed class StationMigrationTests : IAsyncLifetime
         // Apply the actual migration SQL to this disposable scratch schema.
         foreach (var operation in new K01LayoutsAndTelemetry().UpOperations.OfType<SqlOperation>())
             await ExecuteAsync(_db, operation.Sql);
+        await ExecuteAsync(_db, PostgreSqlMigrationSql.Load("GamingCafe.Api.Database.Migrations.16_auth_refresh_and_branch_scope.sql"));
     }
 
     public async Task DisposeAsync()
