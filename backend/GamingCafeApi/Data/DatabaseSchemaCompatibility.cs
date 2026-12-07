@@ -16,8 +16,9 @@ public sealed class DatabaseSchemaCompatibility(GamingCafeDbContext db, IHostEnv
         {
             if (!db.Database.IsNpgsql() || !await db.Database.CanConnectAsync(ct))
                 return new(false, "PostgreSQL is unavailable or not configured.");
-            if ((await db.Database.GetPendingMigrationsAsync(ct)).Any())
-                return new(false, "Database migrations are pending. Back up and rehearse the approved upgrade before applying migrations.");
+            var pending = (await db.Database.GetPendingMigrationsAsync(ct)).ToArray();
+            if (pending.Length > 0)
+                return new(false, PendingMigrationMessage(db.Database.GetDbConnection().Database, pending));
             await db.Database.OpenConnectionAsync(ct);
             try
             {
@@ -88,6 +89,16 @@ public sealed class DatabaseSchemaCompatibility(GamingCafeDbContext db, IHostEnv
             logger.LogError("Database schema compatibility verification failed ({ErrorType}); inspect database connectivity and migration state.", ex.GetType().Name);
             return new(false, "Database schema compatibility could not be verified. Check database access, migration history and schema before starting the server.");
         }
+    }
+
+    internal static string PendingMigrationMessage(string? database, IReadOnlyCollection<string> pending)
+    {
+        string safeDatabase;
+        try { safeDatabase = DatabaseTargetGuard.ValidateTargetDatabaseName(database, allowSourceDatabase: true); }
+        catch (InvalidOperationException) { safeDatabase = "<unavailable>"; }
+        return $"Database schema validation failed.\nDatabase: {safeDatabase}\nPending migrations:\n" +
+            string.Join("\n", pending.Select(id => $"- {id}")) +
+            "\nBack up the database, review and rehearse the migration script, then apply the approved upgrade and restart.";
     }
 }
 

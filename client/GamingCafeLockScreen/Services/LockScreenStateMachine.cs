@@ -130,6 +130,22 @@ public class LockScreenStateMachine
                 }
                 catch (JsonException) { return false; }
 
+            case "PLAYER_MESSAGE":
+                try
+                {
+                    using var doc = JsonDocument.Parse(message.PayloadJson ?? "");
+                    if (!doc.RootElement.TryGetProperty("message", out var msgEl) || msgEl.ValueKind != JsonValueKind.String)
+                        return false;
+                    var raw = msgEl.GetString()?.Trim();
+                    if (string.IsNullOrWhiteSpace(raw)) return false;
+                    var sanitized = new string(raw.Select(c => char.IsControl(c) ? ' ' : c).ToArray()).Trim();
+                    if (string.IsNullOrWhiteSpace(sanitized)) return false;
+                    if (sanitized.Length > 500) sanitized = sanitized[..500];
+                    NotificationMessage = $"Counter message: {sanitized}";
+                    return true;
+                }
+                catch (JsonException) { return false; }
+
             case "LOCK":
                 _entitlementDeadline = null;
                 _administrativeLock = HasAdministrativeLock(message.PayloadJson) || _administrativeLock;

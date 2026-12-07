@@ -1,10 +1,29 @@
 using FluentAssertions;
 using GamingCafe.Api.Data;
+using Npgsql;
 
 namespace GamingCafe.Api.Tests;
 
 public class DatabaseTargetGuardTests
 {
+    [Fact]
+    public void ApplicationConnection_RequiresExplicitTargetAndUsername()
+    {
+        Action missing = () => DatabaseTargetGuard.ValidateApplicationConnection(new NpgsqlConnectionStringBuilder("Host=localhost;Database=cafe"));
+        missing.Should().Throw<InvalidOperationException>().WithMessage("*ConnectionStrings:DefaultConnection*");
+        Action valid = () => DatabaseTargetGuard.ValidateApplicationConnection(new NpgsqlConnectionStringBuilder("Host=localhost;Database=cafe;Username=operator"));
+        valid.Should().NotThrow();
+    }
+    [Fact]
+    public void PendingMigrationDiagnostic_IdentifiesDatabaseAndMigrationsWithoutLeakingConnectionDetails()
+    {
+        var message = DatabaseSchemaCompatibility.PendingMigrationMessage("cafe_test", ["20261206170000_DeviceSessionRevision", "20261206180000_SessionTransferEvent"]);
+        message.Should().Contain("Database: cafe_test").And.Contain("20261206170000_DeviceSessionRevision")
+            .And.Contain("20261206180000_SessionTransferEvent").And.Contain("Back up");
+        DatabaseSchemaCompatibility.PendingMigrationMessage("Password=secret", ["migration"])
+            .Should().NotContain("secret").And.Contain("<unavailable>");
+    }
+
     [Fact]
     public void MissingDatabaseName_IsRejected()
     {

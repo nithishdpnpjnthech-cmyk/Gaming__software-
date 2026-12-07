@@ -548,6 +548,9 @@ public class AgentHub : Hub, IAgentHubServer
         {
             _logger.LogWarning("Command ack rejected: Authenticated ID {AuthId} does not match payload {PayloadId}",
                 deviceIdClaim, ack.DeviceId);
+            if (Guid.TryParse(deviceIdClaim, out var authenticatedDevice) && await GetAuthorizedDeviceAsync(authenticatedDevice) is not null)
+                await _logRepo.AddSecurityEventAsync(new SecurityEvent { DeviceId = authenticatedDevice,
+                    EventType = "COMMAND_ACK_IDENTITY_MISMATCH", Outcome = "DENIED", Details = $"Command {ack.CommandId} acknowledgement identity mismatch." });
             throw new HubException("Command acknowledgement was not accepted.");
         }
 
@@ -559,6 +562,8 @@ public class AgentHub : Hub, IAgentHubServer
         if (!await _commandService.AcknowledgeCommandAsync(ack))
         {
             _logger.LogWarning("Rejected invalid command acknowledgement for {CommandId}.", ack.CommandId);
+            await _logRepo.AddSecurityEventAsync(new SecurityEvent { DeviceId = deviceId,
+                EventType = "COMMAND_ACK_REJECTED", Outcome = "DENIED", Details = $"Command {ack.CommandId} acknowledgement rejected." });
             return;
         }
 

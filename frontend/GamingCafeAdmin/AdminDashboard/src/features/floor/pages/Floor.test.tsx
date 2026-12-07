@@ -79,6 +79,15 @@ describe("Floor operational entry points", () => {
     expect(details.queryByRole("button", { name: "Start session" })).not.toBeInTheDocument();
   });
 
+  it("hides lock controls from cashiers without hiding session actions", () => {
+    showStation(true);
+    const details = within(screen.getByRole("complementary", { name: "Station details" }));
+    expect(details.getByRole("button", { name: "Lock" })).toBeInTheDocument();
+    act(() => useAuth.getState().signIn("operator", "Cashier"));
+    expect(details.queryByRole("button", { name: "Lock" })).not.toBeInTheDocument();
+    expect(details.getByRole("button", { name: "End session" })).toBeInTheDocument();
+  });
+
   it.each([
     ["FAILED", "The agent could not apply the lock.", "The agent could not apply the lock."],
     ["DISPATCHED", undefined, "Dispatch attempted. Check command history for the device outcome."],

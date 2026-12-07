@@ -40,6 +40,11 @@ export function shouldPollCommand(status: string, expiresAt: string, now = Date.
 
 export function commandDispatchNotice(type: string, status?: string | null, message?: string | null) {
   if (status === "FAILED") return message || "Command dispatch failed.";
+  if (status === "UNKNOWN") return message || "Command outcome is unknown.";
+  if (status === "SCHEDULED") return message || "Command accepted; physical completion is unconfirmed.";
+  if (status === "EXPIRED") return message || "Command expired.";
+  if (status === "REJECTED") return message || "Command was rejected.";
+  if (status === "UNSUPPORTED") return message || "Command is unsupported on this device.";
   if (status === "PENDING") return "Device offline; command queued until the agent reconnects.";
   if (type === "WAKE" && status === "DISPATCHED") return "Wake packet sent; waiting for the device to reconnect.";
   if (status === "SUCCEEDED") return "Command completed.";

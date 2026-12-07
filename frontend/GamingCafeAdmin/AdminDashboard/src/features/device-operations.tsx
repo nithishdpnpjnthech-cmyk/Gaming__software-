@@ -138,7 +138,7 @@ function CommandEvidence({ command }: { command: CommandEvidenceFields }) {
   </details>;
 }
 
-function HistoryTable({ history }: { history: DeviceCommand[] }) {
+export function HistoryTable({ history }: { history: DeviceCommand[] }) {
   if (!history.length) return <EmptyState title="No command history" detail="Command results will appear here." />;
   return <DataTable rows={history} columns={[
     { label: "Command", value: command => command.commandType },
@@ -165,8 +165,8 @@ function useHistory(id: string, poll = true) {
     enabled: !!id,
     queryFn: () => commands.history(id),
     retry: false,
-    refetchInterval: query => refresh || query.state.data?.some(command =>
-      shouldPollCommand(command.commandStatus, command.expiresAt)) ? 3000 : false,
+    refetchInterval: query => poll && query.state.data?.some(command =>
+      shouldPollCommand(command.commandStatus, command.expiresAt)) ? commandHistoryIntervalMs : false,
   });
 }
 
@@ -482,6 +482,7 @@ function DispatchTargetStatus({ row, poll }: { row: DispatchRow; poll: boolean }
 }
 
 export function RemoteCommands() {
+  const notify = useToasts(s => s.notify);
   const inventory = useDevices();
   const [params] = useSearchParams();
   const preselect = params.get("device") ?? "";
