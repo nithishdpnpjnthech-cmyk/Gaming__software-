@@ -66,9 +66,12 @@ public sealed class SessionOperationIdempotencyTests
         Assert.Equal(80, Session(await SendAsync(client, $"{session.Id}/extend", null,
             new ExtendSessionRequestDto { AdditionalMinutes = 5 })).AllocatedDurationMinutes);
         var endKey = Key();
-        var end = await SendAsync(client, $"{session.Id}/end", endKey);
+        var ends = await Task.WhenAll(
+            SendAsync(client, $"{session.Id}/end", endKey),
+            SendAsync(parallelClient, $"{session.Id}/end?reason=ADMIN_ENDED", endKey));
+        var end = ends[0];
         Assert.Equal("COMPLETED", Session(end).SessionStatus);
-        Assert.Equal(end, await SendAsync(parallelClient, $"{session.Id}/end?reason=ADMIN_ENDED", endKey));
+        Assert.Equal(end, ends[1]);
         Assert.Equal(HttpStatusCode.Conflict,
             (await SendAsync(parallelClient, $"{session.Id}/end?reason=OTHER", endKey)).Status);
 
@@ -85,12 +88,18 @@ public sealed class SessionOperationIdempotencyTests
         using var retry = CreateClient(restarted, _admin);
         Assert.Equal(starts[0], await SendAsync(retry, "start", startKey, start));
         Assert.Equal(extends[0], await SendAsync(retry, $"{session.Id}/extend", extendKey, extension));
+        Assert.Equal(end, await SendAsync(retry, $"{session.Id}/end", endKey));
+        Assert.Equal(cancel, await SendAsync(retry, $"{cancelSession.Id}/cancel", cancelKey));
 
         using var scope = restarted.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
         Assert.Equal(1, await db.GamingSessions.CountAsync(x => x.DeviceId == device));
         Assert.Equal(80, (await db.GamingSessions.FindAsync(session.Id))!.AllocatedDurationMinutes);
         Assert.Equal(3, await db.SessionInvoices.CountAsync(x => x.SessionId == session.Id));
+        var finalization = await db.Set<SessionInvoiceFinalization>().SingleAsync(x => x.SessionId == session.Id);
+        Assert.Equal(await db.SessionInvoices.Where(x => x.SessionId == session.Id).OrderBy(x => x.Id).Select(x => x.Id).ToArrayAsync(),
+            finalization.InvoiceIds);
+        Assert.Equal("CANCELLED", (await db.Set<SessionInvoiceFinalization>().SingleAsync(x => x.SessionId == cancelSession.Id)).TerminalStatus);
         Assert.Equal(2, await db.SessionEvents.CountAsync(x => x.SessionId == session.Id && x.EventType == "EXTENSION_APPROVED"));
         Assert.Equal(2, await db.AuditLogs.CountAsync(x => x.TargetId == session.Id && x.Action == "SESSION_EXTENDED"));
         Assert.Equal(6, await db.AuditLogs.CountAsync(x => x.TargetId == session.Id && x.TargetType == "GamingSession"));
@@ -203,10 +212,11 @@ public sealed class SessionOperationIdempotencyTests
         var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
         const string startKey = "task3-force-start-failure";
         const string extendKey = "task3-force-extend-failure";
+        const string endKey = "task6-force-end-failure";
         await db.Database.ExecuteSqlRawAsync("""
             CREATE FUNCTION abort_task3_test() RETURNS trigger LANGUAGE plpgsql AS $$
             BEGIN
-              IF NEW.idempotency_key IN ('task3-force-start-failure', 'task3-force-extend-failure') THEN
+              IF NEW.idempotency_key IN ('task3-force-start-failure', 'task3-force-extend-failure', 'task6-force-end-failure') THEN
                 RAISE EXCEPTION 'Task 3 synthetic deferred commit failure';
               END IF;
               RETURN NEW;
@@ -231,6 +241,10 @@ public sealed class SessionOperationIdempotencyTests
             Assert.Equal(1, await db.SessionInvoices.CountAsync(x => x.SessionId == session.Id));
             Assert.Equal(2, await db.SessionEvents.CountAsync(x => x.SessionId == session.Id));
             Assert.Equal(1, await db.AuditLogs.CountAsync(x => x.TargetId == session.Id));
+            Assert.Equal(HttpStatusCode.InternalServerError, (await SendAsync(client, $"{session.Id}/end", endKey)).Status);
+            Assert.Equal("ACTIVE", await db.GamingSessions.Where(x => x.Id == session.Id).Select(x => x.SessionStatus).SingleAsync());
+            Assert.False(await db.Set<SessionInvoiceFinalization>().AnyAsync(x => x.SessionId == session.Id));
+            Assert.False(await db.DeviceCommands.AnyAsync(x => x.CompletionSessionId == session.Id));
             Assert.Equal(0, await db.Set<SessionOperation>().CountAsync(x => x.CallerId == _admin.Id));
         }
         finally
@@ -241,9 +255,12 @@ public sealed class SessionOperationIdempotencyTests
         Assert.Equal(80, Session(await SendAsync(client, $"{session.Id}/extend", extendKey,
             new ExtendSessionRequestDto { AdditionalMinutes = 20 })).AllocatedDurationMinutes);
         Assert.Equal(2, await db.SessionInvoices.CountAsync(x => x.SessionId == session.Id));
-        Session(await SendAsync(client, $"{session.Id}/end", null));
+        var end = await SendAsync(client, $"{session.Id}/end", endKey);
+        Session(end);
+        Assert.Equal(end, await SendAsync(client, $"{session.Id}/end", endKey));
+        Assert.Single(await db.Set<SessionInvoiceFinalization>().Where(x => x.SessionId == session.Id).ToListAsync());
         Session(await SendAsync(client, "start", startKey, StartBody(device)));
-        Assert.Equal(2, await db.Set<SessionOperation>().CountAsync(x => x.CallerId == _admin.Id));
+        Assert.Equal(3, await db.Set<SessionOperation>().CountAsync(x => x.CallerId == _admin.Id));
     }
 
     private WebApplicationFactory<Program> CreateHost()

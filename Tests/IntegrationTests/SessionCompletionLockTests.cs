@@ -1,4 +1,6 @@
 using System.Collections.Concurrent;
+using System.Net;
+using System.Net.Http.Json;
 using GamingCafe.Api.Authentication;
 using GamingCafe.Api.BackgroundServices;
 using GamingCafe.Api.Data;
@@ -105,6 +107,8 @@ public sealed class SessionCompletionLockTests : IAsyncLifetime
         }));
         Assert.Equal("UNKNOWN", (await ReadCommandAsync(session.Id)).CommandStatus);
         var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+        var finalization = await db.Set<SessionInvoiceFinalization>().SingleAsync(f => f.SessionId == session.Id);
+        Assert.Equal(offline.Id, finalization.CorrelationId);
         Assert.Equal(1, await db.SessionInvoices.CountAsync(i => i.SessionId == session.Id));
         Assert.Equal(0, await db.SessionPayments.CountAsync(p => p.SessionId == session.Id));
         Assert.Equal(1, await db.SessionEvents.CountAsync(e => e.SessionId == session.Id && e.EventType == "SESSION_TERMINATED"));
@@ -187,7 +191,7 @@ public sealed class SessionCompletionLockTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task CompetingExpiryAndEndEnqueueOnceAndExhaustionIsVisible()
+    public async Task CompetingExpiryEndAndCancellationFinalizeOnceAndExhaustionIsVisible()
     {
         var session = await StartAsync();
         using var scope = _factory.Services.CreateScope();
@@ -204,10 +208,19 @@ public sealed class SessionCompletionLockTests : IAsyncLifetime
                 try { await s.EndSessionAsync(session.Id, _admin.Id); }
                 catch (SessionConflictException) { }
                 return true;
+            }),
+            UseSessions(async s =>
+            {
+                try { await s.CancelSessionAsync(session.Id, _admin.Id); }
+                catch (SessionConflictException) { }
+                return true;
             }));
         var command = await ReadCommandAsync(session.Id);
-        Assert.Equal(1, await db.SessionEvents.CountAsync(e => e.SessionId == session.Id &&
-            (e.EventType == "SESSION_TERMINATED" || e.EventType == "SESSION_EXPIRED")));
+        var terminal = await db.SessionEvents.SingleAsync(e => e.SessionId == session.Id &&
+            (e.EventType == "SESSION_TERMINATED" || e.EventType == "SESSION_EXPIRED" || e.EventType == "SESSION_CANCELLED"));
+        var finalization = await db.Set<SessionInvoiceFinalization>().SingleAsync(f => f.SessionId == session.Id);
+        Assert.Equal(terminal.Id, finalization.SessionEventId);
+        Assert.Equal(command.Id, finalization.CorrelationId);
         Assert.Equal(1, await db.SessionInvoices.CountAsync(i => i.SessionId == session.Id));
         Connect();
         _failSend = true;
@@ -243,6 +256,11 @@ public sealed class SessionCompletionLockTests : IAsyncLifetime
         var completed = await db.GamingSessions.SingleAsync(s => s.Id == session.Id);
         Assert.Equal("COMPLETED", completed.SessionStatus);
         Assert.InRange((deadline - completed.ActualEndTimeUtc!.Value).Ticks, 0, 9);
+        var finalization = await db.Set<SessionInvoiceFinalization>().SingleAsync(f => f.SessionId == session.Id);
+        Assert.Null(finalization.ActorUserId);
+        Assert.Equal("Session duration expired", finalization.Reason);
+        Assert.Equal(completed.ActualEndTimeUtc, finalization.CompletedAtUtc);
+        Assert.True(finalization.FinalizedAtUtc > finalization.CompletedAtUtc);
         await db.Devices.Where(d => d.Id == _device.Id).ExecuteUpdateAsync(set => set.SetProperty(d => d.IsMaintenance, true));
         Connect();
         await NewDispatcher().DispatchDueAsync(default);
@@ -272,10 +290,114 @@ public sealed class SessionCompletionLockTests : IAsyncLifetime
             Assert.False(await db.SessionEvents.AnyAsync(e => e.SessionId == session.Id && e.EventType == "SESSION_CANCELLED"));
             Assert.False(await db.AuditLogs.AnyAsync(a => a.TargetId == session.Id && a.Action == "SESSION_CANCELLED"));
             Assert.False(await db.DeviceCommands.AnyAsync(c => c.CompletionSessionId == session.Id));
+            Assert.False(await db.Set<SessionInvoiceFinalization>().AnyAsync(f => f.SessionId == session.Id));
         }
         finally { await db.Database.ExecuteSqlRawAsync(drop); }
         await UseSessions(s => s.CancelSessionAsync(session.Id, _admin.Id));
         Assert.Equal("PENDING", (await ReadCommandAsync(session.Id)).CommandStatus);
+    }
+
+    [Theory]
+    [InlineData("ISSUED")]
+    [InlineData("PARTIALLY_PAID")]
+    [InlineData("PAID")]
+    public async Task EarlyEndPreservesStartAndExtensionInvoicesAndConfirmedLedger(string status)
+    {
+        var session = await StartAsync();
+        await UseSessions(s => s.ExtendSessionAsync(session.Id, new ExtendSessionRequestDto { AdditionalMinutes = 30 }, _admin.Id));
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+        var billing = scope.ServiceProvider.GetRequiredService<BillingService>();
+        var first = await db.SessionInvoices.AsNoTracking().Where(i => i.SessionId == session.Id)
+            .OrderBy(i => i.CreatedAtUtc).FirstAsync();
+        if (status != "ISSUED")
+        {
+            var amount = status == "PAID" ? first.TotalAmount : 1m;
+            await billing.ConfirmCashAsync(first.Id, amount, Guid.NewGuid().ToString(), _admin.Id, default, allowPartial: true);
+            await Assert.ThrowsAsync<SessionConflictException>(() => UseSessions(s => s.CancelSessionAsync(session.Id, _admin.Id)));
+            Assert.False(await db.Set<SessionInvoiceFinalization>().AnyAsync(f => f.SessionId == session.Id));
+        }
+        var before = await ReadLedgerAsync(db, session.Id);
+        var ended = await UseSessions(s => s.EndSessionAsync(session.Id, _admin.Id, "EARLY_TEST_END"));
+        await UseSessions(s => s.EndSessionAsync(session.Id, _admin.Id));
+        Assert.True(ended.ActualEndTimeUtc < ended.EndTimeUtc);
+        Assert.Equal(before, await ReadLedgerAsync(db, session.Id));
+        Assert.Equal(status, await db.SessionInvoices.Where(i => i.Id == first.Id).Select(i => i.InvoiceStatus).SingleAsync());
+        var finalization = await db.Set<SessionInvoiceFinalization>().SingleAsync(f => f.SessionId == session.Id);
+        Assert.Equal("EARLY_TEST_END", finalization.Reason);
+        Assert.Equal("COMPLETED", finalization.TerminalStatus);
+        Assert.Equal(_admin.Id, finalization.ActorUserId);
+        Assert.Equal(2, finalization.InvoiceIds.Length);
+        var eventIds = await db.SessionEvents.Where(e => e.SessionId == session.Id && e.EventType == "SESSION_TERMINATED")
+            .Select(e => e.Id).ToArrayAsync();
+        Assert.Equal(finalization.SessionEventId, Assert.Single(eventIds));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CompletionCanRaceAuthorizedCashSettlementWithoutRepeatingIt(bool refund)
+    {
+        var session = await StartAsync();
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+        var invoice = await db.SessionInvoices.AsNoTracking().SingleAsync(i => i.SessionId == session.Id);
+        if (refund)
+            await scope.ServiceProvider.GetRequiredService<BillingService>()
+                .ConfirmCashAsync(invoice.Id, invoice.TotalAmount, Guid.NewGuid().ToString(), _admin.Id, default);
+        var key = Guid.NewGuid().ToString();
+        async Task<SessionPayment> SettleAsync()
+        {
+            using var attempt = _factory.Services.CreateScope();
+            var service = attempt.ServiceProvider.GetRequiredService<BillingService>();
+            return refund
+                ? await service.ConfirmCashRefundAsync(invoice.Id, invoice.TotalAmount, key, _admin.Id, default)
+                : await service.ConfirmCashAsync(invoice.Id, invoice.TotalAmount, key, _admin.Id, default);
+        }
+        async Task EndAsync() => await UseSessions(s => s.EndSessionAsync(session.Id, _admin.Id));
+        var outcomes = await Task.WhenAll(Record.ExceptionAsync(EndAsync), Record.ExceptionAsync(() => SettleAsync()));
+        Assert.True(outcomes[0] is null or SessionConflictException);
+        Assert.True(outcomes[1] is null or InvalidOperationException);
+        await EndAsync();
+        var payment = await SettleAsync();
+        Assert.Equal(payment.Id, (await SettleAsync()).Id);
+        Assert.Equal(refund ? -invoice.TotalAmount : invoice.TotalAmount, payment.Amount);
+        Assert.Equal(1, await db.Set<SessionInvoiceFinalization>().CountAsync(f => f.SessionId == session.Id));
+        Assert.Equal(invoice.TotalAmount, await db.SessionInvoices.Where(i => i.Id == invoice.Id).Select(i => i.TotalAmount).SingleAsync());
+        Assert.Equal(refund ? 2 : 1, await db.SessionTransactions.CountAsync(p => p.SessionId == session.Id));
+        Assert.Equal(refund ? "REFUNDED" : "PAID", await db.SessionInvoices.Where(i => i.Id == invoice.Id).Select(i => i.InvoiceStatus).SingleAsync());
+    }
+
+    private static Task<string> ReadLedgerAsync(GamingCafeDbContext db, Guid session) => db.Database.SqlQuery<string>($"""
+        SELECT jsonb_build_object(
+            'invoices', (SELECT jsonb_agg(to_jsonb(i) ORDER BY id) FROM session_invoices i WHERE session_id = {session}),
+            'payments', (SELECT jsonb_agg(to_jsonb(p) ORDER BY id) FROM session_payments p WHERE session_id = {session}),
+            'ledger', (SELECT jsonb_agg(to_jsonb(t) ORDER BY id) FROM session_transactions t WHERE session_id = {session})
+        )::text AS "Value"
+        """).SingleAsync();
+
+    [Fact]
+    public async Task CloseoutNeverGrantsPaymentOrRefundAuthorization()
+    {
+        var session = await StartAsync();
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+        var invoice = await db.SessionInvoices.AsNoTracking().SingleAsync(i => i.SessionId == session.Id);
+        await scope.ServiceProvider.GetRequiredService<BillingService>()
+            .ConfirmCashAsync(invoice.Id, invoice.TotalAmount, Guid.NewGuid().ToString(), _admin.Id, default);
+        await UseSessions(s => s.EndSessionAsync(session.Id, _admin.Id));
+        var ledger = await ReadLedgerAsync(db, session.Id);
+        using var anonymous = _factory.CreateClient();
+        using var staff = _factory.CreateClient();
+        var jwt = _factory.Services.GetRequiredService<IJwtTokenService>();
+        staff.DefaultRequestHeaders.Authorization = new("Bearer", jwt.GenerateUserToken(_admin, ["STAFF"], []));
+        var body = new { amount = invoice.TotalAmount, idempotencyKey = Guid.NewGuid().ToString() };
+        using var noPayment = await anonymous.PostAsJsonAsync($"/api/billing/invoices/{invoice.Id}/cash-confirmations", body);
+        using var noRefund = await staff.PostAsJsonAsync($"/api/billing/invoices/{invoice.Id}/cash-refunds", body);
+        Assert.Equal(HttpStatusCode.Unauthorized, noPayment.StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, noRefund.StatusCode);
+        Assert.Equal(ledger, await ReadLedgerAsync(db, session.Id));
+        Assert.Equal(1, await db.Set<SessionInvoiceFinalization>().CountAsync(f => f.SessionId == session.Id));
     }
 
     private void Connect()

@@ -28,7 +28,7 @@ public sealed class DatabaseSchemaCompatibility(GamingCafeDbContext db, IHostEnv
                         ('roles'),('permissions'),('users'),('user_roles'),('role_permissions'),('audit_logs'),('system_settings'),
                         ('devices'),('device_credentials'),('device_status'),('device_connection_logs'),('device_commands'),
                         ('gaming_sessions'),('session_events'),('session_operations'),('session_extension_requests'),('customers'),('session_rates'),('session_packages'),
-                        ('session_invoices'),('session_payments'),('branches'),('stations'),('notification_outbox'),
+                        ('session_invoices'),('session_invoice_finalizations'),('session_payments'),('branches'),('stations'),('notification_outbox'),
                         ('pc_layouts'),('pc_stations'),('device_telemetry'),('maintenance_audit_events'),
                         ('cash_drawer_shifts'),('cash_drawer_movements'),('expense_categories'),('expenses'),('offers'),
                         ('offer_applications'),('pos_categories'),('pos_products'),('pos_orders'),('pos_order_items'),
@@ -51,7 +51,8 @@ public sealed class DatabaseSchemaCompatibility(GamingCafeDbContext db, IHostEnv
                       UNION ALL
                       SELECT 'index', name FROM (VALUES ('uq_single_active_session_per_device'),
                         ('uq_single_active_session_per_station'),('uq_stations_device'),('pk_session_operations'),
-                        ('uq_device_commands_completion_session'),('idx_device_commands_completion_due')) AS required(name)
+                        ('uq_device_commands_completion_session'),('idx_device_commands_completion_due'),
+                        ('uq_session_invoice_finalizations_session')) AS required(name)
                       WHERE NOT EXISTS (SELECT 1 FROM pg_index i WHERE i.indexrelid=to_regclass(format('%I.%I',current_schema(),name)) AND i.indisvalid)
                       UNION ALL
                       SELECT 'trigger', expected.name FROM (VALUES ('devices','trg_devices_sync_station'),

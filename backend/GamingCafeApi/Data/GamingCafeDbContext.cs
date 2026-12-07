@@ -68,6 +68,25 @@ public class GamingCafeDbContext : DbContext
     {
         base.OnModelCreating(modelBuilder);
         modelBuilder.ConfigureK01();
+        modelBuilder.Entity<SessionInvoiceFinalization>(entity =>
+        {
+            entity.ToTable("session_invoice_finalizations");
+            entity.HasKey(row => row.Id);
+            entity.HasIndex(row => row.SessionId).IsUnique().HasDatabaseName("uq_session_invoice_finalizations_session");
+            entity.HasOne<GamingSession>().WithMany().HasForeignKey(row => row.SessionId).OnDelete(DeleteBehavior.Restrict);
+            entity.HasOne<SessionEvent>().WithMany().HasForeignKey(row => row.SessionEventId).OnDelete(DeleteBehavior.Restrict);
+            entity.Property(row => row.Id).HasColumnName("id");
+            entity.Property(row => row.SessionId).HasColumnName("session_id");
+            entity.Property(row => row.SessionEventId).HasColumnName("session_event_id");
+            entity.Property(row => row.TerminalStatus).HasColumnName("terminal_status").HasMaxLength(30);
+            entity.Property(row => row.Reason).HasColumnName("reason");
+            entity.Property(row => row.CompletedAtUtc).HasColumnName("completed_at_utc");
+            entity.Property(row => row.FinalizedAtUtc).HasColumnName("finalized_at_utc");
+            entity.Property(row => row.BillingPolicy).HasColumnName("billing_policy").HasMaxLength(64);
+            entity.Property(row => row.InvoiceIds).HasColumnName("invoice_ids");
+            entity.Property(row => row.ActorUserId).HasColumnName("actor_user_id");
+            entity.Property(row => row.CorrelationId).HasColumnName("correlation_id");
+        });
         modelBuilder.Entity<SessionOperation>(entity =>
         {
             entity.ToTable("session_operations");

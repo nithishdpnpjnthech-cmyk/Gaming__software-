@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.EntityFrameworkCore;
@@ -691,6 +692,31 @@ public class SessionRepository : ISessionRepository
             CommandId = command.Id, EventType = "CREATED", Details = "Session completion lock queued.", EventTime = now
         });
         _db.DeviceCommands.Add(command);
+        // The terminal write already owns the session row. Invoice issuance
+        // through an extension also updates that row, so membership is stable
+        // here without locking invoices or reading mutable settlement totals.
+        var invoiceIds = await _db.SessionInvoices.Where(invoice => invoice.SessionId == session.Id)
+            .OrderBy(invoice => invoice.Id).Select(invoice => invoice.Id).ToArrayAsync(ct);
+        var completionReason = reason;
+        if (sessionEvent.EventType is "SESSION_TERMINATED" or "SESSION_CANCELLED" &&
+            sessionEvent.EventData is { } payload)
+        {
+            using var details = JsonDocument.Parse(payload);
+            if (details.RootElement.TryGetProperty("reason", out var value) && value.ValueKind == JsonValueKind.String)
+                completionReason = value.GetString() ?? reason;
+        }
+        _db.Set<SessionInvoiceFinalization>().Add(new SessionInvoiceFinalization
+        {
+            SessionId = session.Id,
+            SessionEventId = sessionEvent.Id,
+            TerminalStatus = session.SessionStatus,
+            Reason = completionReason,
+            CompletedAtUtc = session.ActualEndTimeUtc!.Value,
+            FinalizedAtUtc = now,
+            InvoiceIds = invoiceIds,
+            ActorUserId = sessionEvent.TriggeredByUserId,
+            CorrelationId = command.Id
+        });
         await _db.SaveChangesAsync(ct);
         if (transaction is not null)
             await transaction.CommitAsync(ct);
