@@ -7,6 +7,7 @@ import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import type { HubConnection } from "@microsoft/signalr";
 import { getSignalRConnection, paymentEvents, startSignalR, subscribeSignalRState } from "../../../src/services/signalr";
 import { apiClient } from "../../../src/services/api";
+import { readApiError, sessionActionError } from "../../../src/services/api-error";
 import type { DashboardSummary, Device, GamingSession } from "../../../src/types";
 import type { Cafe, Session, StationType } from "../types";
 import { floorLayout } from "../../../shared-ui/src/floor";
@@ -365,9 +366,9 @@ export function useSessionAction() {
   const notify = useToasts(s => s.notify);
   const [busy, setBusy] = useState(false);
   async function act(path: string, payload?: object, onSuccess?: () => void) {
-    return run(() => apiClient.post(path, payload), onSuccess);
+    return run(() => apiClient.post(path, payload), onSuccess, path);
   }
-  async function run(request: () => Promise<unknown>, onSuccess?: () => void) {
+  async function run(request: () => Promise<unknown>, onSuccess?: () => void, path?: string) {
     setBusy(true);
     try {
       await request();
@@ -377,8 +378,10 @@ export function useSessionAction() {
     } catch (error) {
       const body = axios.isAxiosError(error) ? error.response?.data : undefined;
       const validation = body?.errors && typeof body.errors === "object" ? Object.values(body.errors).flat().filter((item): item is string => typeof item === "string").join(" ") : "";
-      const message = typeof body?.message === "string" ? body.message : validation || (typeof body?.title === "string" ? body.title : "The action could not be completed. Check your permissions and station state.");
-      notify(message);
+      const info = readApiError(error);
+      const message = info.network ? info.message
+        : typeof body?.message === "string" ? body.message : validation || (typeof body?.title === "string" ? body.title : "The action could not be completed. Check your permissions and station state.");
+      notify(path ? sessionActionError(path, message) : message);
     } finally {
       setBusy(false);
     }

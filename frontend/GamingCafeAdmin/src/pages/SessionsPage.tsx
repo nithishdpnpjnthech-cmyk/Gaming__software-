@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { useLocation } from 'react-router-dom';
 import { useIsFetching, useMutation, useMutationState, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useAuth } from '../contexts/AuthContext';
-import { readApiError } from '../services/api-error';
+import { readApiError, sessionActionError } from '../services/api-error';
 import { apiClient } from '../services/api';
 import { devices as deviceService } from '../services/devices';
 import { getSignalRConnection, paymentEvents, startSignalR, subscribeSignalRState } from '../services/signalr';
@@ -172,7 +172,7 @@ export const SessionsPage: React.FC = () => {
     return () => request.abort();
   }, [isExtendModalOpen, extendMinutes]);
 
-  const runSessionAction = async (request: () => Promise<unknown>, onSuccess?: () => void) => {
+  const runSessionAction = async (request: () => Promise<unknown>, onSuccess: (() => void) | undefined, path: string) => {
     if (!canManage || submitting.current) return;
     submitting.current = true;
     setBusy(true);
@@ -187,14 +187,15 @@ export const SessionsPage: React.FC = () => {
         cache.invalidateQueries({ queryKey: extensionsKey }),
       ]);
     } catch (error) {
-      setActionError(readApiError(error).message);
+      // Name the action that failed; the timer keeps the last state the server confirmed.
+      setActionError(sessionActionError(path, readApiError(error).message));
     } finally {
       submitting.current = false;
       setBusy(false);
     }
   };
   const submit = (path: string, body?: object, onSuccess?: () => void) =>
-    runSessionAction(() => apiClient.post(path, body), onSuccess);
+    runSessionAction(() => apiClient.post(path, body), onSuccess, path);
 
   const handleStartSession = (e: React.FormEvent) => {
     e.preventDefault();
@@ -218,7 +219,7 @@ export const SessionsPage: React.FC = () => {
       setCustomerPhone('');
       setCustomer(null);
       setSelectedDeviceId('');
-    });
+    }, '/sessions/start');
   };
 
   const handleEndSession = (sessionId: string) => {
@@ -239,7 +240,7 @@ export const SessionsPage: React.FC = () => {
     void runSessionAction(() => extendSession({ sessionId, additionalMinutes: extendMinutes }), () => {
       setIsExtendModalOpen(false);
       setExtendSessionTarget(null);
-    });
+    }, '/sessions/' + sessionId + '/extend');
   };
 
   if (!canManage) return <p role="alert">Session Manager is unavailable for your role.</p>;
