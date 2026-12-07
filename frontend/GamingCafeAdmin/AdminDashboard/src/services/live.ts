@@ -244,6 +244,18 @@ export function floorType(_stationType?: string): StationType {
   return "PC";
 }
 
+export function mergeSessionReads(history: GamingSession[], active: GamingSession[]): GamingSession[] {
+  const isActive = (session: GamingSession) => session.sessionStatus === "ACTIVE" || session.sessionStatus === "PAUSED";
+  const isTerminal = (session: GamingSession) =>
+    session.sessionStatus === "COMPLETED" || session.sessionStatus === "CANCELLED" || session.sessionStatus === "TERMINATED";
+  const sessions = new Map(history.filter(session => !isActive(session)).map(session => [session.id, session]));
+  for (const session of active) {
+    const historical = sessions.get(session.id);
+    if (isActive(session) && (!historical || !isTerminal(historical))) sessions.set(session.id, session);
+  }
+  return [...sessions.values()];
+}
+
 export async function loadLiveCafe(data: Cafe): Promise<Cafe> {
   const [devices, sessions, active, customers, summary, payments, settings, stationList] = await Promise.all([
     apiClient.get<Device[]>("/devices"),

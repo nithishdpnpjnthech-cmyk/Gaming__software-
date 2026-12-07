@@ -26,6 +26,7 @@ public class LockScreenIpcClient : IDisposable
 
     public event Action<LockScreenIpcMessage>? OnMessageReceived;
     public event Func<LockScreenIpcMessage, Task<bool>>? OnCommandReceived;
+    public Func<LockScreenIpcMessage, LockScreenObservationSnapshot?>? ObservationProvider { get; set; }
     public event Action<bool>? OnConnectionChanged;
 
     public LockScreenIpcClient(string pipeName = "GamingCafe_IPC")
@@ -143,10 +144,11 @@ public class LockScreenIpcClient : IDisposable
                                         succeeded = await handler(msg);
                                 }
                                 catch { succeeded = false; }
+                                var observation = succeeded ? ObservationProvider?.Invoke(msg) : null;
                                 await SendMessageAsync(new LockScreenIpcMessage
                                 {
                                     MessageType = "COMMAND_RESULT", CorrelationId = msg.CorrelationId,
-                                    Succeeded = succeeded
+                                    Succeeded = succeeded, Observation = observation
                                 });
                             }
                             else OnMessageReceived?.Invoke(msg);

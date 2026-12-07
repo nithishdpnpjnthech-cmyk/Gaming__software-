@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { commandDispatchNotice, shouldPollCommand } from "./device-operations";
+import { commandDispatchNotice, formatCompletionCommandProgress, formatDeviceLockState, shouldPollCommand } from "./device-operations";
 
 describe("command status display", () => {
   it("keeps polling scheduled and dispatched commands briefly past expiry", () => {

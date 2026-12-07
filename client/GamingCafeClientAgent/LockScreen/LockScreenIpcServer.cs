@@ -18,12 +18,16 @@ namespace GamingCafe.ClientAgent.LockScreen;
 
 public enum UiProbeResult { Responsive, Unsupported, Disconnected, TimedOut }
 
+public sealed record LockScreenCommandOutcome(bool Accepted, LockScreenObservationSnapshot? Observation);
+
 public interface ILockScreenIpcServer
 {
     void Start();
     void Stop();
     Task BroadcastMessageAsync(string messageType, object? payload = null);
     Task<bool> RequestCommandAsync(string messageType, object? payload, TimeSpan timeout, CancellationToken ct = default);
+    Task<LockScreenCommandOutcome> RequestCompletionLockAsync(string reason, TimeSpan timeout, CancellationToken ct = default)
+        => Task.FromResult(new LockScreenCommandOutcome(false, GetObservation()));
     Task<UiProbeResult> ProbeUiAsync(TimeSpan timeout, CancellationToken ct = default);
     int? GetConnectedCompanionProcessId();
     Task<bool> HasTrustedSessionAsync(Guid sessionId, CancellationToken ct = default);
@@ -51,10 +55,11 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
     private readonly object _lockObj = new();
     private StreamWriter? _writer;
     private readonly SemaphoreSlim _sendGate = new(1);
-    private readonly ConcurrentDictionary<Guid, TaskCompletionSource<bool>> _pending = new();
+    private readonly ConcurrentDictionary<Guid, TaskCompletionSource<LockScreenCommandOutcome>> _pending = new();
     private LockScreenIpcMessage? _lastStateMessage;
     private LockScreenIpcMessage? _lastEnrollmentMessage;
     private LockScreenIpcMessage? _lastBackendConnectionMessage;
+    private LockScreenObservationSnapshot? _lastCompanionObservation;
     private bool _enrollmentDenied;
 
     public event Func<int, Task>? OnExtensionRequested;
@@ -112,6 +117,7 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
             try { _writer?.Dispose(); } catch { }
             _writer = null;
             _cts = null;
+            _lastCompanionObservation = null;
             _logger.LogInformation("LockScreen IPC Server stopped.");
         }
     }
@@ -121,11 +127,19 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
         lock (_lockObj)
         {
             // Entitlement and pipe connectivity describe intent, not what the
-            // interactive desktop actually displays. Until the companion can
-            // provide a verified observation, do not report it as fact.
+            // interactive desktop actually displays. Only report an observed
+            // state supplied by a currently connected companion; otherwise UNKNOWN.
+            if (_writer != null && _lastCompanionObservation is { } obs &&
+                IsValidObservationState(obs.State) && obs.State != "UNKNOWN")
+            {
+                return obs with { AdministrativeLock = _administrativeLock, CompanionConnected = true };
+            }
             return new LockScreenObservationSnapshot("UNKNOWN", _administrativeLock, _writer != null, DateTime.UtcNow);
         }
     }
+
+    private static bool IsValidObservationState(string? state) =>
+        state is "LOCKED" or "UNLOCKED" or "TRANSITIONING" or "ERROR" or "UNKNOWN";
 
     public async Task BroadcastMessageAsync(string messageType, object? payload = null)
         => await TryBroadcastMessageAsync(messageType, payload);
@@ -301,7 +315,7 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
     public async Task<bool> RequestCommandAsync(string messageType, object? payload, TimeSpan timeout, CancellationToken ct = default)
     {
         var id = Guid.NewGuid();
-        var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var completion = new TaskCompletionSource<LockScreenCommandOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
         if (!_pending.TryAdd(id, completion)) return false;
         try
         {
@@ -351,7 +365,8 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
                     await WriteAsync(writer, JsonSerializer.Serialize(message), deadline.Token);
                 }
                 finally { _sendGate.Release(); }
-                var applied = await completion.Task.WaitAsync(deadline.Token);
+                var outcome = await completion.Task.WaitAsync(deadline.Token);
+                var applied = outcome.Accepted;
                 if (messageType == "UNLOCK" && applied)
                 {
                     _lockStore?.Save(false);
@@ -376,6 +391,65 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
         finally { _pending.TryRemove(id, out _); }
     }
 
+    public async Task<LockScreenCommandOutcome> RequestCompletionLockAsync(string reason, TimeSpan timeout, CancellationToken ct = default)
+    {
+        var id = Guid.NewGuid();
+        var completion = new TaskCompletionSource<LockScreenCommandOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!_pending.TryAdd(id, completion)) return new(false, GetObservation());
+        try
+        {
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            deadline.CancelAfter(timeout);
+            await _transitions.WaitAsync(deadline.Token);
+            try
+            {
+                if (_maintenance?.ExpiresAtUtc != null)
+                    return new(false, GetObservation());
+
+                // End local customer entitlement without setting _administrativeLock,
+                // so a subsequent session on this kiosk can unlock normally.
+                _customerAuthorized = false;
+                _lastEntitlement = null;
+                _customerDeadline = null;
+                var lockPayload = new { administrativeLock = _administrativeLock, reason = string.IsNullOrWhiteSpace(reason) ? "Session completed" : reason };
+                var message = new LockScreenIpcMessage
+                {
+                    MessageType = "LOCK",
+                    CorrelationId = id,
+                    PayloadJson = JsonSerializer.Serialize(lockPayload)
+                };
+                _lastStateMessage = CreateMessage("LOCK", lockPayload);
+
+                await _sendGate.WaitAsync(deadline.Token);
+                try
+                {
+                    StreamWriter? writer;
+                    lock (_lockObj) { writer = _writer; }
+                    if (writer == null) return new(false, GetObservation());
+                    await WriteAsync(writer, JsonSerializer.Serialize(message), deadline.Token);
+                }
+                finally { _sendGate.Release(); }
+
+                var outcome = await completion.Task.WaitAsync(deadline.Token);
+                bool pipeConnected;
+                lock (_lockObj) { pipeConnected = _writer != null; }
+                var commandObs = outcome.Observation ?? new LockScreenObservationSnapshot(
+                    "UNKNOWN", _administrativeLock, pipeConnected, DateTime.UtcNow, false, "IPC_NO_OBSERVATION");
+                return outcome.Accepted
+                    ? outcome with { Observation = commandObs }
+                    : new(false, commandObs);
+            }
+            finally { _transitions.Release(); }
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return new(false, GetObservation()); }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException)
+        {
+            _logger.LogWarning(ex, "Lock screen completion lock delivery failed.");
+            return new(false, GetObservation());
+        }
+        finally { _pending.TryRemove(id, out _); }
+    }
+
     private static async Task WriteAsync(StreamWriter writer, string json, CancellationToken ct)
     {
         await writer.WriteLineAsync(json.AsMemory(), ct);
@@ -384,13 +458,13 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
 
     private void FailPending()
     {
-        foreach (var entry in _pending) entry.Value.TrySetResult(false);
+        foreach (var entry in _pending) entry.Value.TrySetResult(new(false, null));
     }
 
     public async Task<UiProbeResult> ProbeUiAsync(TimeSpan timeout, CancellationToken ct = default)
     {
         var id = Guid.NewGuid();
-        var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var completion = new TaskCompletionSource<LockScreenCommandOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
         if (!_pending.TryAdd(id, completion)) return UiProbeResult.Disconnected;
         try
         {
@@ -406,7 +480,7 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
                     { MessageType = "UI_PING", CorrelationId = id }), deadline.Token);
             }
             finally { _sendGate.Release(); }
-            return await completion.Task.WaitAsync(deadline.Token) ? UiProbeResult.Responsive : UiProbeResult.Unsupported;
+            return (await completion.Task.WaitAsync(deadline.Token)).Accepted ? UiProbeResult.Responsive : UiProbeResult.Unsupported;
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return UiProbeResult.TimedOut; }
         catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException)
@@ -625,6 +699,7 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
                     _currentPipe = null;
                     try { _writer?.Dispose(); } catch { }
                     _writer = null;
+                    _lastCompanionObservation = null;
                 }
                 if (companionConnected)
                 {
@@ -686,7 +761,44 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
     {
         if (msg.MessageType == "COMMAND_RESULT" && msg.CorrelationId is Guid id && msg.Succeeded.HasValue)
         {
-            if (_pending.TryGetValue(id, out var completion)) completion.TrySetResult(msg.Succeeded.Value);
+            LockScreenObservationSnapshot? obs = null;
+            if (msg.Observation is { } incoming &&
+                incoming.State?.Trim().ToUpperInvariant() is { } incomingState &&
+                IsValidObservationState(incomingState))
+            {
+                obs = incoming with
+                {
+                    State = incomingState,
+                    AdministrativeLock = _administrativeLock,
+                    CompanionConnected = true,
+                    ObservedAtUtc = incoming.ObservedAtUtc == default ? DateTime.UtcNow : incoming.ObservedAtUtc
+                };
+                lock (_lockObj)
+                {
+                    if (_writer != null) _lastCompanionObservation = obs;
+                }
+            }
+            if (_pending.TryGetValue(id, out var completion))
+                completion.TrySetResult(new LockScreenCommandOutcome(msg.Succeeded.Value, obs));
+            return;
+        }
+        if (msg.MessageType == "KIOSK_OBSERVATION" && msg.Observation is { } reported &&
+            reported.State?.Trim().ToUpperInvariant() is { } reportedState &&
+            IsValidObservationState(reportedState))
+        {
+            lock (_lockObj)
+            {
+                if (_writer != null)
+                {
+                    _lastCompanionObservation = reported with
+                    {
+                        State = reportedState,
+                        AdministrativeLock = _administrativeLock,
+                        CompanionConnected = true,
+                        ObservedAtUtc = reported.ObservedAtUtc == default ? DateTime.UtcNow : reported.ObservedAtUtc
+                    };
+                }
+            }
             return;
         }
         _logger.LogInformation("Received IPC message from LockScreen Companion: '{Type}'", msg.MessageType);

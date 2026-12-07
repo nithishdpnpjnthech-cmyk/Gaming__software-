@@ -28,8 +28,8 @@ public sealed class DatabaseSchemaCompatibility(GamingCafeDbContext db, IHostEnv
                       SELECT 'table' AS kind, name FROM (VALUES
                         ('roles'),('permissions'),('users'),('user_roles'),('role_permissions'),('audit_logs'),('system_settings'),
                         ('devices'),('device_credentials'),('device_status'),('device_connection_logs'),('device_commands'),
-                        ('gaming_sessions'),('session_events'),('session_extension_requests'),('customers'),('session_rates'),('session_packages'),
-                        ('session_invoices'),('session_payments'),('branches'),('stations'),('notification_outbox'),
+                        ('gaming_sessions'),('session_events'),('session_operations'),('session_extension_requests'),('customers'),('session_rates'),('session_packages'),
+                        ('session_invoices'),('session_invoice_finalizations'),('session_payments'),('branches'),('stations'),('notification_outbox'),
                         ('pc_layouts'),('pc_stations'),('device_telemetry'),('maintenance_audit_events'),
                         ('cash_drawer_shifts'),('cash_drawer_movements'),('expense_categories'),('expenses'),('offers'),
                         ('offer_applications'),('pos_categories'),('pos_products'),('pos_orders'),('pos_order_items'),
@@ -51,7 +51,9 @@ public sealed class DatabaseSchemaCompatibility(GamingCafeDbContext db, IHostEnv
                         AND c.table_name=expected.table_name AND c.column_name=expected.column_name)
                       UNION ALL
                       SELECT 'index', name FROM (VALUES ('uq_single_active_session_per_device'),
-                        ('uq_single_active_session_per_station'),('uq_stations_device')) AS required(name)
+                        ('uq_single_active_session_per_station'),('uq_stations_device'),('pk_session_operations'),
+                        ('uq_device_commands_completion_session'),('idx_device_commands_completion_due'),
+                        ('uq_session_invoice_finalizations_session')) AS required(name)
                       WHERE NOT EXISTS (SELECT 1 FROM pg_index i WHERE i.indexrelid=to_regclass(format('%I.%I',current_schema(),name)) AND i.indisvalid)
                       UNION ALL
                       SELECT 'trigger', expected.name FROM (VALUES ('devices','trg_devices_sync_station'),
@@ -71,9 +73,11 @@ public sealed class DatabaseSchemaCompatibility(GamingCafeDbContext db, IHostEnv
                           AND pg_get_constraintdef(c.oid) LIKE '%REJECTED%'
                           AND pg_get_constraintdef(c.oid) LIKE '%EXPIRED%')
                       UNION ALL
-                      SELECT 'column', 'device_commands.result_payload'
+                      SELECT 'column', 'device_commands.' || expected.name
+                      FROM (VALUES ('result_payload'), ('completion_session_id'), ('completion_device_revision'),
+                        ('completion_dispatch_attempts'), ('completion_next_attempt_utc')) AS expected(name)
                       WHERE NOT EXISTS (SELECT 1 FROM information_schema.columns c WHERE c.table_schema=current_schema()
-                        AND c.table_name='device_commands' AND c.column_name='result_payload')
+                        AND c.table_name='device_commands' AND c.column_name=expected.name)
                     ) missing ORDER BY kind,name LIMIT 1
                     """;
                 var missing = await command.ExecuteScalarAsync(ct);

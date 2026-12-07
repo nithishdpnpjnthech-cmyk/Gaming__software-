@@ -674,12 +674,14 @@ public interface IDeviceCommandService
 
 public class DeviceCommandService : IDeviceCommandService
 {
+    private const int CompletionLockMaxAttempts = 5;
     private readonly ISessionRepository? _sessions;
     private readonly ICommandRepository _commandRepo;
     private readonly IDeviceRepository _deviceRepo;
     private readonly ILogRepository _logRepo;
     private readonly IHubContext<AgentHub>? _hubContext;
     private readonly AgentConnections? _connections;
+    private readonly GamingCafeDbContext? _db;
     internal Func<Device, CancellationToken, Task<string?>> WakeSender { get; set; } = SendWakeAsync;
 
     public DeviceCommandService(
@@ -687,7 +689,8 @@ public class DeviceCommandService : IDeviceCommandService
         IDeviceRepository deviceRepo,
         ILogRepository logRepo,
         IHubContext<AgentHub>? hubContext = null, AgentConnections? connections = null,
-        ISessionRepository? sessions = null)
+        ISessionRepository? sessions = null,
+        GamingCafeDbContext? db = null)
     {
         _commandRepo = commandRepo;
         _deviceRepo = deviceRepo;
@@ -695,6 +698,7 @@ public class DeviceCommandService : IDeviceCommandService
         _hubContext = hubContext;
         _connections = connections;
         _sessions = sessions;
+        _db = db;
     }
 
     public async Task<DeviceCommand?> DispatchCommandAsync(
@@ -830,14 +834,17 @@ public class DeviceCommandService : IDeviceCommandService
 
     public async Task<bool> AcknowledgeCommandAsync(CommandAckDto ack, CancellationToken ct = default)
     {
-        var status = ack.Status?.ToUpperInvariant();
-        if (status is not ("SUCCEEDED" or "FAILED" or "EXPIRED" or "SCHEDULED" or "REJECTED" or "UNSUPPORTED" or "UNKNOWN")) return false;
-        var command = await _commandRepo.GetByIdAsync(ack.CommandId, ct);
-        if (command == null || command.DeviceId != ack.DeviceId) return false;
-        if (status == "SCHEDULED" && command.CommandType is not ("SHUTDOWN" or "RESTART")) return false;
-        if (command.CommandType == "WAKE") return false;
-        if (command.CommandStatus == status && command.DispatchedAt.HasValue) return true;
-        if (command.CommandStatus != "DISPATCHED") return false;
+        if (ack == null || ack.CommandId == Guid.Empty || ack.DeviceId == Guid.Empty) return false;
+        var status = ack.Status?.Trim().ToUpperInvariant();
+        if (status is not ("SUCCEEDED" or "FAILED" or "EXPIRED" or "SCHEDULED" or "REJECTED" or "UNSUPPORTED" or "UNKNOWN" or "CANCELLED"))
+            return false;
+
+        string? normalizedObserved = null;
+        if (ack.ObservedKioskState is not null)
+        {
+            normalizedObserved = ack.ObservedKioskState.Trim().ToUpperInvariant();
+            if (!DeviceState.IsValidKioskState(normalizedObserved)) return false;
+        }
 
         // JSONB requires a complete valid JSON value. Truncating an untrusted
         // payload can turn it into invalid JSON and leave a command stuck.
@@ -848,8 +855,20 @@ public class DeviceCommandService : IDeviceCommandService
             catch (JsonException) { return false; }
         }
 
+        if (_db != null && _db.Database.IsNpgsql())
+            return await AcknowledgeCommandRelationalAsync(ack, status, normalizedObserved, ct);
+
+        var command = await _commandRepo.GetByIdAsync(ack.CommandId, ct);
+        if (command == null || command.DeviceId != ack.DeviceId) return false;
+        if (status == "SCHEDULED" && command.CommandType is not ("SHUTDOWN" or "RESTART")) return false;
+        if (command.CommandType == "WAKE") return false;
+        if (!ValidateCorrelation(command, status, normalizedObserved, ack)) return false;
+        if (command.CommandStatus == status && command.DispatchedAt.HasValue) return true;
+        if (command.CommandStatus != "DISPATCHED") return false;
+
+        var now = DateTime.UtcNow;
         command.CommandStatus = status;
-        command.CompletedAt = DateTime.UtcNow;
+        command.CompletedAt = now;
         command.ErrorMessage = ack.ErrorMessage is { Length: > 1000 } ? ack.ErrorMessage[..1000] : ack.ErrorMessage;
         command.ResultPayload = ack.ResultPayload;
 
@@ -858,14 +877,224 @@ public class DeviceCommandService : IDeviceCommandService
             CommandId = command.Id,
             EventType = status,
             Details = command.ErrorMessage ?? "Command acknowledged by agent",
-            EventTime = DateTime.UtcNow
+            EventTime = now
         }, ct);
         if (!applied)
             return command.CommandStatus == status && command.DispatchedAt.HasValue;
 
         if (_hubContext is not null)
             await _hubContext.Clients.Group("AdminDashboard")
-                .SendAsync("CommandAcknowledged", new { ack.CommandId, ack.DeviceId });
+                .SendAsync("CommandAcknowledged", new { ack.CommandId, ack.DeviceId }, ct);
+        return true;
+    }
+
+    private async Task<bool> AcknowledgeCommandRelationalAsync(
+        CommandAckDto ack, string status, string? normalizedObserved, CancellationToken ct)
+    {
+        var now = DateTime.UtcNow;
+        var shouldNotifyCommand = false;
+        object? kioskChangedPayload = null;
+        var result = false;
+
+        await using var transaction = await DeviceWriteTransaction.BeginAsync(_db!, ack.DeviceId.ToString(), ct);
+        var command = await _db!.DeviceCommands.FromSqlInterpolated($"""
+            SELECT * FROM device_commands WHERE id = {ack.CommandId} FOR UPDATE
+            """).SingleOrDefaultAsync(ct);
+
+        if (command == null || command.DeviceId != ack.DeviceId) return false;
+        if (status == "SCHEDULED" && command.CommandType is not ("SHUTDOWN" or "RESTART")) return false;
+        if (command.CommandType == "WAKE") return false;
+        if (!ValidateCorrelation(command, status, normalizedObserved, ack)) return false;
+
+        if (command.CompletionSessionId == null)
+        {
+            if (command.CommandStatus == status && command.DispatchedAt.HasValue) return true;
+            if (command.CommandStatus != "DISPATCHED") return false;
+
+            command.CommandStatus = status;
+            command.CompletedAt = now;
+            command.ErrorMessage = ack.ErrorMessage is { Length: > 1000 } ? ack.ErrorMessage[..1000] : ack.ErrorMessage;
+            command.ResultPayload = ack.ResultPayload;
+            _db.DeviceCommandLogs.Add(new DeviceCommandLog
+            {
+                CommandId = command.Id, EventType = status,
+                Details = command.ErrorMessage ?? "Command acknowledged by agent", EventTime = now
+            });
+            await _db.SaveChangesAsync(ct);
+            if (transaction != null) await transaction.CommitAsync(ct);
+            if (_hubContext is not null)
+                await _hubContext.Clients.Group("AdminDashboard")
+                    .SendAsync("CommandAcknowledged", new { ack.CommandId, ack.DeviceId }, ct);
+            return true;
+        }
+
+        // Durable completion-lock path: enforce revision & session occupancy rules atomically.
+        var device = await _db.Devices.Include(d => d.Status).SingleAsync(d => d.Id == command.DeviceId, ct);
+        var revision = await _db.Database.SqlQuery<long>($"""
+            SELECT revision AS "Value" FROM device_session_revisions WHERE device_id = {command.DeviceId}
+            """).SingleOrDefaultAsync(ct);
+        var occupied = await _db.GamingSessions.AnyAsync(s => s.DeviceId == command.DeviceId &&
+            (s.SessionStatus == "ACTIVE" || s.SessionStatus == "PAUSED"), ct);
+        var superseded = revision != command.CompletionDeviceRevision || occupied;
+
+        if (command.CommandStatus is "SUCCEEDED" or "FAILED" or "EXPIRED" or "REJECTED" or "UNSUPPORTED" or "UNKNOWN" or "CANCELLED")
+        {
+            if (command.CommandStatus == status && command.DispatchedAt.HasValue)
+                return true;
+            if (command.CommandStatus == "CANCELLED" && status == "CANCELLED")
+                return true;
+            return false;
+        }
+
+        if (superseded)
+        {
+            command.CommandStatus = "CANCELLED";
+            command.CompletedAt = now;
+            command.ErrorMessage = "Superseded by a newer session or device assignment.";
+            command.ResultPayload = ack.ResultPayload ?? JsonSerializer.Serialize(new
+            {
+                commandId = command.Id,
+                sessionId = command.CompletionSessionId,
+                deviceRevision = command.CompletionDeviceRevision,
+                currentRevision = revision,
+                superseded = true,
+                observedAtUtc = now
+            });
+            _db.DeviceCommandLogs.Add(new DeviceCommandLog
+            {
+                CommandId = command.Id, EventType = "CANCELLED",
+                Details = command.ErrorMessage, EventTime = now
+            });
+            shouldNotifyCommand = true;
+            result = true;
+        }
+        else if (command.CommandStatus != "DISPATCHED")
+        {
+            return false;
+        }
+        else if (status == "FAILED" && command.CompletionDispatchAttempts < CompletionLockMaxAttempts &&
+                 command.ExpiresAt > now && device.RegistrationStatus == RegistrationStatuses.Approved &&
+                 !DeviceState.IsInMaintenance(device, now))
+        {
+            var attempt = Math.Max(1, command.CompletionDispatchAttempts);
+            command.CommandStatus = "DISPATCHED";
+            command.CompletedAt = null;
+            command.CompletionNextAttemptUtc = now.AddSeconds(5 * (1 << (attempt - 1)));
+            var rawErr = string.IsNullOrWhiteSpace(ack.ErrorMessage) ? "LockScreen IPC unavailable" : ack.ErrorMessage.Trim();
+            var formatted = $"Recoverable lock failure on attempt {attempt}: {rawErr} Retry scheduled.";
+            command.ErrorMessage = formatted.Length > 1000 ? formatted[..1000] : formatted;
+            command.ResultPayload = ack.ResultPayload ?? JsonSerializer.Serialize(new
+            {
+                commandId = command.Id,
+                sessionId = command.CompletionSessionId,
+                deviceRevision = command.CompletionDeviceRevision,
+                attempt,
+                recoverable = true,
+                nextAttemptUtc = command.CompletionNextAttemptUtc,
+                observedKioskState = normalizedObserved ?? "UNKNOWN"
+            });
+            _db.DeviceCommandLogs.Add(new DeviceCommandLog
+            {
+                CommandId = command.Id, EventType = "DISPATCHED",
+                Details = command.ErrorMessage, EventTime = now
+            });
+            var observedForFailure = normalizedObserved is null or "LOCKED" ? "UNKNOWN" : normalizedObserved;
+            if (DeviceState.TryApplyObservedKioskState(device, observedForFailure, ack.ObservationEpoch, ack.ObservedAtUtc, now, out var changed) && changed)
+            {
+                kioskChangedPayload = new
+                {
+                    deviceId = device.Id,
+                    observedKioskState = device.ObservedKioskState,
+                    desiredKioskState = device.DesiredKioskState,
+                    timestamp = device.KioskStateUpdatedAtUtc
+                };
+                DeviceNotifications.Enqueue(_db, "KIOSK_STATE_UPDATED", "AdminDashboard", "KioskStateUpdated", kioskChangedPayload);
+            }
+            shouldNotifyCommand = true;
+            result = true;
+        }
+        else
+        {
+            var changed = false;
+            var observationAccepted = normalizedObserved != null &&
+                DeviceState.TryApplyObservedKioskState(device, normalizedObserved, ack.ObservationEpoch, ack.ObservedAtUtc, now, out changed);
+            if (status == "SUCCEEDED" && !observationAccepted)
+                return false;
+
+            command.CommandStatus = status;
+            command.CompletedAt = now;
+            command.ErrorMessage = ack.ErrorMessage is { Length: > 1000 } ? ack.ErrorMessage[..1000] : ack.ErrorMessage;
+            command.ResultPayload = ack.ResultPayload;
+            _db.DeviceCommandLogs.Add(new DeviceCommandLog
+            {
+                CommandId = command.Id, EventType = status,
+                Details = command.ErrorMessage ?? $"Completion lock {status} by agent", EventTime = now
+            });
+
+            if (observationAccepted && changed)
+            {
+                kioskChangedPayload = new
+                {
+                    deviceId = device.Id,
+                    observedKioskState = device.ObservedKioskState,
+                    desiredKioskState = device.DesiredKioskState,
+                    timestamp = device.KioskStateUpdatedAtUtc
+                };
+                DeviceNotifications.Enqueue(_db, "KIOSK_STATE_UPDATED", "AdminDashboard", "KioskStateUpdated", kioskChangedPayload);
+            }
+
+            shouldNotifyCommand = true;
+            result = true;
+        }
+
+        await _db.SaveChangesAsync(ct);
+        if (transaction != null) await transaction.CommitAsync(ct);
+        if (shouldNotifyCommand && _hubContext is not null)
+            await _hubContext.Clients.Group("AdminDashboard")
+                .SendAsync("CommandAcknowledged", new { ack.CommandId, ack.DeviceId }, ct);
+        return result;
+    }
+
+    private static bool ValidateCorrelation(DeviceCommand command, string status, string? normalizedObserved, CommandAckDto ack)
+    {
+        if (command.CompletionSessionId is null)
+        {
+            if (ack.SessionId.HasValue || ack.DeviceRevision.HasValue || status == "CANCELLED")
+                return false;
+            return true;
+        }
+
+        if (ack.SessionId is Guid suppliedSession && (suppliedSession == Guid.Empty || suppliedSession != command.CompletionSessionId.Value))
+            return false;
+        if (ack.DeviceRevision is long suppliedRev && suppliedRev != command.CompletionDeviceRevision)
+            return false;
+        if (status == "SUCCEEDED" && normalizedObserved != "LOCKED")
+            return false;
+        if (status == "SUCCEEDED" && !string.IsNullOrWhiteSpace(ack.ResultPayload))
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(ack.ResultPayload);
+                var root = doc.RootElement;
+                if (root.ValueKind != JsonValueKind.Object)
+                    return false;
+
+                var properties = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var property in root.EnumerateObject())
+                {
+                    if (!properties.Add(property.Name))
+                        return false;
+                    if (property.Name is "companionConnected" or "overlayVerified" &&
+                        property.Value.ValueKind != JsonValueKind.True)
+                        return false;
+                    if (property.Name == "observedKioskState" &&
+                        (property.Value.ValueKind != JsonValueKind.String ||
+                         !string.Equals(property.Value.GetString()?.Trim(), "LOCKED", StringComparison.OrdinalIgnoreCase)))
+                        return false;
+                }
+            }
+            catch (JsonException) { return false; }
+        }
         return true;
     }
 
@@ -1177,6 +1406,7 @@ public class GamingSessionService : IGamingSessionService
     private readonly IDeviceCommandService _cmdService;
     private readonly IHubContext<AgentHub>? _hubContext;
     private readonly ILogger<GamingSessionService>? _logger;
+    private readonly SessionPostCommitActions _postCommit;
 
     public GamingSessionService(
         ISessionRepository sessionRepo,
@@ -1185,7 +1415,8 @@ public class GamingSessionService : IGamingSessionService
         ILogRepository logRepo,
         IDeviceCommandService cmdService,
         IHubContext<AgentHub>? hubContext = null,
-        ILogger<GamingSessionService>? logger = null)
+        ILogger<GamingSessionService>? logger = null,
+        SessionPostCommitActions? postCommit = null)
     {
         _sessionRepo = sessionRepo;
         _deviceRepo = deviceRepo;
@@ -1193,6 +1424,7 @@ public class GamingSessionService : IGamingSessionService
         _cmdService = cmdService;
         _hubContext = hubContext;
         _logger = logger;
+        _postCommit = postCommit ?? new SessionPostCommitActions();
     }
 
     public async Task<GamingSessionDto> StartSessionAsync(StartSessionRequestDto request, Guid adminUserId, CancellationToken ct = default)
@@ -1317,6 +1549,7 @@ public class GamingSessionService : IGamingSessionService
         });
 
         // Audit Log
+        device.DesiredKioskState = "UNLOCKED";
         await _sessionRepo.CreateSessionWithPowerCommandGuardAsync(session, new AuditLog
         {
             UserId = adminUserId,
@@ -1328,26 +1561,29 @@ public class GamingSessionService : IGamingSessionService
         }, ct);
 
         // Send UNLOCK command and SessionStarted notification to Agent
-        try
+        await _postCommit.RunOrDeferAsync(async () =>
         {
-            await _cmdService.DispatchCommandAsync(device.Id, adminUserId, CommandTypes.Unlock, "Session started", 300, ct);
-            if (_hubContext != null)
+            try
             {
-                await _hubContext.Clients.Group($"device_{device.Id}").SendAsync("SessionStarted", new ClientSessionNotificationDto
+                await _cmdService.DispatchCommandAsync(device.Id, adminUserId, CommandTypes.Unlock, "Session started", 300, ct);
+                if (_hubContext != null)
                 {
-                    SessionId = session.Id,
-                    DeviceId = session.DeviceId,
-                    CustomerName = session.CustomerName,
-                    SessionStatus = session.SessionStatus,
-                    AllocatedDurationMinutes = session.AllocatedDurationMinutes,
-                    ElapsedSeconds = 0,
-                    RemainingSeconds = durationMinutes * 60,
-                    StartTimeUtc = session.StartTimeUtc,
-                    EndTimeUtc = session.EndTimeUtc
-                }, ct);
+                    await _hubContext.Clients.Group($"device_{device.Id}").SendAsync("SessionStarted", new ClientSessionNotificationDto
+                    {
+                        SessionId = session.Id,
+                        DeviceId = session.DeviceId,
+                        CustomerName = session.CustomerName,
+                        SessionStatus = session.SessionStatus,
+                        AllocatedDurationMinutes = session.AllocatedDurationMinutes,
+                        ElapsedSeconds = 0,
+                        RemainingSeconds = durationMinutes * 60,
+                        StartTimeUtc = session.StartTimeUtc,
+                        EndTimeUtc = session.EndTimeUtc
+                    }, ct);
+                }
             }
-        }
-        catch { }
+            catch { }
+        });
 
         return MapToDto(session, device.DeviceCode, device.DisplayName);
     }
@@ -1377,7 +1613,10 @@ public class GamingSessionService : IGamingSessionService
     public async Task<List<GamingSessionDto>> GetActiveSessionsAsync(CancellationToken ct = default)
     {
         var sessions = await _sessionRepo.GetActiveSessionsAsync(ct);
-        return sessions.Select(s => MapToDto(s, s.Device?.DeviceCode ?? "", s.Device?.DisplayName ?? "")).ToList();
+        var now = DateTime.UtcNow;
+        return sessions.Where(s => HasPlayableTime(s, now))
+            .Select(s => MapToDto(s, s.Device?.DeviceCode ?? "", s.Device?.DisplayName ?? "", now))
+            .ToList();
     }
 
     public async Task<GamingSessionDto> PauseSessionAsync(Guid sessionId, Guid adminUserId, CancellationToken ct = default)
@@ -1392,6 +1631,7 @@ public class GamingSessionService : IGamingSessionService
         session.SessionStatus = SessionStatuses.Paused;
         session.PausedAtUtc = now;
         session.UpdatedAt = now;
+        if (session.Device != null) session.Device.DesiredKioskState = "LOCKED";
         var remaining = RemainingSeconds(session, now);
         session.ElapsedSeconds = AllocatedSeconds(session) - remaining;
 
@@ -1419,27 +1659,30 @@ public class GamingSessionService : IGamingSessionService
         await _sessionRepo.SaveLifecycleAsync(session, sessionEvent, audit, ct);
 
         // Lock Workstation on Pause & notify Agent
-        try
+        await _postCommit.RunOrDeferAsync(async () =>
         {
-            await _cmdService.DispatchCommandAsync(session.DeviceId, adminUserId, CommandTypes.Lock, "Session paused", 300, ct);
-            if (_hubContext != null)
+            try
             {
-                await _hubContext.Clients.Group($"device_{session.DeviceId}").SendAsync("SessionPaused", new ClientSessionNotificationDto
+                await _cmdService.DispatchCommandAsync(session.DeviceId, adminUserId, CommandTypes.Lock, "Session paused", 300, ct);
+                if (_hubContext != null)
                 {
-                    SessionId = session.Id,
-                    DeviceId = session.DeviceId,
-                    CustomerName = session.CustomerName,
-                    SessionStatus = session.SessionStatus,
-                    AllocatedDurationMinutes = session.AllocatedDurationMinutes,
-                    ElapsedSeconds = session.ElapsedSeconds,
-                    RemainingSeconds = remaining,
-                    StartTimeUtc = session.StartTimeUtc,
-                    EndTimeUtc = session.EndTimeUtc,
-                    PausedAtUtc = session.PausedAtUtc
-                }, ct);
+                    await _hubContext.Clients.Group($"device_{session.DeviceId}").SendAsync("SessionPaused", new ClientSessionNotificationDto
+                    {
+                        SessionId = session.Id,
+                        DeviceId = session.DeviceId,
+                        CustomerName = session.CustomerName,
+                        SessionStatus = session.SessionStatus,
+                        AllocatedDurationMinutes = session.AllocatedDurationMinutes,
+                        ElapsedSeconds = session.ElapsedSeconds,
+                        RemainingSeconds = remaining,
+                        StartTimeUtc = session.StartTimeUtc,
+                        EndTimeUtc = session.EndTimeUtc,
+                        PausedAtUtc = session.PausedAtUtc
+                    }, ct);
+                }
             }
-        }
-        catch { }
+            catch { }
+        });
 
         return MapToDto(session, session.Device?.DeviceCode ?? "", session.Device?.DisplayName ?? "");
     }
@@ -1458,6 +1701,7 @@ public class GamingSessionService : IGamingSessionService
         session.TotalPausedSeconds += pauseDurationSeconds;
         session.PausedAtUtc = null;
         session.SessionStatus = SessionStatuses.Active;
+        if (session.Device != null) session.Device.DesiredKioskState = "UNLOCKED";
         
         session.EndTimeUtc = session.EndTimeUtc!.Value.Add(pauseDuration);
         session.UpdatedAt = now;
@@ -1488,26 +1732,29 @@ public class GamingSessionService : IGamingSessionService
         await _sessionRepo.SaveLifecycleAsync(session, sessionEvent, audit, ct);
 
         // Unlock Workstation & notify Agent
-        try
+        await _postCommit.RunOrDeferAsync(async () =>
         {
-            await _cmdService.DispatchCommandAsync(session.DeviceId, adminUserId, CommandTypes.Unlock, "Session resumed", 300, ct);
-            if (_hubContext != null)
+            try
             {
-                await _hubContext.Clients.Group($"device_{session.DeviceId}").SendAsync("SessionResumed", new ClientSessionNotificationDto
+                await _cmdService.DispatchCommandAsync(session.DeviceId, adminUserId, CommandTypes.Unlock, "Session resumed", 300, ct);
+                if (_hubContext != null)
                 {
-                    SessionId = session.Id,
-                    DeviceId = session.DeviceId,
-                    CustomerName = session.CustomerName,
-                    SessionStatus = session.SessionStatus,
-                    AllocatedDurationMinutes = session.AllocatedDurationMinutes,
-                    ElapsedSeconds = session.ElapsedSeconds,
-                    RemainingSeconds = remaining,
-                    StartTimeUtc = session.StartTimeUtc,
-                    EndTimeUtc = session.EndTimeUtc
-                }, ct);
+                    await _hubContext.Clients.Group($"device_{session.DeviceId}").SendAsync("SessionResumed", new ClientSessionNotificationDto
+                    {
+                        SessionId = session.Id,
+                        DeviceId = session.DeviceId,
+                        CustomerName = session.CustomerName,
+                        SessionStatus = session.SessionStatus,
+                        AllocatedDurationMinutes = session.AllocatedDurationMinutes,
+                        ElapsedSeconds = session.ElapsedSeconds,
+                        RemainingSeconds = remaining,
+                        StartTimeUtc = session.StartTimeUtc,
+                        EndTimeUtc = session.EndTimeUtc
+                    }, ct);
+                }
             }
-        }
-        catch { }
+            catch { }
+        });
 
         return MapToDto(session, session.Device?.DeviceCode ?? "", session.Device?.DisplayName ?? "");
     }
@@ -1658,22 +1905,24 @@ public class GamingSessionService : IGamingSessionService
         };
         await _sessionRepo.SaveLifecycleAsync(session, sessionEvent, audit, ct);
 
-        // Lock station upon completion & notify Agent
-        try
+        // The repository already committed the durable lock intent with completion.
+        await _postCommit.RunOrDeferAsync(async () =>
         {
-            await _cmdService.DispatchCommandAsync(session.DeviceId, adminUserId, CommandTypes.Lock, "Session completed", 300, ct);
-            if (_hubContext != null)
+            try
             {
-                await _hubContext.Clients.Group($"device_{session.DeviceId}").SendAsync("SessionEnded", new ClientSessionEndedNotificationDto
+                if (_hubContext != null)
                 {
-                    SessionId = session.Id,
-                    DeviceId = session.DeviceId,
-                    Reason = reason,
-                    EndedAtUtc = now
-                }, ct);
+                    await _hubContext.Clients.Group($"device_{session.DeviceId}").SendAsync("SessionEnded", new ClientSessionEndedNotificationDto
+                    {
+                        SessionId = session.Id,
+                        DeviceId = session.DeviceId,
+                        Reason = reason,
+                        EndedAtUtc = now
+                    }, ct);
+                }
             }
-        }
-        catch { }
+            catch (Exception ex) { _logger?.LogWarning(ex, "Session {SessionId} ended but its Agent notification failed.", session.Id); }
+        });
 
         return MapToDto(session, session.Device?.DeviceCode ?? "", session.Device?.DisplayName ?? "");
     }
@@ -1717,13 +1966,6 @@ public class GamingSessionService : IGamingSessionService
             OccurredAt = now
         };
         await _sessionRepo.SaveCancellationAsync(session, cancelledInvoices, sessionEvent, audit, ct);
-
-        // Lock station
-        try
-        {
-            await _cmdService.DispatchCommandAsync(session.DeviceId, adminUserId, CommandTypes.Lock, "Session cancelled", 300, ct);
-        }
-        catch { }
 
         return MapToDto(session, session.Device?.DeviceCode ?? "", session.Device?.DisplayName ?? "");
     }
@@ -1941,8 +2183,6 @@ public class GamingSessionService : IGamingSessionService
 
             try
             {
-                await _cmdService.DispatchCommandAsync(session.DeviceId, session.CreatedByUserId ?? Guid.Empty,
-                    CommandTypes.Lock, "Session duration expired", 300, ct);
                 if (_hubContext != null)
                 {
                     await _hubContext.Clients.Group($"device_{session.DeviceId}").SendAsync("SessionExpired", new ClientSessionEndedNotificationDto
@@ -1954,7 +2194,10 @@ public class GamingSessionService : IGamingSessionService
                     }, ct);
                 }
             }
-            catch { }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                _logger?.LogWarning(ex, "Session {SessionId} expired but its Agent notification failed.", session.Id);
+            }
         }
     }
 
@@ -2033,6 +2276,7 @@ public class GamingSessionService : IGamingSessionService
         session.SessionStatus = status;
         session.ActualEndTimeUtc = endedAt;
         session.UpdatedAt = endedAt;
+        if (session.Device != null) session.Device.DesiredKioskState = "LOCKED";
     }
 
     private static GamingSessionDto MapToDto(GamingSession s, string deviceCode, string deviceDisplayName, DateTime? evaluatedAt = null)

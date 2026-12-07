@@ -383,7 +383,7 @@ function Live({ item, props }: { item: ArenaStation; props: Props }) {
           onClick={() => props.onChange("lock")}
         >
           {item.locked ? "Unlock" : "Lock"}
-        </button>}
+        </button>
         <button className="primary" onClick={() => props.onAction("end")}>
           End session
         </button>

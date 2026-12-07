@@ -6,6 +6,26 @@ import { apiClient } from "../../../src/services/api";
 vi.mock("../../../src/services/api", () => ({ apiClient: { get: vi.fn() }, API_BASE: "https://test.invalid" }));
 
 describe("live floor mapping", () => {
+  it("uses only the active endpoint for membership and keeps terminal history terminal", async () => {
+    const current = { id: "s-1", deviceId: "pc-1", customerName: "Guest", sessionStatus: "ACTIVE",
+      createdAt: "2026-12-07T09:00:00Z", endTimeUtc: "2026-12-07T10:00:00Z", remainingSeconds: 60, totalAmount: 100 };
+    const terminal = { ...current, sessionStatus: "COMPLETED", remainingSeconds: 0 };
+    let history = [current];
+    let active = [current, current];
+    vi.mocked(apiClient.get).mockImplementation(async (path: string) => ({
+      data: path === "/sessions" ? history : path === "/sessions/active" ? active : path === "/dashboard" ? {} : [],
+    }) as never);
+
+    expect((await loadLiveCafe(seed())).sessions).toMatchObject([{ id: "s-1", station: "pc-1", state: "Active" }]);
+    active = [{ ...current, deviceId: "pc-2", sessionStatus: "PAUSED", remainingSeconds: 50 }];
+    expect((await loadLiveCafe(seed())).sessions).toMatchObject([{ id: "s-1", station: "pc-2", state: "Paused", remaining: 50_000 }]);
+    active = [];
+    expect((await loadLiveCafe(seed())).sessions).toEqual([]);
+    history = [terminal];
+    active = [current];
+    expect((await loadLiveCafe(seed())).sessions).toMatchObject([{ id: "s-1", state: "Ended", remaining: 0 }]);
+  });
+
   it("does not expose locally seeded games, bookings and notices as live server data", async () => {
     vi.mocked(apiClient.get).mockImplementation(async (path: string) => ({ data: path === "/dashboard" ? {} : [] }) as never);
     const local = seed();

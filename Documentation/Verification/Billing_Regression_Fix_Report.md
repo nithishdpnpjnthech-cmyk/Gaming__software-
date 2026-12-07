@@ -62,3 +62,11 @@ During audit of `BillingService.cs`, `BillingController.cs`, `GamingCafeDbContex
 - `Tests/IntegrationTests/PostgreSqlIntegrationTests.cs` (concurrent partial cash & concurrent refund regression cases)
 - `Tests/GamingCafe.Api.Tests/SessionPricingAndLifecycleTests.cs`
 - `Tests/GamingCafe.IntegrationTests/PostgreSqlIntegrationTests.cs`
+
+## Task 6 development decision
+
+The user-provided **GCMS — Task 6: Technical Development Authorization and M02 Decision** authorizes local implementation and isolated testing of purchased-duration closeout. Formal M02 owner and Project Head approvals are pending.
+
+Manual end and natural expiry record a closeout against the original start and extension invoices. Successful cancellation records a separate terminal outcome and retains the existing cancellation rules. The closeout stores invoice identifiers and leaves subsequent authorized settlement available. It does not snapshot invoice balances, which can change through later payments or refunds.
+
+Phase 21 describes an unused-time refund policy. That policy remains an outstanding M02 business decision. The proposed Task 6 implementation retains purchased-duration charges and explicit payment and refund confirmation. Shared and production migrations, release, and formal closure await approval.

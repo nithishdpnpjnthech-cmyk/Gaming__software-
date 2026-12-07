@@ -134,7 +134,11 @@ export const SessionsPage: React.FC = () => {
     hub.on('ExtensionReviewed', refreshReviewed);
     paymentEvents.forEach(event => hub.on(event, refreshPayment));
     hub.on('ActiveSessionsUpdated', onActiveSessions);
-    const unsubscribe = subscribeSignalRState(state => { if (state === 'Connected') refreshHistory(); });
+    const unsubscribe = subscribeSignalRState(state => {
+      if (state !== 'Connected') return;
+      refreshActive();
+      refreshHistory();
+    });
     void startSignalR();
     return () => {
       deviceEvents.forEach(event => hub.off(event, refreshDevices));

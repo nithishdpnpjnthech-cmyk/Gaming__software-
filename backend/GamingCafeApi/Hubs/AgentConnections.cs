@@ -21,6 +21,10 @@ public sealed class AgentConnections
         .FirstOrDefault(connection => connection.DeviceId == deviceId && connection.Authorized &&
             !connection.Context.ConnectionAborted.IsCancellationRequested).Context?.ConnectionId;
 
+    internal Guid[] ConnectedDeviceIds() => _connections.Values
+        .Where(connection => connection.Authorized && !connection.Context.ConnectionAborted.IsCancellationRequested)
+        .Select(connection => connection.DeviceId).Distinct().ToArray();
+
     public void Disconnect(Guid deviceId)
     {
         foreach (var connection in _connections)

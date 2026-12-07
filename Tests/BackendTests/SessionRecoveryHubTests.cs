@@ -88,8 +88,10 @@ public class SessionRecoveryHubTests
         await FluentActions.Invoking(() => hub.ReplayOutstandingCommands()).Should().ThrowAsync<HubException>();
     }
 
-    [Fact]
-    public async Task Heartbeats_RejectDuplicateOutOfOrderAndWrongConnection()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ConnectionInitialization_GatesReadinessAndHeartbeatHandling(bool initializationFails)
     {
         var deviceId = Guid.NewGuid();
         var thumbprint = new string('B', 64);
@@ -114,13 +116,41 @@ public class SessionRecoveryHubTests
         var clients = new Mock<IHubCallerClients>();
         clients.Setup(x => x.Group(It.IsAny<string>())).Returns(proxy.Object);
         var groups = new Mock<IGroupManager>();
-        groups.Setup(x => x.AddToGroupAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>())).Returns(Task.CompletedTask);
+        var groupInitializationEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowGroupInitialization = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        groups.Setup(x => x.AddToGroupAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .Returns(() =>
+            {
+                groupInitializationEntered.TrySetResult();
+                return allowGroupInitialization.Task;
+            });
         var connections = new DeviceConnectionTracker();
         var agentConnections = new AgentConnections();
         var hub = new AgentHub(devices.Object, commands.Object, Mock.Of<ILogRepository>(), Mock.Of<IDeviceCommandService>(),
             NullLogger<AgentHub>.Instance, connections, agentConnections)
         { Context = context.Object, Clients = clients.Object, Groups = groups.Object };
-        await hub.OnConnectedAsync();
+        var initialize = hub.OnConnectedAsync();
+        try
+        {
+            await groupInitializationEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            connections.GetConnectionIds(deviceId).Should().BeEmpty();
+        }
+        finally
+        {
+            if (initializationFails)
+                allowGroupInitialization.TrySetException(new InvalidOperationException("Group initialization failed."));
+            else
+                allowGroupInitialization.TrySetResult();
+        }
+        if (initializationFails)
+        {
+            await FluentActions.Awaiting(() => initialize).Should().ThrowAsync<InvalidOperationException>()
+                .WithMessage("Group initialization failed.");
+            connections.GetConnectionIds(deviceId).Should().BeEmpty();
+            agentConnections.Find(deviceId).Should().BeNull();
+            return;
+        }
+        await initialize;
         connections.GetConnectionIds(deviceId).Should().Equal("connection-one");
         agentConnections.Find(deviceId).Should().Be("connection-one");
         var hb = new HeartbeatDto { DeviceId = deviceId, ConnectionId = "connection-one", SequenceNumber = 2 };

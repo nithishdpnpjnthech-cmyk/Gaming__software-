@@ -68,6 +68,37 @@ public class GamingCafeDbContext : DbContext
     {
         base.OnModelCreating(modelBuilder);
         modelBuilder.ConfigureK01();
+        modelBuilder.Entity<SessionInvoiceFinalization>(entity =>
+        {
+            entity.ToTable("session_invoice_finalizations");
+            entity.HasKey(row => row.Id);
+            entity.HasIndex(row => row.SessionId).IsUnique().HasDatabaseName("uq_session_invoice_finalizations_session");
+            entity.HasOne<GamingSession>().WithMany().HasForeignKey(row => row.SessionId).OnDelete(DeleteBehavior.Restrict);
+            entity.HasOne<SessionEvent>().WithMany().HasForeignKey(row => row.SessionEventId).OnDelete(DeleteBehavior.Restrict);
+            entity.Property(row => row.Id).HasColumnName("id");
+            entity.Property(row => row.SessionId).HasColumnName("session_id");
+            entity.Property(row => row.SessionEventId).HasColumnName("session_event_id");
+            entity.Property(row => row.TerminalStatus).HasColumnName("terminal_status").HasMaxLength(30);
+            entity.Property(row => row.Reason).HasColumnName("reason");
+            entity.Property(row => row.CompletedAtUtc).HasColumnName("completed_at_utc");
+            entity.Property(row => row.FinalizedAtUtc).HasColumnName("finalized_at_utc");
+            entity.Property(row => row.BillingPolicy).HasColumnName("billing_policy").HasMaxLength(64);
+            entity.Property(row => row.InvoiceIds).HasColumnName("invoice_ids");
+            entity.Property(row => row.ActorUserId).HasColumnName("actor_user_id");
+            entity.Property(row => row.CorrelationId).HasColumnName("correlation_id");
+        });
+        modelBuilder.Entity<SessionOperation>(entity =>
+        {
+            entity.ToTable("session_operations");
+            entity.HasKey(row => new { row.CallerId, row.Operation, row.Key }).HasName("pk_session_operations");
+            entity.Property(row => row.CallerId).HasColumnName("caller_id");
+            entity.Property(row => row.Operation).HasColumnName("operation").HasMaxLength(16);
+            entity.Property(row => row.Key).HasColumnName("idempotency_key").HasMaxLength(128);
+            entity.Property(row => row.Fingerprint).HasColumnName("request_fingerprint").HasMaxLength(64);
+            entity.Property(row => row.StatusCode).HasColumnName("status_code");
+            entity.Property(row => row.ResponseBody).HasColumnName("response_body");
+            entity.Property(row => row.CreatedAtUtc).HasColumnName("created_at_utc");
+        });
 
         bool isNpgsql = Database.ProviderName?.Contains("Npgsql", StringComparison.OrdinalIgnoreCase) == true;
         modelBuilder.ConfigureBusinessModules(isNpgsql);
@@ -444,6 +475,12 @@ public class GamingCafeDbContext : DbContext
             entity.Property(e => e.CompletedAt).HasColumnName("completed_at");
             entity.Property(e => e.ErrorMessage).HasColumnName("error_message");
             entity.Property(e => e.ResultPayload).HasColumnName("result_payload").HasColumnType("jsonb");
+            entity.Property(e => e.CompletionSessionId).HasColumnName("completion_session_id");
+            entity.Property(e => e.CompletionDeviceRevision).HasColumnName("completion_device_revision");
+            entity.Property(e => e.CompletionDispatchAttempts).HasColumnName("completion_dispatch_attempts").IsConcurrencyToken();
+            entity.Property(e => e.CompletionNextAttemptUtc).HasColumnName("completion_next_attempt_utc");
+            entity.HasOne<GamingSession>().WithMany().HasForeignKey(e => e.CompletionSessionId).OnDelete(DeleteBehavior.Restrict);
+            entity.HasIndex(e => e.CompletionSessionId).IsUnique().HasDatabaseName("uq_device_commands_completion_session");
             if (isNpgsql)
             {
                 entity.Property(e => e.RequestedAt).HasColumnType("timestamptz");
