@@ -17,8 +17,6 @@ import {
   activeFor,
   cleanExpired,
   mayStartSession,
-  pauseSession,
-  resumeSession,
   start,
 } from "../../../services/sessions";
 import type { Cafe, Status } from "../../../types";
