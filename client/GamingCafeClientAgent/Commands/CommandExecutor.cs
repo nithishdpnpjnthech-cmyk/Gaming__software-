@@ -107,8 +107,10 @@ public class CommandExecutor : ICommandExecutor
                     if (_ipcServer != null)
                     {
                         bool applied = await _ipcServer.RequestCommandAsync("LOCK", new { reason = command.Reason ?? "Locked by administrator" }, TimeSpan.FromSeconds(5));
-                        ack.Status = applied ? "SUCCEEDED" : "FAILED";
-                        if (!applied) ack.ErrorMessage = "Lock screen did not confirm the lock request.";
+                        ack.Status = applied ? "UNKNOWN" : "FAILED";
+                        ack.ErrorMessage = applied
+                            ? "Lock screen accepted the lock request; physical lock state is unconfirmed."
+                            : "Lock screen did not confirm the lock request.";
                     }
                     else
                     {
@@ -163,8 +165,10 @@ public class CommandExecutor : ICommandExecutor
                     if (_ipcServer != null)
                     {
                         bool applied = await _ipcServer.RequestCommandAsync("UNLOCK", unlockPayload, TimeSpan.FromSeconds(5));
-                        ack.Status = applied ? "SUCCEEDED" : "FAILED";
-                        if (!applied) ack.ErrorMessage = "Lock screen did not confirm the unlock request.";
+                        ack.Status = applied ? "UNKNOWN" : "FAILED";
+                        ack.ErrorMessage = applied
+                            ? "Lock screen accepted the unlock request; physical unlock state is unconfirmed."
+                            : "Lock screen did not confirm the unlock request.";
                     }
                     else
                     {

@@ -16,12 +16,17 @@ using GamingCafe.ClientAgent.Security;
 
 namespace GamingCafe.ClientAgent.LockScreen;
 
+public enum UiProbeResult { Responsive, Unsupported, Disconnected, TimedOut }
+
 public interface ILockScreenIpcServer
 {
     void Start();
     void Stop();
     Task BroadcastMessageAsync(string messageType, object? payload = null);
     Task<bool> RequestCommandAsync(string messageType, object? payload, TimeSpan timeout, CancellationToken ct = default);
+    Task<UiProbeResult> ProbeUiAsync(TimeSpan timeout, CancellationToken ct = default);
+    int? GetConnectedCompanionProcessId();
+    Task<bool> HasTrustedSessionAsync(Guid sessionId, CancellationToken ct = default);
     LockScreenObservationSnapshot GetObservation();
     event Func<int, Task>? OnExtensionRequested;
 }
@@ -34,6 +39,7 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
     private readonly MaintenanceAccess? _maintenance;
     private readonly bool _serviceSession;
     private readonly AdministrativeLockStore? _lockStore;
+    private readonly SessionRecoveryStore? _recoveryStore;
     private readonly SemaphoreSlim _transitions = new(1);
     private bool _customerAuthorized;
     private bool _administrativeLock;
@@ -69,6 +75,9 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
         _lockStore = serviceSession || lockStoreDirectory != null
             ? new AdministrativeLockStore(lockStoreDirectory ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "GamingCafe"))
             : null;
+        _recoveryStore = serviceSession || lockStoreDirectory != null
+            ? new SessionRecoveryStore(lockStoreDirectory ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "GamingCafe"))
+            : null;
     }
 
     public void Start()
@@ -77,6 +86,10 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
         {
             if (_cts != null) return;
             _administrativeLock = _lockStore?.Load() ?? false;
+            // A persisted snapshot alone cannot prove elapsed time across a
+            // service/OS restart. Keep it for reconciliation but fail closed.
+            if (_recoveryStore?.Load() is not null)
+                _lastStateMessage = CreateMessage("LOCK", new { reason = "Session requires authoritative recovery" });
             if (_administrativeLock)
                 _lastStateMessage = CreateMessage("LOCK", new { administrativeLock = true, reason = "Administrative lock recovered" });
             _cts = new CancellationTokenSource();
@@ -107,14 +120,27 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
     {
         lock (_lockObj)
         {
-            var entitlementCurrent = _customerDeadline is long deadline && deadline > Stopwatch.GetTimestamp();
-            var state = _administrativeLock || !_customerAuthorized || !entitlementCurrent ? "LOCKED" : "UNLOCKED";
-            return new LockScreenObservationSnapshot(state, _administrativeLock, _writer != null, DateTime.UtcNow);
+            // Entitlement and pipe connectivity describe intent, not what the
+            // interactive desktop actually displays. Until the companion can
+            // provide a verified observation, do not report it as fact.
+            return new LockScreenObservationSnapshot("UNKNOWN", _administrativeLock, _writer != null, DateTime.UtcNow);
         }
     }
 
     public async Task BroadcastMessageAsync(string messageType, object? payload = null)
         => await TryBroadcastMessageAsync(messageType, payload);
+
+    public async Task<bool> HasTrustedSessionAsync(Guid sessionId, CancellationToken ct = default)
+    {
+        await _transitions.WaitAsync(ct);
+        try
+        {
+            if (_enrollmentDenied || sessionId == Guid.Empty || _lastEntitlement?.SessionId != sessionId) return false;
+            if (_lastEntitlement.SessionStatus == "PAUSED") return true;
+            return _customerAuthorized && _customerDeadline is long deadline && deadline > Environment.TickCount64;
+        }
+        finally { _transitions.Release(); }
+    }
 
     public async Task<bool> TryBroadcastMessageAsync(string messageType, object? payload)
     {
@@ -125,7 +151,11 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
             {
                 _lastEnrollmentMessage = CreateMessage(messageType, payload);
                 _enrollmentDenied = enrollment.IsAuthorizationDenied;
-                if (_enrollmentDenied) { _lastStateMessage = null; _customerAuthorized = false; _customerDeadline = null; }
+                if (_enrollmentDenied)
+                {
+                    await RelockAsync("ENROLLMENT_DENIED");
+                    _lastStateMessage = null; _customerAuthorized = false; _customerDeadline = null;
+                }
                 await SendAsync(_lastEnrollmentMessage);
                 return true;
             }
@@ -143,6 +173,7 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
             }
 
             var sync = payload as LockScreenTimeSyncPayload;
+            long? boundedDeadline = null;
             if (messageType == "LOCK")
             {
                 _customerAuthorized = false;
@@ -151,7 +182,8 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
             else if (messageType == "PAUSE")
             {
                 _customerAuthorized = false;
-                _lastEntitlement = null;
+                _lastEntitlement = sync is { SessionId: var pausedId, RemainingSeconds: >= 0 } && pausedId != Guid.Empty &&
+                    string.Equals(sync.SessionStatus, "PAUSED", StringComparison.OrdinalIgnoreCase) ? sync : null;
             }
             else if (messageType is "UNLOCK" or "RESUME" or "TIMESYNC")
             {
@@ -159,11 +191,33 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
                     string.Equals(sync.SessionStatus, "ACTIVE", StringComparison.OrdinalIgnoreCase);
                 if (!entitled || (messageType == "TIMESYNC" && !_customerAuthorized))
                     return false;
+                // A duplicate or delayed timer snapshot must not restart the
+                // countdown. An increased allocation is the existing signal
+                // for a paid extension; ordinary snapshots can only shorten it.
+                if (messageType == "TIMESYNC" && _lastEntitlement is { } previous &&
+                    previous.SessionId == sync!.SessionId &&
+                    sync.AllocatedDurationMinutes <= previous.AllocatedDurationMinutes &&
+                    _customerDeadline is long priorDeadline)
+                {
+                    var now = Environment.TickCount64;
+                    boundedDeadline = BoundTimerDeadline(priorDeadline, now, sync.RemainingSeconds);
+                    var remaining = Math.Max(0, (boundedDeadline.Value - now) / 1000);
+                    if (remaining == 0) return false;
+                    sync = new LockScreenTimeSyncPayload
+                    {
+                        SessionId = sync.SessionId, CustomerName = sync.CustomerName,
+                        RemainingSeconds = (int)Math.Min(sync.RemainingSeconds, remaining),
+                        AllocatedDurationMinutes = sync.AllocatedDurationMinutes,
+                        SessionStatus = sync.SessionStatus, MayClearAdministrativeLock = false
+                    };
+                    payload = sync;
+                }
                 _customerAuthorized = true;
                 _lastEntitlement = sync;
                 if (_administrativeLock)
                 {
-                    _customerDeadline = Stopwatch.GetTimestamp() + (long)sync!.RemainingSeconds * Stopwatch.Frequency;
+                    _customerDeadline = boundedDeadline ?? Environment.TickCount64 + (long)sync!.RemainingSeconds * 1000;
+                    SaveRecoverySnapshot(sync!);
                     return true;
                 }
             }
@@ -175,8 +229,11 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
             else if (messageType is "UNLOCK" or "RESUME" or "TIMESYNC")
             {
                 int remaining = payload is LockScreenTimeSyncPayload timeSync ? timeSync.RemainingSeconds : 1;
-                _customerDeadline = Stopwatch.GetTimestamp() + Math.Max(0, remaining) * Stopwatch.Frequency;
+                _customerDeadline = boundedDeadline ?? Environment.TickCount64 + (long)Math.Max(0, remaining) * 1000;
             }
+
+            if (_lastEntitlement is { } entitlement && messageType is "UNLOCK" or "RESUME" or "TIMESYNC" or "PAUSE")
+                SaveRecoverySnapshot(entitlement);
 
             await PublishStateAsync(messageType, payload);
             return true;
@@ -185,6 +242,17 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
         {
             _transitions.Release();
         }
+    }
+
+    internal static long BoundTimerDeadline(long priorDeadline, long now, int remainingSeconds) =>
+        Math.Min(priorDeadline, now + (long)Math.Max(0, remainingSeconds) * 1000);
+
+    private void SaveRecoverySnapshot(LockScreenTimeSyncPayload session)
+    {
+        if (_recoveryStore == null) return;
+        try { _recoveryStore.Save(session); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.Cryptography.CryptographicException or ArgumentException)
+        { _logger.LogWarning("Could not persist session recovery context; restart will remain locked."); }
     }
 
     private async Task PublishStateAsync(string type, object? payload = null)
@@ -261,13 +329,13 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
                 else if (messageType == "UNLOCK")
                 {
                     if (!_administrativeLock || !_customerAuthorized || _lastEntitlement == null ||
-                        _customerDeadline is not long expiry || expiry <= Stopwatch.GetTimestamp())
+                        _customerDeadline is not long expiry || expiry <= Environment.TickCount64)
                         return false;
                     var allowed = new LockScreenTimeSyncPayload
                     {
                         SessionId = _lastEntitlement.SessionId,
                         CustomerName = _lastEntitlement.CustomerName,
-                        RemainingSeconds = (int)Math.Max(1, (expiry - Stopwatch.GetTimestamp()) / Stopwatch.Frequency),
+                        RemainingSeconds = (int)Math.Max(1, (expiry - Environment.TickCount64) / 1000),
                         AllocatedDurationMinutes = _lastEntitlement.AllocatedDurationMinutes,
                         SessionStatus = _lastEntitlement.SessionStatus,
                         MayClearAdministrativeLock = true
@@ -319,6 +387,50 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
         foreach (var entry in _pending) entry.Value.TrySetResult(false);
     }
 
+    public async Task<UiProbeResult> ProbeUiAsync(TimeSpan timeout, CancellationToken ct = default)
+    {
+        var id = Guid.NewGuid();
+        var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!_pending.TryAdd(id, completion)) return UiProbeResult.Disconnected;
+        try
+        {
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            deadline.CancelAfter(timeout);
+            await _sendGate.WaitAsync(deadline.Token);
+            try
+            {
+                StreamWriter? writer;
+                lock (_lockObj) writer = _writer;
+                if (writer == null) return UiProbeResult.Disconnected;
+                await WriteAsync(writer, JsonSerializer.Serialize(new LockScreenIpcMessage
+                    { MessageType = "UI_PING", CorrelationId = id }), deadline.Token);
+            }
+            finally { _sendGate.Release(); }
+            return await completion.Task.WaitAsync(deadline.Token) ? UiProbeResult.Responsive : UiProbeResult.Unsupported;
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return UiProbeResult.TimedOut; }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException)
+        { return UiProbeResult.Disconnected; }
+        finally { _pending.TryRemove(id, out _); }
+    }
+
+    public int? GetConnectedCompanionProcessId()
+    {
+        if (!_serviceSession) return null;
+        lock (_lockObj)
+        {
+            try
+            {
+                return _currentPipe is { IsConnected: true } pipe &&
+                    IsInstalledCompanion(pipe, _companionSession) &&
+                    GetNamedPipeClientProcessId(pipe.SafePipeHandle, out var pid) && pid <= int.MaxValue
+                    ? (int)pid : null;
+            }
+            catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException)
+            { return null; }
+        }
+    }
+
     private async Task MonitorMaintenanceAsync(CancellationToken ct)
     {
         using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
@@ -332,6 +444,13 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
                 {
                     if (_maintenance?.HasExpired == true)
                         await RelockAsync("TIMEOUT_RELOCK");
+                    if (_customerAuthorized && _customerDeadline is long end && end <= Environment.TickCount64)
+                    {
+                        _customerAuthorized = false;
+                        _customerDeadline = null;
+                        _lastEntitlement = null;
+                        await PublishStateAsync("LOCK", new { reason = "Session expired" });
+                    }
                     if (_maintenance?.ExpiresAtUtc != null &&
                         _companionSession != WTSGetActiveConsoleSessionId())
                     {
@@ -449,9 +568,9 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
                             await SendAsync(CreateMessage("LOCK", new { administrativeLock = true, reason = "Administrative lock recovered" }));
                         else if (replayMessage.MessageType is "UNLOCK" or "RESUME" or "TIMESYNC")
                         {
-                            if (_customerDeadline is long end && end > Stopwatch.GetTimestamp() && _lastEntitlement is { } entitlement)
+                            if (_customerDeadline is long end && end > Environment.TickCount64 && _lastEntitlement is { } entitlement)
                             {
-                                var remaining = (int)Math.Max(1, (end - Stopwatch.GetTimestamp()) / Stopwatch.Frequency);
+                                var remaining = (int)Math.Max(1, (end - Environment.TickCount64) / 1000);
                                 await SendAsync(CreateMessage("UNLOCK", new LockScreenTimeSyncPayload {
                                     SessionId = entitlement.SessionId, CustomerName = entitlement.CustomerName,
                                     RemainingSeconds = remaining, AllocatedDurationMinutes = entitlement.AllocatedDurationMinutes,
@@ -583,8 +702,8 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
                     return;
                 }
 
-                bool customerSessionLocked = !_customerAuthorized || _customerDeadline <= Stopwatch.GetTimestamp();
-                var state = customerSessionLocked && maintenance.ExpiresAtUtc == null
+                bool customerSessionLocked = !_customerAuthorized || _customerDeadline <= Environment.TickCount64;
+                var state = !_administrativeLock && !_enrollmentDenied && customerSessionLocked && maintenance.ExpiresAtUtc == null
                     ? maintenance.Authenticate(JsonSerializer.Deserialize<string>(msg.PayloadJson ?? "null"))
                     : null;
                 if (state != null)

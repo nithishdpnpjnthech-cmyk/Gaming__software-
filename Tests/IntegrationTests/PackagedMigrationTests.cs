@@ -3,6 +3,14 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
 using Npgsql;
+using GamingCafe.Api.Hubs;
+using GamingCafe.Api.Interfaces;
+using GamingCafe.Api.Models;
+using GamingCafe.Api.Services;
+using Microsoft.AspNetCore.SignalR;
+using Microsoft.Extensions.Logging.Abstractions;
+using Moq;
+using System.Security.Claims;
 
 namespace GamingCafe.IntegrationTests;
 
@@ -17,12 +25,212 @@ public sealed class PackagedMigrationTests
     private const string BusinessModules = "20261203202951_BusinessModulesAndArenaActions";
     private const string CommandLifecycle = "20261204190000_CommandLifecycle";
     private const string CommandObservation = "20261204200000_CommandObservation";
+    private const string SessionRevision = "20261206160000_SessionRevision";
+    private const string DeviceSessionRevision = "20261206170000_DeviceSessionRevision";
+    private const string SessionTransferEvent = "20261206180000_SessionTransferEvent";
+
+    [BranchFoundationFact]
+    public Task RestrictedRole_SessionOrderingRequiresOnlyExplicitTablePrivileges() => InScratchSchemaAsync(async db =>
+    {
+        await db.Database.MigrateAsync();
+        var device = Guid.NewGuid(); var destination = Guid.NewGuid(); var session = Guid.NewGuid(); var expiring = Guid.NewGuid();
+        await db.Database.ExecuteSqlInterpolatedAsync($"""
+            INSERT INTO devices (id, device_code, display_name, registration_status)
+            VALUES ({device}, 'ROLE-PC', 'Role PC', 'APPROVED'), ({destination}, 'ROLE-DEST', 'Role destination', 'APPROVED')
+            """);
+        var conn = (NpgsqlConnection)db.Database.GetDbConnection();
+        var schema = new NpgsqlConnectionStringBuilder(conn.ConnectionString).SearchPath!;
+        Assert.StartsWith("packaged_test_", schema, StringComparison.Ordinal);
+        var role = "gcms_role_test_" + Guid.NewGuid().ToString("N");
+        var quote = new NpgsqlCommandBuilder();
+        var schemaIdentifier = quote.QuoteIdentifier(schema);
+        var roleIdentifier = quote.QuoteIdentifier(role);
+        await using var tx = await conn.BeginTransactionAsync();
+        async Task Execute(string sql)
+        {
+            await using var command = new NpgsqlCommand(sql, conn, tx);
+            await command.ExecuteNonQueryAsync();
+        }
+        await Execute($"CREATE ROLE {roleIdentifier} NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION");
+        await Execute($"GRANT USAGE ON SCHEMA {schemaIdentifier} TO {roleIdentifier}");
+        await Execute($"GRANT SELECT ON {schemaIdentifier}.devices, {schemaIdentifier}.stations TO {roleIdentifier}");
+        await Execute($"GRANT SELECT, INSERT, UPDATE ON {schemaIdentifier}.gaming_sessions TO {roleIdentifier}");
+        await Execute("SAVEPOINT before_missing_grant");
+        await Execute($"SET LOCAL ROLE {roleIdentifier}");
+        var insert = $"INSERT INTO gaming_sessions (id, device_id, customer_name, session_status, applied_rate_name, applied_hourly_rate, allocated_duration_minutes, gst_percentage_snapshot, total_amount, start_time_utc, end_time_utc) VALUES ('{session}', '{device}', 'Guest', 'ACTIVE', 'Test', 60, 60, 18, 42.50, now(), now() + interval '1 hour')";
+        var missing = await Assert.ThrowsAsync<PostgresException>(() => Execute(insert));
+        Assert.Equal(PostgresErrorCodes.InsufficientPrivilege, missing.SqlState);
+        await Execute("ROLLBACK TO SAVEPOINT before_missing_grant");
+        await Execute($"GRANT SELECT, INSERT, UPDATE ON {schemaIdentifier}.device_session_revisions TO {roleIdentifier}");
+        await Execute($"SET LOCAL ROLE {roleIdentifier}");
+        await Execute(insert);
+        await Execute($"UPDATE gaming_sessions SET session_status = 'PAUSED', paused_at_utc = now() WHERE id = '{session}'");
+        await Execute($"UPDATE gaming_sessions SET session_status = 'ACTIVE', paused_at_utc = NULL WHERE id = '{session}'");
+        await Execute($"UPDATE gaming_sessions SET allocated_duration_minutes = 90, end_time_utc = end_time_utc + interval '30 minutes' WHERE id = '{session}'");
+        await Execute($"UPDATE gaming_sessions SET device_id = '{destination}', station_id = (SELECT id FROM stations WHERE device_id = '{destination}') WHERE id = '{session}'");
+        await Execute($"UPDATE gaming_sessions SET session_status = 'COMPLETED' WHERE id = '{session}'");
+        await Execute($"INSERT INTO gaming_sessions (id, device_id, customer_name, session_status, applied_rate_name, applied_hourly_rate, allocated_duration_minutes, gst_percentage_snapshot, total_amount, start_time_utc, end_time_utc) VALUES ('{expiring}', '{device}', 'Expiry guest', 'ACTIVE', 'Test', 60, 60, 18, 42.50, now() - interval '2 hours', now() - interval '1 hour')");
+        await Execute($"UPDATE gaming_sessions SET session_status = 'COMPLETED', actual_end_time_utc = end_time_utc WHERE id = '{expiring}'");
+        await Execute("SAVEPOINT before_rollback_check");
+        await Execute($"UPDATE gaming_sessions SET allocated_duration_minutes = 120 WHERE id = '{expiring}'");
+        await Execute("ROLLBACK TO SAVEPOINT before_rollback_check");
+        await using (var check = new NpgsqlCommand("SELECT revision, has_schema_privilege(current_user, current_schema(), 'CREATE'), rolsuper, rolcreatedb, rolcreaterole FROM device_session_revisions CROSS JOIN pg_roles WHERE device_id = @id AND rolname = current_user", conn, tx))
+        {
+            check.Parameters.AddWithValue("id", device);
+            await using var reader = await check.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal(7, reader.GetInt64(0));
+            for (var i = 1; i < 5; i++) Assert.False(reader.GetBoolean(i));
+        }
+        await using (var destinationCheck = new NpgsqlCommand("SELECT revision FROM device_session_revisions WHERE device_id = @id", conn, tx))
+        {
+            destinationCheck.Parameters.AddWithValue("id", destination);
+            Assert.Equal(2L, (long)(await destinationCheck.ExecuteScalarAsync())!);
+        }
+        await Execute("RESET ROLE");
+        await tx.RollbackAsync(); // also removes the temporary test role and its grants
+    });
+
+    [BranchFoundationFact]
+    public Task DeviceRevision_ConcurrentTransactionsSerializeUntilCommit() => InScratchSchemaAsync(async db =>
+    {
+        await db.Database.MigrateAsync();
+        var device = Guid.NewGuid(); var first = Guid.NewGuid(); var second = Guid.NewGuid();
+        await db.Database.ExecuteSqlInterpolatedAsync($"""
+            INSERT INTO devices (id, device_code, display_name, registration_status) VALUES ({device}, 'ORDER-RACE', 'Race', 'APPROVED');
+            INSERT INTO gaming_sessions (id, device_id, customer_name, session_status, applied_rate_name,
+                applied_hourly_rate, allocated_duration_minutes, gst_percentage_snapshot, total_amount)
+            VALUES ({first}, {device}, 'One', 'COMPLETED', 'Test', 60, 60, 18, 42.50),
+                   ({second}, {device}, 'Two', 'COMPLETED', 'Test', 60, 60, 18, 42.50);
+            """);
+        await using var a = new NpgsqlConnection(db.Database.GetDbConnection().ConnectionString);
+        await using var b = new NpgsqlConnection(db.Database.GetDbConnection().ConnectionString);
+        await a.OpenAsync(); await b.OpenAsync();
+        await using var txA = await a.BeginTransactionAsync();
+        await using var cmdA = new NpgsqlCommand("UPDATE gaming_sessions SET allocated_duration_minutes = 61 WHERE id = @id", a, txA);
+        cmdA.Parameters.AddWithValue("id", first);
+        await cmdA.ExecuteNonQueryAsync();
+        await using var txB = await b.BeginTransactionAsync();
+        await using var cmdB = new NpgsqlCommand("UPDATE gaming_sessions SET allocated_duration_minutes = 62 WHERE id = @id", b, txB);
+        cmdB.Parameters.AddWithValue("id", second);
+        var pending = cmdB.ExecuteNonQueryAsync();
+        Assert.NotSame(pending, await Task.WhenAny(pending, Task.Delay(200)));
+        await txA.CommitAsync();
+        await pending.WaitAsync(TimeSpan.FromSeconds(10));
+        await txB.CommitAsync();
+        var revision = await db.Database.SqlQuery<long>($"SELECT revision AS \"Value\" FROM device_session_revisions WHERE device_id = {device}").SingleAsync();
+        Assert.Equal(4, revision);
+    });
+
+    [BranchFoundationFact]
+    public Task OrderedSnapshot_ReadsSessionAndIdleWithCommittedWatermark() => InScratchSchemaAsync(async db =>
+    {
+        await db.Database.MigrateAsync();
+        var device = Guid.NewGuid(); var session = Guid.NewGuid(); var invoice = Guid.NewGuid(); var thumb = new string('D', 64);
+        await db.Database.ExecuteSqlInterpolatedAsync($"""
+            INSERT INTO devices (id, device_code, display_name, registration_status) VALUES ({device}, 'ORDERED', 'Ordered', 'APPROVED');
+            INSERT INTO gaming_sessions (id, device_id, customer_name, session_status, applied_rate_name,
+                applied_hourly_rate, allocated_duration_minutes, gst_percentage_snapshot, total_amount, start_time_utc, end_time_utc)
+            VALUES ({session}, {device}, 'Guest', 'ACTIVE', 'Test', 60, 60, 18, 42.50, now(), now() + interval '1 hour');
+            INSERT INTO session_invoices (id, session_id, invoice_number, subtotal, total_amount)
+                VALUES ({invoice}, {session}, 'SNAPSHOT-TEST', 42.50, 42.50);
+            INSERT INTO session_payments (invoice_id, session_id, amount, idempotency_key)
+                VALUES ({invoice}, {session}, 42.50, 'snapshot-test-payment');
+            """);
+        var approved = new Device { Id = device, RegistrationStatus = "APPROVED", Credentials =
+            [new DeviceCredential { CertificateThumbprint = thumb, CredentialStatus = "ACTIVE" }] };
+        var repo = new Mock<IDeviceRepository>();
+        repo.Setup(x => x.GetByIdAsync(device, It.IsAny<CancellationToken>())).ReturnsAsync(approved);
+        var context = new Mock<HubCallerContext>();
+        context.Setup(x => x.User).Returns(new ClaimsPrincipal(new ClaimsIdentity(new[]
+            { new Claim("device_id", device.ToString()), new Claim("thumbprint", thumb) }, "test")));
+        var hub = new AgentHub(repo.Object, Mock.Of<ICommandRepository>(), Mock.Of<ILogRepository>(),
+            Mock.Of<IDeviceCommandService>(), NullLogger<AgentHub>.Instance, db: db) { Context = context.Object };
+        var active = await hub.GetOrderedSessionSnapshot();
+        Assert.Equal(1, active.DeviceRevision);
+        Assert.Equal(1, active.SessionRevision);
+        Assert.Equal(session, active.Session!.SessionId);
+        Assert.InRange(active.Session.RemainingSeconds, 3500, 3600);
+        for (var i = 0; i < 3; i++) Assert.Equal(active.DeviceRevision, (await hub.GetOrderedSessionSnapshot()).DeviceRevision);
+        Assert.Equal(1, await db.Database.SqlQuery<long>($"SELECT COUNT(*) AS \"Value\" FROM session_invoices WHERE session_id = {session}").SingleAsync());
+        Assert.Equal(1, await db.Database.SqlQuery<long>($"SELECT COUNT(*) AS \"Value\" FROM session_payments WHERE session_id = {session}").SingleAsync());
+        Assert.Equal(42.50m, await db.Database.SqlQuery<decimal>($"SELECT total_amount AS \"Value\" FROM session_invoices WHERE id = {invoice}").SingleAsync());
+        Assert.Equal(42.50m, await db.Database.SqlQuery<decimal>($"SELECT amount AS \"Value\" FROM session_payments WHERE invoice_id = {invoice}").SingleAsync());
+        await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE gaming_sessions SET session_status = 'COMPLETED' WHERE id = {session}");
+        var idle = await hub.GetOrderedSessionSnapshot();
+        Assert.Equal(2, idle.DeviceRevision);
+        Assert.Null(idle.Session);
+    });
+
+    [BranchFoundationFact]
+    public Task DeviceSessionRevision_TracksTransfersAndRollbacks() => InScratchSchemaAsync(async db =>
+    {
+        await db.GetService<IMigrator>().MigrateAsync(SessionRevision);
+        var first = Guid.NewGuid(); var second = Guid.NewGuid(); var session = Guid.NewGuid();
+        await db.Database.ExecuteSqlInterpolatedAsync($"""
+            INSERT INTO devices (id, device_code, display_name, registration_status) VALUES
+                ({first}, 'REV-A', 'Revision A', 'APPROVED'), ({second}, 'REV-B', 'Revision B', 'APPROVED');
+            INSERT INTO gaming_sessions (id, device_id, customer_name, session_status, applied_rate_name,
+                applied_hourly_rate, allocated_duration_minutes, gst_percentage_snapshot, total_amount)
+            VALUES ({session}, {first}, 'Guest', 'COMPLETED', 'Test', 60, 60, 18, 42.50);
+            """);
+        await db.Database.MigrateAsync();
+        async Task<long> Revision(Guid device) => await db.Database.SqlQuery<long>($"SELECT revision AS \"Value\" FROM device_session_revisions WHERE device_id = {device}").SingleAsync();
+        Assert.Equal(0, await Revision(first));
+        Assert.Equal(0, await Revision(second));
+        await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE gaming_sessions SET allocated_duration_minutes = 90 WHERE id = {session}");
+        Assert.Equal(1, await Revision(first));
+        await using (var tx = await db.Database.BeginTransactionAsync())
+        {
+            await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE gaming_sessions SET allocated_duration_minutes = 100 WHERE id = {session}");
+            await tx.RollbackAsync();
+        }
+        Assert.Equal(1, await Revision(first));
+        await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE gaming_sessions SET device_id = {second} WHERE id = {session}");
+        Assert.Equal(2, await Revision(first));
+        Assert.Equal(1, await Revision(second));
+    });
+
+    [BranchFoundationFact]
+    public Task SessionRevision_UpgradePreservesRowsAndRollsBackWithTransition() => InScratchSchemaAsync(async db =>
+    {
+        await db.GetService<IMigrator>().MigrateAsync(CommandObservation);
+        var deviceId = Guid.NewGuid();
+        var sessionId = Guid.NewGuid();
+        await db.Database.ExecuteSqlInterpolatedAsync($"""
+            INSERT INTO devices (id, device_code, display_name, registration_status)
+                VALUES ({deviceId}, 'REVISION-TEST', 'Revision PC', 'APPROVED');
+            INSERT INTO gaming_sessions (id, device_id, customer_name, session_status, applied_rate_name,
+                applied_hourly_rate, allocated_duration_minutes, gst_percentage_snapshot, total_amount)
+                VALUES ({sessionId}, {deviceId}, 'Revision Guest', 'COMPLETED', 'Test', 60, 60, 18, 42.50);
+            """);
+        await db.Database.MigrateAsync();
+        var conn = db.Database.GetDbConnection();
+        async Task<long> ReadRevision()
+        {
+            await using var command = conn.CreateCommand();
+            command.CommandText = $"SELECT session_revision FROM gaming_sessions WHERE id = '{sessionId}'";
+            return (long)(await command.ExecuteScalarAsync())!;
+        }
+        Assert.Equal(1, await ReadRevision());
+        await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE gaming_sessions SET allocated_duration_minutes = 90 WHERE id = {sessionId}");
+        Assert.Equal(2, await ReadRevision());
+        await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE gaming_sessions SET notes = 'unchanged entitlement' WHERE id = {sessionId}");
+        Assert.Equal(2, await ReadRevision());
+        await using (var tx = await db.Database.BeginTransactionAsync())
+        {
+            await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE gaming_sessions SET allocated_duration_minutes = 120 WHERE id = {sessionId}");
+            await tx.RollbackAsync();
+        }
+        Assert.Equal(2, await ReadRevision());
+        Assert.Equal(42.50m, await db.Database.SqlQuery<decimal>($"SELECT total_amount AS \"Value\" FROM gaming_sessions WHERE id = {sessionId}").SingleAsync());
+    });
 
     [BranchFoundationFact]
     public Task FreshInstall_UsesPackagedSchemaAndApprovalTrigger() => InScratchSchemaAsync(async db =>
     {
         await db.Database.MigrateAsync();
-        Assert.Equal(new[] { Initial, Branch, Station, Revision, K01, BusinessModules, CommandLifecycle, CommandObservation }, await db.Database.GetAppliedMigrationsAsync());
+        Assert.Equal(new[] { Initial, Branch, Station, Revision, K01, BusinessModules, CommandLifecycle, CommandObservation, SessionRevision, DeviceSessionRevision, SessionTransferEvent }, await db.Database.GetAppliedMigrationsAsync());
         await using (var command = db.Database.GetDbConnection().CreateCommand())
         {
             command.CommandText = "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'device_commands'::regclass AND conname = 'device_commands_command_status_check'";
@@ -91,7 +299,7 @@ public sealed class PackagedMigrationTests
         await db.Database.MigrateAsync();
         await db.Database.MigrateAsync();
 
-        Assert.Equal(new[] { Initial, Branch, Station, Revision, K01, BusinessModules, CommandLifecycle, CommandObservation }, await db.Database.GetAppliedMigrationsAsync());
+        Assert.Equal(new[] { Initial, Branch, Station, Revision, K01, BusinessModules, CommandLifecycle, CommandObservation, SessionRevision, DeviceSessionRevision, SessionTransferEvent }, await db.Database.GetAppliedMigrationsAsync());
         var session = await db.GamingSessions.SingleAsync(row => row.DeviceId == historical);
         Assert.Equal(42.50m, session.TotalAmount);
         Assert.Equal(historical, session.StationId);

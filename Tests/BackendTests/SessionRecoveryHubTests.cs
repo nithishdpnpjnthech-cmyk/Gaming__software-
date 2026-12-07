@@ -20,6 +20,25 @@ namespace GamingCafe.Api.Tests;
 public class SessionRecoveryHubTests
 {
     [Fact]
+    public async Task OrderedRecovery_DistinguishesDatabaseOutageFromUnauthorizedDevice()
+    {
+        var id = Guid.NewGuid();
+        var thumb = new string('A', 64);
+        var devices = new Mock<IDeviceRepository>();
+        devices.Setup(x => x.GetByIdAsync(id, It.IsAny<CancellationToken>())).ThrowsAsync(new Npgsql.NpgsqlException("test database unavailable"));
+        var context = new Mock<HubCallerContext>();
+        context.Setup(x => x.User).Returns(new ClaimsPrincipal(new ClaimsIdentity(new[]
+            { new Claim("device_id", id.ToString()), new Claim("thumbprint", thumb) }, "test")));
+        var hub = new AgentHub(devices.Object, Mock.Of<ICommandRepository>(), Mock.Of<ILogRepository>(),
+            Mock.Of<IDeviceCommandService>(), NullLogger<AgentHub>.Instance) { Context = context.Object };
+        var unavailable = await hub.GetOrderedSessionSnapshot();
+        unavailable.DeviceId.Should().Be(id);
+        unavailable.TemporarilyUnavailable.Should().BeTrue();
+        unavailable.Session.Should().BeNull();
+        devices.Setup(x => x.GetByIdAsync(id, It.IsAny<CancellationToken>())).ReturnsAsync((Device?)null);
+        await FluentActions.Invoking(() => hub.GetOrderedSessionSnapshot()).Should().ThrowAsync<HubException>();
+    }
+    [Fact]
     public async Task HttpAcknowledgement_RejectsRevokedDeviceEvenWithExistingToken()
     {
         var id = Guid.NewGuid();

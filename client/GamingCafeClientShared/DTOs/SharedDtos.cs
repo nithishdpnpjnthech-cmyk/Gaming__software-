@@ -326,6 +326,17 @@ public class ClientSessionEndedNotificationDto
     public DateTime EndedAtUtc { get; set; }
 }
 
+// Versioned authoritative snapshot. A null Session represents an ordered idle
+// state; legacy GetCurrentSession remains available to older clients.
+public sealed class OrderedSessionSnapshotDto
+{
+    public Guid DeviceId { get; set; }
+    public bool TemporarilyUnavailable { get; set; }
+    public long DeviceRevision { get; set; }
+    public long SessionRevision { get; set; }
+    public ClientSessionNotificationDto? Session { get; set; }
+}
+
 public class CustomerDto
 {
     public Guid Id { get; set; }
