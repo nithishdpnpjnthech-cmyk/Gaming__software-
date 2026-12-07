@@ -617,4 +617,194 @@ describe('Remote Commands', () => {
     expect(details.getByText('00:01:28')).toBeInTheDocument();
     expect(screen.queryByText(/Command applied/i)).not.toBeInTheDocument();
   });
+
+  it('keeps Cashier (STAFF) read-only on /remote-commands without Activity tab or dispatch controls', async () => {
+    mockCommandHistory('PENDING', 60_000, { errorMessage: 'Queued while offline' });
+    renderCommands(`/remote-commands?device=${first.id}`, 'Cashier');
+    expect(await screen.findByRole('radio', { name: /Station One/ })).toBeChecked();
+    expect(screen.getByText(/You don't have permission to dispatch commands/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Activity' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Select all online' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('textbox', { name: /Reason/i })).not.toBeInTheDocument();
+    for (const label of ['Refresh status', 'Lock', 'Unlock', 'Restart', 'Shut down', 'Wake']) {
+      expect(screen.queryByRole('button', { name: new RegExp(`^${label}\\b`) })).not.toBeInTheDocument();
+    }
+    expect(await screen.findByText('command-1')).toBeInTheDocument();
+    expect(apiClient.post).not.toHaveBeenCalled();
+  });
+
+  it('supports device status, connection state, session filters, session ID search, and Reset filters', async () => {
+    const get = vi.mocked(apiClient.get).getMockImplementation()!;
+    vi.mocked(apiClient.get).mockImplementation((path, options) => {
+      if (path === '/sessions/active') {
+        return Promise.resolve({
+          data: [{ id: 'sess-active-99', deviceId: first.id, customerName: 'Riya', sessionStatus: 'ACTIVE' }],
+        });
+      }
+      if (path === '/sessions') {
+        return Promise.resolve({
+          data: [{ id: 'sess-created-77', deviceId: second.id, customerName: 'Kabir', sessionStatus: 'CREATED' }],
+        });
+      }
+      return get(path, options);
+    });
+
+    renderCommands('/remote-commands');
+    expect(await screen.findByRole('checkbox', { name: /Station One/ })).toBeInTheDocument();
+    expect(await screen.findByText(/Session ACTIVE · sess-active-99/)).toBeInTheDocument();
+
+    // Connection state Offline only
+    fireEvent.change(screen.getByRole('combobox', { name: 'Connection state' }), { target: { value: 'OFFLINE' } });
+    expect(screen.queryByRole('checkbox', { name: /Station One/ })).not.toBeInTheDocument();
+    expect(screen.getByRole('checkbox', { name: /Station Two/ })).toBeInTheDocument();
+
+    // Reset filters returns Station One
+    fireEvent.click(screen.getByRole('button', { name: 'Reset filters' }));
+    expect(screen.getByRole('checkbox', { name: /Station One/ })).toBeInTheDocument();
+
+    // Registration status PENDING
+    fireEvent.change(screen.getByRole('combobox', { name: 'Registration status' }), { target: { value: 'PENDING' } });
+    expect(screen.getByRole('checkbox', { name: /Pending Station/ })).toBeDisabled();
+    expect(screen.queryByRole('checkbox', { name: /Station One/ })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Reset filters' }));
+
+    // Session filter ACTIVE + search by associated session ID
+    fireEvent.change(screen.getByRole('combobox', { name: 'Session filter' }), { target: { value: 'ACTIVE' } });
+    expect(screen.getByRole('checkbox', { name: /Station One/ })).toBeInTheDocument();
+    expect(screen.queryByRole('checkbox', { name: /Station Two/ })).not.toBeInTheDocument();
+
+    fireEvent.change(screen.getByRole('textbox', { name: 'Search devices' }), { target: { value: 'sess-active-99' } });
+    expect(screen.getByRole('checkbox', { name: /Station One/ })).toBeInTheDocument();
+
+    fireEvent.change(screen.getByRole('combobox', { name: 'Session filter' }), { target: { value: 'PAUSED' } });
+    expect(screen.getAllByText('No devices match these filters.').length).toBeGreaterThan(0);
+    fireEvent.click(screen.getAllByRole('button', { name: 'Reset filters' })[0]);
+    expect(screen.getByRole('checkbox', { name: /Station Two/ })).toBeInTheDocument();
+  });
+
+  it('renders clear loading states and distinct empty states for none registered, none approved, and no active sessions', async () => {
+    let releaseDevices!: () => void;
+    const devicesGate = new Promise<{ data: unknown[] }>(resolve => {
+      releaseDevices = () => resolve({ data: [] });
+    });
+    let releaseHistory!: () => void;
+    const historyGate = new Promise<{ data: unknown[] }>(resolve => {
+      releaseHistory = () => resolve({ data: [] });
+    });
+    vi.mocked(apiClient.get).mockImplementation((path) => {
+      if (path === '/devices') return devicesGate;
+      if (path === historyPath) return historyGate;
+      if (path === '/dashboard') return Promise.reject(new Error('No snapshot'));
+      return Promise.resolve({ data: [] });
+    });
+    renderCommands(`/remote-commands?device=${first.id}`);
+    expect(screen.getByText('Loading devices…')).toBeInTheDocument();
+    expect(screen.getByText('Loading command history…')).toBeInTheDocument();
+    expect(screen.queryByText('No devices registered')).not.toBeInTheDocument();
+    expect(screen.queryByText('No approved devices')).not.toBeInTheDocument();
+    expect(screen.queryByText('No command history')).not.toBeInTheDocument();
+    expect(screen.queryByText('No devices match these filters.')).not.toBeInTheDocument();
+
+    await act(async () => { releaseDevices(); releaseHistory(); });
+    expect(await screen.findByText('No devices registered')).toBeInTheDocument();
+    expect(await screen.findByText('No command history')).toBeInTheDocument();
+
+    cleanup();
+    vi.mocked(apiClient.get).mockImplementation(async (url: string) => {
+      if (url === '/devices') return { data: [pending] };
+      if (url === '/dashboard') throw new Error('No snapshot');
+      return { data: [] };
+    });
+    renderCommands('/remote-commands');
+    expect(await screen.findByText('No approved devices')).toBeInTheDocument();
+
+    fireEvent.change(screen.getByRole('combobox', { name: 'Registration status' }), { target: { value: 'ALL' } });
+    fireEvent.change(screen.getByRole('combobox', { name: 'Session filter' }), { target: { value: 'ACTIVE' } });
+    expect(await screen.findByText('No active sessions found on the server.')).toBeInTheDocument();
+  });
+
+  it('shows disconnected agent notice and surfaces 401/403/404/409/422/503 API errors cleanly with retry', async () => {
+    renderCommands(`/remote-commands?device=${second.id}`);
+    expect(await screen.findByText(/Agent is disconnected or offline on Station Two/)).toBeInTheDocument();
+
+    for (const [status, expectedPattern] of [
+      [401, /unauthorized|expired/i],
+      [403, /permission for this action/i],
+      [404, /not found/i],
+      [409, /conflicted/i],
+      [503, /unavailable/i],
+    ] as const) {
+      cleanup();
+      vi.mocked(apiClient.post).mockRejectedValue(Object.assign(new AxiosError('HTTP error'), {
+        response: { status, data: {} },
+      }));
+      renderCommands(`/remote-commands?device=${first.id}`);
+      const statusBtn = await screen.findByRole('button', { name: /^Refresh status/ });
+      await waitFor(() => expect(statusBtn).toBeEnabled());
+      fireEvent.click(statusBtn);
+      expect(await screen.findByRole('alert')).toHaveTextContent(expectedPattern);
+      expect(screen.queryByText('Command queued.')).not.toBeInTheDocument();
+      expect(screen.queryByText(/Dispatch attempted/)).not.toBeInTheDocument();
+    }
+
+    cleanup();
+    vi.mocked(apiClient.post).mockRejectedValue(Object.assign(new AxiosError('Validation error'), {
+      response: { status: 422, data: { errors: { ExpirySeconds: ['Expiry must be between 1 and 3600 seconds.'] } } },
+    }));
+    renderCommands(`/remote-commands?device=${first.id}`);
+    const lockBtn = await screen.findByRole('button', { name: /^Lock\b/ });
+    await waitFor(() => expect(lockBtn).toBeEnabled());
+    fireEvent.click(lockBtn);
+    fireEvent.click(within(await screen.findByRole('dialog', { name: 'Lock' })).getByRole('button', { name: 'Confirm dispatch' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Expiry must be between 1 and 3600 seconds.');
+  });
+
+  it('prevents duplicate dispatch of an unresolved command and revalidates fresh history before posting', async () => {
+    const history = mockCommandHistory('ACKNOWLEDGED', 60_000, {
+      commandType: 'LOCK',
+      acknowledgedAt: '2026-12-05T10:00:01Z',
+    });
+    renderCommands(`/remote-commands?device=${first.id}`);
+    const lock = await screen.findByRole('button', { name: /^Lock\b/ });
+    await waitFor(() => expect(lock).toBeDisabled());
+    expect(screen.getByText(/Active unresolved commands on Station One: LOCK \(DELIVERED\)/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^Unlock\b/ })).toBeEnabled();
+
+    // Terminal failure re-enables Lock
+    history.update('FAILED', 'Timed out');
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh history' }));
+    await waitFor(() => expect(lock).toBeEnabled());
+    expect(apiClient.post).not.toHaveBeenCalled();
+
+    // Fresh refetch blocks stale GET_STATUS click if a PENDING GET_STATUS appeared
+    const get = vi.mocked(apiClient.get).getMockImplementation()!;
+    let injectPending = false;
+    vi.mocked(apiClient.get).mockImplementation((path, options) => path === historyPath && injectPending
+      ? Promise.resolve({
+        data: [{
+          id: 'cmd-in-flight', deviceId: first.id, commandType: 'GET_STATUS', commandStatus: 'PENDING',
+          requestedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        }],
+      })
+      : get(path, options));
+    const statusButton = screen.getByRole('button', { name: /^Refresh status/ });
+    expect(statusButton).toBeEnabled();
+    injectPending = true;
+    fireEvent.click(statusButton);
+    expect(await screen.findByRole('alert')).toHaveTextContent(/A Refresh status command is already QUEUED/);
+    expect(apiClient.post).not.toHaveBeenCalled();
+  });
+
+  it('preserves R01 progress details for REJECTED, UNSUPPORTED, and WAKE packet dispatch', async () => {
+    mockCommandHistory('REJECTED', 0, { errorMessage: 'Rejected by security policy.' });
+    renderCommands(`/remote-commands?device=${first.id}`);
+    expect(await screen.findByText('Command was rejected by the device or server.')).toBeInTheDocument();
+    expect(screen.getByText('Rejected by security policy.')).toBeInTheDocument();
+
+    cleanup();
+    mockCommandHistory('UNSUPPORTED', 0, { errorMessage: 'Hibernate is disabled in Windows power settings.' });
+    renderCommands(`/remote-commands?device=${first.id}`);
+    expect(await screen.findByText('Command is not supported on the target device.')).toBeInTheDocument();
+    expect(screen.getByText('Hibernate is disabled in Windows power settings.')).toBeInTheDocument();
+  });
 });

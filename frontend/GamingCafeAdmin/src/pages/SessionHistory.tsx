@@ -39,6 +39,7 @@ const columns: Column<GamingSession>[] = [
 export function SessionHistory() {
   const [status, setStatus] = useState('');
   const [limit, setLimit] = useState(100);
+  const [search, setSearch] = useState('');
   const history = useQuery({
     queryKey: [...sessionHistoryKey, status, limit],
     queryFn: async ({ signal }) => (await apiClient.get<GamingSession[]>('/sessions', {
@@ -46,11 +47,21 @@ export function SessionHistory() {
       signal,
     })).data,
   });
+  const term = search.trim().toLowerCase();
+  const visibleHistory = (history.data ?? []).filter(session =>
+    !term || [session.id, session.deviceId, session.deviceCode, session.deviceDisplayName, session.customerName]
+      .some(value => value?.toLowerCase().includes(term)));
+  const hasFilters = status !== '' || term !== '';
 
   return (
     <section className="stack" aria-labelledby="session-history-heading">
       <h2 id="session-history-heading">Session history</h2>
       <div className="row">
+        <label>
+          Find session or device{' '}
+          <input type="search" placeholder="Session ID, device code, or customer"
+            value={search} onChange={event => setSearch(event.target.value)} />
+        </label>
         <label>
           Lifecycle status{' '}
           <select value={status} onChange={event => setStatus(event.target.value)}>
@@ -64,6 +75,8 @@ export function SessionHistory() {
             {limits.map(value => <option key={value} value={value}>{value}</option>)}
           </select>
         </label>
+        <button type="button" className="secondary" disabled={!hasFilters}
+          onClick={() => { setStatus(''); setSearch(''); }}>Reset filters</button>
       </div>
       {history.isPending && <p role="status">Loading session history…</p>}
       {history.isError && (
@@ -72,8 +85,8 @@ export function SessionHistory() {
           <button className="secondary" type="button" disabled={history.isFetching} onClick={() => void history.refetch()}>Retry history</button>
         </div>
       )}
-      {history.isSuccess && !history.data.length && <p>No sessions match these filters.</p>}
-      {!!history.data?.length && <DataTable key={`${status}-${limit}`} rows={history.data} columns={columns} />}
+      {history.isSuccess && !visibleHistory.length && <p>No sessions match these filters.</p>}
+      {!!visibleHistory.length && <DataTable key={`${status}-${limit}-${term}`} rows={visibleHistory} columns={columns} />}
     </section>
   );
 }

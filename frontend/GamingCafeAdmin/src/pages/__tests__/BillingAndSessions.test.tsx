@@ -846,4 +846,34 @@ describe('Session Manager', () => {
     act(() => { hubHandlers.get('PaymentConfirmed')!(); });
     expect(await screen.findByText('PAID')).toBeInTheDocument();
   });
+
+  it('filters active stations by session ID, filters idle stations, and filters session history by session ID and device code', async () => {
+    responses['/sessions/active'] = [activeSession];
+    responses['/sessions'] = [
+      { ...activeSession, id: 'sess-alpha', deviceCode: 'PC-01', deviceDisplayName: 'Station 1', sessionStatus: 'COMPLETED' },
+      { ...activeSession, id: 'sess-beta', deviceCode: 'PC-02', deviceDisplayName: 'Station 2', customerName: 'Vikram', sessionStatus: 'CANCELLED' },
+    ];
+    renderSessions();
+    expect(await screen.findByText('Station 1')).toBeVisible();
+
+    const stationSearch = screen.getByRole('searchbox', { name: 'Find station' });
+    fireEvent.change(stationSearch, { target: { value: 'sess-1' } });
+    expect(screen.getByText('Station 1')).toBeVisible();
+    expect(screen.queryByText('Station 2')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Reset filters' }));
+    fireEvent.change(screen.getByLabelText('Session state'), { target: { value: 'IDLE' } });
+    expect(screen.queryByText('Station 1')).not.toBeInTheDocument();
+    expect(screen.getByText('Station 2')).toBeVisible();
+
+    openHistory();
+    expect(await screen.findByText('sess-alpha')).toBeInTheDocument();
+    expect(screen.getByText('sess-beta')).toBeInTheDocument();
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Find session or device' }), { target: { value: 'sess-beta' } });
+    expect(screen.queryByText('sess-alpha')).not.toBeInTheDocument();
+    expect(screen.getByText('sess-beta')).toBeInTheDocument();
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Find session or device' }), { target: { value: 'pc-01' } });
+    expect(screen.getByText('sess-alpha')).toBeInTheDocument();
+    expect(screen.queryByText('sess-beta')).not.toBeInTheDocument();
+  });
 });

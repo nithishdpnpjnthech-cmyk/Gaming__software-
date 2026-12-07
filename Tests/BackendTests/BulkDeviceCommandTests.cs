@@ -63,6 +63,63 @@ public class BulkDeviceCommandTests
         Assert.Empty(db.DeviceCommands);
     }
 
+    [Fact]
+    public async Task SingleDeviceCommandsController_ReturnsNotFoundForMissingDevice_ForbidWithoutUserId_AndConflictForSessionOrActivePowerReservation()
+    {
+        using var db = CreateDatabase();
+        var deviceId = Guid.NewGuid();
+        var adminId = Guid.NewGuid();
+        db.Devices.Add(new Device
+        {
+            Id = deviceId,
+            DeviceCode = "PC-A02-CTL",
+            DisplayName = "Controller Check",
+            RegistrationStatus = RegistrationStatuses.Approved
+        });
+        await db.SaveChangesAsync();
+
+        var cmdRepo = new CommandRepository(db);
+        var deviceRepo = new DeviceRepository(db);
+        var logRepo = new LogRepository(db);
+        var sessionRepo = new SessionRepository(db);
+        var service = new DeviceCommandService(cmdRepo, deviceRepo, logRepo, sessions: sessionRepo);
+
+        var anonController = new DeviceCommandsController(service, deviceRepo)
+        {
+            ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() }
+        };
+        Assert.IsType<ForbidResult>(await anonController.DispatchCommand(new(deviceId, CommandTypes.GetStatus, null)));
+
+        var controller = new DeviceCommandsController(service, deviceRepo)
+        {
+            ControllerContext = new ControllerContext
+            {
+                HttpContext = new DefaultHttpContext
+                {
+                    User = new ClaimsPrincipal(new ClaimsIdentity(
+                        [new(ClaimTypes.NameIdentifier, adminId.ToString())], "test"))
+                }
+            }
+        };
+
+        Assert.IsType<NotFoundObjectResult>(await controller.GetCommands(Guid.NewGuid()));
+        Assert.IsType<NotFoundObjectResult>(await controller.DispatchCommand(new(Guid.NewGuid(), CommandTypes.GetStatus, null)));
+
+        Assert.IsType<OkObjectResult>(await controller.DispatchCommand(new(deviceId, CommandTypes.Restart, "Planned restart")));
+        Assert.IsType<ConflictObjectResult>(await controller.DispatchCommand(new(deviceId, CommandTypes.Shutdown, "Duplicate power")));
+
+        db.DeviceCommands.RemoveRange(db.DeviceCommands);
+        db.GamingSessions.Add(new GamingSession
+        {
+            Id = Guid.NewGuid(),
+            DeviceId = deviceId,
+            SessionStatus = SessionStatuses.Active,
+            CustomerName = "Player"
+        });
+        await db.SaveChangesAsync();
+        Assert.IsType<ConflictObjectResult>(await controller.DispatchCommand(new(deviceId, CommandTypes.Restart, "During active session")));
+    }
+
     private static GamingCafeDbContext CreateDatabase() => new(
         new DbContextOptionsBuilder<GamingCafeDbContext>()
             .UseInMemoryDatabase(Guid.NewGuid().ToString())

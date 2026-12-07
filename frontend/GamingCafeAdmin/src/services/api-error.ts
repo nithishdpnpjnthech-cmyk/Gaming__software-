@@ -1,16 +1,36 @@
 import { isAxiosError } from "axios";
 
+type ApiErrorBody = {
+  message?: string;
+  title?: string;
+  detail?: string;
+  errors?: Record<string, string[]>;
+  correlationId?: string;
+};
+
 export function readApiError(error: unknown) {
-  if (!isAxiosError<{ message?: string; correlationId?: string }>(error)) {
+  if (!isAxiosError<ApiErrorBody>(error)) {
     return { message: error instanceof Error ? error.message : "The request failed.", network: false };
   }
   const response = error.response;
+  if (!response) {
+    return { message: "Can't reach the server", correlationId: undefined, network: true, status: undefined };
+  }
+  const validation = Object.values(response.data?.errors ?? {}).flat().filter(Boolean).join(" ");
+  const serverMessage = response.data?.message || validation || response.data?.detail || response.data?.title;
+  const fallbackByStatus =
+    response.status === 401 ? "Your session has expired or you are unauthorized. Sign in again."
+      : response.status === 403 ? "You don't have permission for this action"
+      : response.status === 404 ? "The requested device, session, or command was not found."
+      : response.status === 409 ? "The request conflicted with the current server state. Refresh and try again."
+      : response.status === 400 || response.status === 422 ? "Validation failed. Check the request values and try again."
+      : response.status >= 500 ? "The server is currently unavailable. Try again shortly."
+      : "The server returned an error.";
   return {
-    message: !response ? "Can't reach the server" : response.status === 403
-      ? "You don't have permission for this action"
-      : response.data?.message || "The server returned an error.",
-    correlationId: response?.data?.correlationId,
-    network: !response,
+    message: response.status === 403 ? "You don't have permission for this action" : (serverMessage || fallbackByStatus),
+    correlationId: response.data?.correlationId,
+    network: false,
+    status: response.status,
   };
 }
 

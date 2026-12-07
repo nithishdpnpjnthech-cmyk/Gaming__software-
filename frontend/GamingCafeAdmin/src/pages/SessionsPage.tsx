@@ -73,9 +73,13 @@ export const SessionsPage: React.FC = () => {
   activeSessions.forEach(session => stations.set(session.deviceId, { ...stations.get(session.deviceId), session }));
   const visibleStations = [...stations].filter(([, { device, session }]) => {
     const search = stationFilter.trim().toLowerCase();
-    const matchesStation = [device?.displayName, device?.deviceCode, session?.deviceDisplayName, session?.deviceCode]
-      .some(value => value?.toLowerCase().includes(search));
-    return (!search || matchesStation) && (!sessionFilter || session?.sessionStatus === sessionFilter);
+    const matchesStation = [
+      device?.displayName, device?.deviceCode, device?.id,
+      session?.deviceDisplayName, session?.deviceCode, session?.id, session?.customerName,
+    ].some(value => value?.toLowerCase().includes(search));
+    const matchesStatus = !sessionFilter
+      || (sessionFilter === 'IDLE' ? !session : session?.sessionStatus === sessionFilter);
+    return (!search || matchesStation) && matchesStatus;
   });
   const [selectedDeviceId, setSelectedDeviceId] = useState('');
   const selectedDevice = devices.find(device => device.id === selectedDeviceId);
@@ -340,14 +344,17 @@ export const SessionsPage: React.FC = () => {
       )}
 
       <div className="row">
-        <label>Find station <input type="search" value={stationFilter} onChange={event => setStationFilter(event.target.value)} /></label>
+        <label>Find station <input type="search" placeholder="Station, customer, or session ID" value={stationFilter} onChange={event => setStationFilter(event.target.value)} /></label>
         <label>Session state{' '}
           <select value={sessionFilter} onChange={event => setSessionFilter(event.target.value)}>
             <option value="">All stations</option>
             <option value="ACTIVE">Active</option>
             <option value="PAUSED">Paused</option>
+            <option value="IDLE">No active session</option>
           </select>
         </label>
+        <button type="button" className="secondary" disabled={!stationFilter.trim() && !sessionFilter}
+          onClick={() => { setStationFilter(''); setSessionFilter(''); }}>Reset filters</button>
       </div>
       {(stationFilter.trim() || sessionFilter) && stations.size > 0 && !visibleStations.length && <p>No stations match these filters.</p>}
 

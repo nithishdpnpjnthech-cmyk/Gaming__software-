@@ -408,7 +408,12 @@ public class DeviceCommandsController : ControllerBase
     public async Task<IActionResult> DispatchCommand([FromBody] DispatchCommandRequest req)
     {
         var adminIdStr = User.FindFirstValue(ClaimTypes.NameIdentifier) ?? User.FindFirstValue("sub");
-        Guid.TryParse(adminIdStr, out var adminId);
+        if (!Guid.TryParse(adminIdStr, out var adminId) || adminId == Guid.Empty)
+            return Forbid();
+
+        var existingDevice = await _deviceRepository.GetByIdAsync(req.DeviceId);
+        if (existingDevice == null)
+            return NotFound(new { message = "Device not found." });
 
         try
         {
@@ -428,6 +433,12 @@ public class DeviceCommandsController : ControllerBase
         {
             return BadRequest(new { message = ex.Message });
         }
+        catch (InvalidOperationException ex) when (
+            ex.Message.Contains("session", StringComparison.OrdinalIgnoreCase) ||
+            ex.Message.Contains("already pending", StringComparison.OrdinalIgnoreCase))
+        {
+            return Conflict(new { message = ex.Message });
+        }
         catch (InvalidOperationException ex)
         {
             return BadRequest(new { message = ex.Message });
@@ -438,6 +449,10 @@ public class DeviceCommandsController : ControllerBase
     [HttpGet("{deviceId:guid}")]
     public async Task<IActionResult> GetCommands(Guid deviceId, [FromQuery] int limit = 50)
     {
+        var device = await _deviceRepository.GetByIdAsync(deviceId);
+        if (device == null)
+            return NotFound(new { message = "Device not found." });
+
         var commands = await _commandService.GetCommandsForDeviceAsync(deviceId, limit);
         return Ok(commands.Select(c => new
         {

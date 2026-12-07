@@ -358,6 +358,13 @@ public class CommandRepository : ICommandRepository
         if (sessionExists)
             throw new InvalidOperationException("Power commands are disabled while a session is active or reserved.");
 
+        var activePowerReservation = await _db.DeviceCommands.AnyAsync(existing => existing.DeviceId == command.DeviceId &&
+            (existing.CommandType == "SHUTDOWN" || existing.CommandType == "RESTART" || existing.CommandType == "SLEEP" || existing.CommandType == "HIBERNATE") &&
+            existing.ExpiresAt > now &&
+            (existing.CommandStatus == "PENDING" || existing.CommandStatus == "DISPATCHED" || existing.CommandStatus == "ACKNOWLEDGED" || existing.CommandStatus == "SCHEDULED"), ct);
+        if (activePowerReservation)
+            throw new InvalidOperationException("A disruptive power command is already pending or in progress for this device.");
+
         _db.DeviceCommands.Add(command);
         _db.DeviceCommandLogs.Add(log);
         _db.AuditLogs.Add(auditLog);

@@ -36,7 +36,8 @@ import {
 import { LayoutEditor } from "../components/LayoutEditor";
 import { ServerLayoutEditor } from "../components/ServerLayoutEditor";
 import { ServerArenaPlan } from "../components/ServerArenaPlan";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { deviceOperationsKeys } from "../../../services/device-operations";
 import { layoutsApi, layoutRows } from "../../../services/layouts";
 import { GroupBooking, floorStatus } from "../components/GroupBooking";
 
@@ -90,6 +91,7 @@ export function Floor({ data }: { data: Cafe }) {
   const openCheckout = useSessionCheckout((s) => s.open);
   const stop = (sessionId: string) => openCheckout([sessionId]);
   const { save, busy: localBusy } = useCafeUpdate();
+  const cache = useQueryClient();
   const { run, busy: liveBusy } = useSessionAction();
   const busy = localBusy || liveBusy;
   const station = data.stations.find((s) => s.id === id);
@@ -104,6 +106,7 @@ export function Floor({ data }: { data: Cafe }) {
           deviceId: station.id, commandType: station.locked ? "UNLOCK" : "LOCK",
           reason: "Floor operator action", expirySeconds: 300,
         });
+        void cache.invalidateQueries({ queryKey: deviceOperationsKeys.history });
         const status = result.commandStatus;
         notify(result.errorMessage || (status === "PENDING" ? "Command queued."
           : status === "DISPATCHED" ? "Dispatch attempted. Check command history for the device outcome."
