@@ -196,7 +196,7 @@ test('presence events refresh inventory after one debounce and recover on reconn
     assert.deepEqual(states, ['Connected', 'Reconnecting', 'Connected']);
     assert.deepEqual(invalidated.splice(0), ['device-operations/pending', 'device-operations/devices']);
     flush();
-    assert.deepEqual(invalidated.splice(0), ['cafe']);
+    assert.deepEqual(invalidated.splice(0), ['device-operations/history', 'cafe']);
 
     handlers.get('DeviceEnrollmentChanged')();
     assert.deepEqual(invalidated.splice(0), ['device-operations/pending', 'device-operations/devices']);
@@ -209,6 +209,8 @@ test('presence events refresh inventory after one debounce and recover on reconn
     await Promise.resolve();
     assert.deepEqual(states.slice(-2), ['Offline', 'Connected']);
     assert.deepEqual(invalidated.splice(0), ['device-operations/pending', 'device-operations/devices']);
+    flush();
+    assert.deepEqual(invalidated.splice(0), ['device-operations/history', 'cafe']);
   } finally {
     dispose();
     globalThis.window = original;
