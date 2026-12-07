@@ -48,6 +48,7 @@ describe("live events", () => {
     expect(activeSessionsChanged(cafe(), [])).toBe(true);
     expect(activeSessionsChanged(cafe(), [{ ...same, sessionStatus: "PAUSED" }])).toBe(true);
     expect(activeSessionsChanged(cafe(), [{ ...same, endTimeUtc: "2026-12-03T07:30:00Z" }])).toBe(true);
+    expect(activeSessionsChanged(cafe(), [{ ...same, deviceId: "pc-2" }])).toBe(true);
   });
 });
 

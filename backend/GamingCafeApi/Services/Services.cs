@@ -1383,7 +1383,10 @@ public class GamingSessionService : IGamingSessionService
     public async Task<List<GamingSessionDto>> GetActiveSessionsAsync(CancellationToken ct = default)
     {
         var sessions = await _sessionRepo.GetActiveSessionsAsync(ct);
-        return sessions.Select(s => MapToDto(s, s.Device?.DeviceCode ?? "", s.Device?.DisplayName ?? "")).ToList();
+        var now = DateTime.UtcNow;
+        return sessions.Where(s => HasPlayableTime(s, now))
+            .Select(s => MapToDto(s, s.Device?.DeviceCode ?? "", s.Device?.DisplayName ?? "", now))
+            .ToList();
     }
 
     public async Task<GamingSessionDto> PauseSessionAsync(Guid sessionId, Guid adminUserId, CancellationToken ct = default)

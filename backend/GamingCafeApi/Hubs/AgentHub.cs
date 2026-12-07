@@ -24,6 +24,7 @@ namespace GamingCafe.Api.Hubs;
 [Authorize]
 public class AgentHub : Hub, IAgentHubServer
 {
+    internal const string ActiveSessionsUpdated = "ActiveSessionsUpdated";
     private sealed class HeartbeatState
     {
         public readonly System.Threading.SemaphoreSlim Gate = new(1, 1);
@@ -39,6 +40,7 @@ public class AgentHub : Hub, IAgentHubServer
     private readonly ILogger<AgentHub> _logger;
     private readonly DeviceConnectionTracker _connections;
     private readonly GamingCafeDbContext? _db;
+    private readonly IGamingSessionService? _sessions;
 
     public AgentHub(
         IDeviceRepository deviceRepo,
@@ -48,7 +50,8 @@ public class AgentHub : Hub, IAgentHubServer
         ILogger<AgentHub> logger,
         DeviceConnectionTracker? connections = null,
         AgentConnections? agentConnections = null,
-        GamingCafeDbContext? db = null)
+        GamingCafeDbContext? db = null,
+        IGamingSessionService? sessions = null)
     {
         _deviceRepo = deviceRepo;
         _commandRepo = commandRepo;
@@ -58,6 +61,7 @@ public class AgentHub : Hub, IAgentHubServer
         _connections = connections ?? new DeviceConnectionTracker();
         _agentConnections = agentConnections ?? new AgentConnections();
         _db = db;
+        _sessions = sessions;
     }
 
     public override async Task OnConnectedAsync()
@@ -185,6 +189,12 @@ public class AgentHub : Hub, IAgentHubServer
         {
             // Admin connection
             await Groups.AddToGroupAsync(Context.ConnectionId, "AdminDashboard");
+            if (_sessions is not null)
+            {
+                var ct = Context.ConnectionAborted;
+                var active = await _sessions.GetActiveSessionsAsync(ct);
+                await Clients.Caller.SendAsync(ActiveSessionsUpdated, active, ct);
+            }
             AdminConnections.TryAdd(Context.ConnectionId, 0);
             _logger.LogInformation("Admin user {User} joined AdminDashboard group.", Context.User?.Identity?.Name);
         }

@@ -27,7 +27,8 @@ function sessionsChanged(previous: GamingSession[] | undefined, current: GamingS
   const byId = new Map(previous.map(session => [session.id, session]));
   return current.some(session => {
     const before = byId.get(session.id);
-    return !before || before.sessionStatus !== session.sessionStatus || before.endTimeUtc !== session.endTimeUtc;
+    return !before || before.deviceId !== session.deviceId ||
+      before.sessionStatus !== session.sessionStatus || before.endTimeUtc !== session.endTimeUtc;
   });
 }
 
@@ -135,7 +136,11 @@ export const SessionsPage: React.FC = () => {
     hub.on('ExtensionReviewed', refreshReviewed);
     paymentEvents.forEach(event => hub.on(event, refreshPayment));
     hub.on('ActiveSessionsUpdated', onActiveSessions);
-    const unsubscribe = subscribeSignalRState(state => { if (state === 'Connected') refreshHistory(); });
+    const unsubscribe = subscribeSignalRState(state => {
+      if (state !== 'Connected') return;
+      refreshActive();
+      refreshHistory();
+    });
     void startSignalR();
     return () => {
       deviceEvents.forEach(event => hub.off(event, refreshDevices));

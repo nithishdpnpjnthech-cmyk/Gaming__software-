@@ -28,7 +28,7 @@ export const refreshEvents = [
 export const REFRESH_EVERY_MS = 3000;
 
 type HeartbeatEvent = { deviceId?: string; timestamp?: string };
-type ActiveSessionEvent = { id: string; sessionStatus?: string; endTimeUtc?: string | null };
+type ActiveSessionEvent = { id: string; deviceId?: string; sessionStatus?: string; endTimeUtc?: string | null };
 
 /**
  * A heartbeat only moves the station's "last heartbeat" time, so patch it into the
@@ -64,6 +64,7 @@ export function activeSessionsChanged(cafe: Cafe, active: ActiveSessionEvent[]) 
   return active.some(next => {
     const mine = byId.get(next.id);
     if (!mine) return true;
+    if (next.deviceId && next.deviceId !== mine.station) return true;
     if ((next.sessionStatus === "PAUSED") !== (mine.state === "Paused")) return true;
     const ends = next.endTimeUtc ? Date.parse(next.endTimeUtc) : NaN;
     return !Number.isNaN(ends) && Math.abs(ends - mine.ends) > 1000;
@@ -134,8 +135,11 @@ export function subscribeToLiveUpdates(hub: HubConnection, cache: QueryClient, s
       if (reload) invalidateDevices();
     };
     const onActiveSessions = (active: ActiveSessionEvent[]) => {
+      // Initial and periodic sends can race. Use the payload as a refresh hint;
+      // only the HTTP reads populate the dashboard cache.
+      if (!Array.isArray(active)) return;
       const changed = cache.getQueriesData<Cafe>({ queryKey: ["cafe"] })
-        .some(([, data]) => data && activeSessionsChanged(data, Array.isArray(active) ? active : []));
+        .some(([, data]) => data && activeSessionsChanged(data, active));
       if (changed) invalidate();
     };
     const change = (value: string) => { if (!disposed) setState(value); };
@@ -219,6 +223,18 @@ export function floorType(stationType: string | undefined): StationType {
   return (stationType && stationTypeLabels[stationType]) || "PC";
 }
 
+export function mergeSessionReads(history: GamingSession[], active: GamingSession[]): GamingSession[] {
+  const isActive = (session: GamingSession) => session.sessionStatus === "ACTIVE" || session.sessionStatus === "PAUSED";
+  const isTerminal = (session: GamingSession) =>
+    session.sessionStatus === "COMPLETED" || session.sessionStatus === "CANCELLED" || session.sessionStatus === "TERMINATED";
+  const sessions = new Map(history.filter(session => !isActive(session)).map(session => [session.id, session]));
+  for (const session of active) {
+    const historical = sessions.get(session.id);
+    if (isActive(session) && (!historical || !isTerminal(historical))) sessions.set(session.id, session);
+  }
+  return [...sessions.values()];
+}
+
 export async function loadLiveCafe(data: Cafe): Promise<Cafe> {
   const [devices, sessions, active, customers, summary, payments, settings, stationList] = await Promise.all([
     apiClient.get<Device[]>("/devices"),
@@ -237,9 +253,8 @@ export async function loadLiveCafe(data: Cafe): Promise<Cafe> {
       .filter(station => station.isActive && station.deviceId)
       .map(station => [station.deviceId as string, station]),
   );
-  const all = new Map([...sessions.data, ...active.data].map(session => [session.id, session]));
   const maintenanceStations = new Set((summary.data.devices ?? []).filter(device => device.isInMaintenance).map(device => device.id));
-  const records: Session[] = [...all.values()].map(session => ({
+  const records: Session[] = mergeSessionReads(sessions.data, active.data).map(session => ({
     id: session.id,
     station: session.deviceId,
     member: session.customerName,

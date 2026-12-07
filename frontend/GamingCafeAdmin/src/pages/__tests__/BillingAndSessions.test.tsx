@@ -647,6 +647,11 @@ describe('Session Manager', () => {
     responses['/sessions'] = [{ ...activeSession, sessionStatus: 'COMPLETED' }];
     act(() => { hubHandlers.get('ActiveSessionsUpdated')!([]); });
     expect(await screen.findByRole('row', { name: /sess-1.*COMPLETED.*PARTIALLY PAID/ })).toBeInTheDocument();
+    act(() => {
+      hubHandlers.get('ActiveSessionsUpdated')!([activeSession]);
+      hubHandlers.get('ActiveSessionsUpdated')!([activeSession]);
+    });
+    expect(await screen.findByRole('row', { name: /sess-1.*COMPLETED.*PARTIALLY PAID/ })).toBeInTheDocument();
     responses['/sessions'] = [{ ...activeSession, sessionStatus: 'COMPLETED', paymentStatus: 'PAID' }];
     act(() => { hubHandlers.get('PaymentConfirmed')!(); });
     expect(await screen.findByText('PAID')).toBeInTheDocument();
