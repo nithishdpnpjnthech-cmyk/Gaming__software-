@@ -40,7 +40,7 @@ Screenshots (`J03_Evidence/`):
 | `06_extended_floor.jpg` | 01:29:33 (no reload) |
 | `07_paused_session_manager.jpg` | PAUSED, 01:29:25 |
 | `08_paused_floor.jpg` | Paused, 01:29:25 |
-| `agent_events.log` | Every session event the test agent received, with time |
+| `agent_events.txt` | Every session event the test agent received, with time |
 
 ## Tests
 

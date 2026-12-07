@@ -1,6 +1,4 @@
 import { deviceOperationsKeys } from "./device-operations";
-import { devices } from "../../../src/services/devices";
-import { routes } from "../../../src/services/routes";
 import { useToasts } from "../../../shared-ui/src/store";
 import { useEffect, useState } from "react";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";

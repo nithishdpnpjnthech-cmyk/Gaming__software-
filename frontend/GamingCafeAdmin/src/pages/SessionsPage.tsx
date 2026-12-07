@@ -13,7 +13,7 @@ import { mergeActiveSessions, type TimedSession } from '../services/session-cloc
 import { Device, GamingSession, SessionPackage, SessionExtensionRequest } from '../types';
 import { 
   Play, Pause, PlayCircle, Clock, PlusCircle, XCircle, 
-  RefreshCw, CheckCircle2, AlertCircle, ShieldAlert, DollarSign,
+  RefreshCw, CheckCircle2, ShieldAlert,
   Laptop, User as UserIcon
 } from 'lucide-react';
 

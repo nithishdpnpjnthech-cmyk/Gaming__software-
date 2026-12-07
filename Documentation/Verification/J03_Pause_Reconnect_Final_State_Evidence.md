@@ -61,7 +61,7 @@ Screenshots (`J03_Part2_Evidence/`):
 | `04_two_pcs_pc2_expired_pc1_paused_floor.jpg` | Same on the floor |
 | `05_completed_removed_session_manager.jpg` | After End: "No active sessions." |
 | `06_completed_removed_floor.jpg` | After End: both PCs Available, "No active sessions on 3 PCs." |
-| `agent_events.log` | Start, pause, resume, end and expiry events received by both test agents |
+| `agent_events.txt` | Start, pause, resume, end and expiry events received by both test agents |
 
 ## Tests
 
