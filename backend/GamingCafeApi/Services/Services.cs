@@ -597,17 +597,20 @@ public class DeviceCommandService : IDeviceCommandService
     private readonly IDeviceRepository _deviceRepo;
     private readonly ILogRepository _logRepo;
     private readonly IHubContext<AgentHub>? _hubContext;
+    private readonly IWakeOnLanSender? _wakeOnLan;
 
     public DeviceCommandService(
         ICommandRepository commandRepo,
         IDeviceRepository deviceRepo,
         ILogRepository logRepo,
-        IHubContext<AgentHub>? hubContext = null)
+        IHubContext<AgentHub>? hubContext = null,
+        IWakeOnLanSender? wakeOnLan = null)
     {
         _commandRepo = commandRepo;
         _deviceRepo = deviceRepo;
         _logRepo = logRepo;
         _hubContext = hubContext;
+        _wakeOnLan = wakeOnLan;
     }
 
     public async Task<DeviceCommand?> DispatchCommandAsync(
@@ -653,6 +656,15 @@ public class DeviceCommandService : IDeviceCommandService
             OccurredAt = DateTime.UtcNow
         }, ct);
 
+        // A sleeping or powered-off PC cannot receive SignalR messages, so the server sends the
+        // magic packet itself and records the outcome. "Sent" does not prove the PC woke up:
+        // the PC's own heartbeat (Online status) is the confirmation.
+        if (command.CommandType == CommandTypes.Wake)
+        {
+            await CompleteWakeAsync(command, device, ct);
+            return command;
+        }
+
         if (_hubContext != null)
         {
             await _hubContext.Clients.Group($"device_{deviceId}").SendAsync("ReceiveCommand", new DeviceCommandDto
@@ -666,6 +678,41 @@ public class DeviceCommandService : IDeviceCommandService
         }
 
         return command;
+    }
+
+    private async Task CompleteWakeAsync(DeviceCommand command, Device device, CancellationToken ct)
+    {
+        var targets = device.NetworkInterfaces
+            .Where(n => WakeOnLanPacket.ParseMac(n.MacAddress) != null)
+            .OrderByDescending(n => n.IsPrimary)
+            .Select(n => new WakeOnLanTarget(n.MacAddress, n.SubnetCidr))
+            .ToList();
+
+        string? error = null;
+        int sent = 0;
+        if (targets.Count == 0)
+            error = "No valid MAC address is on record for this device. The agent reports it at enrollment.";
+        else if (_wakeOnLan == null)
+            error = "Wake-on-LAN sending is not configured on this server.";
+        else
+        {
+            try { sent = await _wakeOnLan.SendAsync(targets, ct); }
+            catch (Exception ex) when (ex is System.Net.Sockets.SocketException or ObjectDisposedException)
+            { error = "The server could not send the Wake-on-LAN packet."; }
+            if (error == null && sent == 0) error = "The server could not send the Wake-on-LAN packet.";
+        }
+
+        command.CommandStatus = error == null ? "SUCCEEDED" : "FAILED";
+        command.CompletedAt = DateTime.UtcNow;
+        command.ErrorMessage = error;
+        await _commandRepo.UpdateCommandAsync(command, ct);
+        await _commandRepo.AddCommandLogAsync(new DeviceCommandLog
+        {
+            CommandId = command.Id,
+            EventType = command.CommandStatus,
+            Details = error ?? $"Magic packet sent by the server for {sent} network interface(s). The PC shows Online once its agent reconnects.",
+            EventTime = DateTime.UtcNow
+        }, ct);
     }
 
     public async Task<bool> AcknowledgeCommandAsync(CommandAckDto ack, CancellationToken ct = default)

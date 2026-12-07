@@ -438,4 +438,23 @@ public class PricingAndTaxRulesTests
         (await c.Engine.CalculateSessionPriceAsync("HOURLY", 60)).AppliedHourlyRate.Should().Be(70m);
         (await c.Db.AuditLogs.CountAsync(a => a.Action == "SESSION_RATE_CREATED")).Should().Be(1);
     }
+
+    [Theory]
+    [InlineData("cafe_name", "Elite Gaming Lounge")]
+    [InlineData("cafe_name", "")]
+    [InlineData("heartbeat_interval_seconds", "5 seconds")]
+    public void SettingValue_ThatIsNotJson_IsRejectedBeforeSaving(string key, string value)
+    {
+        GamingCafe.Api.Controllers.SettingValueValidator.Validate(key, value).Should().NotBeNull();
+    }
+
+    [Theory]
+    [InlineData("cafe_name", "\"Elite Gaming Lounge\"")]
+    [InlineData("heartbeat_interval_seconds", "5")]
+    [InlineData("billing.tax_method", "\"INCLUSIVE\"")]
+    [InlineData("billing.tax_zero_rate_approved", "true")]
+    public void SettingValue_ThatIsJson_IsAccepted(string key, string value)
+    {
+        GamingCafe.Api.Controllers.SettingValueValidator.Validate(key, value).Should().BeNull();
+    }
 }

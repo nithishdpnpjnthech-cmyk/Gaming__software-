@@ -20,7 +20,9 @@ public static class Program
         string? adminJwt = opts.AdminToken;
         if (string.IsNullOrWhiteSpace(adminJwt) && !string.IsNullOrWhiteSpace(opts.AdminUser))
         {
-            var loginResp = await http.PostAsJsonAsync("/api/auth/login", new { Username = opts.AdminUser, Password = opts.AdminPassword });
+            // Prefer the environment variable so the password never appears in the process command line.
+            var adminPassword = opts.AdminPassword ?? Environment.GetEnvironmentVariable("GCMS_ADMIN_PASSWORD");
+            var loginResp = await http.PostAsJsonAsync("/api/auth/login", new { Username = opts.AdminUser, Password = adminPassword });
             if (!loginResp.IsSuccessStatusCode)
             {
                 Console.Error.WriteLine($"[SIMULATOR] Admin login failed: HTTP {(int)loginResp.StatusCode}");
@@ -40,6 +42,16 @@ public static class Program
         if (opts.RunSeconds > 0)
             cts.CancelAfter(TimeSpan.FromSeconds(opts.RunSeconds));
 
+        if (opts.Scenario == "demo-data")
+        {
+            if (string.IsNullOrWhiteSpace(adminJwt))
+            {
+                Console.Error.WriteLine("[SIMULATOR] demo-data needs a staff login: pass --admin-user and set GCMS_ADMIN_PASSWORD.");
+                return 1;
+            }
+            return await DemoData.RunAsync(opts, http, cts.Token);
+        }
+
         var devices = Enumerable.Range(1, opts.DeviceCount)
             .Select(i => new SimulatedDevice(i, opts.DevicePrefix, opts.ServerUrl))
             .ToList();
@@ -52,6 +64,8 @@ public static class Program
                 await dev.RegisterAsync(http, cts.Token);
                 if (!string.IsNullOrWhiteSpace(adminJwt))
                     await dev.ApproveAsync(http, cts.Token);
+                else if (opts.AwaitApprovalSeconds > 0)
+                    await dev.WaitForApprovalAsync(http, TimeSpan.FromSeconds(opts.AwaitApprovalSeconds), cts.Token);
 
                 if (opts.Scenario == "invalid-auth")
                 {
@@ -143,7 +157,17 @@ public sealed class SimulatedDevice : IAsyncDisposable
 
     public async Task RegisterAsync(HttpClient http, CancellationToken ct)
     {
-        var req = new DeviceRegistrationRequestDto
+        var req = BuildRegistration();
+        var resp = await http.PostAsJsonAsync("/api/devices/register", req, ct);
+        resp.EnsureSuccessStatusCode();
+        var dto = (await resp.Content.ReadFromJsonAsync<DeviceRegistrationResponseDto>(ct))!;
+        BackendDeviceId = dto.BackendDeviceId;
+        Console.WriteLine($"[{DeviceCode}] Registered: BackendDeviceId={BackendDeviceId}, Status={dto.RegistrationStatus}");
+    }
+
+    private DeviceRegistrationRequestDto BuildRegistration()
+    {
+        return new DeviceRegistrationRequestDto
         {
             DeviceCode = DeviceCode,
             DisplayName = $"Simulated PC {DeviceCode}",
@@ -159,12 +183,6 @@ public sealed class SimulatedDevice : IAsyncDisposable
                 new() { InterfaceName = "Ethernet", MacAddress = $"AA:BB:CC:DD:EE:{_index:X2}", IpAddress = $"10.0.0.{10 + _index}", SubnetCidr = "10.0.0.0/24", IsPrimary = true }
             }
         };
-
-        var resp = await http.PostAsJsonAsync("/api/devices/register", req, ct);
-        resp.EnsureSuccessStatusCode();
-        var dto = (await resp.Content.ReadFromJsonAsync<DeviceRegistrationResponseDto>(ct))!;
-        BackendDeviceId = dto.BackendDeviceId;
-        Console.WriteLine($"[{DeviceCode}] Registered: BackendDeviceId={BackendDeviceId}, Status={dto.RegistrationStatus}");
     }
 
     public async Task ApproveAsync(HttpClient http, CancellationToken ct)
@@ -172,6 +190,67 @@ public sealed class SimulatedDevice : IAsyncDisposable
         var resp = await http.PostAsync($"/api/devices/approvals/{BackendDeviceId}/approve", null, ct);
         resp.EnsureSuccessStatusCode();
         Console.WriteLine($"[{DeviceCode}] Approved.");
+    }
+
+    /// <summary>Polls the same endpoint the real agent uses until a staff member approves this PC in the admin UI.</summary>
+    public async Task WaitForApprovalAsync(HttpClient http, TimeSpan timeout, CancellationToken ct)
+    {
+        Console.WriteLine($"[{DeviceCode}] Waiting up to {timeout.TotalSeconds:0}s for approval in the admin UI (Pending approvals)...");
+        var deadline = DateTime.UtcNow + timeout;
+        while (DateTime.UtcNow < deadline)
+        {
+            var status = await http.GetFromJsonAsync<DeviceApprovalStatusDto>(
+                $"/api/devices/status/poll?deviceId={BackendDeviceId}&deviceCode={Uri.EscapeDataString(DeviceCode)}", ct);
+            if (status?.RegistrationStatus == "APPROVED") { Console.WriteLine($"[{DeviceCode}] Approved by staff."); return; }
+            if (status?.RegistrationStatus is "REJECTED" or "REVOKED")
+                throw new InvalidOperationException($"[{DeviceCode}] Enrollment was {status.RegistrationStatus}.");
+            await Task.Delay(TimeSpan.FromSeconds(3), ct);
+        }
+        throw new TimeoutException($"[{DeviceCode}] Not approved within {timeout.TotalSeconds:0}s.");
+    }
+
+    /// <summary>Registers again with this device's certificate and returns the HTTP status (no exception).</summary>
+    public async Task<System.Net.HttpStatusCode> TryRegisterAgainAsync(HttpClient http, CancellationToken ct)
+    {
+        var resp = await http.PostAsJsonAsync("/api/devices/register", BuildRegistration(), ct);
+        if (resp.IsSuccessStatusCode && BackendDeviceId == Guid.Empty)
+            BackendDeviceId = (await resp.Content.ReadFromJsonAsync<DeviceRegistrationResponseDto>(ct))!.BackendDeviceId;
+        return resp.StatusCode;
+    }
+
+    /// <summary>Asks for a login challenge and returns the HTTP status (401 while pending, rejected or revoked).</summary>
+    public async Task<System.Net.HttpStatusCode> TryChallengeAsync(HttpClient http, CancellationToken ct)
+    {
+        var resp = await http.PostAsJsonAsync("/api/auth/device/challenge", new DeviceAuthChallengeRequestDto
+        {
+            DeviceId = BackendDeviceId,
+            DeviceCode = DeviceCode,
+            CertificateThumbprint = _thumbprint
+        }, ct);
+        return resp.StatusCode;
+    }
+
+    /// <summary>Gets a real challenge but answers it with a forged signature; returns the login HTTP status.</summary>
+    public async Task<System.Net.HttpStatusCode> TryLoginWithInvalidSignatureAsync(HttpClient http, CancellationToken ct)
+    {
+        var chalResp = await http.PostAsJsonAsync("/api/auth/device/challenge", new DeviceAuthChallengeRequestDto
+        {
+            DeviceId = BackendDeviceId,
+            DeviceCode = DeviceCode,
+            CertificateThumbprint = _thumbprint
+        }, ct);
+        if (!chalResp.IsSuccessStatusCode) return chalResp.StatusCode;
+        var chal = (await chalResp.Content.ReadFromJsonAsync<DeviceAuthChallengeResponseDto>(ct))!;
+        var loginResp = await http.PostAsJsonAsync("/api/auth/device/login", new DeviceAuthRequestDto
+        {
+            DeviceId = BackendDeviceId,
+            DeviceCode = DeviceCode,
+            CertificateThumbprint = _thumbprint,
+            Challenge = chal.Challenge,
+            ChallengeSignature = Convert.ToHexString(new byte[256]),
+            CertificateBase64 = Convert.ToBase64String(_certificate.RawData)
+        }, ct);
+        return loginResp.StatusCode;
     }
 
     public async Task TestInvalidSignatureAsync(HttpClient http, CancellationToken ct)
@@ -236,6 +315,19 @@ public sealed class SimulatedDevice : IAsyncDisposable
             })
             .WithAutomaticReconnect()
             .Build();
+
+        // Acknowledge remote commands the way the real agent does, so the command history shows a result.
+        _hub.On<DeviceCommandDto>("ReceiveCommand", async cmd =>
+        {
+            Console.WriteLine($"[{DeviceCode}] Command received: {cmd.CommandType} ({cmd.CommandId})");
+            await _hub!.InvokeAsync("AcknowledgeCommand", new CommandAckDto
+            {
+                CommandId = cmd.CommandId,
+                DeviceId = BackendDeviceId,
+                Status = "SUCCEEDED",
+                ErrorMessage = "Simulated device: command accepted, no real action taken."
+            });
+        });
 
         _hub.Reconnected += id => { Console.WriteLine($"[{DeviceCode}] SignalR reconnected ({id})."); return Task.CompletedTask; };
         _hub.Closed += ex => { Console.WriteLine($"[{DeviceCode}] SignalR closed: {ex?.Message ?? "graceful"}"); return Task.CompletedTask; };
@@ -307,7 +399,8 @@ public sealed record SimulatorOptions(
     int RunSeconds,
     string? AdminUser,
     string? AdminPassword,
-    string? AdminToken)
+    string? AdminToken,
+    int AwaitApprovalSeconds = 0)
 {
     public static SimulatorOptions Parse(string[] args)
     {
@@ -317,6 +410,7 @@ public sealed record SimulatorOptions(
         int interval = 5;
         string scenario = "standard";
         int runSeconds = 0;
+        int awaitApproval = 0;
         string? adminUser = null;
         string? adminPass = null;
         string? adminToken = null;
@@ -334,10 +428,13 @@ public sealed record SimulatorOptions(
                 case "--admin-user": adminUser = args[++i]; break;
                 case "--admin-pass": adminPass = args[++i]; break;
                 case "--admin-token": adminToken = args[++i]; break;
+                case "--await-approval": int.TryParse(args[++i], out awaitApproval); break;
             }
         }
-        if (!Uri.TryCreate(server, UriKind.Absolute, out var serverUri) || serverUri.Scheme != Uri.UriSchemeHttps)
-            throw new ArgumentException("--server must be an https:// URL with a certificate trusted by this machine.");
-        return new SimulatorOptions(server, Math.Max(1, devices), prefix, Math.Max(1, interval), scenario, runSeconds, adminUser, adminPass, adminToken);
+        // Plain http is accepted only for this machine (local development). Any other host must use https.
+        if (!Uri.TryCreate(server, UriKind.Absolute, out var serverUri)
+            || !(serverUri.Scheme == Uri.UriSchemeHttps || (serverUri.Scheme == Uri.UriSchemeHttp && serverUri.IsLoopback)))
+            throw new ArgumentException("--server must be an https:// URL with a certificate trusted by this machine (http:// is allowed only for localhost).");
+        return new SimulatorOptions(server, Math.Max(1, devices), prefix, Math.Max(1, interval), scenario, runSeconds, adminUser, adminPass, adminToken, Math.Max(0, awaitApproval));
     }
 }

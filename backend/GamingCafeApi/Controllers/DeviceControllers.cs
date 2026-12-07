@@ -507,6 +507,25 @@ public class DeviceLogsController : ControllerBase
     }
 }
 
+/// <summary>Settings are stored in a jsonb column, so every value must be valid JSON (a text value needs its own quotes).</summary>
+public static class SettingValueValidator
+{
+    public static string? Validate(string key, string? jsonValue)
+    {
+        if (string.IsNullOrWhiteSpace(jsonValue))
+            return $"A value for {key} is required.";
+        try
+        {
+            using var _ = System.Text.Json.JsonDocument.Parse(jsonValue);
+            return null;
+        }
+        catch (System.Text.Json.JsonException)
+        {
+            return $"The value for {key} must be valid JSON. Text values must be in double quotes, for example \"Main Hall\".";
+        }
+    }
+}
+
 [ApiController]
 [Route("api/settings")]
 public class SystemSettingsController : ControllerBase
@@ -536,6 +555,8 @@ public class SystemSettingsController : ControllerBase
     [HttpPut("{key}")]
     public async Task<IActionResult> SetSetting(string key, [FromBody] string jsonValue)
     {
+        var jsonError = SettingValueValidator.Validate(key, jsonValue);
+        if (jsonError != null) return BadRequest(new { message = jsonError, settingKey = key });
         if (BillingSettingKeys.IsBillingKey(key))
         {
             var status = await _taxConfig.GetStatusAsync();
