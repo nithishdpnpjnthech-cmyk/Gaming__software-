@@ -21,11 +21,11 @@ export function ServerArenaPlan({ layout, stations, selected, onPick, onStop }: 
         {placed.map(s => {
           const item = mapped.get(s.deviceId!)!;
           return <div key={s.id} className="server-arena-position" style={{ left: s.x * SCALE, top: s.y * SCALE, width: s.width * SCALE, height: s.height * SCALE }}>
-            <ArenaTile item={item} selected={selected.includes(item.id)} onPick={e => onPick(item.id, e)} onStop={onStop} showRate={false} />
+            <ArenaTile item={item} selected={selected.includes(item.id)} onPick={e => onPick(item.id, e)} onStop={onStop} />
           </div>;
         })}
       </div>
     </div>
-    {!!unassigned.length && <><h3>Unassigned PCs</h3><div className="row">{unassigned.map(item => <ArenaTile key={item.id} item={item} selected={selected.includes(item.id)} onPick={e => onPick(item.id, e)} onStop={onStop} showRate={false} />)}</div></>}
+    {!!unassigned.length && <><h3>Unassigned PCs</h3><div className="row">{unassigned.map(item => <ArenaTile key={item.id} item={item} selected={selected.includes(item.id)} onPick={e => onPick(item.id, e)} onStop={onStop} />)}</div></>}
   </section>;
 }

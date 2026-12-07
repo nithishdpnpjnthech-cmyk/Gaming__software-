@@ -83,9 +83,11 @@ function Summary({
         <strong>{percent}%</strong>
       </div>
       <p>
-        {live.length
-          ? live.length + " active of " + stations.length + " stations"
-          : "Quiet floor right now. Great time for maintenance!"}
+        {!stations.length
+          ? "No PCs registered yet."
+          : live.length
+            ? live.length + " active of " + stations.length + " PCs"
+            : "No active sessions on " + stations.length + " PCs."}
       </p>
       <dl className="arena-facts">
         <div>
@@ -462,7 +464,7 @@ export function ArenaDetails(props: Props) {
               </span>
               <div>
                 <h2>{stationLabel(item)}</h2>
-                <span className="muted">{item.type}</span>
+                <span className="muted">Windows PC</span>
               </div>
             </div>
             <div>

@@ -207,16 +207,10 @@ interface StationRecord {
   isActive: boolean;
 }
 
-const stationTypeLabels: Record<string, StationType> = {
-  PC_STANDARD: "PC",
-  PC_HIGH_END: "PC",
-  PS5: "PS5",
-  XBOX: "Xbox",
-  VIP: "VIP room",
-};
-
-export function floorType(stationType: string | undefined): StationType {
-  return (stationType && stationTypeLabels[stationType]) || "PC";
+// Only Windows PCs running the client agent can register, so every floor station is a PC.
+// Old PS5/XBOX/VIP station rows stay in the database unchanged; the floor just shows them as PCs.
+export function floorType(_stationType?: string): StationType {
+  return "PC";
 }
 
 export async function loadLiveCafe(data: Cafe): Promise<Cafe> {

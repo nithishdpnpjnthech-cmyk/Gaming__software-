@@ -1,3 +1,4 @@
+// Test fixture only. Never import this from production code.
 import { localDate } from "../../../shared-ui/src/ui";
 import {
   roles,
@@ -75,13 +76,7 @@ const foods = [
   "Protein bar",
   "Club sandwich",
 ];
-const types: StationType[] = [
-  ...Array<StationType>(20).fill("PC"),
-  ...Array<StationType>(4).fill("PS5"),
-  ...Array<StationType>(4).fill("Xbox"),
-  "VIP room",
-  "VIP room",
-];
+const types: StationType[] = Array<StationType>(30).fill("PC");
 const status: Status[] = [
   "Reserved",
   "Maintenance",
@@ -239,7 +234,7 @@ export function seed(): Cafe {
       {
         id: "N3",
         title: "Station maintenance",
-        detail: "PS5 03 is scheduled for controller calibration.",
+        detail: "PC 23 is scheduled for a GPU driver update.",
         read: true,
       },
     ],
@@ -255,15 +250,15 @@ export function seed(): Cafe {
       tax: 18,
       coupon: "GG10",
       discount: 10,
-      stationGroups: "PC, PS5, Xbox, VIP room",
+      stationGroups: "PC",
       alerts: true,
     },
     activityTimes: [5, 12, 26, 43].map((minutes) => now - minutes * 60000),
     activity: [
-      "New booking confirmed for Xbox 01",
+      "New booking confirmed for PC 25",
       "PC 04 session started",
       "Cold brew order sent to the kitchen",
-      "PS5 03 marked for maintenance",
+      "PC 23 marked for maintenance",
     ],
     invoices: [],
   };

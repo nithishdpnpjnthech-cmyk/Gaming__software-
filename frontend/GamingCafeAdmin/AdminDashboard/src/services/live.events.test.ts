@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
-import { seed } from "../mock-data/cafe";
+import { seed } from "../test-fixtures/cafe";
 import { activeSessionsChanged, applyHeartbeat, refreshEvents, throttle } from "./live";
 import type { Cafe } from "../types";
 

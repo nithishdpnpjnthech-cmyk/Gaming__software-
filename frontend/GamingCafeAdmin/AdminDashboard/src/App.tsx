@@ -498,7 +498,8 @@ function Dashboard() {
         {showDesignSystem && (
           <Route path="/design-system" element={<DesignSystem />} />
         )}
-        {data ? (
+        {/* A failed refresh shows the error, never the old snapshot as if it were live. */}
+        {data && !query.isError ? (
           <>
             {modules.map(({ Screen, ...module }) => (
               <Route

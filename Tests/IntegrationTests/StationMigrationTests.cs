@@ -312,6 +312,10 @@ public sealed class StationMigrationTests : IAsyncLifetime
                 AND details->'after'->>'StationType' = 'VIP'
             """));
 
+        using var consoleReview = await client.PatchAsJsonAsync($"/api/stations/{Idle}/type", new { stationType = "PS5" });
+        Assert.Equal(HttpStatusCode.BadRequest, consoleReview.StatusCode);
+        Assert.Equal("VIP", await ScalarAsync(_db, $"SELECT station_type FROM stations WHERE id = '{Idle}'"));
+
         await ExecuteAsync(_db, $"UPDATE devices SET registration_status = 'REVOKED' WHERE id = '{Idle}'");
         Assert.Equal(1L, await ScalarAsync(_db, $"SELECT count(*) FROM stations WHERE id = '{Idle}' AND device_id IS NULL"));
         Assert.Equal(2L, await ScalarAsync(_db, $"SELECT count(*) FROM gaming_sessions WHERE device_id = '{Idle}' AND station_id = '{Idle}'"));

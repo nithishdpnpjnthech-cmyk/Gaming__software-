@@ -8,7 +8,7 @@ import { commands } from "../../../../../src/services/commands";
 import { useAuth, useToasts } from "../../../../../shared-ui/src/store";
 import type { Device } from "../../../../../src/types";
 import { DeviceApproval, PendingPcReviewPanel } from "../../device-operations";
-import { seed } from "../../../mock-data/cafe";
+import { seed } from "../../../test-fixtures/cafe";
 import { deviceOperationsKeys } from "../../../services/device-operations";
 import { Floor } from "./Floor";
 

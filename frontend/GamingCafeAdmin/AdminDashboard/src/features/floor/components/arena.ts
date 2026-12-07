@@ -14,13 +14,6 @@ export const durations = [
   { label: "3h", value: 3 },
   { label: "Night", value: 8 },
 ];
-export const roomNames: Record<string, string> = {
-  vip: "VIP Suites",
-  ps5: "PS5 Lounge",
-  xbox: "Xbox Zone",
-  premium: "High-End PC Arena",
-  standard: "Standard PC Zone",
-};
 export interface ArenaStation extends Station {
   zone?: FloorZone;
   session?: Session;
@@ -55,7 +48,17 @@ export const initials = (name: string) =>
     .toUpperCase();
 // Hardware specifications are not provided by the device API.
 export const specs = (_station: ArenaStation) => "Equipment details unavailable";
-export const roomSpan = (zone: FloorZone) =>
-  zone.arenaWidth ?? (["vip", "ps5", "xbox"].includes(zone.id) ? 4 : 6);
+export const roomSpan = (zone: FloorZone) => zone.arenaWidth ?? 6;
 export const bookingTime = (booking: Booking) =>
   Date.parse(booking.date + "T" + booking.time);
+
+/** Agent link to the server, kept apart from the session on the PC. */
+export type Connectivity = "Online" | "Heartbeat late" | "Offline";
+export const connectivity = (item: ArenaStation): Connectivity =>
+  item.connection?.online !== true ? "Offline" : item.late ? "Heartbeat late" : "Online";
+/** Session on the PC from the sessions API. */
+export type SessionState = "Active" | "Paused" | "No session";
+export const sessionState = (item: ArenaStation): SessionState =>
+  !item.session || item.session.state === "Ended"
+    ? "No session"
+    : item.session.state === "Paused" ? "Paused" : "Active";

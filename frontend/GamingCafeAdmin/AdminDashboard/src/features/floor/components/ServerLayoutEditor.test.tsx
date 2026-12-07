@@ -37,7 +37,7 @@ describe("server layout editor", () => {
     expect(await screen.findByText(/layout changed or the device is already assigned/i)).toBeTruthy();
     expect(layoutsApi.assign).toHaveBeenCalledWith("l", "s", "d", 7);
   });
-  it("supports drag resize handle and safe local layout import without deleting local storage", async () => {
+  it("supports drag resize and never offers to import old browser layout data", async () => {
     localStorage.setItem("gcms-cafe-v1", JSON.stringify({ stations: [{ name: "Local PC 1", x: 2, y: 3, width: 12, height: 10 }] }));
     vi.mocked(layoutsApi.create).mockResolvedValue({ id: "l-import" });
     vi.mocked(layoutsApi.addStation).mockResolvedValue({ id: "st-1" });
@@ -49,10 +49,9 @@ describe("server layout editor", () => {
     fireEvent.mouseUp(window);
     expect((screen.getByLabelText("WIDTH") as HTMLInputElement).value).toBe("14");
     expect((screen.getByLabelText("HEIGHT") as HTMLInputElement).value).toBe("12");
-    fireEvent.click(screen.getByRole("button", { name: /Import local layout/i }));
-    await waitFor(() => expect(layoutsApi.create).toHaveBeenCalled());
-    expect(layoutsApi.addStation).toHaveBeenCalledWith("l-import", { name: "Local PC 1", x: 2, y: 3, width: 12, height: 10, revision: 1 });
-    expect(localStorage.getItem("gcms-cafe-v1")).toContain("Local PC 1");
+    expect(screen.queryByRole("button", { name: /Import local layout/i })).toBeNull();
+    expect(layoutsApi.create).not.toHaveBeenCalled();
+    expect(layoutsApi.addStation).not.toHaveBeenCalled();
     localStorage.removeItem("gcms-cafe-v1");
   });
 });
