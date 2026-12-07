@@ -807,4 +807,114 @@ describe('Remote Commands', () => {
     expect(await screen.findByText('Command is not supported on the target device.')).toBeInTheDocument();
     expect(screen.getByText('Hibernate is disabled in Windows power settings.')).toBeInTheDocument();
   });
+
+  it('recovers from command history and device inventory retrieval failures via Retry without fake dispatch', async () => {
+    const get = vi.mocked(apiClient.get).getMockImplementation()!;
+    let failInventory = true;
+    let failHistory = true;
+    vi.mocked(apiClient.get).mockImplementation((path, options) => {
+      if (path === '/devices' && failInventory) {
+        return Promise.reject(Object.assign(new AxiosError('Unavailable'), { response: { status: 503, data: {} } }));
+      }
+      if (path === historyPath && failHistory) {
+        return Promise.reject(Object.assign(new AxiosError('History error'), { response: { status: 500, data: { message: 'Failed to read command history.' } } }));
+      }
+      return get(path, options);
+    });
+
+    renderCommands(`/remote-commands?device=${first.id}`);
+    expect(await screen.findByText('Device presence is unavailable.')).toBeInTheDocument();
+    expect(await screen.findByText('Failed to read command history.')).toBeInTheDocument();
+
+    failInventory = false;
+    failHistory = false;
+    for (const retry of screen.getAllByRole('button', { name: 'Retry' })) {
+      fireEvent.click(retry);
+    }
+
+    expect(await screen.findByRole('checkbox', { name: /Station One/ })).toBeInTheDocument();
+    expect(await screen.findByText('No command history')).toBeInTheDocument();
+    expect(apiClient.post).not.toHaveBeenCalled();
+  });
+
+  it('completes Task 25 failing-command acceptance: DISPATCHED -> DELIVERED -> FAILED with error, distinct EXPIRED/REJECTED/UNSUPPORTED, and zero duplicate POST on poll/reconnect', async () => {
+    vi.useFakeTimers();
+    const get = vi.mocked(apiClient.get).getMockImplementation()!;
+    const requestedAt = '2026-12-07T10:00:00Z';
+    const dispatchedAt = '2026-12-07T10:00:01Z';
+    const acknowledgedAt = '2026-12-07T10:00:02Z';
+    const completedAt = '2026-12-07T10:00:03Z';
+    const expiresAt = new Date(Date.now() + 300_000).toISOString();
+
+    let rows: Array<Record<string, unknown>> = [];
+    vi.mocked(apiClient.get).mockImplementation((path, options) => path === historyPath
+      ? Promise.resolve({ data: rows })
+      : get(path, options));
+    vi.mocked(apiClient.post).mockResolvedValue({
+      status: 202,
+      data: { commandId: 'cmd-t25-fail', deviceId: first.id, commandType: 'LOCK', commandStatus: 'DISPATCHED', requestedAt, expiresAt },
+    });
+
+    renderCommands(`/remote-commands?device=${first.id}`);
+    await advance(10);
+    const lockBtn = screen.getByRole('button', { name: /^Lock\b/ });
+    expect(lockBtn).toBeEnabled();
+    fireEvent.click(lockBtn);
+    fireEvent.click(within(screen.getByRole('dialog', { name: 'Lock' })).getByRole('button', { name: 'Confirm dispatch' }));
+    await advance(10);
+
+    expect(apiClient.post).toHaveBeenCalledTimes(1);
+    expect(screen.getByText('Dispatch attempted. Waiting for a device outcome.')).toBeInTheDocument();
+    expect(screen.queryByText('APPLIED')).not.toBeInTheDocument();
+
+    // Agent acknowledges receipt only (DELIVERED != APPLIED)
+    rows = [{
+      id: 'cmd-t25-fail', deviceId: first.id, commandType: 'LOCK', commandStatus: 'ACKNOWLEDGED',
+      requestedAt, dispatchedAt, acknowledgedAt, completedAt: null, expiresAt, errorMessage: null,
+    }];
+    await advance(3050);
+    const receiptRow = within(screen.getByRole('row', { name: /cmd-t25-fail/ }));
+    expect(receiptRow.getByText('ACKNOWLEDGED')).toBeInTheDocument();
+    expect(receiptRow.getByText('Lifecycle: DELIVERED')).toBeInTheDocument();
+    expect(receiptRow.queryByText(/APPLIED/)).not.toBeInTheDocument();
+    expect(receiptRow.queryByText('SUCCEEDED')).not.toBeInTheDocument();
+
+    // Agent reports execution failure -> FAILED + exact error + distinct terminal statuses
+    rows = [
+      {
+        id: 'cmd-t25-fail', deviceId: first.id, commandType: 'LOCK', commandStatus: 'FAILED',
+        requestedAt, dispatchedAt, acknowledgedAt, completedAt, expiresAt,
+        errorMessage: 'Lock screen communication is unavailable.',
+      },
+      {
+        id: 'cmd-t25-exp', deviceId: first.id, commandType: 'GET_STATUS', commandStatus: 'EXPIRED',
+        requestedAt, expiresAt, errorMessage: 'Command expired before an execution result was recorded.',
+      },
+      {
+        id: 'cmd-t25-rej', deviceId: first.id, commandType: 'UNLOCK', commandStatus: 'REJECTED',
+        requestedAt, expiresAt, errorMessage: 'Rejected by security policy.',
+      },
+      {
+        id: 'cmd-t25-unsup', deviceId: first.id, commandType: 'HIBERNATE', commandStatus: 'UNSUPPORTED',
+        requestedAt, expiresAt, errorMessage: 'Hibernate is disabled on this device.',
+      },
+    ];
+    await advance(3050);
+
+    const failedRow = within(screen.getByRole('row', { name: /cmd-t25-fail/ }));
+    expect(failedRow.getByText('FAILED')).toBeInTheDocument();
+    expect(failedRow.getByText('Lifecycle: FAILED')).toBeInTheDocument();
+    expect(failedRow.getByText('Lock screen communication is unavailable.')).toBeInTheDocument();
+    expect(within(screen.getByRole('row', { name: /cmd-t25-exp/ })).getByText('EXPIRED')).toBeInTheDocument();
+    expect(within(screen.getByRole('row', { name: /cmd-t25-rej/ })).getByText('REJECTED')).toBeInTheDocument();
+    expect(within(screen.getByRole('row', { name: /cmd-t25-unsup/ })).getByText('UNSUPPORTED')).toBeInTheDocument();
+
+    // SignalR reconnect refreshes GET history without re-dispatching POST
+    const readsBeforeReconnect = vi.mocked(apiClient.get).mock.calls.filter(([path]) => path === historyPath).length;
+    act(() => signalRListeners.forEach(listener => listener('Reconnecting')));
+    act(() => signalRListeners.forEach(listener => listener('Connected')));
+    await advance(1100);
+    expect(vi.mocked(apiClient.get).mock.calls.filter(([path]) => path === historyPath).length).toBeGreaterThan(readsBeforeReconnect);
+    expect(apiClient.post).toHaveBeenCalledTimes(1);
+  });
 });

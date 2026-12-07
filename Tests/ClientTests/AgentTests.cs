@@ -324,4 +324,55 @@ public class AgentTests
         ack.Status.Should().Be("EXPIRED");
         ack.ErrorMessage.Should().Contain("expired");
     }
+
+    [Fact]
+    public async Task CommandJournalWithCommandExecutor_ReportsLockSuccessOrFailureAndDeduplicatesReconnect()
+    {
+        var dir = Directory.CreateTempSubdirectory("gcms-agent-exec-");
+        try
+        {
+            var deviceId = Guid.NewGuid();
+            var journal = new CommandJournal(dir.FullName);
+
+            // 1. Failing LOCK when LockScreen IPC is unavailable + reconnect deduplication
+            var failDto = new DeviceCommandDto
+            {
+                CommandId = Guid.NewGuid(), DeviceId = deviceId,
+                CommandType = CommandTypes.Lock, ExpiresAtUtc = DateTime.UtcNow.AddMinutes(2)
+            };
+            var failingExecutor = new CommandExecutor(NullLogger<CommandExecutor>.Instance);
+            var executions = 0;
+            var failResult = await journal.ExecuteOnceAsync(failDto, async () =>
+            {
+                Interlocked.Increment(ref executions);
+                return await failingExecutor.ExecuteCommandAsync(failDto);
+            });
+            failResult.Status.Should().Be("FAILED");
+            failResult.ErrorMessage.Should().Be("Lock screen communication is unavailable.");
+            executions.Should().Be(1);
+
+            var replayFail = await journal.ExecuteOnceAsync(failDto, async () =>
+            {
+                Interlocked.Increment(ref executions);
+                return await failingExecutor.ExecuteCommandAsync(failDto);
+            });
+            replayFail.Status.Should().Be("FAILED");
+            executions.Should().Be(1, "reconnected duplicate delivery must not execute again");
+
+            // 2. Successful LOCK when LockScreen IPC confirms lock
+            var ipc = new Mock<ILockScreenIpcServer>();
+            ipc.Setup(server => server.RequestCommandAsync("LOCK", It.IsAny<object?>(), It.IsAny<TimeSpan>()))
+                .ReturnsAsync(true);
+            var successDto = new DeviceCommandDto
+            {
+                CommandId = Guid.NewGuid(), DeviceId = deviceId,
+                CommandType = CommandTypes.Lock, ExpiresAtUtc = DateTime.UtcNow.AddMinutes(2)
+            };
+            var succeedingExecutor = new CommandExecutor(NullLogger<CommandExecutor>.Instance, ipcServer: ipc.Object);
+            var okResult = await journal.ExecuteOnceAsync(successDto, () => succeedingExecutor.ExecuteCommandAsync(successDto));
+            okResult.Status.Should().Be("SUCCEEDED");
+            ipc.Verify(server => server.RequestCommandAsync("LOCK", It.IsAny<object?>(), It.IsAny<TimeSpan>()), Times.Once);
+        }
+        finally { dir.Delete(true); }
+    }
 }

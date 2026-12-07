@@ -731,6 +731,148 @@ public sealed class DeviceFlowHttpTests(WebApplicationFactory<Program> factory)
         }
     }
 
+    [Fact]
+    public async Task Task25_FailingCommandEndToEndAcceptance_AgentExecutorJournalToPostgresAndDistinctTerminalStatuses()
+    {
+        var (deviceId, admin) = await SeedAsync(RegistrationStatuses.Approved);
+        using var adminClient = Client(UserToken(admin, "ADMIN"));
+        using var staffClient = Client(UserToken(admin, "STAFF"));
+        var journalDir = Directory.CreateTempSubdirectory("gcms-t25-journal-");
+        try
+        {
+            // 1. Admin submits LOCK while device is offline (queued as PENDING)
+            using var dispatchRes = await adminClient.PostAsJsonAsync("/api/devices/commands/dispatch",
+                new { deviceId, commandType = CommandTypes.Lock, reason = "Task 25 acceptance check" });
+            dispatchRes.EnsureSuccessStatusCode();
+            using var dispatchDoc = await dispatchRes.Content.ReadFromJsonAsync<JsonDocument>();
+            var lockId = dispatchDoc!.RootElement.GetProperty("commandId").GetGuid();
+            Assert.Equal("PENDING", dispatchDoc.RootElement.GetProperty("commandStatus").GetString());
+
+            // 2. Real Agent journal + CommandExecutor (LockScreen IPC unavailable) + SignalR AgentHub
+            var suspendMock = new Moq.Mock<GamingCafe.ClientAgent.Commands.IWindowsSuspend>();
+            suspendMock.Setup(s => s.IsAllowed(true)).Returns(false);
+            var executor = new GamingCafe.ClientAgent.Commands.CommandExecutor(
+                Microsoft.Extensions.Logging.Abstractions.NullLogger<GamingCafe.ClientAgent.Commands.CommandExecutor>.Instance,
+                ipcServer: null,
+                suspend: suspendMock.Object);
+            var journal = new GamingCafe.ClientAgent.Commands.CommandJournal(journalDir.FullName);
+
+            var lockDelivered = new TaskCompletionSource<DeviceCommandDto>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var hibernateDelivered = new TaskCompletionSource<DeviceCommandDto>(TaskCreationOptions.RunContinuationsAsynchronously);
+            await using var hub = Connect(DeviceToken(deviceId));
+            using var sub = hub.On<DeviceCommandDto>("ReceiveCommand", cmd =>
+            {
+                if (cmd.CommandId == lockId) lockDelivered.TrySetResult(cmd);
+                else hibernateDelivered.TrySetResult(cmd);
+            });
+            await hub.StartAsync();
+
+            var receivedLock = await lockDelivered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var executorRuns = 0;
+
+            // 3. Journal acknowledges receipt BEFORE execution; receipt is NOT treated as success
+            var releaseExecution = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var receiptSent = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var runTask = journal.ExecuteOnceAsync(receivedLock, async () =>
+            {
+                Interlocked.Increment(ref executorRuns);
+                await hub.InvokeAsync("AcknowledgeCommand", new CommandAckDto
+                {
+                    CommandId = receivedLock.CommandId,
+                    DeviceId = receivedLock.DeviceId,
+                    Status = "ACKNOWLEDGED"
+                });
+                receiptSent.TrySetResult();
+                await releaseExecution.Task;
+                return await executor.ExecuteCommandAsync(receivedLock);
+            });
+
+            await receiptSent.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            using (var midDoc = await GetAsync(staffClient, $"/api/devices/commands/{deviceId}"))
+            {
+                var row = midDoc.RootElement.EnumerateArray().Single(r => r.GetProperty("id").GetGuid() == lockId);
+                Assert.Equal("ACKNOWLEDGED", row.GetProperty("commandStatus").GetString());
+                Assert.NotEqual(JsonValueKind.Null, row.GetProperty("acknowledgedAt").ValueKind);
+                Assert.Equal(JsonValueKind.Null, row.GetProperty("completedAt").ValueKind);
+            }
+
+            // 4-5. Agent executes failing LOCK and backend persists FAILED + real error details
+            releaseExecution.TrySetResult();
+            var failedAck = await runTask;
+            Assert.Equal("FAILED", failedAck.Status);
+            Assert.Equal("Lock screen communication is unavailable.", failedAck.ErrorMessage);
+            await hub.InvokeAsync("AcknowledgeCommand", failedAck);
+
+            using (var failDoc = await GetAsync(staffClient, $"/api/devices/commands/{deviceId}"))
+            {
+                var row = failDoc.RootElement.EnumerateArray().Single(r => r.GetProperty("id").GetGuid() == lockId);
+                Assert.Equal("FAILED", row.GetProperty("commandStatus").GetString());
+                Assert.Equal("Lock screen communication is unavailable.", row.GetProperty("errorMessage").GetString());
+                Assert.NotEqual(JsonValueKind.Null, row.GetProperty("acknowledgedAt").ValueKind);
+                Assert.NotEqual(JsonValueKind.Null, row.GetProperty("completedAt").ValueKind);
+            }
+
+            // 7. Distinct UNSUPPORTED, REJECTED, and EXPIRED statuses in PostgreSQL
+            using var unsupRes = await adminClient.PostAsJsonAsync("/api/devices/commands/dispatch",
+                new { deviceId, commandType = CommandTypes.Hibernate });
+            unsupRes.EnsureSuccessStatusCode();
+            using var unsupDoc = await unsupRes.Content.ReadFromJsonAsync<JsonDocument>();
+            var unsupId = unsupDoc!.RootElement.GetProperty("commandId").GetGuid();
+            var receivedHibernate = await hibernateDelivered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var unsupAck = await journal.ExecuteOnceAsync(receivedHibernate, () => executor.ExecuteCommandAsync(receivedHibernate));
+            Assert.Equal("UNSUPPORTED", unsupAck.Status);
+            await hub.InvokeAsync("AcknowledgeCommand", unsupAck);
+
+            using var rejRes = await adminClient.PostAsJsonAsync("/api/devices/commands/dispatch",
+                new { deviceId, commandType = CommandTypes.Unlock });
+            rejRes.EnsureSuccessStatusCode();
+            using var rejDoc = await rejRes.Content.ReadFromJsonAsync<JsonDocument>();
+            var rejId = rejDoc!.RootElement.GetProperty("commandId").GetGuid();
+            await hub.InvokeAsync("AcknowledgeCommand", new CommandAckDto
+            {
+                CommandId = rejId, DeviceId = deviceId, Status = "REJECTED", ErrorMessage = "Policy rejected"
+            });
+
+            using var expScope = factory.Services.CreateScope();
+            var expDb = expScope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+            var expId = Guid.NewGuid();
+            expDb.DeviceCommands.Add(new DeviceCommand
+            {
+                Id = expId, DeviceId = deviceId, RequestedBy = admin.Id, CommandType = CommandTypes.GetStatus,
+                CommandStatus = "DISPATCHED", RequestedAt = DateTime.UtcNow.AddMinutes(-10),
+                DispatchedAt = DateTime.UtcNow.AddMinutes(-10), ExpiresAt = DateTime.UtcNow.AddMinutes(-5)
+            });
+            await expDb.SaveChangesAsync();
+            using var expAgent = Client(DeviceToken(deviceId));
+            Assert.Equal(HttpStatusCode.NotFound, (await expAgent.PostAsJsonAsync("/api/devices/commands/ack",
+                new CommandAckDto { CommandId = expId, DeviceId = deviceId, Status = "SUCCEEDED" })).StatusCode);
+            Assert.Equal(HttpStatusCode.OK, (await expAgent.PostAsJsonAsync("/api/devices/commands/ack",
+                new CommandAckDto { CommandId = expId, DeviceId = deviceId, Status = "EXPIRED", ErrorMessage = "Expired before execution." })).StatusCode);
+
+            using (var distinctDoc = await GetAsync(staffClient, $"/api/devices/commands/{deviceId}"))
+            {
+                var statuses = distinctDoc.RootElement.EnumerateArray().ToDictionary(
+                    r => r.GetProperty("id").GetGuid(),
+                    r => r.GetProperty("commandStatus").GetString());
+                Assert.Equal("FAILED", statuses[lockId]);
+                Assert.Equal("UNSUPPORTED", statuses[unsupId]);
+                Assert.Equal("REJECTED", statuses[rejId]);
+                Assert.Equal("EXPIRED", statuses[expId]);
+            }
+
+            // 8. Reconnect + journal replay does not re-execute or alter FAILED state
+            await hub.InvokeAsync("ReplayOutstandingCommands");
+            var replayAck = await journal.ExecuteOnceAsync(receivedLock, () =>
+            {
+                Interlocked.Increment(ref executorRuns);
+                return executor.ExecuteCommandAsync(receivedLock);
+            });
+            Assert.Equal("FAILED", replayAck.Status);
+            Assert.Equal(1, executorRuns);
+        }
+        finally { journalDir.Delete(true); }
+    }
+
     private static async Task<JsonDocument> GetAsync(HttpClient client, string route)
         => (await client.GetFromJsonAsync<JsonDocument>(route))!;
 
