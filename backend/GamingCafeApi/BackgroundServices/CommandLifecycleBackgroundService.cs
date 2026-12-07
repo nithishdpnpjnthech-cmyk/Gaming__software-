@@ -27,12 +27,14 @@ public sealed class CommandLifecycleBackgroundService(IServiceScopeFactory scope
                     .OrderBy(command => command.ExpiresAt).Take(100).ToListAsync(stoppingToken);
                 foreach (var command in stale)
                 {
-                    var wasScheduled = command.CommandStatus == "SCHEDULED";
-                    command.CommandStatus = wasScheduled ? "UNKNOWN" : "EXPIRED";
+                    // Only a command that was never dispatched can be called
+                    // expired without evidence that execution was attempted.
+                    var neverDispatched = command.CommandStatus == "PENDING";
+                    command.CommandStatus = neverDispatched ? "EXPIRED" : "UNKNOWN";
                     command.CompletedAt = now;
-                    command.ErrorMessage = wasScheduled
-                        ? "Scheduled power request was not physically confirmed before its reservation expired; outcome is unknown."
-                        : "Command expired before execution or acknowledgement.";
+                    command.ErrorMessage = neverDispatched
+                        ? "Command expired before dispatch."
+                        : "Command was dispatched but its execution outcome was not confirmed before the deadline.";
                     db.DeviceCommandLogs.Add(new DeviceCommandLog { CommandId = command.Id, EventType = command.CommandStatus,
                         Details = command.ErrorMessage, EventTime = now });
                 }

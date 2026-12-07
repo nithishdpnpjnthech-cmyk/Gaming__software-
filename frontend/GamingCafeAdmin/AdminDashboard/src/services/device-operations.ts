@@ -33,6 +33,19 @@ export function devicePresenceNotice(isError: boolean, hasSnapshot: boolean) {
     : "Device presence is unavailable.";
 }
 
+export function shouldPollCommand(status: string, expiresAt: string, now = Date.now()) {
+  const expiry = Date.parse(expiresAt);
+  return ["PENDING", "DISPATCHED", "SCHEDULED"].includes(status) && Number.isFinite(expiry) && now < expiry + 30_000;
+}
+
+export function commandDispatchNotice(type: string, status?: string | null, message?: string | null) {
+  if (status === "FAILED") return message || "Command dispatch failed.";
+  if (status === "PENDING") return "Device offline; command queued until the agent reconnects.";
+  if (type === "WAKE" && status === "DISPATCHED") return "Wake packet sent; waiting for the device to reconnect.";
+  if (status === "SUCCEEDED") return "Command completed.";
+  return "Command dispatched. Waiting for the agent.";
+}
+
 export const deviceOperations = {
   pending: devices.pending,
   async review(id: string, decision: "approve" | "reject", enrollmentRevision?: number) {

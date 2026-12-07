@@ -166,6 +166,30 @@ public class JwtAndAuthTests
     }
 
     [Fact]
+    public async Task CommandAcknowledgement_RejectsInvalidOrOversizedJsonWithoutChangingStatus()
+    {
+        var options = new DbContextOptionsBuilder<GamingCafeDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options;
+        await using var db = new GamingCafeDbContext(options);
+        var deviceId = Guid.NewGuid();
+        var requesterId = Guid.NewGuid();
+        db.Devices.Add(new Device { Id = deviceId, DeviceCode = "JSON-TEST", DisplayName = "JSON test" });
+        db.Users.Add(new User { Id = requesterId, Username = "json-admin", PasswordHash = "test" });
+        var command = new DeviceCommand { Id = Guid.NewGuid(), DeviceId = deviceId, RequestedBy = requesterId,
+            CommandType = "GET_STATUS", CommandStatus = "DISPATCHED", DispatchedAt = DateTime.UtcNow, ExpiresAt = DateTime.UtcNow.AddMinutes(1) };
+        db.DeviceCommands.Add(command);
+        await db.SaveChangesAsync();
+        var service = new DeviceCommandService(new CommandRepository(db), new DeviceRepository(db), new LogRepository(db));
+        var ack = new CommandAckDto { CommandId = command.Id, DeviceId = deviceId, Status = "SUCCEEDED", ResultPayload = "{" };
+        (await service.AcknowledgeCommandAsync(ack)).Should().BeFalse();
+        ack.ResultPayload = "\"" + new string('x', 16000) + "\"";
+        (await service.AcknowledgeCommandAsync(ack)).Should().BeFalse();
+        command.CommandStatus.Should().Be("DISPATCHED");
+        ack.ResultPayload = "{\"state\":\"UNKNOWN\"}";
+        (await service.AcknowledgeCommandAsync(ack)).Should().BeTrue();
+        command.ResultPayload.Should().Be(ack.ResultPayload);
+    }
+
+    [Fact]
     public async Task ScheduledPowerAcknowledgement_IsBoundToDeviceAndCannotOverwriteTerminalResult()
     {
         var options = new DbContextOptionsBuilder<GamingCafeDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options;
@@ -186,18 +210,22 @@ public class JwtAndAuthTests
     }
 
     [Theory]
-    [InlineData("SHUTDOWN")]
-    [InlineData("RESTART")]
-    [InlineData("SLEEP")]
-    [InlineData("HIBERNATE")]
-    public async Task PowerCommands_RejectUnavailableOrActiveSessionState(string type)
+    [InlineData("SHUTDOWN", "ACTIVE")]
+    [InlineData("RESTART", "ACTIVE")]
+    [InlineData("SLEEP", "ACTIVE")]
+    [InlineData("HIBERNATE", "ACTIVE")]
+    [InlineData("SHUTDOWN", "PAUSED")]
+    [InlineData("RESTART", "PAUSED")]
+    [InlineData("SLEEP", "PAUSED")]
+    [InlineData("HIBERNATE", "PAUSED")]
+    public async Task PowerCommands_RejectUnavailableOrActiveSessionState(string type, string sessionStatus)
     {
         var options = new DbContextOptionsBuilder<GamingCafeDbContext>()
             .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options;
         await using var db = new GamingCafeDbContext(options);
         var deviceId = Guid.NewGuid();
         db.Devices.Add(new Device { Id = deviceId, DeviceCode = "TEST", DisplayName = "Test", RegistrationStatus = "APPROVED" });
-        db.GamingSessions.Add(new GamingSession { Id = Guid.NewGuid(), DeviceId = deviceId, SessionStatus = "ACTIVE", CustomerName = "Test" });
+        db.GamingSessions.Add(new GamingSession { Id = Guid.NewGuid(), DeviceId = deviceId, SessionStatus = sessionStatus, CustomerName = "Test" });
         await db.SaveChangesAsync();
         var commandRepo = new CommandRepository(db);
         var deviceRepo = new DeviceRepository(db);
@@ -209,6 +237,78 @@ public class JwtAndAuthTests
         await FluentActions.Invoking(() => protectedService.DispatchCommandAsync(deviceId, Guid.NewGuid(), type, null))
             .Should().ThrowAsync<InvalidOperationException>().WithMessage("*session*");
         db.DeviceCommands.Should().BeEmpty();
+    }
+
+    [Theory]
+    [InlineData("SHUTDOWN")]
+    [InlineData("RESTART")]
+    [InlineData("SLEEP")]
+    [InlineData("HIBERNATE")]
+    public async Task UnknownPowerOutcome_ReservesDeviceUntilCommandDeadline(string type)
+    {
+        var options = new DbContextOptionsBuilder<GamingCafeDbContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options;
+        await using var db = new GamingCafeDbContext(options);
+        var deviceId = Guid.NewGuid();
+        var command = new DeviceCommand { Id = Guid.NewGuid(), DeviceId = deviceId, RequestedBy = Guid.NewGuid(),
+            CommandType = type, CommandStatus = "UNKNOWN", ExpiresAt = DateTime.UtcNow.AddMinutes(1) };
+        db.DeviceCommands.Add(command);
+        await db.SaveChangesAsync();
+        var session = new GamingSession { Id = Guid.NewGuid(), DeviceId = deviceId, SessionStatus = "ACTIVE", CustomerName = "Test" };
+        var repo = new SessionRepository(db);
+        await FluentActions.Invoking(() => repo.CreateSessionWithPowerCommandGuardAsync(session, new AuditLog()))
+            .Should().ThrowAsync<InvalidOperationException>().WithMessage("*power command*");
+        command.ExpiresAt = DateTime.UtcNow.AddSeconds(-1);
+        await db.SaveChangesAsync();
+        await repo.CreateSessionWithPowerCommandGuardAsync(session, new AuditLog());
+        (await db.GamingSessions.CountAsync()).Should().Be(1);
+    }
+
+    [Theory]
+    [InlineData("PENDING", "EXPIRED")]
+    [InlineData("DISPATCHED", "UNKNOWN")]
+    [InlineData("SCHEDULED", "UNKNOWN")]
+    public async Task ExpiredReservation_DoesNotAssumeDispatchedCommandWasUnexecuted(string prior, string expected)
+    {
+        var options = new DbContextOptionsBuilder<GamingCafeDbContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options;
+        await using var db = new GamingCafeDbContext(options);
+        var deviceId = Guid.NewGuid();
+        var previous = new DeviceCommand { Id = Guid.NewGuid(), DeviceId = deviceId, RequestedBy = Guid.NewGuid(),
+            CommandType = "RESTART", CommandStatus = prior, ExpiresAt = DateTime.UtcNow.AddSeconds(-1) };
+        db.DeviceCommands.Add(previous);
+        await db.SaveChangesAsync();
+        var next = new DeviceCommand { Id = Guid.NewGuid(), DeviceId = deviceId, RequestedBy = Guid.NewGuid(),
+            CommandType = "RESTART", CommandStatus = "PENDING", ExpiresAt = DateTime.UtcNow.AddMinutes(1) };
+        await new CommandRepository(db).AddPowerCommandReservationAsync(next,
+            new DeviceCommandLog { CommandId = next.Id, EventType = "CREATED" }, new AuditLog());
+        previous.CommandStatus.Should().Be(expected);
+        (await db.DeviceCommandLogs.SingleAsync(log => log.CommandId == previous.Id)).EventType.Should().Be(expected);
+    }
+
+    [Fact]
+    public async Task WakePacketSent_RemainsDispatchedUntilObservedAndCannotBeAgentAcknowledged()
+    {
+        var options = new DbContextOptionsBuilder<GamingCafeDbContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options;
+        await using var db = new GamingCafeDbContext(options);
+        var deviceId = Guid.NewGuid();
+        var adminId = Guid.NewGuid();
+        db.Devices.Add(new Device { Id = deviceId, DeviceCode = "WAKE-TEST", DisplayName = "Wake test", RegistrationStatus = "APPROVED" });
+        await db.SaveChangesAsync();
+        var calls = 0;
+        var service = new DeviceCommandService(new CommandRepository(db), new DeviceRepository(db), new LogRepository(db))
+        {
+            WakeSender = (device, _) => { device.Id.Should().Be(deviceId); calls++; return Task.FromResult<string?>(null); }
+        };
+        var command = await service.DispatchCommandAsync(deviceId, adminId, CommandTypes.Wake, null);
+        calls.Should().Be(1);
+        command!.CommandStatus.Should().Be("DISPATCHED");
+        command.CompletedAt.Should().BeNull();
+        command.ErrorMessage.Should().Contain("awaiting device reconnection");
+        (await service.AcknowledgeCommandAsync(new CommandAckDto { DeviceId = deviceId, CommandId = command.Id, Status = "SUCCEEDED" })).Should().BeFalse();
+        (await db.DeviceCommands.FindAsync(command.Id))!.CommandStatus.Should().Be("DISPATCHED");
+        db.AuditLogs.Should().ContainSingle(x => x.TargetId == command.Id && x.Action == "COMMAND_DISPATCHED");
     }
 
     [Fact]

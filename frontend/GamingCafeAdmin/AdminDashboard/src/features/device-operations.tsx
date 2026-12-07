@@ -6,7 +6,7 @@ import { isAxiosError } from "axios";
 import { DataTable, Drawer, EmptyState, FormField, Modal, PageHeading, QueryState, StatusBadge } from "../../../shared-ui/src/ui";
 import { useAuth, useToasts } from "../../../shared-ui/src/store";
 import { devices, type PendingDevice } from "../../../src/services/devices";
-import { deviceOperations, deviceOperationsKeys as keys, devicePresenceNotice, deviceReviewError, refreshDeviceReview } from "../services/device-operations";
+import { commandDispatchNotice, deviceOperations, deviceOperationsKeys as keys, devicePresenceNotice, deviceReviewError, refreshDeviceReview, shouldPollCommand } from "../services/device-operations";
 import { useAuth as useBackendAuth } from "../../../src/contexts/AuthContext";
 import { commands } from "../../../src/services/commands";
 import { readApiError } from "../../../src/services/api-error";
@@ -165,12 +165,8 @@ function useHistory(id: string, poll = true) {
     enabled: !!id,
     queryFn: () => commands.history(id),
     retry: false,
-    refetchInterval: query => {
-      if (!poll) return false;
-      const now = Date.now();
-      return query.state.data?.some(command => unresolvedCommandStatuses.has(command.commandStatus) &&
-        now < Date.parse(command.expiresAt) + commandExpiryGraceMs) ? commandHistoryIntervalMs : false;
-    },
+    refetchInterval: query => refresh || query.state.data?.some(command =>
+      shouldPollCommand(command.commandStatus, command.expiresAt)) ? 3000 : false,
   });
 }
 
@@ -555,6 +551,11 @@ export function RemoteCommands() {
         return { ...row, name: device?.displayName ?? row.deviceId, online: !!device?.isOnline };
       }));
       setResultOpen(chosen.length > 1);
+      if (chosen.length > 1) {
+        notify("Bulk dispatch results received.");
+      } else {
+        notify(commandDispatchNotice(command.type, details[0]?.commandStatus, details[0]?.message));
+      }
     } catch (error) {
       if (dispatchAttempted) setDispatchError(error);
       else setPowerCheckError(readApiError(error).message);

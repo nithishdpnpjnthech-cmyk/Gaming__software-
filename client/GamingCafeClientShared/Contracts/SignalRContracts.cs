@@ -23,6 +23,7 @@ public interface IAgentHubServer
     Task<HeartbeatAckDto> SendHeartbeat(HeartbeatDto heartbeat);
     Task ReportKioskState(string observedState);
     Task<ClientSessionNotificationDto?> GetCurrentSession();
+    Task<OrderedSessionSnapshotDto> GetOrderedSessionSnapshot();
     Task ReplayOutstandingCommands();
     Task AcknowledgeCommand(CommandAckDto ack);
     Task ForwardLogs(List<AgentLogDto> logs);
