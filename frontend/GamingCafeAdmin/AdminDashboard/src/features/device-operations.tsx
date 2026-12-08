@@ -193,12 +193,13 @@ export function HistoryTable({ history, deviceName }: { history: DeviceCommand[]
     { label: "Requested at", value: command => command.requestedAt, render: command => <CommandTimestamp value={command.requestedAt} /> },
     { label: "Requested by", value: command => command.requestedByUsername ?? "Unavailable" },
     { label: "Result", value: command => command.errorMessage ?? "", render: command => {
-      const completionProgress = formatCompletionCommandProgress(command);
+      // Session-completion locks have their own wording; other commands show Agent receipt vs execution.
+      const progress = formatCompletionCommandProgress(command) ?? commandProgressText(command.commandStatus, command.acknowledgedAt);
+      const lifecycle = commandLifecycleLabel(command.commandStatus, command.acknowledgedAt);
       return <>
+        <div><small>Lifecycle: {lifecycle}</small></div>
         {command.errorMessage && <div>{command.errorMessage}</div>}
-        {(completionProgress ?? commandProgress.get(command.commandStatus)) && (
-          <div>{completionProgress ?? commandProgress.get(command.commandStatus)}</div>
-        )}
+        {progress && (!command.errorMessage || command.commandStatus !== "FAILED") && <div>{progress}</div>}
         <CommandEvidence command={command} />
       </>;
     } },
@@ -206,6 +207,8 @@ export function HistoryTable({ history, deviceName }: { history: DeviceCommand[]
 }
 
 const commandHistoryIntervalMs = 3000;
+// The backend expiry worker can persist the terminal result after expiresAt.
+const commandExpiryGraceMs = 30_000;
 
 type TrackedCommand = { commandId?: string | null; commandStatus?: string | null; expiresAt?: string | null };
 
@@ -215,8 +218,19 @@ function useHistory(id: string, poll = true, tracked?: TrackedCommand) {
     enabled: !!id,
     queryFn: () => commands.history(id),
     retry: false,
-    refetchInterval: query => poll && query.state.data?.some(command =>
-      shouldPollCommand(command.commandStatus, command.expiresAt)) ? commandHistoryIntervalMs : false,
+    refetchInterval: query => {
+      if (!poll) return false;
+      const now = Date.now();
+      const awaitingOutcome = (command: TrackedCommand) =>
+        !!command.commandStatus && unresolvedCommandStatuses.has(command.commandStatus) &&
+        now < Date.parse(command.expiresAt ?? "") + commandExpiryGraceMs;
+      const history = query.state.data ?? [];
+      // A just-dispatched command may not be in history yet; keep polling until its row appears.
+      if (tracked?.commandId && !history.some(command => command.id === tracked.commandId) && awaitingOutcome(tracked)) {
+        return commandHistoryIntervalMs;
+      }
+      return history.some(awaitingOutcome) ? commandHistoryIntervalMs : false;
+    },
   });
 }
 
