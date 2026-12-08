@@ -1250,6 +1250,13 @@ public class PricingEngine : IPricingEngine
         _settingsRepo = settingsRepo;
     }
 
+    /// <summary>
+    /// The approved tax rule: prices include GST, so the GST portion of a gross amount at
+    /// <paramref name="ratePercent"/> is gross × rate / (100 + rate), rounded to two decimals.
+    /// </summary>
+    public static decimal IncludedGst(decimal grossAmount, decimal ratePercent) =>
+        Math.Round(grossAmount * ratePercent / (100m + ratePercent), 2);
+
     public async Task<PriceCalculationResultDto> CalculateSessionPriceAsync(
         string pricingType,
         int durationMinutes,
@@ -1295,7 +1302,7 @@ public class PricingEngine : IPricingEngine
                 decimal pkgBase = package.Price;
                 decimal pkgDiscount = Math.Min(discountAmount, pkgBase);
                 decimal pkgTotal = Math.Max(0, pkgBase - pkgDiscount);
-                decimal tax = Math.Round(pkgTotal * taxRate / (100m + taxRate), 2);
+                decimal tax = IncludedGst(pkgTotal, taxRate);
 
                 return new PriceCalculationResultDto
                 {
@@ -1352,7 +1359,7 @@ public class PricingEngine : IPricingEngine
         decimal baseAmount = Math.Round(hours * hourlyRate, 2);
         decimal appliedDiscount = Math.Min(discountAmount, baseAmount);
         decimal finalTotal = Math.Max(0, baseAmount - appliedDiscount);
-        decimal gstTax = Math.Round(finalTotal * taxRate / (100m + taxRate), 2);
+        decimal gstTax = IncludedGst(finalTotal, taxRate);
 
         return new PriceCalculationResultDto
         {

@@ -15,6 +15,36 @@ public class GamingCafeDbContext : DbContext
     {
     }
 
+    public DbSet<SessionFinalInvoice> SessionFinalInvoices => Set<SessionFinalInvoice>();
+    public DbSet<SessionFinalInvoiceLine> SessionFinalInvoiceLines => Set<SessionFinalInvoiceLine>();
+
+    public override int SaveChanges(bool acceptAllChangesOnSuccess)
+    {
+        RejectFinalInvoiceChanges();
+        return base.SaveChanges(acceptAllChangesOnSuccess);
+    }
+
+    public override Task<int> SaveChangesAsync(bool acceptAllChangesOnSuccess, CancellationToken cancellationToken = default)
+    {
+        RejectFinalInvoiceChanges();
+        return base.SaveChangesAsync(acceptAllChangesOnSuccess, cancellationToken);
+    }
+
+    /// <summary>
+    /// Finalized invoices and their lines are insert-only (M02). The database triggers enforce this for
+    /// every client; this check makes the application fail loudly before it even tries, including on the
+    /// in-memory development provider, so a finalized invoice can never be changed silently.
+    /// </summary>
+    private void RejectFinalInvoiceChanges()
+    {
+        var changed = ChangeTracker.Entries()
+            .FirstOrDefault(e => e.Entity is SessionFinalInvoice or SessionFinalInvoiceLine &&
+                                 e.State is EntityState.Modified or EntityState.Deleted);
+        if (changed is not null)
+            throw new InvalidOperationException(
+                $"A finalized invoice is immutable; {changed.Entity.GetType().Name} cannot be {changed.State.ToString().ToLowerInvariant()}.");
+    }
+
     public DbSet<User> Users => Set<User>();
     public DbSet<Role> Roles => Set<Role>();
     public DbSet<Permission> Permissions => Set<Permission>();
@@ -86,6 +116,55 @@ public class GamingCafeDbContext : DbContext
             entity.Property(row => row.InvoiceIds).HasColumnName("invoice_ids");
             entity.Property(row => row.ActorUserId).HasColumnName("actor_user_id");
             entity.Property(row => row.CorrelationId).HasColumnName("correlation_id");
+        });
+        modelBuilder.Entity<SessionFinalInvoice>(entity =>
+        {
+            entity.ToTable("session_final_invoices");
+            entity.HasKey(row => row.Id);
+            entity.HasIndex(row => row.SessionId).IsUnique().HasDatabaseName("uq_session_final_invoices_session");
+            entity.HasIndex(row => row.FinalizationId).IsUnique().HasDatabaseName("uq_session_final_invoices_finalization");
+            entity.HasIndex(row => row.FinalInvoiceNumber).IsUnique().HasDatabaseName("uq_session_final_invoices_number");
+            entity.HasOne<GamingSession>().WithMany().HasForeignKey(row => row.SessionId).OnDelete(DeleteBehavior.Restrict);
+            entity.HasOne<SessionInvoiceFinalization>().WithMany().HasForeignKey(row => row.FinalizationId).OnDelete(DeleteBehavior.Restrict);
+            entity.HasMany(row => row.Lines).WithOne().HasForeignKey(line => line.FinalInvoiceId).OnDelete(DeleteBehavior.Restrict);
+            entity.Property(row => row.Id).HasColumnName("id");
+            entity.Property(row => row.SessionId).HasColumnName("session_id");
+            entity.Property(row => row.FinalizationId).HasColumnName("finalization_id");
+            entity.Property(row => row.FinalInvoiceNumber).HasColumnName("final_invoice_number").HasMaxLength(40);
+            entity.Property(row => row.Currency).HasColumnName("currency").HasMaxLength(3);
+            entity.Property(row => row.BillingPolicy).HasColumnName("billing_policy").HasMaxLength(64);
+            entity.Property(row => row.TaxMethod).HasColumnName("tax_method").HasMaxLength(32);
+            entity.Property(row => row.Subtotal).HasColumnName("subtotal").HasPrecision(12, 2);
+            entity.Property(row => row.DiscountAmount).HasColumnName("discount_amount").HasPrecision(12, 2);
+            entity.Property(row => row.TaxAmount).HasColumnName("tax_amount").HasPrecision(12, 2);
+            entity.Property(row => row.TotalAmount).HasColumnName("total_amount").HasPrecision(12, 2);
+            entity.Property(row => row.LineCount).HasColumnName("line_count");
+            entity.Property(row => row.SessionCompletedAtUtc).HasColumnName("session_completed_at_utc");
+            entity.Property(row => row.FinalizedAtUtc).HasColumnName("finalized_at_utc");
+            entity.Property(row => row.FinalizedByUserId).HasColumnName("finalized_by_user_id");
+            entity.Property(row => row.FinalizationSource).HasColumnName("finalization_source").HasMaxLength(32);
+        });
+        modelBuilder.Entity<SessionFinalInvoiceLine>(entity =>
+        {
+            entity.ToTable("session_final_invoice_lines");
+            entity.HasKey(row => row.Id);
+            entity.HasIndex(row => new { row.FinalInvoiceId, row.LineNumber }).IsUnique().HasDatabaseName("uq_session_final_invoice_lines_number");
+            entity.HasIndex(row => row.SourceInvoiceId).IsUnique().HasDatabaseName("uq_session_final_invoice_lines_source");
+            entity.HasOne<SessionInvoice>().WithMany().HasForeignKey(row => row.SourceInvoiceId).OnDelete(DeleteBehavior.Restrict);
+            entity.Property(row => row.Id).HasColumnName("id");
+            entity.Property(row => row.FinalInvoiceId).HasColumnName("final_invoice_id");
+            entity.Property(row => row.LineNumber).HasColumnName("line_number");
+            entity.Property(row => row.SourceInvoiceId).HasColumnName("source_invoice_id");
+            entity.Property(row => row.SourceInvoiceNumber).HasColumnName("source_invoice_number").HasMaxLength(100);
+            entity.Property(row => row.LineType).HasColumnName("line_type").HasMaxLength(20);
+            entity.Property(row => row.Description).HasColumnName("description").HasMaxLength(200);
+            entity.Property(row => row.Quantity).HasColumnName("quantity").HasPrecision(10, 2);
+            entity.Property(row => row.UnitPrice).HasColumnName("unit_price").HasPrecision(12, 2);
+            entity.Property(row => row.LineSubtotal).HasColumnName("line_subtotal").HasPrecision(12, 2);
+            entity.Property(row => row.DiscountAmount).HasColumnName("discount_amount").HasPrecision(12, 2);
+            entity.Property(row => row.LineTotal).HasColumnName("line_total").HasPrecision(12, 2);
+            entity.Property(row => row.TaxPercentage).HasColumnName("tax_percentage").HasPrecision(5, 2);
+            entity.Property(row => row.TaxAmount).HasColumnName("tax_amount").HasPrecision(12, 2);
         });
         modelBuilder.Entity<SessionOperation>(entity =>
         {

@@ -656,6 +656,33 @@ public class SessionRepository : ISessionRepository
         catch (DbUpdateConcurrencyException ex) { throw new SessionConflictException("Session or billing changed; refresh and retry cancellation.", ex); }
     }
 
+    /// <summary>
+    /// M02: composes the session's single final invoice in the completion transaction, so the completion
+    /// record, the final invoice and its lines commit or roll back together. A session that fails a
+    /// billing validation still completes; the reasons are audited and the final invoice can be created
+    /// later through the finalization API once the data is corrected.
+    /// </summary>
+    private async Task AddFinalInvoiceAsync(GamingSession session, SessionInvoiceFinalization finalization, DateTime now, CancellationToken ct)
+    {
+        var invoices = await _db.SessionInvoices.AsNoTracking().Where(i => i.SessionId == session.Id).ToListAsync(ct);
+        var composition = GamingCafe.Api.Services.FinalInvoiceComposer.Compose(
+            session, finalization, invoices, now, finalization.ActorUserId, SessionFinalInvoice.SourceSessionCompletion);
+        if (composition.Invoice is { } finalInvoice)
+        {
+            _db.SessionFinalInvoices.Add(finalInvoice);
+            return;
+        }
+        // System action: the actor goes into the details, so the audit row can never block completion.
+        _db.AuditLogs.Add(new AuditLog
+        {
+            Action = "FINAL_INVOICE_DEFERRED",
+            TargetType = "GamingSession",
+            TargetId = session.Id,
+            Details = JsonSerializer.Serialize(new { actorUserId = finalization.ActorUserId, reasons = composition.Errors }),
+            OccurredAt = now
+        });
+    }
+
     private async Task SaveLifecycleChangesAsync(GamingSession session, SessionEvent sessionEvent, CancellationToken ct)
     {
         var reason = sessionEvent.EventType switch
@@ -715,7 +742,7 @@ public class SessionRepository : ISessionRepository
             if (details.RootElement.TryGetProperty("reason", out var value) && value.ValueKind == JsonValueKind.String)
                 completionReason = value.GetString() ?? reason;
         }
-        _db.Set<SessionInvoiceFinalization>().Add(new SessionInvoiceFinalization
+        var finalization = new SessionInvoiceFinalization
         {
             SessionId = session.Id,
             SessionEventId = sessionEvent.Id,
@@ -726,7 +753,10 @@ public class SessionRepository : ISessionRepository
             InvoiceIds = invoiceIds,
             ActorUserId = sessionEvent.TriggeredByUserId,
             CorrelationId = command.Id
-        });
+        };
+        _db.Set<SessionInvoiceFinalization>().Add(finalization);
+        if (session.SessionStatus == SessionStatuses.Completed)
+            await AddFinalInvoiceAsync(session, finalization, now, ct);
         await _db.SaveChangesAsync(ct);
         if (transaction is not null)
             await transaction.CommitAsync(ct);
