@@ -33,7 +33,12 @@ export function createIdempotencyKey(): string {
 
 export function validateServerQuote(
   quote: PriceQuote | null,
-  expected: { pricingType: 'HOURLY' | 'PACKAGE'; durationMinutes: number },
+  expected: {
+    pricingType: 'HOURLY' | 'PACKAGE';
+    durationMinutes: number;
+    rateId?: string | null;
+    packageId?: string | null;
+  },
   nowMs: number,
 ): QuoteValidationResult {
   if (expected.pricingType === 'HOURLY' && (!Number.isFinite(expected.durationMinutes) || expected.durationMinutes < 1 || expected.durationMinutes > 720)) {
@@ -44,9 +49,26 @@ export function validateServerQuote(
       secondsRemaining: null,
     };
   }
+  if (expected.pricingType === 'HOURLY' && !Number.isInteger(expected.durationMinutes)) {
+    return {
+      valid: false,
+      expired: false,
+      reason: 'Duration must be a whole number of minutes.',
+      secondsRemaining: null,
+    };
+  }
 
   if (!quote || typeof quote.totalAmount !== 'number' || !Number.isFinite(quote.totalAmount)) {
     return { valid: false, expired: false, reason: 'A valid server price quote is required.', secondsRemaining: null };
+  }
+
+  if (!quote.quoteReference || !quote.quoteReference.trim()) {
+    return {
+      valid: false,
+      expired: false,
+      reason: 'Quote reference is missing. Refresh the quote before starting the session.',
+      secondsRemaining: null,
+    };
   }
 
   if (quote.pricingType && quote.pricingType.toUpperCase() !== expected.pricingType) {
@@ -57,6 +79,14 @@ export function validateServerQuote(
     if ((expected.pricingType === 'PACKAGE') !== isPackageQuote) {
       return { valid: false, expired: false, reason: 'Quote pricing type does not match selection.', secondsRemaining: null };
     }
+  }
+
+  if (expected.pricingType === 'HOURLY' && expected.rateId && quote.rateId && quote.rateId !== expected.rateId) {
+    return { valid: false, expired: false, reason: 'Selected hourly rate no longer matches the quote. Refresh the quote before starting.', secondsRemaining: null };
+  }
+
+  if (expected.pricingType === 'PACKAGE' && expected.packageId && quote.packageId && quote.packageId !== expected.packageId) {
+    return { valid: false, expired: false, reason: 'Selected package no longer matches the quote. Refresh the quote before starting.', secondsRemaining: null };
   }
 
   if (typeof quote.durationMinutes === 'number' && quote.durationMinutes !== expected.durationMinutes) {

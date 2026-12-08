@@ -189,6 +189,9 @@ export interface SessionRate {
 export interface PriceQuote {
   pricingType?: string;
   rateTypeApplied?: string;
+  rateId?: string | null;
+  packageId?: string | null;
+  currency?: string;
   durationMinutes?: number;
   baseAmount?: number;
   additionalCharges?: number;

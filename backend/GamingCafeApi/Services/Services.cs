@@ -1543,15 +1543,17 @@ public class GamingSessionService : IGamingSessionService
         var pricing = await _pricingEngine.CalculateSessionPriceAsync(
             request.PricingType, request.DurationMinutes, request.PackageId, request.DiscountAmount, DateTime.UtcNow, ct, request.RateId);
 
-        if (!string.IsNullOrWhiteSpace(request.QuoteReference))
+        if (request.QuoteReference is not null)
         {
-            if (!SessionQuoteSigner.TryValidate(request.QuoteReference, _configuration, out var quoted) || quoted is null)
+            if (string.IsNullOrWhiteSpace(request.QuoteReference) ||
+                !SessionQuoteSigner.TryValidate(request.QuoteReference, _configuration, out var quoted) || quoted is null)
                 throw new ArgumentException("The session quote is invalid. Generate a new quote before starting.");
             if (quoted.ExpiresAtTicks <= DateTime.UtcNow.Ticks)
                 throw new SessionConflictException("The session quote has expired. Generate a fresh quote before starting.");
             var requestedType = request.PricingType.Trim().ToUpperInvariant();
             if (!string.Equals(quoted.PricingType, requestedType, StringComparison.OrdinalIgnoreCase) ||
                 quoted.PackageId != request.PackageId ||
+                quoted.RateId != pricing.RateId ||
                 (request.RateId.HasValue && quoted.RateId != request.RateId) ||
                 quoted.DurationMinutes != pricing.DurationMinutes ||
                 quoted.DiscountAmount != pricing.DiscountAmount)

@@ -276,7 +276,7 @@ public sealed class SessionManagerHttpTests(WebApplicationFactory<Program> facto
         Assert.False(string.IsNullOrWhiteSpace(quote.QuoteReference));
         Assert.True(quote.QuoteExpiresAtUtc > quote.QuotedAtUtc);
 
-        // Tampered quote must fail cleanly with 400 and leave no session
+        // Tampered or blank quote must fail cleanly with 400 and leave no session
         using var badStart = await client.PostAsJsonAsync("/api/sessions/start", new StartSessionRequestDto
         {
             DeviceId = device.Id,
@@ -289,6 +289,20 @@ public sealed class SessionManagerHttpTests(WebApplicationFactory<Program> facto
             QuoteReference = quote.QuoteReference + "invalid"
         });
         Assert.Equal(HttpStatusCode.BadRequest, badStart.StatusCode);
+
+        // Mismatched duration against signed quote must fail cleanly with 409 Conflict
+        using var mismatchStart = await client.PostAsJsonAsync("/api/sessions/start", new StartSessionRequestDto
+        {
+            DeviceId = device.Id,
+            CustomerId = customer.Id,
+            CustomerName = customer.Name,
+            PricingType = "HOURLY",
+            RateId = vipRate.Id,
+            DurationMinutes = 120,
+            DiscountAmount = 20m,
+            QuoteReference = quote.QuoteReference
+        });
+        Assert.Equal(HttpStatusCode.Conflict, mismatchStart.StatusCode);
 
         // Valid quote succeeds and persists invoice
         using var startRes = await client.PostAsJsonAsync("/api/sessions/start", new StartSessionRequestDto

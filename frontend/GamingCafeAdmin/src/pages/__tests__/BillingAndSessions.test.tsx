@@ -259,7 +259,7 @@ describe('Session Manager', () => {
     responses = {
       '/devices': [station, spare], '/sessions/active': [activeSession], '/sessions/packages': [],
       [`/devices/${spare.id}`]: spare, [`/devices/${station.id}`]: station,
-      '/sessions/extension-requests/pending': [extension], '/sessions/calculate-price': { totalAmount: 50 },
+      '/sessions/extension-requests/pending': [extension], '/sessions/calculate-price': { totalAmount: 50, quoteReference: 'GCMS-Q.fixture' },
     };
     vi.mocked(apiClient.get).mockImplementation(async (path: string) => {
       const current = Array.isArray(responses['/sessions/active']) ? responses['/sessions/active'] as Array<typeof activeSession> : [];
@@ -1219,5 +1219,106 @@ describe('Session Manager', () => {
       customerId: undefined,
       customerName: 'Walk-in Guest',
     })));
+  });
+
+  it('shows customer search loading, empty, and error states and blocks blank guest name', async () => {
+    let resolveSearch!: (val: { data: unknown[] }) => void;
+    const origGet = vi.mocked(apiClient.get).getMockImplementation()!;
+    vi.mocked(apiClient.get).mockImplementation((path, options) => {
+      if (path === '/customers') return new Promise(resolve => { resolveSearch = resolve; });
+      return origGet(path, options);
+    });
+
+    renderSessions();
+    fireEvent.click(await screen.findByRole('button', { name: 'Start Session' }));
+
+    fireEvent.change(screen.getByPlaceholderText('Search customer name, code, or phone'), { target: { value: 'Nobody' } });
+    expect(await screen.findByText('Searching customers…')).toBeVisible();
+    await act(async () => { resolveSearch({ data: [] }); });
+    expect(await screen.findByText(/No registered customers found/)).toBeVisible();
+
+    // API error fallback still allows guest session, but blank/whitespace guest name stays disabled
+    vi.mocked(apiClient.get).mockImplementation(origGet);
+    responses['/customers'] = new Error('Customers offline');
+    fireEvent.change(screen.getByPlaceholderText('Search customer name, code, or phone'), { target: { value: 'Err' } });
+    expect(await screen.findByText('Customer search unavailable.')).toBeVisible();
+
+    const guestInput = screen.getByPlaceholderText(/Walk-in Guest/);
+    fireEvent.change(guestInput, { target: { value: '   ' } });
+    expect(screen.getByRole('button', { name: 'Confirm & Start Session' })).toBeDisabled();
+  });
+
+  it('excludes inactive rates, renders server tax/discount breakdown, and blocks start on quote API failure', async () => {
+    const activeRate = { id: 'rate-act', name: 'Active Pro', hourlyRate: 150, isActive: true, isDefault: true };
+    const inactiveRate = { id: 'rate-off', name: 'Retired Plan', hourlyRate: 90, isActive: false, isDefault: false };
+    responses['/sessions/rates'] = [inactiveRate, activeRate];
+    responses['/sessions/calculate-price'] = {
+      pricingType: 'HOURLY',
+      rateTypeApplied: 'STANDARD',
+      rateId: 'rate-act',
+      durationMinutes: 60,
+      baseAmount: 150,
+      discountAmount: 20,
+      taxAmount: 19.83,
+      gstPercentage: 18,
+      totalAmount: 130,
+      appliedRateName: 'Active Pro',
+      taxPolicy: 'Tax inclusive (18%)',
+      quoteReference: 'quote-tax-ref',
+      quoteExpiresAtUtc: new Date(Date.now() + 180_000).toISOString(),
+    };
+
+    renderSessions({ customer: true });
+    fireEvent.click(await screen.findByRole('button', { name: 'Start Session' }));
+
+    expect(await screen.findByRole('option', { name: /Active Pro/ })).toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: /Retired Plan/ })).not.toBeInTheDocument();
+    expect(await screen.findByText('₹130.00')).toBeVisible();
+    expect(screen.getByText('-₹20.00')).toBeVisible();
+    expect(screen.getByText('₹19.83')).toBeVisible();
+    expect(screen.getByText('Tax inclusive (18%)')).toBeVisible();
+
+    // Switching duration while quote fails blocks Start cleanly with Retry option
+    responses['/sessions/calculate-price'] = new Error('GST setting missing');
+    fireEvent.click(screen.getByRole('button', { name: '120m' }));
+    expect(await screen.findByText('Price unavailable')).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Retry quote' })).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Confirm & Start Session' })).toBeDisabled();
+    expect(apiClient.post).not.toHaveBeenCalled();
+  });
+
+  it('blocks session start when quoteReference is missing or quote rate/duration mismatches selection', async () => {
+    const rateA = { id: 'rate-a', name: 'Standard', hourlyRate: 100, isActive: true, isDefault: true };
+    const rateB = { id: 'rate-b', name: 'VIP', hourlyRate: 200, isActive: true, isDefault: false };
+    responses['/sessions/rates'] = [rateA, rateB];
+    responses['/sessions/calculate-price'] = {
+      pricingType: 'HOURLY',
+      durationMinutes: 60,
+      rateId: 'rate-a',
+      totalAmount: 100,
+      quoteReference: null,
+      quoteExpiresAtUtc: new Date(Date.now() + 180_000).toISOString(),
+    };
+
+    renderSessions({ customer: true });
+    fireEvent.click(await screen.findByRole('button', { name: 'Start Session' }));
+
+    expect(await screen.findByText(/Quote reference is missing/)).toBeVisible();
+    const submitBtn = screen.getByRole('button', { name: 'Confirm & Start Session' });
+    expect(submitBtn).toBeDisabled();
+
+    // Now return a quote belonging to rate-b while rate-a is selected -> mismatch blocks Start
+    responses['/sessions/calculate-price'] = {
+      pricingType: 'HOURLY',
+      durationMinutes: 60,
+      rateId: 'rate-b',
+      totalAmount: 200,
+      quoteReference: 'GCMS-Q.wrong-rate',
+      quoteExpiresAtUtc: new Date(Date.now() + 180_000).toISOString(),
+    };
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh quote' }));
+    expect(await screen.findByText(/Selected hourly rate no longer matches the quote/)).toBeVisible();
+    expect(submitBtn).toBeDisabled();
+    expect(apiClient.post).not.toHaveBeenCalled();
   });
 });

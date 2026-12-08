@@ -81,8 +81,8 @@ export const SessionsPage: React.FC = () => {
   });
   const devices = devicesQuery.data ?? [];
   const activeSessions = activeQuery.data ?? [];
-  const packages = packagesQuery.data ?? [];
-  const rates = ratesQuery.data ?? [];
+  const packages = (packagesQuery.data ?? []).filter(p => p.isActive);
+  const rates = (ratesQuery.data ?? []).filter(r => r.isActive);
   const extensionRequests = extensionsQuery.data ?? [];
   const stations = new Map<string, { device?: Device; session?: TimedSession }>();
   devices.forEach(device => stations.set(device.id, { device }));
@@ -122,6 +122,7 @@ export const SessionsPage: React.FC = () => {
   const startCheck = useStartSessionCheck(canStartOrReview && isStartModalOpen ? selectedDevice?.id ?? '' : '');
   const [customerSearch, setCustomerSearch] = useState('');
   const [customerResults, setCustomerResults] = useState<CustomerSummary[]>([]);
+  const [customerSearchLoading, setCustomerSearchLoading] = useState(false);
   const [customerSearchError, setCustomerSearchError] = useState('');
   const [customerName, setCustomerName] = useState('');
   const [customerPhone, setCustomerPhone] = useState('');
@@ -132,6 +133,7 @@ export const SessionsPage: React.FC = () => {
   const [discountAmount, setDiscountAmount] = useState(0);
   const [settlementMode, setSettlementMode] = useState<'POSTPAID' | 'CASH_NOW'>('POSTPAID');
   const [quote, setQuote] = useState<PriceQuote | null>(null);
+  const [quoteLoading, setQuoteLoading] = useState(false);
   const [quoteError, setQuoteError] = useState('');
   const [quoteRefreshKey, setQuoteRefreshKey] = useState(0);
 
@@ -219,14 +221,17 @@ export const SessionsPage: React.FC = () => {
   useEffect(() => {
     if (!isStartModalOpen || customer || !customerSearch.trim()) {
       setCustomerResults([]);
+      setCustomerSearchLoading(false);
       setCustomerSearchError('');
       return;
     }
     const request = new AbortController();
+    setCustomerSearchLoading(true);
     setCustomerSearchError('');
     searchCustomers(customerSearch.trim(), request.signal)
       .then(list => setCustomerResults(list))
-      .catch(() => { if (!request.signal.aborted) setCustomerSearchError('Customer search unavailable.'); });
+      .catch(() => { if (!request.signal.aborted) setCustomerSearchError('Customer search unavailable.'); })
+      .finally(() => { if (!request.signal.aborted) setCustomerSearchLoading(false); });
     return () => request.abort();
   }, [isStartModalOpen, customer, customerSearch]);
 
@@ -237,13 +242,23 @@ export const SessionsPage: React.FC = () => {
   useEffect(() => {
     setQuote(null);
     setQuoteError('');
+    setQuoteLoading(false);
     if (!isStartModalOpen || (pricingType === 'PACKAGE' && !selectedPackageId)) return;
     if (pricingType === 'HOURLY' && (!Number.isFinite(effectiveDuration) || effectiveDuration < 1 || effectiveDuration > 720)) {
       setQuoteError('Duration must be between 1 and 720 minutes.');
       return;
     }
+    if (pricingType === 'HOURLY' && !Number.isInteger(effectiveDuration)) {
+      setQuoteError('Duration must be a whole number of minutes.');
+      return;
+    }
+    if (!Number.isFinite(discountAmount) || discountAmount < 0) {
+      setQuoteError('Discount cannot be negative.');
+      return;
+    }
 
     const request = new AbortController();
+    setQuoteLoading(true);
     fetchSessionPriceQuote({
       pricingType,
       durationMinutes: effectiveDuration,
@@ -256,13 +271,19 @@ export const SessionsPage: React.FC = () => {
         if (!request.signal.aborted) {
           setQuoteError(readApiError(err).message || 'Price unavailable');
         }
-      });
+      })
+      .finally(() => { if (!request.signal.aborted) setQuoteLoading(false); });
     return () => request.abort();
   }, [isStartModalOpen, pricingType, selectedPackageId, selectedRateId, effectiveDuration, discountAmount, quoteRefreshKey]);
 
   const quoteValidation = validateServerQuote(
     quote,
-    { pricingType, durationMinutes: effectiveDuration },
+    {
+      pricingType,
+      durationMinutes: effectiveDuration,
+      rateId: pricingType === 'HOURLY' && selectedRateId ? selectedRateId : null,
+      packageId: pricingType === 'PACKAGE' && selectedPackageId ? selectedPackageId : null,
+    },
     now,
   );
 
@@ -328,12 +349,17 @@ export const SessionsPage: React.FC = () => {
 
   const handleStartSession = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedDevice || !canStartOn(selectedDevice) || !quoteValidation.valid || startCheck.reason) return;
+    const resolvedName = customer?.name ?? customerName.trim();
+    if (!resolvedName) {
+      setActionError('Enter a customer or guest name before starting a session.');
+      return;
+    }
+    if (!selectedDevice || !canStartOn(selectedDevice) || quoteLoading || !!quoteError || !quoteValidation.valid || startCheck.reason) return;
     if (pricingType === 'HOURLY' && rates.length > 0 && !selectedRateId) return;
     const request = {
       deviceId: selectedDevice.id,
       customerId: customer?.id,
-      customerName: customer?.name ?? customerName,
+      customerName: resolvedName,
       customerPhone: customer ? customer.phone : customerPhone,
       pricingType,
       packageId: pricingType === 'PACKAGE' ? selectedPackageId : null,
@@ -688,7 +714,11 @@ export const SessionsPage: React.FC = () => {
                     placeholder="Search customer name, code, or phone"
                     className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-white text-sm focus:outline-none focus:border-indigo-500"
                   />
+                  {customerSearchLoading && <p className="text-xs text-slate-400">Searching customers…</p>}
                   {customerSearchError && <p className="text-xs text-amber-400">{customerSearchError}</p>}
+                  {!customerSearchLoading && !customerSearchError && customerSearch.trim() && customerResults.length === 0 && (
+                    <p className="text-xs text-slate-400">No registered customers found. Continue as walk-in guest below.</p>
+                  )}
                   {customerResults.length > 0 && (
                     <div className="max-h-28 overflow-y-auto bg-slate-950 border border-slate-800 rounded-xl divide-y divide-slate-800">
                       {customerResults.map(c => (
@@ -735,7 +765,11 @@ export const SessionsPage: React.FC = () => {
                 />
               </div>}
 
+              {ratesQuery.isPending && <p className="text-xs text-slate-400">Loading approved hourly rates…</p>}
               {ratesQuery.isError && <p role="alert" className="text-xs text-red-400">Approved hourly rates could not be loaded.</p>}
+              {ratesQuery.isSuccess && pricingType === 'HOURLY' && !rates.length && (
+                <p className="text-xs text-amber-400">No active hourly rates are configured.</p>
+              )}
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
@@ -848,7 +882,7 @@ export const SessionsPage: React.FC = () => {
                 <div className="flex justify-between items-center">
                   <span className="text-sm font-semibold text-slate-400">Total Payable Amount:</span>
                   <span className="text-emerald-400 font-bold text-base" role="status">{quote === null
-                    ? quoteError ? 'Price unavailable' : 'Awaiting quote'
+                    ? quoteError ? 'Price unavailable' : quoteLoading ? 'Calculating quote…' : 'Awaiting quote'
                     : `₹${quote.totalAmount.toFixed(2)}`}</span>
                 </div>
                 {quoteError && (
@@ -875,7 +909,7 @@ export const SessionsPage: React.FC = () => {
                     )}
                   </div>
                 )}
-                {quoteValidation.expired && (
+                {!quoteError && !quoteValidation.valid && quote !== null && (
                   <div className="flex justify-between items-center text-red-400 pt-1">
                     <span>{quoteValidation.reason}</span>
                     <button type="button" onClick={() => setQuoteRefreshKey(k => k + 1)} className="underline font-semibold">Refresh quote</button>
@@ -896,7 +930,10 @@ export const SessionsPage: React.FC = () => {
                   type="submit"
                   disabled={
                     busy ||
+                    quoteLoading ||
+                    !!quoteError ||
                     !quoteValidation.valid ||
+                    (!customer && !customerName.trim()) ||
                     (pricingType === 'HOURLY' && rates.length > 0 && !selectedRateId) ||
                     (pricingType === 'PACKAGE' && !selectedPackageId) ||
                     !selectedDevice ||

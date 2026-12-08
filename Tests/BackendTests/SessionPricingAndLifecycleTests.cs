@@ -827,7 +827,7 @@ public class SessionPricingAndLifecycleTests
         var quote = await pricingEngine.CalculateSessionPriceAsync("HOURLY", 60, null, 0m, DateTime.UtcNow, default, vipRate.Id);
         var sessionService = new GamingSessionService(sessionRepo, deviceRepo, pricingEngine, logRepo, cmdService);
 
-        // Tampered quote signature rejected
+        // Tampered and blank quote references rejected
         await FluentActions.Invoking(() => sessionService.StartSessionAsync(new Shared.DTOs.StartSessionRequestDto
         {
             DeviceId = device.Id,
@@ -837,6 +837,30 @@ public class SessionPricingAndLifecycleTests
             DurationMinutes = 60,
             QuoteReference = quote.QuoteReference + "tampered"
         }, admin.Id)).Should().ThrowAsync<ArgumentException>().WithMessage("*session quote is invalid*");
+
+        await FluentActions.Invoking(() => sessionService.StartSessionAsync(new Shared.DTOs.StartSessionRequestDto
+        {
+            DeviceId = device.Id,
+            CustomerName = "Quote Tester",
+            PricingType = "HOURLY",
+            RateId = vipRate.Id,
+            DurationMinutes = 60,
+            QuoteReference = "   "
+        }, admin.Id)).Should().ThrowAsync<ArgumentException>().WithMessage("*session quote is invalid*");
+
+        // Rate mismatch against quoted RateId rejected cleanly
+        var altRate = new SessionRate { Id = Guid.NewGuid(), Name = "AltSamePrice", HourlyRate = 120m, IsActive = true };
+        db.SessionRates.Add(altRate);
+        await db.SaveChangesAsync();
+        await FluentActions.Invoking(() => sessionService.StartSessionAsync(new Shared.DTOs.StartSessionRequestDto
+        {
+            DeviceId = device.Id,
+            CustomerName = "Quote Tester",
+            PricingType = "HOURLY",
+            RateId = altRate.Id,
+            DurationMinutes = 60,
+            QuoteReference = quote.QuoteReference
+        }, admin.Id)).Should().ThrowAsync<GamingCafe.Api.Interfaces.SessionConflictException>().WithMessage("*Refresh the quote*");
 
         // Duration mismatch against signed quote rejected
         await FluentActions.Invoking(() => sessionService.StartSessionAsync(new Shared.DTOs.StartSessionRequestDto

@@ -40,18 +40,19 @@ export function StartForm({
   const startCheck = useStartSessionCheck(selected?.id ?? "");
   const packages = useQuery({ queryKey: ["session-packages"], queryFn: async () => (await apiClient.get<SessionPackage[]>("/sessions/packages")).data });
   const rates = useQuery({ queryKey: ["session-rates"], retry: false, queryFn: () => listSessionRates() });
-  const rateList: SessionRate[] = rates.data ?? [];
+  const rateList: SessionRate[] = (rates.data ?? []).filter(r => r.isActive);
+  const packageList: SessionPackage[] = (packages.data ?? []).filter(p => p.isActive);
   useEffect(() => {
     if (pricingType === "HOURLY" && rateList.length > 0 && !rateList.some(r => r.id === rateId)) {
       const preferred = rateList.find(r => r.isDefault) ?? rateList[0];
       setRateId(preferred.id);
     }
   }, [pricingType, rateList, rateId]);
-  const selectedPackage = packages.data?.find(p => p.id === packageId);
+  const selectedPackage = packageList.find(p => p.id === packageId);
   const effectiveMinutes = pricingType === "PACKAGE" && selectedPackage ? selectedPackage.durationMinutes : minutes;
   const quote = useQuery({
     queryKey: ["session-quote", pricingType, packageId, rateId, effectiveMinutes],
-    enabled: effectiveMinutes >= 1 && effectiveMinutes <= 720 && (pricingType !== "PACKAGE" || !!packageId),
+    enabled: Number.isInteger(effectiveMinutes) && effectiveMinutes >= 1 && effectiveMinutes <= 720 && (pricingType !== "PACKAGE" || !!packageId),
     retry: false,
     refetchOnWindowFocus: false,
     queryFn: async () => (await apiClient.get<PriceQuote>("/sessions/calculate-price", {
@@ -63,7 +64,16 @@ export function StartForm({
       },
     })).data,
   });
-  const quoteValidation = validateServerQuote(quote.data ?? null, { pricingType, durationMinutes: effectiveMinutes }, now);
+  const quoteValidation = validateServerQuote(
+    quote.data ?? null,
+    {
+      pricingType,
+      durationMinutes: effectiveMinutes,
+      rateId: pricingType === "HOURLY" && rateId ? rateId : null,
+      packageId: pricingType === "PACKAGE" && packageId ? packageId : null,
+    },
+    now,
+  );
   return (
     <RecordForm
       title="Start session"
@@ -165,7 +175,7 @@ export function StartForm({
           </select>
         </FormField>
       )}
-      {pricingType === "PACKAGE" && <FormField label="Package"><select required value={packageId} onChange={(event) => setPackageId(event.target.value)}><option value="">Choose a package</option>{packages.data?.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></FormField>}
+      {pricingType === "PACKAGE" && <FormField label="Package"><select required value={packageId} onChange={(event) => setPackageId(event.target.value)}><option value="">Choose a package</option>{packageList.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></FormField>}
       {packages.isError && <p role="alert">Packages could not be loaded.</p>}
       {quote.isError && <p role="alert">{axios.isAxiosError(quote.error) && typeof quote.error.response?.data?.message === "string" ? quote.error.response.data.message : "Price could not be calculated. Check the server connection and pricing settings."} <Link to="/settings" onClick={close}>Open system settings</Link></p>}
       {quote.isFetching && <p role="status">Calculating price…</p>}
@@ -176,11 +186,13 @@ export function StartForm({
             <p className="text-xs text-slate-400">
               {quote.data.appliedRateName ? `${quote.data.appliedRateName} · ` : ""}
               Subtotal ₹{quote.data.baseAmount.toFixed(2)}
+              {typeof quote.data.discountAmount === "number" && quote.data.discountAmount > 0 ? ` · Discount -₹${quote.data.discountAmount.toFixed(2)}` : ""}
               {typeof quote.data.taxAmount === "number" ? ` · Tax ₹${quote.data.taxAmount.toFixed(2)}${typeof (quote.data.gstPercentage ?? quote.data.taxPercentage) === "number" ? ` (${quote.data.gstPercentage ?? quote.data.taxPercentage}%)` : ""}` : ""}
+              {quote.data.taxPolicy ? ` · ${quote.data.taxPolicy}` : ""}
               {quoteValidation.secondsRemaining !== null ? ` · ${quoteValidation.expired ? "Quote expired" : `Expires in ${quoteValidation.secondsRemaining}s`}` : ""}
             </p>
           )}
-          {quoteValidation.expired && (
+          {!quoteValidation.valid && !quote.isError && (
             <p role="alert">
               {quoteValidation.reason}{" "}
               <button type="button" onClick={() => void quote.refetch()}>Refresh quote</button>
