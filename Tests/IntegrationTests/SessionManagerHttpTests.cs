@@ -374,6 +374,7 @@ public sealed class SessionManagerHttpTests(WebApplicationFactory<Program> facto
         staffClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", tokens.GenerateUserToken(staff, ["STAFF"], []));
 
         // Ensure open shift exists (Ok(null) returns 204 NoContent when no shift is open)
+        Guid shiftId;
         using var currentShiftRes = await adminClient.GetAsync("/api/cash-drawer/current");
         currentShiftRes.EnsureSuccessStatusCode();
         var shiftBody = (await currentShiftRes.Content.ReadAsStringAsync()).Trim();
@@ -381,6 +382,13 @@ public sealed class SessionManagerHttpTests(WebApplicationFactory<Program> facto
         {
             using var openRes = await adminClient.PostAsJsonAsync("/api/cash-drawer/shifts/open", new { openingBalance = 500m, notes = "HTTP reconciliation test" });
             openRes.EnsureSuccessStatusCode();
+            var opened = await openRes.Content.ReadFromJsonAsync<System.Text.Json.JsonElement>();
+            shiftId = opened.GetProperty("id").GetGuid();
+        }
+        else
+        {
+            using var existingDoc = System.Text.Json.JsonDocument.Parse(shiftBody);
+            shiftId = existingDoc.RootElement.GetProperty("id").GetGuid();
         }
 
         // Start session 1 -> void unpaid invoice (STAFF forbidden -> ADMIN allowed)
@@ -438,6 +446,24 @@ public sealed class SessionManagerHttpTests(WebApplicationFactory<Program> facto
         var recon = await adminClient.GetFromJsonAsync<System.Text.Json.JsonElement>("/api/cash-drawer/reconciliation");
         Assert.True(recon.GetProperty("totalCashReceived").GetDecimal() >= inv2Total);
         Assert.True(recon.GetProperty("totalCashRefunded").GetDecimal() >= inv2Total);
+
+        // STAFF cannot record cash drawer adjustments -> ADMIN adjusts -> Close + duplicate close blocked with 409
+        using var staffMove = await staffClient.PostAsJsonAsync($"/api/cash-drawer/shifts/{shiftId}/movements", new { movementType = "ADDITION", amount = 50m, reason = "Unauthorized" });
+        Assert.Equal(HttpStatusCode.Forbidden, staffMove.StatusCode);
+
+        using var adminMove = await adminClient.PostAsJsonAsync($"/api/cash-drawer/shifts/{shiftId}/movements", new { movementType = "ADDITION", amount = 50m, reason = "Float top-up" });
+        adminMove.EnsureSuccessStatusCode();
+
+        var expectedClosing = (await adminClient.GetFromJsonAsync<System.Text.Json.JsonElement>("/api/cash-drawer/reconciliation"))
+            .GetProperty("activeShift").GetProperty("expectedClosingCash").GetDecimal();
+        using var closeRes = await adminClient.PostAsJsonAsync($"/api/cash-drawer/shifts/{shiftId}/close", new { actualClosingCash = expectedClosing, notes = "E2E reconciled close" });
+        closeRes.EnsureSuccessStatusCode();
+        var closedJson = await closeRes.Content.ReadFromJsonAsync<System.Text.Json.JsonElement>();
+        Assert.Equal("CLOSED", closedJson.GetProperty("status").GetString());
+        Assert.Equal(0m, closedJson.GetProperty("discrepancy").GetDecimal());
+
+        using var dupClose = await adminClient.PostAsJsonAsync($"/api/cash-drawer/shifts/{shiftId}/close", new { actualClosingCash = expectedClosing, notes = "Duplicate close" });
+        Assert.Equal(HttpStatusCode.Conflict, dupClose.StatusCode);
     }
 
     private static async Task<GamingSessionDto> PostSessionAsync(HttpClient client, string path)

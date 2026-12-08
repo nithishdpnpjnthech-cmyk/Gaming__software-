@@ -7,6 +7,7 @@ import { apiClient } from '../services/api';
 import { devices as deviceService } from '../services/devices';
 import { getSignalRConnection, paymentEvents, startSignalR, subscribeSignalRState } from '../services/signalr';
 import { SessionTimer, Tabs, useClock } from '../../shared-ui/src/ui';
+import { ReceiptDialog } from '../../shared-ui/src/ReceiptDialog';
 import { formatSessionTime, SessionHistory, sessionHistoryKey } from './SessionHistory';
 import { canActOnSession, verifySessionAction } from '../services/session-actions';
 import { readActiveSessions, useStartSessionCheck } from '../services/operational-state';
@@ -24,6 +25,7 @@ import {
   resolveInvoiceRemainingBalance,
   searchCustomers,
   startGamingSession,
+  toInvoiceReceipt,
   validateServerQuote,
 } from '../services/session-billing-api';
 import { CustomerSummary, Device, GamingSession, InvoiceDetail, PriceQuote, SessionPackage, SessionExtensionRequest } from '../types';
@@ -144,6 +146,7 @@ export const SessionsPage: React.FC = () => {
   const [offerCodeInput, setOfferCodeInput] = useState('');
   const [invoiceBusy, setInvoiceBusy] = useState(false);
   const [invoiceFeedback, setInvoiceFeedback] = useState('');
+  const [receiptInvoice, setReceiptInvoice] = useState<InvoiceDetail | null>(null);
   const cashAttemptKeys = useRef<Record<string, string>>({});
 
   // Extend Session Modal State
@@ -1117,12 +1120,30 @@ export const SessionsPage: React.FC = () => {
                     </div>
                   )}
 
+                  {(sessionInvoice.payments ?? []).some(p => p.paymentStatus === 'PAID' || p.paymentStatus === 'REFUNDED') && (
+                    <button
+                      type="button"
+                      onClick={() => setReceiptInvoice(sessionInvoice)}
+                      className="w-full py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl font-bold"
+                    >
+                      View / Print Receipt
+                    </button>
+                  )}
+
                   <p className="text-slate-400">{PREPAID_WALLET_STATUS.label}: {PREPAID_WALLET_STATUS.detail}</p>
                 </div>
               );
             })()}
           </div>
         </div>
+      )}
+      {receiptInvoice && (
+        <ReceiptDialog
+          business="Gaming Cafe"
+          title={`Receipt ${receiptInvoice.invoiceNumber}`}
+          receipts={[toInvoiceReceipt(receiptInvoice)]}
+          close={() => setReceiptInvoice(null)}
+        />
       )}
     </div>
   );

@@ -1,4 +1,5 @@
 import { apiClient } from './api';
+import type { Receipt } from '../../shared-ui/src/ReceiptDialog';
 import type {
   CustomerSummary,
   GamingSession,
@@ -95,6 +96,41 @@ export function resolveInvoiceRemainingBalance(invoice: InvoiceDetail): number {
     return invoice.remainingBalance;
   }
   return Math.max(0, Number(invoice.totalAmount) - resolveInvoicePaidAmount(invoice));
+}
+
+export function toInvoiceReceipt(invoice: InvoiceDetail): Receipt {
+  const settledPayments = (invoice.payments ?? []).filter(
+    p => p.paymentStatus === 'PAID' || p.paymentStatus === 'REFUNDED',
+  );
+  const remaining = resolveInvoiceRemainingBalance(invoice);
+  const planLabel = [
+    invoice.appliedRateName ?? invoice.packageName ?? invoice.pricingType ?? 'Gaming session',
+    invoice.allocatedDurationMinutes ? `(${invoice.allocatedDurationMinutes}m)` : '',
+  ].filter(Boolean).join(' ');
+
+  const paymentLines = settledPayments.map(p => ({
+    method: p.paymentReference
+      ? `${p.paymentMethod} (${p.paymentStatus} · Ref: ${p.paymentReference})`
+      : `${p.paymentMethod} (${p.paymentStatus})`,
+    amount: p.amount,
+  }));
+
+  if (remaining > 0) {
+    paymentLines.push({ method: 'Remaining Balance Due', amount: remaining });
+  }
+
+  return {
+    id: invoice.invoiceNumber,
+    name: invoice.customerName ?? 'Guest',
+    station: invoice.deviceDisplayName ?? invoice.deviceCode ?? undefined,
+    lines: [{ label: planLabel, amount: Number(invoice.subtotal) }],
+    subtotal: Number(invoice.subtotal),
+    discount: Number(invoice.discountAmount),
+    tax: Number(invoice.taxAmount),
+    total: Number(invoice.totalAmount),
+    payments: paymentLines,
+    time: settledPayments[0]?.paidAt ? Date.parse(settledPayments[0].paidAt) : Date.parse(invoice.createdAtUtc),
+  };
 }
 
 export async function searchCustomers(search: string, signal?: AbortSignal): Promise<CustomerSummary[]> {

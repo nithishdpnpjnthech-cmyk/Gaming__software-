@@ -41,6 +41,7 @@ public class BusinessModulesTests
         closed.Discrepancy.Should().Be(-10m);
 
         await FluentActions.Invoking(() => svc.RecordMovementAsync(shift.Id, "ADDITION", 10m, "Late", user.Id)).Should().ThrowAsync<InvalidOperationException>();
+        await FluentActions.Invoking(() => svc.CloseShiftAsync(shift.Id, 640m, "Duplicate close", user.Id)).Should().ThrowAsync<InvalidOperationException>();
     }
 
     [Fact]

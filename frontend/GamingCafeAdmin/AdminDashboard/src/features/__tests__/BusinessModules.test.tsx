@@ -1,7 +1,8 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
+import { useAuth } from "../../../../shared-ui/src/store";
 import { CashDrawer } from "../operations/CashDrawer";
 import { Expenses } from "../operations/Expenses";
 import { OffersPage } from "../settings/pages/OffersPage";
@@ -45,6 +46,11 @@ function wrap(ui: React.ReactElement) {
 describe("Server-backed business modules", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    useAuth.getState().signIn("manager", "Manager");
+  });
+
+  afterEach(() => {
+    useAuth.getState().signOut();
   });
 
   it("CashDrawer opens a shift via API", async () => {
@@ -157,5 +163,28 @@ describe("Server-backed business modules", () => {
     fireEvent.change(screen.getByPlaceholderText("Actual counted cash"), { target: { value: "750" } });
     fireEvent.click(screen.getByRole("button", { name: "Close shift" }));
     expect(cashDrawerApi.close).not.toHaveBeenCalled();
+  });
+
+  it("CashDrawer hides movement adjustments for Cashier role", async () => {
+    useAuth.getState().signIn("cashier1", "Cashier");
+    vi.mocked(cashDrawerApi.current).mockResolvedValue({
+      id: "shift-2",
+      openingBalance: 500,
+      expectedClosingCash: 500,
+      actualClosingCash: null,
+      discrepancy: null,
+      status: "OPEN",
+      notes: null,
+      openedAtUtc: new Date().toISOString(),
+      closedAtUtc: null,
+      openedByUser: { username: "cashier1" },
+      movements: [],
+    });
+    vi.mocked(cashDrawerApi.shifts).mockResolvedValue([]);
+    vi.mocked(cashDrawerApi.reconciliation).mockResolvedValue(null as never);
+
+    wrap(<CashDrawer />);
+    expect(await screen.findByText(/Cash adjustments \(additions\/withdrawals\) require Manager or Owner authorization/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Record movement" })).not.toBeInTheDocument();
   });
 });

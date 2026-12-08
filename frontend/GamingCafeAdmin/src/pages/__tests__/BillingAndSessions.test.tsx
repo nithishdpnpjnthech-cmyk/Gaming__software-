@@ -177,6 +177,52 @@ describe('BillingPage', () => {
     ));
   });
 
+  it('BillingPage opens persisted partial/full receipt dialog and triggers browser print', async () => {
+    const printSpy = vi.spyOn(window, 'print').mockImplementation(() => {});
+    const partialInv = {
+      id: 'inv-rcpt',
+      invoiceNumber: 'INV-2026-305',
+      sessionId: 'sess-305',
+      customerName: 'Vikram Singh',
+      deviceCode: 'PC-11',
+      deviceDisplayName: 'Station 11',
+      appliedRateName: 'Pro Hourly',
+      allocatedDurationMinutes: 60,
+      createdAtUtc: '2026-12-08T09:00:00Z',
+      currency: 'INR',
+      subtotal: 150,
+      discountAmount: 10,
+      taxAmount: 21.36,
+      taxPercentageSnapshot: 18,
+      totalAmount: 140,
+      paidAmount: 60,
+      remainingBalance: 80,
+      invoiceStatus: 'PARTIALLY_PAID',
+      payments: [
+        { id: 'p-1', paymentType: 'ADJUSTMENT', paymentMethod: 'CASH', paymentStatus: 'PAID', paymentReference: 'CASH-305-A', amount: 60, paidAt: '2026-12-08T09:05:00Z' },
+      ],
+    };
+
+    (apiClient.get as any).mockImplementation((url: string) => {
+      if (url === `/billing/invoices/${partialInv.id}`) return Promise.resolve({ data: partialInv });
+      return Promise.resolve({ data: [partialInv] });
+    });
+
+    render(<BillingPage />);
+    expect(await screen.findByText('INV-2026-305')).toBeInTheDocument();
+    fireEvent.click(screen.getByText('Details'));
+    fireEvent.click(await screen.findByRole('button', { name: 'View / Print Receipt' }));
+
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByRole('heading', { name: /INV-2026-305/ })).toBeVisible();
+    expect(within(dialog).getByText(/Vikram Singh/)).toBeVisible();
+    expect(within(dialog).getByText(/CASH \(PAID · Ref: CASH-305-A\)/)).toBeVisible();
+    expect(within(dialog).getByText(/Remaining Balance Due/)).toBeVisible();
+
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Print' }));
+    expect(printSpy).toHaveBeenCalledTimes(1);
+  });
+
 });
 
 const station = { id: 'dev-1', deviceCode: 'PC-01', displayName: 'Station 1', registrationStatus: 'APPROVED', isOnline: true, isMaintenance: false };
@@ -1154,5 +1200,24 @@ describe('Session Manager', () => {
     renderSessions();
     expect(await screen.findByText('Station 1')).toBeVisible();
     expect(screen.queryByRole('button', { name: 'Invoice & Collect Cash' })).not.toBeInTheDocument();
+  });
+
+  it('allows switching from a selected customer to Walk-in Guest and submits without customerId', async () => {
+    vi.mocked(apiClient.post).mockResolvedValueOnce({ data: { ...activeSession, id: 'sess-guest', customerName: 'Walk-in Guest' } } as never);
+    renderSessions({ customer: true });
+    fireEvent.click(await screen.findByRole('button', { name: 'Start Session' }));
+    expect(screen.getByText(/Customer profile.*Anika Rao/)).toBeVisible();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Use a guest' }));
+    fireEvent.change(screen.getByPlaceholderText(/Walk-in Guest/), { target: { value: 'Walk-in Guest' } });
+    const confirmStart = screen.getByRole('button', { name: 'Confirm & Start Session' });
+    await waitFor(() => expect(confirmStart).toBeEnabled());
+    fireEvent.click(confirmStart);
+
+    await waitFor(() => expect(apiClient.post).toHaveBeenCalledWith('/sessions/start', expect.objectContaining({
+      deviceId: spare.id,
+      customerId: undefined,
+      customerName: 'Walk-in Guest',
+    })));
   });
 });

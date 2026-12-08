@@ -2,11 +2,13 @@ import React, { useEffect, useRef, useState } from 'react';
 import { apiClient } from '../services/api';
 import { useAuth } from '../contexts/AuthContext';
 import { getSignalRConnection, paymentEvents } from '../services/signalr';
+import { ReceiptDialog } from '../../shared-ui/src/ReceiptDialog';
 import {
   listPaymentHistory,
   PREPAID_WALLET_STATUS,
   resolveInvoicePaidAmount,
   resolveInvoiceRemainingBalance,
+  toInvoiceReceipt,
 } from '../services/session-billing-api';
 import type { InvoiceDetail, PaymentHistoryRecord } from '../types';
 
@@ -16,6 +18,7 @@ export const BillingPage: React.FC = () => {
   const [invoices, setInvoices] = useState<InvoiceDetail[]>([]);
   const [payments, setPayments] = useState<PaymentHistoryRecord[]>([]);
   const [selected, setSelected] = useState<InvoiceDetail | null>(null);
+  const [receiptInvoice, setReceiptInvoice] = useState<InvoiceDetail | null>(null);
   const [error, setError] = useState('');
   const [feedback, setFeedback] = useState('');
   const [loading, setLoading] = useState(true);
@@ -457,6 +460,21 @@ export const BillingPage: React.FC = () => {
           <button disabled={saving} onClick={() => void handleVoid()} className="px-4 py-2 bg-slate-700 hover:bg-slate-600 rounded-lg disabled:opacity-50">Void invoice</button>
         </div>
       )}
+      {selected.payments?.some(p => p.paymentStatus === 'PAID' || p.paymentStatus === 'REFUNDED') && (
+        <div className="pt-2">
+          <button type="button" onClick={() => setReceiptInvoice(selected)} className="px-4 py-2 bg-indigo-700 hover:bg-indigo-600 rounded-lg text-sm font-semibold">
+            View / Print Receipt
+          </button>
+        </div>
+      )}
     </section>}
+    {receiptInvoice && (
+      <ReceiptDialog
+        business="Gaming Cafe"
+        title={`Receipt ${receiptInvoice.invoiceNumber}`}
+        receipts={[toInvoiceReceipt(receiptInvoice)]}
+        close={() => setReceiptInvoice(null)}
+      />
+    )}
   </div>;
 };
