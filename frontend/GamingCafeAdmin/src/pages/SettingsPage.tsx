@@ -12,6 +12,9 @@ export const SettingsPage: React.FC = () => {
   const [message, setMessage] = useState('');
   const [isSaving, setIsSaving] = useState(false);
   const [taxPercent, setTaxPercent] = useState('');
+  const [taxMethod, setTaxMethod] = useState('');
+  const [zeroTaxApproved, setZeroTaxApproved] = useState(false);
+  const [quoteValidity, setQuoteValidity] = useState('');
   const [taxMessage, setTaxMessage] = useState('');
 
   useEffect(() => {
@@ -20,6 +23,9 @@ export const SettingsPage: React.FC = () => {
         const res = await apiClient.get<Record<string, string>>('/settings');
         setSettings(res.data);
         if (res.data['billing.tax_percent'] !== undefined) setTaxPercent(res.data['billing.tax_percent']);
+        if (res.data['billing.tax_method'] !== undefined) setTaxMethod(res.data['billing.tax_method'].replace(/"/g, ''));
+        if (res.data['billing.quote_validity_minutes'] !== undefined) setQuoteValidity(res.data['billing.quote_validity_minutes']);
+        if (res.data['billing.tax_zero_rate_approved'] !== undefined) setZeroTaxApproved(res.data['billing.tax_zero_rate_approved'] === 'true');
         if (res.data['heartbeat_interval_seconds']) {
           setHeartbeatInterval(res.data['heartbeat_interval_seconds'].replace(/"/g, ''));
         }
@@ -42,9 +48,9 @@ export const SettingsPage: React.FC = () => {
     setMessage('');
 
     try {
-      await apiClient.put('/settings/heartbeat_interval_seconds', heartbeatInterval);
-      await apiClient.put('/settings/heartbeat_timeout_seconds', heartbeatTimeout);
-      await apiClient.put('/settings/cafe_name', JSON.stringify(cafeName));
+      await apiClient.put('/settings/heartbeat_interval_seconds', JSON.stringify(String(heartbeatInterval)));
+      await apiClient.put('/settings/heartbeat_timeout_seconds', JSON.stringify(String(heartbeatTimeout)));
+      await apiClient.put('/settings/cafe_name', JSON.stringify(JSON.stringify(cafeName)));
 
       setMessage('System settings saved successfully!');
     } catch (err: any) {
@@ -60,10 +66,26 @@ export const SettingsPage: React.FC = () => {
     if (taxPercent.trim() === '' || !Number.isFinite(rate) || rate < 0 || rate > 100) {
       setTaxMessage('Enter a percentage between 0 and 100.'); return;
     }
+    if (taxMethod !== 'INCLUSIVE' && taxMethod !== 'EXCLUSIVE') {
+      setTaxMessage('Select how tax is applied.'); return;
+    }
+    const validity = quoteValidity.trim();
+    if (validity !== '' && (!/^\d+$/.test(validity) || Number(validity) < 1 || Number(validity) > 1440)) {
+      setTaxMessage('Quote validity must be a whole number of minutes from 1 to 1440.'); return;
+    }
+    if (rate === 0 && !zeroTaxApproved) {
+      setTaxMessage('A 0% tax rate needs the owner approval box to be ticked.'); return;
+    }
     try {
+      // The settings API takes the JSON value as a JSON string body.
+      if (rate === 0) await apiClient.put('/settings/billing.tax_zero_rate_approved', JSON.stringify('true'));
       await apiClient.put('/settings/billing.tax_percent', JSON.stringify(String(rate)));
-      setTaxMessage('Tax setting saved. Existing invoices are unchanged.');
-    } catch { setTaxMessage('Tax setting could not be saved.'); }
+      await apiClient.put('/settings/billing.tax_method', JSON.stringify(JSON.stringify(taxMethod)));
+      if (validity !== '') await apiClient.put('/settings/billing.quote_validity_minutes', JSON.stringify(validity));
+      setTaxMessage('Tax settings saved. Existing invoices are unchanged.');
+    } catch (err: any) {
+      setTaxMessage(`Tax settings could not be saved: ${err.response?.data?.message || err.message}`);
+    }
   };
 
   return (
@@ -145,10 +167,23 @@ export const SettingsPage: React.FC = () => {
         </div>
       </form>
       {user?.roles?.includes('SUPER_ADMIN') && <form onSubmit={saveTax} className="bg-slate-900 border border-slate-800 rounded-xl p-6 space-y-3">
-        <label className="block text-sm font-semibold" htmlFor="tax-rate">Tax percentage included in listed prices</label>
+        <label className="block text-sm font-semibold" htmlFor="tax-rate">Tax percentage</label>
         <p className="text-xs text-slate-400">The owner must confirm the applicable rule. Existing invoice amounts are not recalculated.</p>
         <input id="tax-rate" type="number" min="0" max="100" step="0.01" required value={taxPercent} onChange={e => setTaxPercent(e.target.value)} className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white" />
-        <button type="submit" className="px-4 py-2 bg-emerald-600 rounded-lg">Save tax rate</button>
+        <label className="block text-sm font-semibold" htmlFor="tax-method">How tax is applied</label>
+        <select id="tax-method" required value={taxMethod} onChange={e => setTaxMethod(e.target.value)} className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white">
+          <option value="">Select…</option>
+          <option value="INCLUSIVE">Included in listed prices (INCLUSIVE)</option>
+          <option value="EXCLUSIVE">Added on top of listed prices (EXCLUSIVE)</option>
+        </select>
+        {Number(taxPercent) === 0 && taxPercent.trim() !== '' && <label className="flex items-center gap-2 text-sm">
+          <input type="checkbox" checked={zeroTaxApproved} onChange={e => setZeroTaxApproved(e.target.checked)} />
+          The owner has approved a 0% tax rate
+        </label>}
+        <label className="block text-sm font-semibold" htmlFor="quote-validity">Quote validity (minutes)</label>
+        <p className="text-xs text-slate-400">How long a price quote stays valid before a session must start. Needed only for binding quotes; leave empty if not decided.</p>
+        <input id="quote-validity" type="number" min="1" max="1440" step="1" value={quoteValidity} onChange={e => setQuoteValidity(e.target.value)} className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white" />
+        <button type="submit" className="px-4 py-2 bg-emerald-600 rounded-lg">Save tax settings</button>
         {taxMessage && <p role="status" className="text-sm text-slate-300">{taxMessage}</p>}
       </form>}
     </div>

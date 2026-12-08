@@ -1,0 +1,129 @@
+## Login (seeded test admin)
+  POST /api/auth/login body={"username":"admin","password":"<redacted>"} -> 200
+
+===== 1. Missing tax configuration: actionable 409, no fallback =====
+Quote with no billing settings
+  GET /api/sessions/calculate-price?pricingType=HOURLY&durationMinutes=60 -> 409
+   {"message":"The tax rate is not set. A super administrator must set billing.tax_percent in Settings before sessions can be priced. The tax method is not set. A super administrator must set billing.tax_method to \"INCLUSIVE\" or \"EXCLUSIVE\".","code":"PRICING_CONFIGURATION_INVALID","errors":[{"settingKey":"billing.tax_percent","message":"The tax rate is not set. A super administrator must set billing.tax_percent in Settings before sessions can be priced."},{"settingKey":"billing.tax_method","message":"The tax method is not set. A super administrator must set billing.tax_method to \"INCLUSIVE\" or \"EXCLUSIVE\"."}]}
+  PASS: 409 names both missing settings (tax_percent, tax_method)
+Validation endpoint
+  GET /api/settings/billing/validation -> 200
+   {"isValid":false,"errors":["billing.tax_percent","billing.tax_method"],"warnings":["billing.quote_validity_minutes"]}
+  PASS: validation endpoint reports configuration invalid
+
+===== 2. Tax setting validation on write =====
+billing.tax_percent = -5
+  PUT /api/settings/billing.tax_percent body="-5" -> 400
+    billing.tax_percent cannot be negative.
+  PASS: billing.tax_percent=-5 -> 400
+billing.tax_percent = 100.5
+  PUT /api/settings/billing.tax_percent body="100.5" -> 400
+    billing.tax_percent cannot be greater than 100.
+  PASS: billing.tax_percent=100.5 -> 400
+billing.tax_percent = 12.345
+  PUT /api/settings/billing.tax_percent body="12.345" -> 400
+    billing.tax_percent can have at most two decimal places.
+  PASS: billing.tax_percent=12.345 -> 400
+billing.tax_percent = "18"
+  PUT /api/settings/billing.tax_percent body="\"18\"" -> 400
+    billing.tax_percent must be a JSON number, for example 12.5.
+  PASS: billing.tax_percent="18" -> 400
+billing.tax_percent = 0
+  PUT /api/settings/billing.tax_percent body="0" -> 400
+    A zero tax rate is only accepted when billing.tax_zero_rate_approved is set to true by a super administrator.
+  PASS: billing.tax_percent=0 -> 400
+billing.tax_method = INCLUSIVE
+  PUT /api/settings/billing.tax_method body="INCLUSIVE" -> 400
+    billing.tax_method must be the JSON string "INCLUSIVE" or "EXCLUSIVE".
+  PASS: billing.tax_method=INCLUSIVE -> 400
+billing.tax_method = "GROSS"
+  PUT /api/settings/billing.tax_method body="\"GROSS\"" -> 400
+    billing.tax_method must be the JSON string "INCLUSIVE" or "EXCLUSIVE".
+  PASS: billing.tax_method="GROSS" -> 400
+billing.quote_validity_minutes = 0
+  PUT /api/settings/billing.quote_validity_minutes body="0" -> 400
+    billing.quote_validity_minutes must be a whole number of minutes between 1 and 1440.
+  PASS: billing.quote_validity_minutes=0 -> 400
+billing.tax_percent = 18
+  PUT /api/settings/billing.tax_percent body="18" -> 200
+  PASS: billing.tax_percent=18 -> 200
+billing.tax_method = "INCLUSIVE"
+  PUT /api/settings/billing.tax_method body="\"INCLUSIVE\"" -> 200
+  PASS: billing.tax_method="INCLUSIVE" -> 200
+billing.quote_validity_minutes = 15
+  PUT /api/settings/billing.quote_validity_minutes body="15" -> 200
+  PASS: billing.quote_validity_minutes=15 -> 200
+Validation endpoint after setup
+  GET /api/settings/billing/validation -> 200
+  PASS: configuration valid
+
+===== 3. Rate management API (minimum charge, validation, single default) =====
+Peak rate without end hour
+  PUT /api/pricing/rates/11111111-1111-1111-1111-111111111111 body={"name":"Standard Gaming","hourlyRate":60,"peakRate":90,"peakStartHour":18,"minimumCharge":20,"isActive":true,"isDefault":true} -> 400
+  PASS: incomplete peak configuration rejected: A peak rate needs the peak rate, peak start hour and peak end hour together.
+Set fixture rate 60/h, no peak/weekend, minimum 20
+  PUT /api/pricing/rates/11111111-1111-1111-1111-111111111111 body={"name":"Standard Gaming","hourlyRate":60,"minimumCharge":20,"isActive":true,"isDefault":true} -> 200
+  PASS: rate updated
+
+===== 4. Calculations =====
+60 min, inclusive 18%
+  GET /api/sessions/calculate-price?pricingType=HOURLY&durationMinutes=60 -> 200
+   {"baseAmount":60,"discountAmount":0,"taxAmount":9.15,"totalAmount":60,"gstPercentage":18,"taxMethod":"INCLUSIVE","rateTypeApplied":"STANDARD","quoteId":null,"quoteExpiresAtUtc":null,"roundingRule":"MIDPOINT_TO_EVEN_2DP"}
+  PASS: inclusive: total 60.00, tax 9.15
+10 min (minimum charge 20)
+  GET /api/sessions/calculate-price?pricingType=HOURLY&durationMinutes=10 -> 200
+   {"baseAmount":20,"discountAmount":0,"taxAmount":3.05,"totalAmount":20,"gstPercentage":18,"taxMethod":"INCLUSIVE","rateTypeApplied":"STANDARD","quoteId":null,"quoteExpiresAtUtc":null,"roundingRule":"MIDPOINT_TO_EVEN_2DP","minimumChargeApplied":true}
+  PASS: minimum charge applied
+Discount larger than price
+  GET /api/sessions/calculate-price?pricingType=HOURLY&durationMinutes=60&discount=1000 -> 400
+  PASS: rejected instead of silently capped: Discount (1000.00) cannot exceed the price before tax (60.00). (Parameter 'discountAmount')
+Very long duration
+  GET /api/sessions/calculate-price?pricingType=HOURLY&durationMinutes=5000000 -> 200
+  NOTE: accepted with status 200 (total 5000000). No approved maximum duration exists (open question 17); only the storable-amount limit is enforced.
+switch to EXCLUSIVE
+  PUT /api/settings/billing.tax_method body="\"EXCLUSIVE\"" -> 200
+60 min, exclusive 18%
+  GET /api/sessions/calculate-price?pricingType=HOURLY&durationMinutes=60 -> 200
+   {"baseAmount":60,"discountAmount":0,"taxAmount":10.8,"totalAmount":70.8,"gstPercentage":18,"taxMethod":"EXCLUSIVE","rateTypeApplied":"STANDARD","quoteId":null,"quoteExpiresAtUtc":null,"roundingRule":"MIDPOINT_TO_EVEN_2DP"}
+  PASS: exclusive: tax 10.80 on top, total 70.80
+back to INCLUSIVE
+  PUT /api/settings/billing.tax_method body="\"INCLUSIVE\"" -> 200
+
+===== 5. Binding quote -> session start, immune to later changes =====
+Create quote
+  POST /api/sessions/quotes body={"pricingType":"HOURLY","durationMinutes":60,"discountAmount":0} -> 200
+   {"baseAmount":60,"discountAmount":0,"taxAmount":9.15,"totalAmount":60,"gstPercentage":18,"taxMethod":"INCLUSIVE","rateTypeApplied":"STANDARD","quoteId":"1c505abc-74a8-43d5-bd13-bd07cbdfb099","quoteExpiresAtUtc":"2026-12-03T17:43:43.880019Z","roundingRule":"MIDPOINT_TO_EVEN_2DP"}
+admin changes tax 18 -> 5
+  PUT /api/settings/billing.tax_percent body="5" -> 200
+admin changes rate 60 -> 100
+  PUT /api/pricing/rates/11111111-1111-1111-1111-111111111111 body={"name":"Standard Gaming","hourlyRate":100,"minimumCharge":20,"isActive":true,"isDefault":true} -> 200
+Start with quote but different duration
+  POST /api/sessions/start body={"deviceId":"22ba1090-ba92-43fb-8184-58ee25e91455","customerName":"Walk-in","pricingType":"HOURLY","durationMinutes":90,"quoteId":"1c505abc-74a8-43d5-bd13-bd07cbdfb099","paymentMethod":"CASH"} -> 400
+  PASS: mismatch rejected: The session details do not match the quote. Create a new quote for these details.
+Start with quote
+  POST /api/sessions/start body={"deviceId":"22ba1090-ba92-43fb-8184-58ee25e91455","customerName":"Walk-in","pricingType":"HOURLY","durationMinutes":60,"quoteId":"1c505abc-74a8-43d5-bd13-bd07cbdfb099","paymentMethod":"CASH"} -> 200
+   {"totalAmount":60,"taxAmount":9.15,"gstPercentage":18,"taxMethod":"INCLUSIVE","appliedHourlyRate":60,"quoteId":"1c505abc-74a8-43d5-bd13-bd07cbdfb099"}
+  PASS: session = quote (60/h, 18%) despite changes
+
+===== 6. Extension uses the session snapshot (was bug P-03) =====
+Extend 60 min after tax/rate change
+  POST /api/sessions/ab9e7921-fe14-4081-bbb5-7bd450538f98/extend body={"additionalMinutes":60} -> 200
+  invoices:
+   INV-20261203-AB9E7921 subtotal=60.00 tax=9.15 tax%=18.00 method=INCLUSIVE total=60.00
+   INV-20261203-89843C82 subtotal=60.00 tax=9.15 tax%=18.00 method=INCLUSIVE total=60.00
+  PASS: extension invoice: 60/h and 18% from snapshot
+
+===== 7. Discount reconciles with invoice and cash (was bugs P-02, P-04) =====
+Discount 10
+  POST /api/sessions/ab9e7921-fe14-4081-bbb5-7bd450538f98/discount body={"discountAmount":10,"reason":"verification"} -> 200
+  latest invoice total=50.00 discount=10.00 tax=7.63; session total=110.00 tax=16.78; payments=0
+  PASS: invoice reduced to 50.00 with tax 7.63
+  PASS: session totals = sum of invoices
+Collect 60 (old overcharge path)
+  POST /api/billing/invoices/3ff32985-4172-48cf-87c3-55a0e88e1384/cash-confirmations body={"amount":60,"idempotencyKey":"v-1796318924738"} -> 409
+  PASS: overcharge refused
+Collect 50 (discounted amount)
+  POST /api/billing/invoices/3ff32985-4172-48cf-87c3-55a0e88e1384/cash-confirmations body={"amount":50,"idempotencyKey":"v2-1796318924820"} -> 200
+  PASS: correct amount accepted
+
+RESULT: 27 passed, 0 failed

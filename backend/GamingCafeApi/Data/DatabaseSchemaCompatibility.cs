@@ -29,7 +29,7 @@ public sealed class DatabaseSchemaCompatibility(GamingCafeDbContext db, IHostEnv
                         ('roles'),('permissions'),('users'),('user_roles'),('role_permissions'),('audit_logs'),('system_settings'),
                         ('devices'),('device_credentials'),('device_status'),('device_connection_logs'),('device_commands'),
                         ('gaming_sessions'),('session_events'),('session_operations'),('session_extension_requests'),('customers'),('session_rates'),('session_packages'),
-                        ('session_invoices'),('session_invoice_finalizations'),('session_payments'),('branches'),('stations'),('notification_outbox'),
+                        ('session_invoices'),('session_invoice_finalizations'),('session_final_invoices'),('session_final_invoice_lines'),('session_payments'),('branches'),('stations'),('notification_outbox'),
                         ('pc_layouts'),('pc_stations'),('device_telemetry'),('maintenance_audit_events'),
                         ('cash_drawer_shifts'),('cash_drawer_movements'),('expense_categories'),('expenses'),('offers'),
                         ('offer_applications'),('pos_categories'),('pos_products'),('pos_orders'),('pos_order_items'),
@@ -53,11 +53,14 @@ public sealed class DatabaseSchemaCompatibility(GamingCafeDbContext db, IHostEnv
                       SELECT 'index', name FROM (VALUES ('uq_single_active_session_per_device'),
                         ('uq_single_active_session_per_station'),('uq_stations_device'),('pk_session_operations'),
                         ('uq_device_commands_completion_session'),('idx_device_commands_completion_due'),
-                        ('uq_session_invoice_finalizations_session')) AS required(name)
+                        ('uq_session_invoice_finalizations_session'),
+                        ('uq_session_final_invoices_session'),('uq_session_final_invoice_lines_source')) AS required(name)
                       WHERE NOT EXISTS (SELECT 1 FROM pg_index i WHERE i.indexrelid=to_regclass(format('%I.%I',current_schema(),name)) AND i.indisvalid)
                       UNION ALL
                       SELECT 'trigger', expected.name FROM (VALUES ('devices','trg_devices_sync_station'),
-                        ('stations','trg_stations_guard_link'),('gaming_sessions','trg_gaming_sessions_resolve_station')) AS expected(table_name,name)
+                        ('stations','trg_stations_guard_link'),('gaming_sessions','trg_gaming_sessions_resolve_station'),
+                        ('session_final_invoices','trg_session_final_invoices_immutable'),('session_final_invoice_lines','trg_session_final_invoice_lines_immutable'),
+                        ('session_invoices','trg_session_invoices_finalized_snapshot')) AS expected(table_name,name)
                       WHERE NOT EXISTS (SELECT 1 FROM pg_trigger t WHERE t.tgrelid=to_regclass(format('%I.%I',current_schema(),expected.table_name))
                         AND t.tgname=expected.name AND NOT t.tgisinternal AND t.tgenabled IN ('O','A'))
                       UNION ALL

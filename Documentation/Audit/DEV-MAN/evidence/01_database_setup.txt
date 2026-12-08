@@ -1,0 +1,21 @@
+CREATE DATABASE
+== Database/Scripts/01_schema.sql
+exit=0
+== Database/Seeds/02_seeds.sql
+exit=0
+== Database/Scripts/04_business_session_schema.sql
+psql:Database/Scripts/04_business_session_schema.sql:16: NOTICE:  extension "pgcrypto" already exists, skipping
+psql:Database/Scripts/04_business_session_schema.sql:260: NOTICE:  trigger "trg_session_payments_immutability" for relation "session_payments" does not exist, skipping
+exit=0
+== Database/Scripts/05_command_types_patch.sql
+exit=0
+ tables 
+--------
+     26
+(1 row)
+
+ username | is_active 
+----------+-----------
+ admin    | t
+(1 row)
+
