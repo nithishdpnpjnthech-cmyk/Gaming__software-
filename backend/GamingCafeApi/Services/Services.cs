@@ -862,7 +862,7 @@ public class DeviceCommandService : IDeviceCommandService
         if (command == null || command.DeviceId != ack.DeviceId) return false;
         if (status == "SCHEDULED" && command.CommandType is not ("SHUTDOWN" or "RESTART")) return false;
         if (command.CommandType == "WAKE") return false;
-        if (!ValidateCorrelation(command, status, normalizedObserved, ack)) return false;
+        if (!ValidateCorrelation(command, status, normalizedObserved, ack, out _)) return false;
         if (command.CommandStatus == status && command.DispatchedAt.HasValue) return true;
         if (command.CommandStatus != "DISPATCHED") return false;
 
@@ -898,13 +898,13 @@ public class DeviceCommandService : IDeviceCommandService
 
         await using var transaction = await DeviceWriteTransaction.BeginAsync(_db!, ack.DeviceId.ToString(), ct);
         var command = await _db!.DeviceCommands.FromSqlInterpolated($"""
-            SELECT * FROM device_commands WHERE id = {ack.CommandId} FOR UPDATE
+            SELECT * FROM device_commands WHERE id = {ack.CommandId} AND device_id = {ack.DeviceId} FOR UPDATE
             """).SingleOrDefaultAsync(ct);
 
         if (command == null || command.DeviceId != ack.DeviceId) return false;
         if (status == "SCHEDULED" && command.CommandType is not ("SHUTDOWN" or "RESTART")) return false;
         if (command.CommandType == "WAKE") return false;
-        if (!ValidateCorrelation(command, status, normalizedObserved, ack)) return false;
+        if (!ValidateCorrelation(command, status, normalizedObserved, ack, out var evidenceSessionRevision)) return false;
 
         if (command.CompletionSessionId == null)
         {
@@ -928,15 +928,6 @@ public class DeviceCommandService : IDeviceCommandService
             return true;
         }
 
-        // Durable completion-lock path: enforce revision & session occupancy rules atomically.
-        var device = await _db.Devices.Include(d => d.Status).SingleAsync(d => d.Id == command.DeviceId, ct);
-        var revision = await _db.Database.SqlQuery<long>($"""
-            SELECT revision AS "Value" FROM device_session_revisions WHERE device_id = {command.DeviceId}
-            """).SingleOrDefaultAsync(ct);
-        var occupied = await _db.GamingSessions.AnyAsync(s => s.DeviceId == command.DeviceId &&
-            (s.SessionStatus == "ACTIVE" || s.SessionStatus == "PAUSED"), ct);
-        var superseded = revision != command.CompletionDeviceRevision || occupied;
-
         if (command.CommandStatus is "SUCCEEDED" or "FAILED" or "EXPIRED" or "REJECTED" or "UNSUPPORTED" or "UNKNOWN" or "CANCELLED")
         {
             if (command.CommandStatus == status && command.DispatchedAt.HasValue)
@@ -946,17 +937,21 @@ public class DeviceCommandService : IDeviceCommandService
             return false;
         }
 
-        if (superseded)
+        var device = await _db.Devices.Include(d => d.Status).SingleAsync(d => d.Id == command.DeviceId, ct);
+        var sessionRevision = await SessionCompletionLockContext.ReadCurrentSessionRevisionAsync(_db, command, ct);
+        if (sessionRevision > 0 && evidenceSessionRevision is long suppliedRevision && suppliedRevision != sessionRevision)
+            return false;
+
+        if (sessionRevision <= 0)
         {
             command.CommandStatus = "CANCELLED";
             command.CompletedAt = now;
             command.ErrorMessage = "Superseded by a newer session or device assignment.";
-            command.ResultPayload = ack.ResultPayload ?? JsonSerializer.Serialize(new
+            command.ResultPayload = JsonSerializer.Serialize(new
             {
                 commandId = command.Id,
                 sessionId = command.CompletionSessionId,
                 deviceRevision = command.CompletionDeviceRevision,
-                currentRevision = revision,
                 superseded = true,
                 observedAtUtc = now
             });
@@ -969,6 +964,14 @@ public class DeviceCommandService : IDeviceCommandService
             result = true;
         }
         else if (command.CommandStatus != "DISPATCHED")
+        {
+            return false;
+        }
+        else if (status == "SUCCEEDED" &&
+                 (command.ExpiresAt <= now || device.RegistrationStatus != RegistrationStatuses.Approved ||
+                  DeviceState.IsInMaintenance(device, now) || string.IsNullOrWhiteSpace(device.Status?.ObservationEpoch) ||
+                  !string.Equals(ack.ObservationEpoch, device.Status.ObservationEpoch, StringComparison.Ordinal) ||
+                  ack.ObservedAtUtc is null || ack.ObservedAtUtc == default(DateTime)))
         {
             return false;
         }
@@ -1016,7 +1019,7 @@ public class DeviceCommandService : IDeviceCommandService
         else
         {
             var changed = false;
-            var observationAccepted = normalizedObserved != null &&
+            var observationAccepted = normalizedObserved != null && (status == "SUCCEEDED" || normalizedObserved != "LOCKED") &&
                 DeviceState.TryApplyObservedKioskState(device, normalizedObserved, ack.ObservationEpoch, ack.ObservedAtUtc, now, out changed);
             if (status == "SUCCEEDED" && !observationAccepted)
                 return false;
@@ -1047,16 +1050,21 @@ public class DeviceCommandService : IDeviceCommandService
             result = true;
         }
 
+        if (shouldNotifyCommand && transaction is null)
+            DeviceNotifications.Enqueue(_db, "SESSION_COMPLETION_LOCK_OUTCOME", "AdminDashboard", "CommandAcknowledged",
+                new { commandId = ack.CommandId, deviceId = ack.DeviceId });
         await _db.SaveChangesAsync(ct);
         if (transaction != null) await transaction.CommitAsync(ct);
-        if (shouldNotifyCommand && _hubContext is not null)
+        if (shouldNotifyCommand && transaction is not null && _hubContext is not null)
             await _hubContext.Clients.Group("AdminDashboard")
                 .SendAsync("CommandAcknowledged", new { ack.CommandId, ack.DeviceId }, ct);
         return result;
     }
 
-    private static bool ValidateCorrelation(DeviceCommand command, string status, string? normalizedObserved, CommandAckDto ack)
+    private static bool ValidateCorrelation(DeviceCommand command, string status, string? normalizedObserved, CommandAckDto ack,
+        out long? evidenceSessionRevision)
     {
+        evidenceSessionRevision = ack.SessionRevision;
         if (command.CompletionSessionId is null)
         {
             if (ack.SessionId.HasValue || ack.DeviceRevision.HasValue || status == "CANCELLED")
@@ -1067,6 +1075,8 @@ public class DeviceCommandService : IDeviceCommandService
         if (ack.SessionId is Guid suppliedSession && (suppliedSession == Guid.Empty || suppliedSession != command.CompletionSessionId.Value))
             return false;
         if (ack.DeviceRevision is long suppliedRev && suppliedRev != command.CompletionDeviceRevision)
+            return false;
+        if (ack.SessionRevision is <= 0)
             return false;
         if (status == "SUCCEEDED" && normalizedObserved != "LOCKED")
             return false;
@@ -1084,8 +1094,32 @@ public class DeviceCommandService : IDeviceCommandService
                 {
                     if (!properties.Add(property.Name))
                         return false;
+                    if (property.Name == "commandId" &&
+                        (property.Value.ValueKind != JsonValueKind.String || !property.Value.TryGetGuid(out var commandId) || commandId != command.Id))
+                        return false;
+                    if (property.Name == "sessionId" &&
+                        (property.Value.ValueKind != JsonValueKind.String || !property.Value.TryGetGuid(out var sessionId) || sessionId != command.CompletionSessionId))
+                        return false;
+                    if (property.Name == "deviceRevision" &&
+                        (property.Value.ValueKind != JsonValueKind.Number || !property.Value.TryGetInt64(out var deviceRevision) ||
+                         deviceRevision != command.CompletionDeviceRevision))
+                        return false;
+                    if (property.Name == "sessionRevision")
+                    {
+                        if (property.Value.ValueKind != JsonValueKind.Number || !property.Value.TryGetInt64(out var revision) ||
+                            revision <= 0 || (ack.SessionRevision.HasValue && revision != ack.SessionRevision))
+                            return false;
+                        evidenceSessionRevision = revision;
+                    }
                     if (property.Name is "companionConnected" or "overlayVerified" &&
                         property.Value.ValueKind != JsonValueKind.True)
+                        return false;
+                    if (property.Name == "observedAtUtc" &&
+                        (property.Value.ValueKind != JsonValueKind.String || !property.Value.TryGetDateTimeOffset(out var observedAt) ||
+                         observedAt == default))
+                        return false;
+                    if (property.Name == "observationSource" &&
+                        (property.Value.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(property.Value.GetString())))
                         return false;
                     if (property.Name == "observedKioskState" &&
                         (property.Value.ValueKind != JsonValueKind.String ||

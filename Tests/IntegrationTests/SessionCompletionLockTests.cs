@@ -83,7 +83,12 @@ public sealed class SessionCompletionLockTests : IAsyncLifetime
         Assert.Empty(_deliveries);
         Assert.Equal("UNKNOWN", await ReadObservedAsync());
 
-        Connect();
+        var connectionId = await ConnectAsync(ready: false);
+        await MakeDueAsync(offline.Id);
+        await NewDispatcher().DispatchDueAsync(default);
+        Assert.Empty(_deliveries);
+        Assert.Equal(0, (await ReadCommandAsync(session.Id)).CompletionDispatchAttempts);
+        Assert.True(_factory.Services.GetRequiredService<DeviceConnectionTracker>().Add(connectionId, _device.Id));
         _failSend = true;
         await MakeDueAsync(offline.Id);
         await Task.WhenAll(NewDispatcher().DispatchDueAsync(default), NewDispatcher().DispatchDueAsync(default));
@@ -113,6 +118,64 @@ public sealed class SessionCompletionLockTests : IAsyncLifetime
         Assert.Equal(0, await db.SessionPayments.CountAsync(p => p.SessionId == session.Id));
         Assert.Equal(1, await db.SessionEvents.CountAsync(e => e.SessionId == session.Id && e.EventType == "SESSION_TERMINATED"));
         Assert.Equal("UNKNOWN", await ReadObservedAsync());
+    }
+
+    [Fact]
+    public async Task ObservedSuccessRequiresCurrentEvidenceAndRollsBackWithItsTransaction()
+    {
+        var session = await StartAsync();
+        await UseSessions(s => s.EndSessionAsync(session.Id, _admin.Id));
+        var epoch = await ConnectAsync();
+        await NewDispatcher().DispatchDueAsync(default);
+        var delivered = Assert.Single(_deliveries);
+        var ack = new CommandAckDto
+        {
+            CommandId = delivered.CommandId, DeviceId = _device.Id, SessionId = session.Id,
+            DeviceRevision = delivered.DeviceRevision, SessionRevision = delivered.SessionRevision,
+            Status = "SUCCEEDED", ObservedKioskState = "LOCKED", ObservationEpoch = epoch,
+            ObservedAtUtc = DateTime.UtcNow
+        };
+
+        async Task<bool> AcceptAsync()
+        {
+            using var scope = _factory.Services.CreateScope();
+            return await scope.ServiceProvider.GetRequiredService<IDeviceCommandService>().AcknowledgeCommandAsync(ack);
+        }
+
+        ack.ObservationEpoch = "retired-generation";
+        Assert.False(await AcceptAsync());
+        ack.ObservationEpoch = epoch;
+        ack.SessionRevision = delivered.SessionRevision + 1;
+        Assert.False(await AcceptAsync());
+        ack.SessionRevision = delivered.SessionRevision;
+        var observedAt = ack.ObservedAtUtc;
+        ack.ObservedAtUtc = null;
+        Assert.False(await AcceptAsync());
+        ack.ObservedAtUtc = observedAt;
+
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+            await using var transaction = await db.Database.BeginTransactionAsync();
+            Assert.True(await scope.ServiceProvider.GetRequiredService<IDeviceCommandService>().AcknowledgeCommandAsync(ack));
+            Assert.Equal("SUCCEEDED", (await db.DeviceCommands.AsNoTracking().SingleAsync(c => c.Id == delivered.CommandId)).CommandStatus);
+            await transaction.RollbackAsync();
+        }
+
+        Assert.Equal("DISPATCHED", (await ReadCommandAsync(session.Id)).CommandStatus);
+        Assert.Equal("UNKNOWN", await ReadObservedAsync());
+        Assert.All(await Task.WhenAll(AcceptAsync(), AcceptAsync()), accepted => Assert.True(accepted));
+        ack.Status = "FAILED";
+        Assert.False(await AcceptAsync());
+        Assert.Equal("LOCKED", await ReadObservedAsync());
+
+        using var verificationScope = _factory.Services.CreateScope();
+        var verificationDb = verificationScope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+        Assert.Equal(1, await verificationDb.DeviceCommandLogs.CountAsync(l => l.CommandId == delivered.CommandId && l.EventType == "SUCCEEDED"));
+        var observations = await verificationDb.NotificationOutbox.Where(n => n.MethodName == "KioskStateUpdated")
+            .Select(n => n.PayloadJson).ToListAsync();
+        Assert.Single(observations, payload => payload.Contains(_device.Id.ToString(), StringComparison.Ordinal));
+        Assert.Equal(1, await verificationDb.Set<SessionInvoiceFinalization>().CountAsync(f => f.SessionId == session.Id));
     }
 
     [Fact]
@@ -177,7 +240,7 @@ public sealed class SessionCompletionLockTests : IAsyncLifetime
         await UseSessions(s => s.CancelSessionAsync(newer.Id, _admin.Id));
         var current = await ReadCommandAsync(newer.Id);
         Assert.True(current.CompletionDeviceRevision > old.CompletionDeviceRevision);
-        Connect();
+        await ConnectAsync();
         await NewDispatcher().DispatchDueAsync(default);
         Assert.Equal("CANCELLED", (await ReadCommandAsync(first.Id)).CommandStatus);
         Assert.DoesNotContain(_deliveries, command => command.CommandId == old.Id);
@@ -222,7 +285,7 @@ public sealed class SessionCompletionLockTests : IAsyncLifetime
         Assert.Equal(terminal.Id, finalization.SessionEventId);
         Assert.Equal(command.Id, finalization.CorrelationId);
         Assert.Equal(1, await db.SessionInvoices.CountAsync(i => i.SessionId == session.Id));
-        Connect();
+        await ConnectAsync();
         _failSend = true;
         for (var i = 0; i < 6; i++)
         {
@@ -262,7 +325,7 @@ public sealed class SessionCompletionLockTests : IAsyncLifetime
         Assert.Equal(completed.ActualEndTimeUtc, finalization.CompletedAtUtc);
         Assert.True(finalization.FinalizedAtUtc > finalization.CompletedAtUtc);
         await db.Devices.Where(d => d.Id == _device.Id).ExecuteUpdateAsync(set => set.SetProperty(d => d.IsMaintenance, true));
-        Connect();
+        await ConnectAsync();
         await NewDispatcher().DispatchDueAsync(default);
         var rejected = await ReadCommandAsync(session.Id);
         Assert.Equal("REJECTED", rejected.CommandStatus);
@@ -400,7 +463,7 @@ public sealed class SessionCompletionLockTests : IAsyncLifetime
         Assert.Equal(1, await db.Set<SessionInvoiceFinalization>().CountAsync(f => f.SessionId == session.Id));
     }
 
-    private void Connect()
+    private async Task<string> ConnectAsync(bool ready = true)
     {
         var id = Guid.NewGuid().ToString();
         var context = new Mock<HubCallerContext>();
@@ -409,6 +472,19 @@ public sealed class SessionCompletionLockTests : IAsyncLifetime
         connections.Add(_device.Id, context.Object);
         Assert.True(connections.Authorize(id));
         _connections.Add(id);
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+        var status = await db.DeviceStatuses.FindAsync(_device.Id);
+        if (status is null)
+        {
+            status = new DeviceStatus { DeviceId = _device.Id };
+            db.DeviceStatuses.Add(status);
+        }
+        status.ObservationEpoch = id;
+        await db.SaveChangesAsync();
+        if (ready)
+            Assert.True(_factory.Services.GetRequiredService<DeviceConnectionTracker>().Add(id, _device.Id));
+        return id;
     }
 
     private SessionCompletionLockDispatcher NewDispatcher() => new(

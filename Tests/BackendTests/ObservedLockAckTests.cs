@@ -95,7 +95,11 @@ public class ObservedLockAckTests
             "{\"overlayVerified\":1}",
             "{\"observedKioskState\":false}",
             "{\"observedKioskState\":\"UNLOCKED\"}",
-            "{\"overlayVerified\":false,\"overlayVerified\":true}"
+            "{\"overlayVerified\":false,\"overlayVerified\":true}",
+            "{\"commandId\":false}",
+            "{\"sessionId\":\"00000000-0000-0000-0000-000000000000\"}",
+            "{\"deviceRevision\":3}",
+            "{\"sessionRevision\":0}"
         })
         {
             (await service.AcknowledgeCommandAsync(new CommandAckDto
