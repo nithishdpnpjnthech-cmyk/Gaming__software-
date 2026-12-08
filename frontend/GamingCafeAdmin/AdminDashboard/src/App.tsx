@@ -5,7 +5,6 @@ import {
   useLocation,
   useNavigate,
 } from "react-router-dom";
-import axios from "axios";
 import {
   Component,
   CircleHelp,
@@ -37,7 +36,7 @@ import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { AppShell, FormField, PageHeading } from "../../shared-ui/src/ui";
 import { useAuth } from "../../shared-ui/src/store";
-import { roles, type Role } from "../../shared-ui/src/types";
+import { type Role } from "../../shared-ui/src/types";
 import { Overview } from "./features/overview/pages/Overview";
 import { Floor } from "./features/floor/pages/Floor";
 import { Sessions } from "./features/sessions/pages/Sessions";
@@ -48,7 +47,6 @@ import { Food } from "./features/food/pages/Food";
 import { Bookings } from "./features/bookings/pages/Bookings";
 import { Games } from "./features/games/pages/Games";
 import { Tournaments } from "./features/tournaments/pages/Tournaments";
-import { Reports } from "./features/reports/pages/Reports";
 import { OffersPage } from "./features/settings/pages/OffersPage";
 import type { ComponentType, ReactNode } from "react";
 import type { Cafe } from "./types";
@@ -76,7 +74,6 @@ import { Display } from "./features/operations/Display";
 import { AuthProvider, useAuth as useAccount } from "../../src/contexts/AuthContext";
 import { SessionsPage } from "../../src/pages/SessionsPage";
 import { stopSignalR } from "../../src/services/signalr";
-import { DevicesPage } from "../../src/pages/DevicesPage";
 import { UsersPage } from "../../src/pages/UsersPage";
 import { RolesPage } from "../../src/pages/RolesPage";
 import { AuditLogsPage } from "../../src/pages/AuditLogsPage";
@@ -400,7 +397,6 @@ function Expiration({
 function Dashboard() {
   const connection = useLiveUpdates();
   const { pathname, search, hash } = useLocation();
-  const navigate = useNavigate();
   const { user, signOut } = useAuth();
   const canStart = mayStartSession(user?.role);
   const canReadDevices = !!user && deviceReadRoles.includes(user.role);
