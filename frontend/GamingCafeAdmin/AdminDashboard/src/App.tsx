@@ -5,6 +5,7 @@ import {
   useLocation,
   useNavigate,
 } from "react-router-dom";
+import axios from "axios";
 import {
   Component,
   CircleHelp,
@@ -13,6 +14,8 @@ import {
   Wallet,
   LayoutDashboard,
   Monitor,
+  ShieldCheck,
+  Terminal,
   Timer,
   Receipt,
   Utensils,
@@ -41,14 +44,14 @@ import { Sessions } from "./features/sessions/pages/Sessions";
 import { Billing } from "./features/billing/pages/Billing";
 import { useCafe } from "./services/cafe";
 import { QueryState } from "../../shared-ui/src/ui";
+import { readApiError, readLoginError } from "../../src/services/api-error";
 import { Food } from "./features/food/pages/Food";
-import { Members } from "./features/members/pages/Members";
 import { Bookings } from "./features/bookings/pages/Bookings";
 import { Games } from "./features/games/pages/Games";
 import { Tournaments } from "./features/tournaments/pages/Tournaments";
-import { StaffPage } from "./features/staff/pages/StaffPage";
 import { Reports } from "./features/reports/pages/Reports";
 import { SettingsPage } from "./features/settings/pages/SettingsPage";
+import { OffersPage } from "./features/settings/pages/OffersPage";
 import { Notifications } from "./features/notifications/pages/Notifications";
 import type { ComponentType, ReactNode } from "react";
 import type { Cafe } from "./types";
@@ -59,23 +62,24 @@ import {
 } from "./features/sessions/components/EndSession";
 import { ExtendForm } from "./features/sessions/pages/Sessions";
 import { useToasts } from "../../shared-ui/src/store";
-import { minute } from "./services/sessions";
+import { hasLiveSessionTime, mayStartSession, minute } from "./services/sessions";
 import { EmptyState, useClock } from "../../shared-ui/src/ui";
 import "./admin.css";
 import "./shell.css";
+import { DeviceApproval, RemoteCommands, usePendingDevices } from "./features/device-operations";
+import "./features/device-operations.css";
 import { StartForm } from "./features/sessions/components/StartForm";
 import { DesignSystem } from "./features/design-system/pages/DesignSystem";
 import { Expenses } from "./features/operations/Expenses";
 import { CashDrawer } from "./features/operations/CashDrawer";
 import { AuditBackup } from "./features/operations/AuditBackup";
 import { Help } from "./features/operations/Help";
-import { branches, useBranch, type Branch } from "./services/branches";
+import { useBranch } from "./services/branches";
 import { Display } from "./features/operations/Display";
-import { AuthProvider } from "../../src/contexts/AuthContext";
+import { AuthProvider, useAuth as useAccount } from "../../src/contexts/AuthContext";
+import { SessionsPage } from "../../src/pages/SessionsPage";
 import { stopSignalR } from "../../src/services/signalr";
 import { DevicesPage } from "../../src/pages/DevicesPage";
-import { PendingApprovalsPage } from "../../src/pages/PendingApprovalsPage";
-import { CommandsPage } from "../../src/pages/CommandsPage";
 import { UsersPage } from "../../src/pages/UsersPage";
 import { RolesPage } from "../../src/pages/RolesPage";
 import { AuditLogsPage } from "../../src/pages/AuditLogsPage";
@@ -91,10 +95,18 @@ const schema = z.object({
   username: z.string().trim().min(1, "Enter your username."),
   password: z.string().min(1, "Enter your password."),
 });
+// Backend roles (JWT) → shell roles. The server stays the source of truth.
+function toRole(serverRoles: string[] = []): Role {
+  if (serverRoles.includes("SUPER_ADMIN")) return "Owner";
+  if (serverRoles.includes("ADMIN")) return "Manager";
+  return "Cashier";
+}
 function Login() {
   const navigate = useNavigate();
   const cache = useQueryClient();
-  const notify = useToasts((state) => state.notify);
+  const { search } = useLocation();
+  const [feedback, setFeedback] = useState<string | null>(null);
+  const reauthenticate = new URLSearchParams(search).get("reason") === "session";
   const signIn = useAuth((s) => s.signIn);
   const { register, handleSubmit, formState: { errors, isSubmitting } } =
     useForm<z.infer<typeof schema>>({ resolver: zodResolver(schema) });
@@ -105,18 +117,25 @@ function Login() {
         <section className="panel stack">
           <div className="login-brand"><span className="brand-logo-glow"><BrandLogo size="xl" showText /></span></div>
           <form className="stack" onSubmit={handleSubmit(async (values) => {
+            setFeedback("");
             try {
               const { data } = await apiClient.post<{
                 token: string;
                 user: { username: string; roles: string[] };
               }>("/auth/login", values);
+              const role: Role | undefined = data.user.roles.includes("SUPER_ADMIN") ? "Owner"
+                : data.user.roles.includes("ADMIN") ? "Manager"
+                : data.user.roles.includes("STAFF") ? "Cashier" : undefined;
+              if (!role) {
+                setFeedback("You don't have permission to sign in to this dashboard.");
+                return;
+              }
               localStorage.setItem("gcms_token", data.token);
               localStorage.setItem("gcms_user", JSON.stringify(data.user));
               cache.clear();
-              signIn(data.user.username, data.user.roles.includes("SUPER_ADMIN") ? "Owner"
-                : data.user.roles.includes("ADMIN") ? "Manager" : "Cashier");
+              signIn(data.user.username, role);
               navigate("/", { replace: true });
-            } catch { notify("Sign-in failed. Check your credentials and server connection."); }
+            } catch (error) { setFeedback(readLoginError(error)); }
           })}>
             <PageHeading title="Staff sign in" description="Sign in with your Gaming Cafe account." />
             <FormField label="Username" error={errors.username?.message}>
@@ -125,7 +144,9 @@ function Login() {
             <FormField label="Password" error={errors.password?.message}>
               <input type="password" autoComplete="current-password" {...register("password")} />
             </FormField>
-            <button className="primary" disabled={isSubmitting}>Sign in</button>
+            {feedback && <p role="alert">{feedback}</p>}
+            {feedback === null && reauthenticate && <p role="status">Your session is no longer valid. Please sign in again.</p>}
+            <button className="primary" disabled={isSubmitting}>{isSubmitting ? "Signing in?" : "Sign in"}</button>
           </form>
         </section>
       </div>
@@ -169,7 +190,7 @@ const modules: Module[] = [
     label: "Offers",
     path: "/settings/offers",
     icon: <Megaphone size={17} />,
-    Screen: ({ data }) => <SettingsPage data={data} offersOnly />,
+    Screen: OffersPage,
     allowed: ["Owner"],
   },
   {
@@ -206,7 +227,7 @@ const modules: Module[] = [
     label: "Members",
     path: "/members",
     icon: <Users size={17} />,
-    Screen: Members,
+    Screen: CustomerPage,
   },
   {
     label: "Bookings",
@@ -232,7 +253,7 @@ const modules: Module[] = [
     label: "Staff",
     path: "/staff",
     icon: <UserRoundCog size={17} />,
-    Screen: StaffPage,
+    Screen: UsersPage,
     allowed: ["Owner", "Manager"],
   },
   {
@@ -256,11 +277,10 @@ const modules: Module[] = [
     Screen: NotificationsPage,
   },
 ];
+const sessionManagerPath = "/sessions/manage";
+const sessionManagerLink = { label: "Session manager", path: sessionManagerPath, icon: <Timer size={17} /> };
 modules.push(
   { label: "Customers", path: "/customers", icon: <Users size={17} />, Screen: CustomerPage },
-  { label: "Devices", path: "/devices", icon: <Monitor size={17} />, Screen: DevicesPage },
-  { label: "Pending approvals", path: "/approvals", icon: <ClipboardList size={17} />, Screen: PendingApprovalsPage },
-  { label: "Remote commands", path: "/commands", icon: <Monitor size={17} />, Screen: CommandsPage, allowed: ["Owner", "Manager"] },
   { label: "Users", path: "/users", icon: <Users size={17} />, Screen: UsersPage, allowed: ["Owner", "Manager"] },
   { label: "Roles & permissions", path: "/roles", icon: <UserRoundCog size={17} />, Screen: RolesPage, allowed: ["Owner", "Manager"] },
   { label: "Audit logs", path: "/audit-logs", icon: <ClipboardList size={17} />, Screen: AuditLogsPage, allowed: ["Owner", "Manager"] },
@@ -268,18 +288,37 @@ modules.push(
   { label: "Security events", path: "/security-events", icon: <Monitor size={17} />, Screen: SecurityEventsPage }
 );
 
+// Old operations console paths. The device pages below replaced them and cover the same actions.
+const movedPaths: Record<string, string> = {
+  "/approvals": "/devices",
+  "/commands": "/remote-commands",
+};
+function Moved({ to }: { to: string }) {
+  const { search } = useLocation();
+  return <Navigate to={{ pathname: to, search }} replace />;
+}
+// These pages use the device API and can load independently of the cafe snapshot.
+const remoteCommandsPath = "/remote-commands";
+const deviceModules = [
+  { label: "Device approval", path: "/devices", icon: <ShieldCheck size={17} />, Screen: DeviceApproval },
+  { label: "Remote commands", path: remoteCommandsPath, icon: <Terminal size={17} />, Screen: RemoteCommands },
+];
+const deviceReadRoles: Role[] = ["Owner", "Manager", "Cashier"];
+const unavailableDemoPaths = new Set<string>();
+
 const navigation = [
   {
     label: "Operations",
-    paths: ["/", "/floor", "/sessions", "/bookings", "/cash-drawer"],
+    paths: ["/", "/floor", "/sessions", sessionManagerPath, "/bookings", "/cash-drawer", ...deviceModules.map(module => module.path)],
   },
   { label: "Sales", paths: ["/billing", "/food"] },
-  { label: "People", paths: ["/customers", "/members", "/staff", "/users", "/roles"] },
+  // /members and /staff open the same screens as /customers and /users, so only one of each is listed.
+  { label: "People", paths: ["/customers", "/users", "/roles"] },
   { label: "Content", paths: ["/games", "/tournaments", "/settings/offers"] },
   { label: "Business", paths: ["/reports", "/expenses"] },
   {
     label: "System",
-    paths: ["/devices", "/approvals", "/commands", "/security-policies", "/security-events", "/audit-logs", "/settings", "/notifications", "/audit", "/help"],
+    paths: ["/security-policies", "/security-events", "/audit-logs", "/settings", "/notifications", "/audit", "/help"],
   },
 ];
 const designModule = {
@@ -290,9 +329,10 @@ const designModule = {
 };
 const quickActions = [
   { label: "New booking", path: "/bookings?new=1" },
-  { label: "Add member", path: "/members?new=1" },
+  { label: "Add customer", path: "/customers" },
   { label: "Take order", path: "/food?new=1" },
   { label: "Add expense", path: "/expenses?new=1" },
+  { label: "Session manager", path: "/sessions/manage" },
 ];
 
 function Expiration({
@@ -340,7 +380,7 @@ function Expiration({
                 {s.ends <= now ? "Time expired — awaiting server completion; check server logs if this persists" : "Less than five minutes left"}
               </span>
               <div className="row">
-                <button className="secondary" onClick={() => setExtend(s.id)}>
+                <button className="secondary" disabled={!hasLiveSessionTime(s, now)} onClick={() => setExtend(s.id)}>
                   Extend
                 </button>
                 <button
@@ -362,29 +402,46 @@ function Expiration({
 }
 function Dashboard() {
   const connection = useLiveUpdates();
-  const { pathname, search } = useLocation();
+  const { pathname, search, hash } = useLocation();
   const navigate = useNavigate();
   const { user, signOut } = useAuth();
+  const canStart = mayStartSession(user?.role);
+  const canReadDevices = !!user && deviceReadRoles.includes(user.role);
+  const pending = usePendingDevices({ enabled: canReadDevices, announce: true });
   const [starting, setStarting] = useState(false);
-  const { branch, selectBranch } = useBranch();
+  const branch = useBranch((s) => s.branch);
   const closeCheckout = useSessionCheckout((s) => s.close);
   const query = useCafe();
   const data = query.data;
-  const shift = data?.shifts?.[0];
+  const loadError = query.isError ? readApiError(query.error) : undefined;
   const permitted = (module: Module) =>
     !module.allowed || (!!user && module.allowed.includes(user.role));
   const groups = navigation.map(({ label, paths }) => ({
     label,
     links: paths.flatMap((path) =>
-      modules.filter((module) => module.path === path && permitted(module)),
+      [
+        ...modules.filter(module => module.path === path && permitted(module)),
+        ...(path === sessionManagerPath ? [sessionManagerLink] : []),
+        ...deviceModules.filter(module => module.path === path && canReadDevices).map(module => ({
+          ...module,
+          icon: module.path === "/devices" ? (
+            <span className="device-nav-icon">
+              {module.icon}
+              {pending.data !== undefined && <b title={pending.data.length + " pending devices"}>{pending.data.length}</b>}
+            </span>
+          ) : module.icon,
+        })),
+      ],
     ),
   }));
-  groups.push({ label: "Developer", links: [designModule] });
+  // The design system page uses sample data. Only show it to Owner/Manager in development builds.
+  const showDesignSystem = import.meta.env.DEV && (user?.role === "Owner" || user?.role === "Manager");
+  if (showDesignSystem) groups.push({ label: "Developer", links: [designModule] });
   const searchItems = data
     ? [
         ...data.members.map((m) => ({
-          label: m.name + " · " + m.id,
-          path: "/members/" + m.id,
+          label: m.name + (m.phone ? " · " + m.phone : ""),
+          path: "/customers",
         })),
         ...data.stations.map((s) => ({
           label: s.name + " · " + s.status,
@@ -400,39 +457,8 @@ function Dashboard() {
     <AppShell
       key={branch}
       groups={groups}
-      branchPicker={
-        <select
-          aria-label="Branch"
-          className="branch-picker"
-          value={branch}
-          onChange={(event) => {
-            closeCheckout();
-            setStarting(false);
-            const params = new URLSearchParams(search);
-            if (params.has("new")) {
-              params.delete("new");
-              navigate(
-                { pathname, search: params.toString() },
-                { replace: true },
-              );
-            }
-            selectBranch(event.target.value as Branch);
-          }}
-        >
-          {Object.entries(branches).map(([id, name]) => (
-            <option key={id} value={id}>
-              {name}
-            </option>
-          ))}
-        </select>
-      }
       unread={data?.notices.filter((notice) => !notice.read).length ?? 0}
-      shiftLabel={
-        shift && !shift.closed
-          ? "Shift open - Cashier: " + shift.cashier
-          : "Shift closed"
-      }
-      onQuickStart={data ? () => setStarting(true) : undefined}
+      onQuickStart={data && canStart ? () => setStarting(true) : undefined}
       quickActions={quickActions}
       searchItems={searchItems}
       user={user ?? undefined}
@@ -444,17 +470,32 @@ function Dashboard() {
         signOut();
       }}
     >
-      <div className="muted" role="status">Live updates: {connection} · Some unconnected modules use local demo data.</div>
-      {data && starting && (
+      <div className="muted" role="status">Admin browser SignalR feed: {connection} · <a href="/operations.html">Backend operations</a></div>
+      {data && !query.isError && connection !== "Connected" && (
+        <p role="status">Live updates are unavailable. Dashboard data still refreshes through the API.</p>
+      )}
+      {data && canStart && starting && (
         <StartForm data={data} close={() => setStarting(false)} />
       )}
       {data && <Expiration data={data} showWarning={pathname !== "/"} />}
       {data && <SessionCheckout data={data} />}
       <Routes>
-        {(
+        <Route path={sessionManagerPath} element={<SessionsPage />} />
+        <Route path="/commands" element={<Navigate to={{ pathname: remoteCommandsPath, search, hash }} replace />} />
+        {deviceModules.map(({ path, Screen }) => (
+          <Route key={path} path={path} element={canReadDevices
+            ? <Screen />
+            : <EmptyState title="Access restricted" detail="This page is unavailable for your role." />}
+          />
+        ))}
+        {Object.entries(movedPaths).map(([from, to]) => (
+          <Route key={from} path={from} element={<Moved to={to} />} />
+        ))}
+        {showDesignSystem && (
           <Route path="/design-system" element={<DesignSystem />} />
         )}
-        {data ? (
+        {/* A failed refresh shows the error, never the old snapshot as if it were live. */}
+        {data && !query.isError ? (
           <>
             {modules.map(({ Screen, ...module }) => (
               <Route
@@ -462,7 +503,9 @@ function Dashboard() {
                 path={module.path}
                 element={
                   permitted({ ...module, Screen }) ? (
-                    <Screen data={data} />
+                    unavailableDemoPaths.has(module.path) ? (
+                      <EmptyState title={module.label + " unavailable"} detail="This feature is not connected to the server." />
+                    ) : <Screen data={data} />
                   ) : (
                     <EmptyState
                       title="Access restricted"
@@ -473,7 +516,8 @@ function Dashboard() {
               />
             ))}
             <Route path="/dashboard" element={<Overview data={data} />} />
-            <Route path="/members/:id" element={<Members data={data} />} />
+            <Route path="/login" element={<Navigate to="/" replace />} />
+            <Route path="/members/:id" element={<Navigate to="/customers" replace />} />
             <Route path="/floor/:stationId" element={<Floor data={data} />} />
             <Route path="*" element={<EmptyState title="Page not found" detail="Choose a page from the navigation." />} />
           </>
@@ -483,6 +527,9 @@ function Dashboard() {
             element={
               <QueryState
                 error={query.isError}
+                errorDetail={loadError?.correlationId
+                  ? `Dashboard data is unavailable. ${loadError.message} (Reference ${loadError.correlationId})`
+                  : loadError && `Dashboard data is unavailable. ${loadError.message.replace(/\.+$/, "")}. Try again.`}
                 retry={() => void query.refetch()}
               />
             }
@@ -501,7 +548,24 @@ function StaffApp() {
         <Route path="*" element={<Navigate to="/login" replace />} />
       </Routes>
     );
-  return <AuthProvider><Dashboard /></AuthProvider>;
+  return <AuthProvider><AccountSync><Dashboard /></AccountSync></AuthProvider>;
+}
+// On every load (incl. refresh / deep link) confirm the token with /auth/me and
+// take the role from the server, so a stale or edited local role never opens a page.
+function AccountSync({ children }: { children: ReactNode }) {
+  const { user: account, isLoading } = useAccount();
+  const current = useAuth((s) => s.user);
+  const signIn = useAuth((s) => s.signIn);
+  const signOut = useAuth((s) => s.signOut);
+  const role = account ? toRole(account.roles) : null;
+  const synced = !!account && current?.name === account.username && current.role === role;
+  useEffect(() => {
+    if (isLoading) return;
+    if (!account || !role) { void stopSignalR(); signOut(); return; }
+    if (!synced) signIn(account.username, role);
+  }, [account, isLoading, role, signIn, signOut, synced]);
+  if (isLoading || !synced) return <QueryState />;
+  return <>{children}</>;
 }
 
 export function App() {

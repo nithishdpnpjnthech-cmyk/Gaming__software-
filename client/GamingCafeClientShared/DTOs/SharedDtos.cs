@@ -85,6 +85,7 @@ public class HeartbeatDto
     public long SequenceNumber { get; set; }
     public string? AgentVersion { get; set; }
     public string PowerState { get; set; } = "ON";
+    public DateTimeOffset? MaintenanceExpiresAtUtc { get; set; }
     public double? CpuUsagePercent { get; set; }
     public double? RamUsagePercent { get; set; }
     public double? DiskUsagePercent { get; set; }
@@ -115,9 +116,23 @@ public class CommandAckDto
 {
     public Guid CommandId { get; set; }
     public Guid DeviceId { get; set; }
-    public string Status { get; set; } = string.Empty; // ACKNOWLEDGED, SUCCEEDED, FAILED
+    public string Status { get; set; } = string.Empty; // ACKNOWLEDGED, SUCCEEDED, FAILED, CANCELLED, REJECTED, EXPIRED, UNKNOWN
     public string? ErrorMessage { get; set; }
+    public string? ResultPayload { get; set; }
     public DateTime ExecutedAtUtc { get; set; } = DateTime.UtcNow;
+    public Guid? SessionId { get; set; }
+    public long? DeviceRevision { get; set; }
+    public long? SessionRevision { get; set; }
+    public string? ObservationEpoch { get; set; }
+    public string? ObservedKioskState { get; set; }
+    public DateTime? ObservedAtUtc { get; set; }
+}
+
+public sealed class SessionCompletionLockDto : DeviceCommandDto
+{
+    public Guid SessionId { get; init; }
+    public long DeviceRevision { get; init; }
+    public long? SessionRevision { get; init; }
 }
 
 public class AgentLogDto
@@ -147,6 +162,7 @@ public class ServerHealthResponseDto
 
 public class StartSessionRequestDto
 {
+    public Guid? StationId { get; set; }
     public Guid DeviceId { get; set; }
     public Guid? CustomerId { get; set; }
     public string CustomerName { get; set; } = string.Empty;
@@ -346,6 +362,17 @@ public class ClientSessionEndedNotificationDto
     public Guid DeviceId { get; set; }
     public string Reason { get; set; } = string.Empty;
     public DateTime EndedAtUtc { get; set; }
+}
+
+// Versioned authoritative snapshot. A null Session represents an ordered idle
+// state; legacy GetCurrentSession remains available to older clients.
+public sealed class OrderedSessionSnapshotDto
+{
+    public Guid DeviceId { get; set; }
+    public bool TemporarilyUnavailable { get; set; }
+    public long DeviceRevision { get; set; }
+    public long SessionRevision { get; set; }
+    public ClientSessionNotificationDto? Session { get; set; }
 }
 
 public class CustomerDto

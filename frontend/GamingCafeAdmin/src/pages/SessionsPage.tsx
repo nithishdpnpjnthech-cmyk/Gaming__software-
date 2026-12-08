@@ -1,28 +1,102 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useLocation } from 'react-router-dom';
+import { useIsFetching, useMutation, useMutationState, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useAuth } from '../contexts/AuthContext';
+import { readApiError, sessionActionError } from '../services/api-error';
 import { apiClient } from '../services/api';
-import { getSignalRConnection, startSignalR } from '../services/signalr';
+import { devices as deviceService } from '../services/devices';
+import { getSignalRConnection, paymentEvents, startSignalR, subscribeSignalRState } from '../services/signalr';
+import { SessionTimer, Tabs, useClock } from '../../shared-ui/src/ui';
+import { formatSessionTime, SessionHistory, sessionHistoryKey } from './SessionHistory';
+import { canActOnSession, verifySessionAction } from '../services/session-actions';
+import { readActiveSessions, useStartSessionCheck } from '../services/operational-state';
+import { mergeActiveSessions, type TimedSession } from '../services/session-clock';
 import { Device, GamingSession, SessionPackage, SessionExtensionRequest } from '../types';
 import { 
   Play, Pause, PlayCircle, Clock, PlusCircle, XCircle, 
-  RefreshCw, CheckCircle2, AlertCircle, ShieldAlert, DollarSign,
-  Laptop, User as UserIcon, Tag
+  RefreshCw, CheckCircle2, ShieldAlert,
+  Laptop, User as UserIcon
 } from 'lucide-react';
+
+const managerKey = ['session-manager'] as const;
+const devicesKey = [...managerKey, 'devices'] as const;
+const activeKey = [...managerKey, 'active'] as const;
+const extensionsKey = [...managerKey, 'extensions'] as const;
+const manualExtendKey = [...managerKey, 'manual-extend'] as const;
 
 export const SessionsPage: React.FC = () => {
   const location = useLocation();
+  const cache = useQueryClient();
+  const now = useClock();
+  const [stationFilter, setStationFilter] = useState('');
+  const [sessionFilter, setSessionFilter] = useState('');
+  const refreshing = useIsFetching({ queryKey: managerKey }) > 0;
+  const { user } = useAuth();
+  const canStartOrReview = !!user?.roles.some(role => role === 'SUPER_ADMIN' || role === 'ADMIN');
+  const canManage = canStartOrReview || !!user?.roles.includes('STAFF');
   const [customer, setCustomer] = useState<{ id: string; name: string; phone: string | null } | null>(
     location.state?.customer ?? null,
   );
-  const [devices, setDevices] = useState<Device[]>([]);
-  const [activeSessions, setActiveSessions] = useState<GamingSession[]>([]);
-  const [packages, setPackages] = useState<SessionPackage[]>([]);
-  const [extensionRequests, setExtensionRequests] = useState<SessionExtensionRequest[]>([]);
-  const [loading, setLoading] = useState<boolean>(true);
-  const [selectedDevice, setSelectedDevice] = useState<Device | null>(null);
+  const devicesQuery = useQuery({
+    queryKey: devicesKey, queryFn: () => deviceService.list('APPROVED'), enabled: canManage, refetchInterval: 4000,
+    select: devices => devices.filter(device => device.registrationStatus === 'APPROVED'),
+  });
+  const activeQuery = useQuery({
+    queryKey: activeKey,
+    // Timers count down from the server's remainingSeconds as received, not from endTimeUtc.
+    queryFn: async () => mergeActiveSessions(cache.getQueryData<TimedSession[]>(activeKey), await readActiveSessions()).sessions,
+    enabled: canManage, refetchInterval: 4000,
+  });
+  const packagesQuery = useQuery({
+    queryKey: [...managerKey, 'packages'],
+    queryFn: async () => (await apiClient.get<SessionPackage[]>('/sessions/packages')).data,
+    enabled: canStartOrReview,
+  });
+  const extensionsQuery = useQuery({
+    queryKey: extensionsKey,
+    queryFn: async () => (await apiClient.get<SessionExtensionRequest[]>('/sessions/extension-requests/pending')).data,
+    enabled: canManage, refetchInterval: 4000,
+  });
+  const devices = devicesQuery.data ?? [];
+  const activeSessions = activeQuery.data ?? [];
+  const packages = packagesQuery.data ?? [];
+  const extensionRequests = extensionsQuery.data ?? [];
+  const stations = new Map<string, { device?: Device; session?: TimedSession }>();
+  devices.forEach(device => stations.set(device.id, { device }));
+  activeSessions.forEach(session => stations.set(session.deviceId, { ...stations.get(session.deviceId), session }));
+  const visibleStations = [...stations].filter(([, { device, session }]) => {
+    const search = stationFilter.trim().toLowerCase();
+    const matchesStation = [
+      device?.displayName, device?.deviceCode, device?.id,
+      session?.deviceDisplayName, session?.deviceCode, session?.id, session?.customerName,
+    ].some(value => value?.toLowerCase().includes(search));
+    const matchesStatus = !sessionFilter
+      || (sessionFilter === 'IDLE' ? !session : session?.sessionStatus === sessionFilter);
+    return (!search || matchesStation) && matchesStatus;
+  });
+  const [selectedDeviceId, setSelectedDeviceId] = useState('');
+  const selectedDevice = devices.find(device => device.id === selectedDeviceId);
+  const canStartOn = (device: Device) =>
+    canStartOrReview && !devicesQuery.isError && activeQuery.isSuccess &&
+    device.isOnline && !device.isMaintenance && !stations.get(device.id)?.session;
+  const submitting = useRef(false);
+  const [busy, setBusy] = useState(false);
+  const [actionError, setActionError] = useState('');
+  const { mutateAsync: extendSession } = useMutation({
+    mutationKey: manualExtendKey,
+    mutationFn: async ({ sessionId, additionalMinutes }: { sessionId: string; additionalMinutes: number }) => {
+      await verifySessionAction(sessionId, 'extend');
+      return apiClient.post('/sessions/' + sessionId + '/extend', { additionalMinutes });
+    },
+  });
+  const pendingExtensions = useMutationState({
+    filters: { mutationKey: manualExtendKey, exact: true, status: 'pending' },
+    select: mutation => (mutation.state.variables as { sessionId: string } | undefined)?.sessionId,
+  });
 
   // Start Session Modal State
   const [isStartModalOpen, setIsStartModalOpen] = useState(false);
+  const startCheck = useStartSessionCheck(canStartOrReview && isStartModalOpen ? selectedDevice?.id ?? '' : '');
   const [customerName, setCustomerName] = useState('');
   const [customerPhone, setCustomerPhone] = useState('');
   const [pricingType, setPricingType] = useState<'HOURLY' | 'PACKAGE'>('HOURLY');
@@ -39,41 +113,58 @@ export const SessionsPage: React.FC = () => {
   const [extendQuote, setExtendQuote] = useState<number | null>(null);
   const [extendQuoteError, setExtendQuoteError] = useState(false);
 
-  const fetchData = async () => {
-    try {
-      setLoading(true);
-      const [devRes, sessRes, pkgRes, extRes] = await Promise.all([
-        apiClient.get<Device[]>('/devices'),
-        apiClient.get<GamingSession[]>('/sessions/active'),
-        apiClient.get<SessionPackage[]>('/sessions/packages'),
-        apiClient.get<SessionExtensionRequest[]>('/sessions/extension-requests/pending')
-      ]);
-
-      setDevices(devRes.data.filter(d => d.registrationStatus === 'APPROVED'));
-      setActiveSessions(sessRes.data);
-      setPackages(pkgRes.data);
-      setExtensionRequests(extRes.data);
-    } catch (err) {
-      console.error('Failed to load session data:', err);
-    } finally {
-      setLoading(false);
-    }
-  };
-
   useEffect(() => {
-    fetchData();
+    if (!canManage) return;
     const hub = getSignalRConnection();
-    const onExtensionRequest = () => { void fetchData(); };
-    hub.on('ExtensionRequestReceived', onExtensionRequest);
-    hub.on('ExtensionReviewed', onExtensionRequest);
-    void startSignalR();
-    const interval = setInterval(fetchData, 4000);
-    return () => {
-      clearInterval(interval);
-      hub.off('ExtensionRequestReceived', onExtensionRequest);
-      hub.off('ExtensionReviewed', onExtensionRequest);
+    const refreshDevices = () => { void cache.invalidateQueries({ queryKey: devicesKey }); };
+    const refreshActive = () => { void cache.invalidateQueries({ queryKey: activeKey }); };
+    const refreshHistory = () => { void cache.invalidateQueries({ queryKey: sessionHistoryKey }); };
+    const refreshPayment = () => {
+      refreshActive();
+      refreshHistory();
     };
-  }, []);
+    const refreshExtensions = () => {
+      void cache.invalidateQueries({ queryKey: extensionsKey });
+      refreshActive();
+    };
+    const refreshReviewed = () => {
+      refreshExtensions();
+      refreshHistory();
+    };
+    // The server sends every active session every 2 s. Patch this page's list from it so
+    // pause, resume, extend and end show at once; completed or expired sessions drop out.
+    let previousSnapshot: TimedSession[] | undefined;
+    const onActiveSessions = (sessions: GamingSession[]) => {
+      if (!Array.isArray(sessions)) return;
+      const receivedAt = Date.now();
+      const cached = cache.getQueryData<TimedSession[]>(activeKey);
+      const merged = mergeActiveSessions(cached, sessions, receivedAt);
+      if (cached) cache.setQueryData(activeKey, merged.sessions);
+      if (merged.changed) refreshActive();
+      if (mergeActiveSessions(previousSnapshot, sessions, receivedAt).changed) refreshHistory();
+      previousSnapshot = merged.sessions;
+    };
+    const deviceEvents = ['DeviceConnected', 'DeviceDisconnected', 'DeviceStatusChanged', 'DeviceMaintenanceChanged', 'DeviceEnrollmentChanged'];
+    deviceEvents.forEach(event => hub.on(event, refreshDevices));
+    hub.on('ExtensionRequestReceived', refreshExtensions);
+    hub.on('ExtensionReviewed', refreshReviewed);
+    paymentEvents.forEach(event => hub.on(event, refreshPayment));
+    hub.on('ActiveSessionsUpdated', onActiveSessions);
+    const unsubscribe = subscribeSignalRState(state => {
+      if (state !== 'Connected') return;
+      refreshActive();
+      refreshHistory();
+    });
+    void startSignalR();
+    return () => {
+      deviceEvents.forEach(event => hub.off(event, refreshDevices));
+      hub.off('ExtensionRequestReceived', refreshExtensions);
+      hub.off('ExtensionReviewed', refreshReviewed);
+      paymentEvents.forEach(event => hub.off(event, refreshPayment));
+      hub.off('ActiveSessionsUpdated', onActiveSessions);
+      unsubscribe();
+    };
+  }, [cache, canManage]);
 
   useEffect(() => {
     setCalculatedPrice(null);
@@ -101,117 +192,115 @@ export const SessionsPage: React.FC = () => {
     return () => request.abort();
   }, [isExtendModalOpen, extendMinutes]);
 
-  const handleStartSession = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!selectedDevice) return;
-
+  const runSessionAction = async (request: () => Promise<unknown>, onSuccess: (() => void) | undefined, path: string) => {
+    if (!canManage || submitting.current) return;
+    submitting.current = true;
+    setBusy(true);
+    setActionError('');
     try {
-      await apiClient.post('/sessions/start', {
-        deviceId: selectedDevice.id,
-        customerId: customer?.id,
-        customerName: customer?.name ?? customerName,
-        customerPhone: customer?.phone ?? customerPhone,
-        pricingType,
-        packageId: pricingType === 'PACKAGE' ? selectedPackageId : null,
-        durationMinutes: pricingType === 'PACKAGE' ? (packages.find(p => p.id === selectedPackageId)?.durationMinutes || durationMinutes) : durationMinutes,
-        discountAmount: Number(discountAmount)
-      });
+      await request();
+      onSuccess?.();
+      void cache.invalidateQueries({ queryKey: ['cafe'] });
+      void cache.invalidateQueries({ queryKey: sessionHistoryKey });
+      await Promise.all([
+        cache.invalidateQueries({ queryKey: activeKey }),
+        cache.invalidateQueries({ queryKey: extensionsKey }),
+      ]);
+    } catch (error) {
+      // Name the action that failed; the timer keeps the last state the server confirmed.
+      setActionError(sessionActionError(path, readApiError(error).message));
+    } finally {
+      submitting.current = false;
+      setBusy(false);
+    }
+  };
+  const submit = (path: string, body?: object, onSuccess?: () => void) =>
+    runSessionAction(() => apiClient.post(path, body), onSuccess, path);
+
+  const handleStartSession = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedDevice || !canStartOn(selectedDevice) || calculatedPrice === null || startCheck.reason) return;
+    const request = {
+      deviceId: selectedDevice.id,
+      customerId: customer?.id,
+      customerName: customer?.name ?? customerName,
+      customerPhone: customer ? customer.phone : customerPhone,
+      pricingType,
+      packageId: pricingType === 'PACKAGE' ? selectedPackageId : null,
+      durationMinutes: pricingType === 'PACKAGE' ? (packages.find(p => p.id === selectedPackageId)?.durationMinutes ?? durationMinutes) : durationMinutes,
+      discountAmount,
+    };
+    void runSessionAction(async () => {
+      await startCheck.verify();
+      return apiClient.post('/sessions/start', request);
+    }, () => {
       setIsStartModalOpen(false);
       setCustomerName('');
       setCustomerPhone('');
       setCustomer(null);
-      setSelectedDevice(null);
-      await fetchData();
-    } catch (err: any) {
-      alert(err.response?.data?.message || 'Failed to start session');
-    }
+      setSelectedDeviceId('');
+    }, '/sessions/start');
   };
 
-  const handlePauseSession = async (sessionId: string) => {
-    try {
-      await apiClient.post(`/sessions/${sessionId}/pause`);
-      await fetchData();
-    } catch (err: any) {
-      alert(err.response?.data?.message || 'Failed to pause session');
-    }
+  const handleTransition = (session: GamingSession, action: 'pause' | 'resume') => {
+    if (!activeQuery.isSuccess || !canActOnSession(session, action)) return;
+    void runSessionAction(async () => {
+      await verifySessionAction(session.id, action);
+      return apiClient.post('/sessions/' + session.id + '/' + action, undefined);
+    }, undefined, '/sessions/' + session.id + '/' + action);
   };
 
-  const handleResumeSession = async (sessionId: string) => {
-    try {
-      await apiClient.post(`/sessions/${sessionId}/resume`);
-      await fetchData();
-    } catch (err: any) {
-      alert(err.response?.data?.message || 'Failed to resume session');
-    }
+  const handleEndSession = (sessionId: string) => {
+    if (!canManage || submitting.current || !activeQuery.isSuccess ||
+      !canActOnSession(activeSessions.find(session => session.id === sessionId), 'end') ||
+      !confirm('End this gaming session? The PC will be locked.')) return;
+    void runSessionAction(async () => {
+      await verifySessionAction(sessionId, 'end');
+      return apiClient.post('/sessions/' + sessionId + '/end', undefined);
+    }, undefined, '/sessions/' + sessionId + '/end');
   };
 
-  const handleEndSession = async (sessionId: string) => {
-    if (!confirm('Are you sure you want to end this gaming session? The PC will be locked.')) return;
-    try {
-      await apiClient.post(`/sessions/${sessionId}/end`);
-      await fetchData();
-    } catch (err: any) {
-      alert(err.response?.data?.message || 'Failed to end session');
-    }
-  };
-
-  const handleReviewExtension = async (requestId: string, approved: boolean) => {
-    try {
-      await apiClient.post(`/sessions/extension-requests/${requestId}/review`, {
-        approved,
-        adminNotes: approved ? 'Approved by admin' : 'Rejected by admin'
-      });
-      await fetchData();
-    } catch (err: any) {
-      alert(err.response?.data?.message || 'Failed to review extension request');
-    }
-  };
-
-  const handleManualExtend = async (e: React.FormEvent) => {
+  const handleManualExtend = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!extendSessionTarget) return;
-
-    try {
-      await apiClient.post(`/sessions/${extendSessionTarget.id}/extend`, {
-        additionalMinutes: Number(extendMinutes)
-      });
+    if (!extendSessionTarget || extendQuote === null) return;
+    const sessionId = extendSessionTarget.id;
+    if (!activeQuery.isSuccess || !canActOnSession(activeSessions.find(session => session.id === sessionId), 'extend')) {
+      setActionError('This session is no longer available to extend. Refresh session data and try again.');
+      return;
+    }
+    // Read the shared cache at submission time, before React updates the buttons.
+    if (cache.isMutating({
+      mutationKey: manualExtendKey,
+      exact: true,
+      predicate: mutation => (mutation.state.variables as { sessionId: string } | undefined)?.sessionId === sessionId,
+    })) return;
+    void runSessionAction(() => extendSession({ sessionId, additionalMinutes: extendMinutes }), () => {
       setIsExtendModalOpen(false);
       setExtendSessionTarget(null);
-      await fetchData();
-    } catch (err: any) {
-      alert(err.response?.data?.message || 'Failed to extend session');
-    }
+    }, '/sessions/' + sessionId + '/extend');
   };
 
-  const formatTimeRemaining = (seconds: number) => {
-    if (seconds <= 0) return '00:00:00';
-    const h = Math.floor(seconds / 3600);
-    const m = Math.floor((seconds % 3600) / 60);
-    const s = seconds % 60;
-    return `${h.toString().padStart(2, '0')}:${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
-  };
+  if (!canManage) return <p role="alert">Session Manager is unavailable for your role.</p>;
 
-  return (
+  const queries = [
+    { label: 'Approved devices', query: devicesQuery },
+    { label: 'Active sessions', query: activeQuery },
+    ...(canStartOrReview ? [{ label: 'Session packages', query: packagesQuery }] : []),
+    { label: 'Extension requests', query: extensionsQuery },
+  ];
+
+  const activePanel = (
     <div className="space-y-6">
-      {/* Header */}
-      <div className="flex justify-between items-center bg-slate-900 border border-slate-800 p-6 rounded-2xl shadow-xl">
-        <div>
-          <h1 className="text-2xl font-black tracking-tight text-white flex items-center gap-3">
-            <Clock className="w-7 h-7 text-indigo-400" />
-            Gaming Session Operations
-          </h1>
-          <p className="text-sm text-slate-400 mt-1">
-            Real-time station monitoring, billing, and timer synchronization.
-          </p>
+      {(devicesQuery.isPending || activeQuery.isPending) && <p role="status">Loading stations and active sessions...</p>}
+      {queries.map(({ label, query }) => query.isError && (
+        <div key={label} role="alert">
+          {label} could not be loaded. {readApiError(query.error).message}{' '}
+          <button type="button" disabled={query.isFetching} onClick={() => void query.refetch()}>Retry {label.toLowerCase()}</button>
         </div>
-        <button 
-          onClick={fetchData}
-          className="flex items-center gap-2 px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 text-sm font-semibold rounded-xl border border-slate-700 transition-all shadow"
-        >
-          <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin text-indigo-400' : ''}`} />
-          Refresh Fleet
-        </button>
-      </div>
+      ))}
+      {actionError && !isStartModalOpen && !isExtendModalOpen && <p role="alert">{actionError}</p>}
+      {activeQuery.isSuccess && !activeSessions.length && <p>No active sessions.</p>}
+      {devicesQuery.isSuccess && !devices.length && <p>No approved devices.</p>}
 
       {/* Extension Requests Alert Banner */}
       {extensionRequests.length > 0 && (
@@ -230,38 +319,60 @@ export const SessionsPage: React.FC = () => {
                   <span className="font-bold text-amber-400 ml-1">+{req.requestedDurationMinutes} mins</span> 
                   (₹{req.calculatedAmount})
                 </div>
-                <div className="flex gap-2">
+                {canStartOrReview && <div className="flex gap-2">
                   <button 
-                    onClick={() => handleReviewExtension(req.id, true)}
+                    disabled={busy}
+                    onClick={() => void submit('/sessions/extension-requests/' + req.id + '/review', { approved: true, adminNotes: 'Approved by admin' })}
                     className="px-3 py-1 bg-emerald-600 hover:bg-emerald-500 text-white font-bold rounded-lg text-xs"
                   >
                     Approve & Extend
                   </button>
                   <button 
-                    onClick={() => handleReviewExtension(req.id, false)}
+                    disabled={busy}
+                    onClick={() => void submit('/sessions/extension-requests/' + req.id + '/review', { approved: false, adminNotes: 'Rejected by admin' })}
                     className="px-3 py-1 bg-red-600 hover:bg-red-500 text-white font-bold rounded-lg text-xs"
                   >
                     Reject
                   </button>
-                </div>
+                </div>}
               </div>
             ))}
           </div>
         </div>
       )}
 
+      <div className="row">
+        <label>Find station <input type="search" placeholder="Station, customer, or session ID" value={stationFilter} onChange={event => setStationFilter(event.target.value)} /></label>
+        <label>Session state{' '}
+          <select value={sessionFilter} onChange={event => setSessionFilter(event.target.value)}>
+            <option value="">All stations</option>
+            <option value="ACTIVE">Active</option>
+            <option value="PAUSED">Paused</option>
+            <option value="IDLE">No active session</option>
+          </select>
+        </label>
+        <button type="button" className="secondary" disabled={!stationFilter.trim() && !sessionFilter}
+          onClick={() => { setStationFilter(''); setSessionFilter(''); }}>Reset filters</button>
+      </div>
+      {(stationFilter.trim() || sessionFilter) && stations.size > 0 && !visibleStations.length && <p>No stations match these filters.</p>}
+
       {/* Gaming Station Grid */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-5">
-        {devices.map(device => {
-          const session = activeSessions.find(s => s.deviceId === device.id);
+        {visibleStations.map(([id, { device, session }]) => {
           const isOccupied = !!session;
           const isPaused = session?.sessionStatus === 'PAUSED';
+          const canResume = activeQuery.isSuccess && canActOnSession(session, 'resume');
+          const canPause = activeQuery.isSuccess && canActOnSession(session, 'pause');
+          const canExtend = activeQuery.isSuccess && canActOnSession(session, 'extend');
+          const deadline = session?.deadline ?? NaN;
+          const paused = isPaused && typeof session?.remainingSeconds === 'number' && Number.isFinite(session.remainingSeconds)
+            ? session.remainingSeconds * 1000 : undefined;
 
           return (
             <div 
-              key={device.id} 
+              key={id}
               className={`rounded-2xl border transition-all duration-300 p-5 flex flex-col justify-between shadow-xl ${
-                !device.isOnline 
+                !device?.isOnline
                   ? 'bg-slate-900/40 border-slate-800/80 opacity-70'
                   : isPaused
                     ? 'bg-amber-950/20 border-amber-500/40 ring-1 ring-amber-500/20'
@@ -276,15 +387,15 @@ export const SessionsPage: React.FC = () => {
                   <div className="flex items-center gap-2">
                     <Laptop className="w-5 h-5 text-indigo-400" />
                     <div>
-                      <h2 className="font-black text-white text-base leading-tight">{device.displayName}</h2>
-                      <span className="text-xs font-mono text-slate-400">{device.deviceCode}</span>
+                      <h2 className="font-black text-white text-base leading-tight">{device?.displayName || session?.deviceDisplayName || device?.deviceCode || session?.deviceCode}</h2>
+                      <span className="text-xs font-mono text-slate-400">{device?.deviceCode ?? session?.deviceCode}</span>
                     </div>
                   </div>
                   <span className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-bold ${
-                    device.isOnline ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20' : 'bg-slate-800 text-slate-400'
+                    device?.isOnline && !device.isMaintenance ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20' : 'bg-slate-800 text-slate-400'
                   }`}>
-                    <span className={`w-1.5 h-1.5 rounded-full ${device.isOnline ? 'bg-emerald-400 animate-pulse' : 'bg-slate-500'}`} />
-                    {device.isOnline ? 'ONLINE' : 'OFFLINE'}
+                    <span className={`w-1.5 h-1.5 rounded-full ${device?.isOnline && !device.isMaintenance ? 'bg-emerald-400 animate-pulse' : 'bg-slate-500'}`} />
+                    {device ? device.isMaintenance ? 'MAINTENANCE' : device.isOnline ? 'ONLINE' : 'OFFLINE' : 'PRESENCE UNAVAILABLE'}
                   </span>
                 </div>
 
@@ -303,24 +414,30 @@ export const SessionsPage: React.FC = () => {
                       </span>
                     </div>
 
+                    <dl className="space-y-1 text-xs text-slate-300">
+                      <div><dt className="inline font-semibold">Session ID: </dt><dd className="inline break-all">{session.id}</dd></div>
+                      <div><dt className="inline font-semibold">Started: </dt><dd className="inline">{formatSessionTime(session.startTimeUtc)}</dd></div>
+                      <div><dt className="inline font-semibold">Scheduled end: </dt><dd className="inline">{formatSessionTime(session.endTimeUtc)}</dd></div>
+                    </dl>
                     {/* Remaining Timer Badge */}
                     <div className="bg-slate-950 border border-slate-800 rounded-xl p-3 text-center">
                       <div className="text-xs uppercase tracking-wider text-slate-400 font-bold mb-1">Time Remaining</div>
                       <div className={`text-3xl font-black font-mono tracking-tight ${
                         isPaused ? 'text-amber-400' : session.remainingSeconds < 300 ? 'text-red-400 animate-pulse' : 'text-emerald-400'
                       }`}>
-                        {formatTimeRemaining(session.remainingSeconds)}
+                        {(isPaused ? paused !== undefined : Number.isFinite(deadline))
+                          ? <SessionTimer ends={deadline} paused={paused} /> : 'Time unavailable'}
                       </div>
                       <div className="text-xs text-slate-400 mt-1">
-                        Allocated: {session.allocatedDurationMinutes}m | Paid: ₹{session.totalAmount}
+                        Allocated: {session.allocatedDurationMinutes}m | Total: ₹{session.totalAmount}
+                      <div>Payment status: {session.paymentStatus.replace(/_/g, ' ')}</div>
                       </div>
                     </div>
                   </div>
                 ) : (
                   <div className="py-8 text-center">
                     <CheckCircle2 className="w-10 h-10 text-emerald-500/40 mx-auto mb-2" />
-                    <p className="text-sm font-semibold text-slate-400">Station Available</p>
-                    <p className="text-xs text-slate-400 mt-0.5">Ready for new gaming session</p>
+                    <p className="text-sm font-semibold text-slate-400">{!activeQuery.isSuccess ? 'Session status unavailable' : device?.isMaintenance ? 'Station in maintenance' : device?.isOnline ? 'Station available' : 'Station offline'}</p>
                   </div>
                 )}
               </div>
@@ -331,7 +448,8 @@ export const SessionsPage: React.FC = () => {
                   <div className="grid grid-cols-3 gap-2">
                     {isPaused ? (
                       <button 
-                        onClick={() => handleResumeSession(session.id)}
+                        disabled={busy || !canResume}
+                        onClick={() => handleTransition(session, 'resume')}
                         className="flex items-center justify-center gap-1.5 py-2 px-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold transition shadow"
                         title="Resume Session & Unlock PC"
                       >
@@ -339,7 +457,8 @@ export const SessionsPage: React.FC = () => {
                       </button>
                     ) : (
                       <button 
-                        onClick={() => handlePauseSession(session.id)}
+                        disabled={busy || !canPause}
+                        onClick={() => handleTransition(session, 'pause')}
                         className="flex items-center justify-center gap-1.5 py-2 px-2 bg-amber-600 hover:bg-amber-500 text-white rounded-xl text-xs font-bold transition shadow"
                         title="Pause Session & Lock PC"
                       >
@@ -347,13 +466,15 @@ export const SessionsPage: React.FC = () => {
                       </button>
                     )}
                     <button 
-                      onClick={() => { setExtendSessionTarget(session); setIsExtendModalOpen(true); }}
+                      disabled={busy || !canExtend || pendingExtensions.includes(session.id)}
+                      onClick={() => { setActionError(''); setExtendSessionTarget(session); setIsExtendModalOpen(true); }}
                       className="flex items-center justify-center gap-1.5 py-2 px-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-xs font-bold transition shadow"
                       title="Add Duration"
                     >
                       <PlusCircle className="w-3.5 h-3.5" /> Extend
                     </button>
                     <button 
+                      disabled={busy || !activeQuery.isSuccess || !canActOnSession(session, 'end')}
                       onClick={() => handleEndSession(session.id)}
                       className="flex items-center justify-center gap-1.5 py-2 px-2 bg-red-600/80 hover:bg-red-600 text-white rounded-xl text-xs font-bold transition shadow"
                       title="End Session & Release PC"
@@ -361,15 +482,11 @@ export const SessionsPage: React.FC = () => {
                       <XCircle className="w-3.5 h-3.5" /> End
                     </button>
                   </div>
-                ) : (
-                  <button 
-                    disabled={!device.isOnline}
-                    onClick={() => { setSelectedDevice(device); setIsStartModalOpen(true); }}
-                    className={`w-full py-2.5 px-4 rounded-xl text-xs font-bold flex items-center justify-center gap-2 transition shadow ${
-                      device.isOnline 
-                        ? 'bg-indigo-600 hover:bg-indigo-500 text-white cursor-pointer' 
-                        : 'bg-slate-800 text-slate-400 cursor-not-allowed'
-                    }`}
+                ) : canStartOrReview && device && (
+                  <button
+                    disabled={busy || !canStartOn(device)}
+                    onClick={() => { setActionError(''); setSelectedDeviceId(device.id); setIsStartModalOpen(true); }}
+                    className="w-full py-2.5 px-4 rounded-xl text-xs font-bold flex items-center justify-center gap-2 bg-indigo-600 text-white disabled:bg-slate-800 disabled:text-slate-400"
                   >
                     <Play className="w-3.5 h-3.5" /> Start Session
                   </button>
@@ -381,17 +498,23 @@ export const SessionsPage: React.FC = () => {
       </div>
 
       {/* Start Session Modal */}
-      {isStartModalOpen && selectedDevice && (
+      {isStartModalOpen && canStartOrReview && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
           <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-lg w-full p-6 shadow-2xl">
             <h2 className="text-xl font-bold text-white mb-1 flex items-center gap-2">
               <Play className="w-5 h-5 text-indigo-400" /> Start Gaming Session
             </h2>
             <p className="text-sm text-slate-400 mb-5">
-              Station: <span className="font-bold text-white">{selectedDevice.displayName}</span> ({selectedDevice.deviceCode})
+              Station: <span className="font-bold text-white">{selectedDevice?.displayName ?? 'Unavailable'}</span> {selectedDevice?.deviceCode}
             </p>
 
             <form onSubmit={handleStartSession} className="space-y-4">
+              {actionError && <p role="alert">{actionError}</p>}
+              {(!selectedDevice || !canStartOn(selectedDevice)) && <p role="alert">This station is no longer available to start.</p>}
+              {selectedDevice && startCheck.reason && <p role="status">
+                {startCheck.reason}{' '}
+                <button type="button" disabled={busy || startCheck.refreshing} onClick={() => void startCheck.refresh()}>Refresh station state</button>
+              </p>}
               {customer && (
                 <div className="flex justify-between gap-3">
                   <span>Customer profile · {customer.name}</span>
@@ -430,7 +553,7 @@ export const SessionsPage: React.FC = () => {
                     className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-white text-sm focus:outline-none focus:border-indigo-500"
                   >
                     <option value="HOURLY">Hourly Billing</option>
-                    <option value="PACKAGE">Prepaid Package</option>
+                    <option value="PACKAGE" disabled={!packages.length}>Prepaid Package</option>
                   </select>
                 </div>
 
@@ -488,6 +611,7 @@ export const SessionsPage: React.FC = () => {
               <div className="flex justify-end gap-3 pt-3">
                 <button 
                   type="button"
+                  disabled={busy}
                   onClick={() => setIsStartModalOpen(false)}
                   className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-white rounded-xl text-sm font-bold"
                 >
@@ -495,7 +619,7 @@ export const SessionsPage: React.FC = () => {
                 </button>
                 <button 
                   type="submit"
-                  disabled={calculatedPrice === null}
+                  disabled={busy || calculatedPrice === null || !selectedDevice || !canStartOn(selectedDevice) || !!startCheck.reason}
                   className="px-5 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-sm font-bold"
                 >
                   Confirm & Start Session
@@ -518,6 +642,7 @@ export const SessionsPage: React.FC = () => {
             </p>
 
             <form onSubmit={handleManualExtend} className="space-y-4">
+              {actionError && <p role="alert">{actionError}</p>}
               <div>
                 <label className="block text-xs font-bold text-slate-300 mb-1">Additional Minutes</label>
                 <select 
@@ -539,6 +664,7 @@ export const SessionsPage: React.FC = () => {
               <div className="flex justify-end gap-3 pt-3">
                 <button 
                   type="button"
+                  disabled={busy}
                   onClick={() => setIsExtendModalOpen(false)}
                   className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-white rounded-xl text-sm font-bold"
                 >
@@ -546,7 +672,9 @@ export const SessionsPage: React.FC = () => {
                 </button>
                 <button 
                   type="submit"
-                  disabled={extendQuote === null}
+                  disabled={busy || extendQuote === null || !activeQuery.isSuccess ||
+                    !canActOnSession(activeSessions.find(session => session.id === extendSessionTarget.id), 'extend', now) ||
+                    pendingExtensions.includes(extendSessionTarget.id)}
                   className="px-5 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-sm font-bold"
                 >
                   Confirm & Extend
@@ -556,6 +684,34 @@ export const SessionsPage: React.FC = () => {
           </div>
         </div>
       )}
+    </div>
+  );
+
+  return (
+    <div className="space-y-6">
+      {/* Header */}
+      <div className="flex justify-between items-center bg-slate-900 border border-slate-800 p-6 rounded-2xl shadow-xl">
+        <div>
+          <h1 className="text-2xl font-black tracking-tight text-white flex items-center gap-3">
+            <Clock className="w-7 h-7 text-indigo-400" />
+            Session Manager
+          </h1>
+          <p className="text-sm text-slate-400 mt-1">
+            Real-time station monitoring, billing, and timer synchronization.
+          </p>
+        </div>
+        <button
+          onClick={() => void cache.invalidateQueries({ queryKey: managerKey })}
+          className="flex items-center gap-2 px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 text-sm font-semibold rounded-xl border border-slate-700 transition-all shadow"
+        >
+          <RefreshCw className={`w-4 h-4 ${refreshing ? 'animate-spin text-indigo-400' : ''}`} />
+          Refresh session data
+        </button>
+      </div>
+      <Tabs items={[
+        { label: 'Active sessions', content: activePanel },
+        { label: 'History', content: <SessionHistory /> },
+      ]} />
     </div>
   );
 };

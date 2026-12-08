@@ -580,8 +580,9 @@ export function SessionTimer({
   ends: number;
   paused?: number;
 }) {
-  const now = useClock();
-  const total = Math.max(0, Math.ceil((paused ?? ends - now) / 1000));
+  // useClock re-renders every second; read the time now so fresh server data never shows a second extra.
+  useClock();
+  const total = Math.max(0, Math.ceil((paused ?? ends - Date.now()) / 1000));
   return (
     <time className="timer">
       {[Math.floor(total / 3600), Math.floor(total / 60) % 60, total % 60]
@@ -633,16 +634,18 @@ export function EmptyState({
 }
 export function QueryState({
   error,
+  errorDetail,
   retry,
 }: {
   error?: boolean;
+  errorDetail?: string;
   retry?: () => void;
 }) {
   return error ? (
     <div role="alert" className="panel stack">
       <EmptyState
         title="Could not load the data"
-        detail="Give it another try in a moment."
+        detail={errorDetail ?? "Give it another try in a moment."}
       />
       <button className="secondary" onClick={retry}>
         Retry

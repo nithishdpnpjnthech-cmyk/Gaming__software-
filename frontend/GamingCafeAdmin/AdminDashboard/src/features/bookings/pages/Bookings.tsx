@@ -1,275 +1,95 @@
+import { useState, type FormEvent } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useSearchParams } from "react-router-dom";
-import { overlaps } from "../../../../../shared-ui/src/floor";
-import { useState } from "react";
-import {
-  EmptyState,
-  FormField,
-  PageHeading,
-  StatusBadge,
-  localDate,
-} from "../../../../../shared-ui/src/ui";
-import { RecordForm } from "../../../components/ui/RecordForm";
-import { useCafeUpdate } from "../../../services/cafe";
-import type { Booking, Cafe } from "../../../types";
-export function Bookings({ data }: { data: Cafe }) {
-  const [view, setView] = useState("Month");
-  const [anchor, setAnchor] = useState(() => new Date());
-  const [selected, setSelected] = useState(localDate);
+import { DataTable, PageHeading } from "../../../../../shared-ui/src/ui";
+import { apiClient } from "../../../../../src/services/api";
+import type { Device } from "../../../../../src/types";
+import { bookingsApi } from "../../../services/modulesApi";
+import { readApiError } from "../../../../../src/services/api-error";
+
+interface CustomerOption { id: string; name: string; isActive: boolean; }
+
+export function Bookings() {
+  const cache = useQueryClient();
   const [search] = useSearchParams();
-  const [edit, setEdit] = useState<Booking | null>(() =>
-    search.has("new")
-      ? {
-          id: "",
-          member: "",
-          station: "",
-          date: localDate(),
-          time: "15:00",
-          state: "Confirmed",
-        }
-      : null,
-  );
-  const { save, busy } = useCafeUpdate();
-  const start = new Date(anchor);
-  if (view === "Month") {
-    start.setDate(1);
-    start.setDate(1 - start.getDay());
+  const bookings = useQuery({ queryKey: ["bookings"], queryFn: () => bookingsApi.list() });
+  const customers = useQuery({ queryKey: ["customers-list"], queryFn: () => apiClient.get<CustomerOption[]>("/customers", { params: { limit: 100 } }).then(r => r.data) });
+  const devices = useQuery({ queryKey: ["devices-list"], queryFn: () => apiClient.get<Device[]>("/devices").then(r => r.data.filter(d => d.registrationStatus === "APPROVED")) });
+
+  const [customerId, setCustomerId] = useState("");
+  const [deviceId, setDeviceId] = useState(() => search.get("deviceId") ?? "");
+  const [startTime, setStartTime] = useState(() => new Date(Date.now() + 3600000).toISOString().slice(0, 16));
+  const [durationMinutes, setDurationMinutes] = useState("60");
+  const [notes, setNotes] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
+
+  async function refresh() {
+    await Promise.all([
+      cache.invalidateQueries({ queryKey: ["bookings"] }),
+      cache.invalidateQueries({ queryKey: ["cafe"] }),
+    ]);
   }
-  if (view === "Week") start.setDate(start.getDate() - start.getDay());
-  const days = Array.from(
-    { length: view === "Month" ? 42 : view === "Week" ? 7 : 1 },
-    (_, i) => {
-      const date = new Date(start);
-      date.setDate(start.getDate() + i);
-      return date;
-    },
-  );
-  const rows = data.bookings
-    .filter((b) => b.date === selected)
-    .sort((a, b) => a.time.localeCompare(b.time));
-  function move(step: number) {
-    const next = new Date(anchor);
-    if (view === "Month") {
-      next.setDate(1);
-      next.setMonth(next.getMonth() + step);
-    } else next.setDate(next.getDate() + step * (view === "Week" ? 7 : 1));
-    setAnchor(next);
-    setSelected(localDate(next));
+
+  async function create(e: FormEvent) {
+    e.preventDefault();
+    setBusy(true); setMessage("");
+    try {
+      await bookingsApi.create({
+        customerId, deviceId, startTimeUtc: new Date(startTime).toISOString(), durationMinutes: Number(durationMinutes), notes: notes || undefined,
+      });
+      setNotes("");
+      await refresh();
+      setMessage("Booking created.");
+    } catch (err) { setMessage(readApiError(err).message || "Could not create booking."); }
+    finally { setBusy(false); }
   }
+
+  async function runAction(fn: () => Promise<unknown>, okText: string) {
+    setBusy(true); setMessage("");
+    try { await fn(); await refresh(); setMessage(okText); }
+    catch (err) { setMessage(readApiError(err).message || "Booking action failed."); }
+    finally { setBusy(false); }
+  }
+
   return (
     <div className="stack">
-      <PageHeading
-        title="Bookings"
-        description="Reserve station slots and manage upcoming bookings."
-        actions={
-          <button
-            className="primary"
-            onClick={() =>
-              setEdit({
-                id: "",
-                member: "",
-                station: "",
-                date: selected,
-                time: "15:00",
-                state: "Confirmed",
-              })
-            }
-          >
-            Book slot
-          </button>
-        }
-      />
-      <section className="panel stack">
-        <div className="row spread">
-          <h2>
-            {anchor.toLocaleDateString("en-IN", {
-              month: "long",
-              year: "numeric",
-              ...(view === "Day" ? { day: "numeric" } : {}),
-            })}
-          </h2>
-          <div className="row">
-            <button className="secondary" onClick={() => move(-1)}>
-              Previous
-            </button>
-            <button className="secondary" onClick={() => move(1)}>
-              Next
-            </button>
-            <select
-              aria-label="Calendar view"
-              value={view}
-              onChange={(e) => {
-                setView(e.target.value);
-                setAnchor(new Date(selected + "T12:00"));
-              }}
-            >
-              {["Month", "Week", "Day"].map((v) => (
-                <option key={v}>{v}</option>
-              ))}
-            </select>
-          </div>
-        </div>
-        <div className={"calendar " + (view === "Day" ? "calendar-day" : "")}>
-          {days.map((date) => {
-            const key = localDate(date);
-            const count = data.bookings.filter(
-              (b) => b.date === key && b.state === "Confirmed",
-            ).length;
-            return (
-              <button
-                key={key}
-                className="secondary"
-                aria-label={date.toDateString() + ", " + count + " bookings"}
-                aria-pressed={selected === key}
-                onClick={() => setSelected(key)}
-              >
-                <span>
-                  {date.toLocaleDateString("en-IN", {
-                    weekday: "short",
-                    day: "numeric",
-                  })}
-                </span>
-                {count > 0 && <small>{count} booked</small>}
-              </button>
-            );
-          })}
-        </div>
-      </section>
-      <section className="panel stack">
-        <h2>
-          Bookings for{" "}
-          {new Date(selected + "T12:00").toLocaleDateString("en-IN", {
-            day: "numeric",
-            month: "long",
-          })}
-        </h2>
-        {rows.length ? (
-          rows.map((row) => (
-            <div className="row spread" key={row.id}>
-              <span>
-                <strong>{row.time}</strong> ·{" "}
-                {data.stations.find((s) => s.id === row.station)?.name} ·{" "}
-                {data.members.find((m) => m.id === row.member)?.name}
-              </span>
-              <div className="row">
-                <StatusBadge status={row.state} />
-                {row.state === "Confirmed" && (
-                  <>
-                    <button className="secondary" onClick={() => setEdit(row)}>
-                      Reschedule
-                    </button>
-                    <button
-                      className="secondary danger"
-                      disabled={busy}
-                      onClick={() =>
-                        save((d) => {
-                          const booking = d.bookings.find(
-                            (b) => b.id === row.id,
-                          );
-                          if (booking) booking.state = "Cancelled";
-                        }, "Booking cancelled")
-                      }
-                    >
-                      Cancel booking
-                    </button>
-                  </>
-                )}
-              </div>
-            </div>
-          ))
-        ) : (
-          <EmptyState
-            title="No bookings on this date"
-            detail="Your first player will be here soon. Book a slot when they are ready."
-          />
+      <PageHeading title="Bookings" description="Server-validated station reservations with overlap protection and session conversion." />
+      {message && <p role="status">{message}</p>}
+      {bookings.isError && <p role="alert">Could not load bookings from the server.</p>}
+
+      <form className="panel row" onSubmit={create}>
+        <select required aria-label="Customer" value={customerId} onChange={e => setCustomerId(e.target.value)}>
+          <option value="">Select customer</option>
+          {(customers.data ?? []).filter(c => c.isActive).map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+        </select>
+        <select required aria-label="Station" value={deviceId} onChange={e => setDeviceId(e.target.value)}>
+          <option value="">Select station</option>
+          {(devices.data ?? []).map(d => <option key={d.id} value={d.id}>{d.displayName || d.deviceCode}</option>)}
+        </select>
+        <input type="datetime-local" required value={startTime} onChange={e => setStartTime(e.target.value)} />
+        <input type="number" min="15" step="15" required value={durationMinutes} onChange={e => setDurationMinutes(e.target.value)} />
+        <input placeholder="Notes (optional)" value={notes} onChange={e => setNotes(e.target.value)} />
+        <button className="primary" disabled={busy || !customerId || !deviceId}>Create booking</button>
+      </form>
+
+      <DataTable
+        rows={bookings.data ?? []}
+        columns={[
+          { label: "Customer", value: r => r.customer?.name ?? r.customerId },
+          { label: "Station", value: r => r.device?.displayName || r.device?.deviceCode || r.deviceId },
+          { label: "Start", value: r => new Date(r.startTimeUtc).toLocaleString() },
+          { label: "Duration", value: r => `${r.durationMinutes} min` },
+          { label: "Status", value: r => r.status },
+        ]}
+        actions={r => (
+          <span className="row">
+            {r.status === "PENDING" && <button className="secondary" disabled={busy} onClick={() => void runAction(() => bookingsApi.confirm(r.id), "Booking confirmed.")}>Confirm</button>}
+            {r.status === "CONFIRMED" && <button className="primary" disabled={busy} onClick={() => void runAction(() => bookingsApi.convertToSession(r.id), "Booking converted to active session.")}>Start session</button>}
+            {(r.status === "PENDING" || r.status === "CONFIRMED") && <button className="secondary" disabled={busy} onClick={() => void runAction(() => bookingsApi.cancel(r.id), "Booking cancelled.")}>Cancel</button>}
+          </span>
         )}
-      </section>
-      {edit && (
-        <RecordForm
-          title={edit.id ? "Reschedule booking" : "Book station slot"}
-          close={() => setEdit(null)}
-          busy={busy}
-          submit={(v) =>
-            save(
-              (d) => {
-                const booking: Booking = {
-                  hours: edit.hours,
-                  id: edit.id || "BK-" + crypto.randomUUID().slice(0, 6),
-                  date: String(v.date),
-                  time: String(v.time),
-                  member: String(v.member),
-                  station: String(v.station),
-                  state: "Confirmed",
-                };
-                if (
-                  d.bookings.some(
-                    (b) =>
-                      b.id !== booking.id &&
-                      b.state === "Confirmed" &&
-                      b.station === booking.station &&
-                      overlaps(
-                        Date.parse(booking.date + "T" + booking.time),
-                        booking.hours ?? 1,
-                        Date.parse(b.date + "T" + b.time),
-                        b.hours ?? 1,
-                      ),
-                  )
-                )
-                  throw new Error(
-                    "That station already has a booking that overlaps this slot.",
-                  );
-                d.bookings = edit.id
-                  ? d.bookings.map((b) => (b.id === edit.id ? booking : b))
-                  : [booking, ...d.bookings];
-              },
-              "Booking saved",
-              () => {
-                setSelected(String(v.date));
-                setAnchor(new Date(String(v.date) + "T12:00"));
-                setEdit(null);
-              },
-            )
-          }
-        >
-          <FormField label="Station">
-            <select name="station" defaultValue={edit.station} required>
-              <option value="">Select station</option>
-              {data.stations
-                .filter(
-                  (s) => s.status !== "Offline" && s.status !== "Maintenance",
-                )
-                .map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.name}
-                  </option>
-                ))}
-            </select>
-          </FormField>
-          <FormField label="Member">
-            <select name="member" defaultValue={edit.member} required>
-              <option value="">Select member</option>
-              {data.members
-                .filter((m) => !m.banned)
-                .map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.name}
-                  </option>
-                ))}
-            </select>
-          </FormField>
-          <FormField label="Date">
-            <input
-              name="date"
-              type="date"
-              required
-              min={localDate()}
-              defaultValue={edit.date}
-            />
-          </FormField>
-          <FormField label="Start time">
-            <input name="time" type="time" required defaultValue={edit.time} />
-          </FormField>
-        </RecordForm>
-      )}
+      />
     </div>
   );
 }

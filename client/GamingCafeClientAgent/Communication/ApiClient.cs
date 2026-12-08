@@ -1,5 +1,7 @@
 using System;
+using System.Net;
 using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -15,6 +17,7 @@ public interface IApiClient
     Task<DeviceRegistrationResponseDto?> RegisterDeviceAsync(DeviceRegistrationRequestDto req, CancellationToken ct = default);
     Task<DeviceApprovalStatusDto?> PollApprovalStatusAsync(Guid deviceId, string deviceCode, CancellationToken ct = default);
     Task<DeviceAuthChallengeResponseDto?> RequestChallengeAsync(Guid deviceId, string deviceCode, string thumbprint, CancellationToken ct = default);
+    Task<bool> AcknowledgeCommandAsync(CommandAckDto ack, string token, CancellationToken ct = default);
     Task<DeviceAuthResponseDto?> AuthenticateDeviceAsync(DeviceAuthRequestDto req, CancellationToken ct = default);
 }
 
@@ -108,6 +111,34 @@ public class ApiClient : IApiClient
             _logger.LogWarning("Device challenge failed ({ErrorType}).", ex.GetType().Name);
             return null;
         }
+    }
+
+    public async Task<bool> AcknowledgeCommandAsync(CommandAckDto ack, string token, CancellationToken ct = default)
+    {
+        const int maxAttempts = 3;
+        for (var attempt = 0; attempt < maxAttempts; attempt++)
+        {
+            if (attempt > 0)
+                await Task.Delay(TimeSpan.FromMilliseconds(250 * (1 << (attempt - 1))), ct);
+
+            using var request = new HttpRequestMessage(HttpMethod.Post, $"{BaseUrl}/api/devices/commands/ack")
+            {
+                Content = JsonContent.Create(ack)
+            };
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+            try
+            {
+                using var response = await _http.SendAsync(request, ct);
+                if (response.IsSuccessStatusCode) return true;
+                if (response.StatusCode is not (HttpStatusCode.RequestTimeout or HttpStatusCode.TooManyRequests) &&
+                    (int)response.StatusCode is < 500 or >= 600)
+                    return false;
+            }
+            catch (HttpRequestException) when (!ct.IsCancellationRequested) { }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }
+        }
+
+        return false;
     }
 
     public async Task<DeviceAuthResponseDto?> AuthenticateDeviceAsync(DeviceAuthRequestDto req, CancellationToken ct = default)

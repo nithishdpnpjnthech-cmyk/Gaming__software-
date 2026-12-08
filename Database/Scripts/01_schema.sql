@@ -100,11 +100,21 @@ CREATE TABLE IF NOT EXISTS device_credentials (
 -- 10. Device Status
 CREATE TABLE IF NOT EXISTS device_status (
     device_id uuid PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE,
+    maintenance_expires_at_utc timestamptz,
     last_seen_at timestamptz,
     last_ip_address inet,
     reported_power_state varchar(20) CHECK (reported_power_state IN ('ON','SLEEP','HIBERNATE','SHUTDOWN','UNKNOWN')),
     last_status_change_at timestamptz,
     updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS maintenance_audit_events (
+    device_id uuid NOT NULL,
+    event_id uuid NOT NULL,
+    event_type varchar(32) NOT NULL,
+    occurred_at timestamptz NOT NULL,
+    payload jsonb NOT NULL,
+    PRIMARY KEY (device_id, event_id)
 );
 
 -- 11. Device Network Interfaces

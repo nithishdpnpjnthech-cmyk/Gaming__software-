@@ -1,5 +1,9 @@
+import { useAuth } from '../contexts/AuthContext';
+import { NotImplementedError, routes } from '../services/routes';
 import React, { useEffect, useState } from 'react';
+import { devices as deviceService } from '../services/devices';
 import { apiClient } from '../services/api';
+import { commands as commandService } from '../services/commands';
 import { Device } from '../types';
 import {
   Monitor,
@@ -16,6 +20,8 @@ import {
 } from 'lucide-react';
 
 export const DevicesPage: React.FC = () => {
+  const { user } = useAuth();
+  const canManage = user?.roles.some(role => role === 'ADMIN' || role === 'SUPER_ADMIN');
   const [devices, setDevices] = useState<Device[]>([]);
   const [search, setSearch] = useState('');
   const [selectedDevice, setSelectedDevice] = useState<Device | null>(null);
@@ -26,8 +32,7 @@ export const DevicesPage: React.FC = () => {
 
   const fetchDevices = async () => {
     try {
-      const res = await apiClient.get<Device[]>('/devices');
-      setDevices(res.data);
+      setDevices(await deviceService.list());
       setLoadError('');
     } catch {
       setLoadError('Could not refresh devices. Previously loaded status may be stale.');
@@ -46,7 +51,7 @@ export const DevicesPage: React.FC = () => {
     setIsActionLoading(true);
     setMessage('');
     try {
-      await apiClient.post('/devices/commands/dispatch', {
+      await commandService.dispatch({
         deviceId,
         commandType,
         reason: 'Manual administrative trigger from Admin Dashboard',
@@ -67,7 +72,7 @@ export const DevicesPage: React.FC = () => {
 
     setIsActionLoading(true);
     try {
-      await apiClient.post(`/devices/approvals/${deviceId}/revoke`);
+      await deviceService.revoke(deviceId);
       setMessage('Device credentials revoked successfully.');
       fetchDevices();
       setSelectedDevice(null);
@@ -94,6 +99,34 @@ export const DevicesPage: React.FC = () => {
       fetchDevices();
     } catch (err: any) {
       setMessage(`Failed to update maintenance mode: ${err.response?.data?.message || err.message}`);
+    } finally {
+      setIsActionLoading(false);
+    }
+  };
+
+  const openDetails = async (id: string) => {
+    setIsActionLoading(true);
+    setMessage('');
+    try {
+      setSelectedDevice(await deviceService.get(id));
+    } catch {
+      setMessage('Could not load device details.');
+    } finally {
+      setIsActionLoading(false);
+    }
+  };
+
+  const rename = async (device: Device) => {
+    const displayName = window.prompt('Device display name', device.displayName)?.trim();
+    if (!displayName || displayName === device.displayName) return;
+    setIsActionLoading(true);
+    setMessage('');
+    try {
+      const updated = await deviceService.rename(device.id, displayName);
+      setSelectedDevice(current => current?.id === updated.id ? { ...current, ...updated } : current);
+      await fetchDevices();
+    } catch (err: any) {
+      setMessage(err.response?.data?.message || 'Could not rename device.');
     } finally {
       setIsActionLoading(false);
     }
@@ -216,7 +249,8 @@ export const DevicesPage: React.FC = () => {
                         <div className="flex items-center justify-end gap-1.5">
                           <button
                             title="View Details"
-                            onClick={() => setSelectedDevice(device)}
+                            disabled={isActionLoading}
+                            onClick={() => void openDetails(device.id)}
                             className="p-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 transition-colors"
                           >
                             <Eye className="w-3.5 h-3.5" />
@@ -295,6 +329,13 @@ export const DevicesPage: React.FC = () => {
       </div>
 
       {/* Details Modal */}
+      {canManage && (
+        <div className="space-y-1 text-xs text-slate-400">
+          {routes.assignStation === null && <p>Station assignment: {new NotImplementedError('assignStation').message}</p>}
+          {routes.deleteDevice === null && <p>Device deletion: {new NotImplementedError('deleteDevice').message}</p>}
+        </div>
+      )}
+
       {selectedDevice && (
         <div className="fixed inset-0 bg-slate-950/80 backdrop-blur-sm z-50 flex items-center justify-center p-4">
           <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-2xl w-full p-6 space-y-5 shadow-2xl">
@@ -306,6 +347,10 @@ export const DevicesPage: React.FC = () => {
                 <div>
                   <h3 className="text-base font-bold text-white">{selectedDevice.displayName}</h3>
                   <div className="text-xs font-mono text-slate-400">{selectedDevice.deviceCode}</div>
+                  {canManage && (
+                    <button type="button" disabled={isActionLoading} onClick={() => void rename(selectedDevice)}
+                      className="mt-2 text-xs text-emerald-400">Rename device</button>
+                  )}
                 </div>
               </div>
               <button
@@ -333,7 +378,7 @@ export const DevicesPage: React.FC = () => {
               </div>
               <div className="bg-slate-950 p-3.5 rounded-lg border border-slate-800">
                 <span className="text-slate-500 block mb-1">Agent Version:</span>
-                <span className="font-mono text-emerald-400">v{selectedDevice.agentVersion || '1.0.0'}</span>
+                <span className="font-mono text-emerald-400">{selectedDevice.agentVersion ? 'v' + selectedDevice.agentVersion : 'Unknown'}</span>
               </div>
             </div>
 

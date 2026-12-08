@@ -2,6 +2,7 @@ using System;
 using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.AspNetCore.SignalR;
 using Microsoft.AspNetCore.SignalR.Client;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -26,18 +27,34 @@ public class AgentWorkerService : BackgroundService
     private readonly LockScreen.ILockScreenIpcServer _ipcServer;
     private readonly LockScreen.IInteractiveSessionLauncher? _sessionLauncher;
     private readonly ILogger<AgentWorkerService> _logger;
+    private readonly MaintenanceAccess? _maintenance;
 
+    private readonly SemaphoreSlim _connectionStatusGate = new(1);
+    private AgentBackendConnectionState? _backendConnectionState;
     private HubConnection? _hubConnection;
+    // Optional connection factory is set only by in-process integration tests.
+    private Func<HubConnection>? _connectionFactory = null;
+    private Func<OrderedSessionSnapshotDto, CancellationToken, Task>? _snapshotReceived = null;
     private string? _currentJwtToken;
+    private DateTimeOffset? _lastMaintenanceNotificationAt;
     private DateTime _tokenExpiresAtUtc = DateTime.MinValue;
+    private DeviceEnrollmentSnapshot _enrollment = new(null, null, false);
     private Guid _activeSessionId = Guid.Empty;
+    private string _activeSessionStatus = "NONE";
+    private DateTime? _activeSessionEndUtc;
     private readonly SemaphoreSlim _sessionGate = new(1, 1);
+    private readonly SemaphoreSlim _orderedQueryGate = new(1, 1);
+    private readonly LockScreen.SessionOrderingStore _orderingStore;
+    private LockScreen.SessionOrderingStore.Snapshot? _ordering;
+    private bool _orderingLoaded;
     private long _sessionEventVersion;
+    private readonly HashSet<Guid> _endedSessions = new();
+    private readonly Queue<Guid> _endedSessionOrder = new();
     private readonly SemaphoreSlim _heartbeatGate = new(1, 1);
     private string? _heartbeatConnectionId;
     private long _heartbeatSequence;
 
-    public const string AgentVersion = "1.0.0";
+    public const string AgentVersion = "1.0.1";
 
     public AgentWorkerService(
         IAgentConfigurationStore configStore,
@@ -48,7 +65,8 @@ public class AgentWorkerService : BackgroundService
         LockScreen.ILockScreenIpcServer ipcServer,
         ILogger<AgentWorkerService> logger,
         LockScreen.IInteractiveSessionLauncher? sessionLauncher = null,
-        CommandJournal? commandJournal = null)
+        CommandJournal? commandJournal = null, MaintenanceAccess? maintenance = null,
+        string? orderingStoreDirectory = null)
     {
         _configStore = configStore;
         _identityManager = identityManager;
@@ -59,6 +77,9 @@ public class AgentWorkerService : BackgroundService
         _ipcServer = ipcServer;
         _logger = logger;
         _sessionLauncher = sessionLauncher;
+        _maintenance = maintenance;
+        _orderingStore = new LockScreen.SessionOrderingStore(orderingStoreDirectory ?? Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "GamingCafe"));
 
         _ipcServer.OnExtensionRequested += HandleExtensionRequestAsync;
     }
@@ -67,10 +88,11 @@ public class AgentWorkerService : BackgroundService
     {
         try
         {
-            if (_hubConnection != null && _hubConnection.State == HubConnectionState.Connected && _activeSessionId != Guid.Empty)
+            var connection = _hubConnection;
+            if (connection?.State == HubConnectionState.Connected && _activeSessionId != Guid.Empty)
             {
                 _logger.LogInformation("Forwarding customer extension request (+{Mins}m) to backend...", additionalMinutes);
-                await _hubConnection.InvokeAsync("RequestSessionExtension", new ClientExtensionRequestDto
+                await connection.InvokeAsync("RequestSessionExtension", new ClientExtensionRequestDto
                 {
                     SessionId = _activeSessionId,
                     AdditionalMinutes = additionalMinutes
@@ -106,18 +128,43 @@ public class AgentWorkerService : BackgroundService
     {
         _logger.LogInformation("Gaming Cafe Client Agent Service starting (v{Version})...", AgentVersion);
 
-        // 1. Initialize configuration, identity, LockScreen IPC, and interactive session watchdog
         await _configStore.LoadAsync();
-        await _identityManager.InitializeAsync();
-        _ipcServer.Start();
-        if (_sessionLauncher != null)
+        try
         {
-            _ = Task.Run(() => RunCompanionWatchdogAsync(stoppingToken), stoppingToken);
+            await _identityManager.InitializeAsync(allowNewIdentity: !_configStore.Config.BackendDeviceId.HasValue);
         }
+        catch (InvalidDataException ex)
+        {
+            _logger.LogError("RE_ENROLLMENT_REQUIRED: {Reason} Preserve the existing identity, follow supervised re-enrollment, then restart the service.",
+                ex.Message);
+            try { await Task.Delay(Timeout.Infinite, stoppingToken); }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
+            return;
+        }
+        _ipcServer.Start();
+        await PublishConnectionStatusAsync(null, AgentBackendConnectionState.Unavailable);
+        await _ipcServer.BroadcastMessageAsync(DeviceEnrollmentSnapshot.MessageType, _enrollment);
+        if (_sessionLauncher != null && _maintenance != null)
+            _ = Task.Run(() => RunCompanionWatchdogAsync(stoppingToken), stoppingToken);
 
         _logger.LogInformation("Local Device Identity initialized: Code = {DeviceCode}, Thumbprint = {Thumbprint}",
             _identityManager.Identity.DeviceCode, _identityManager.Identity.CertificateThumbprint);
 
+        try
+        {
+            await RunAgentLoopAsync(stoppingToken);
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
+        finally
+        {
+            await CleanupAsync();
+        }
+
+        _logger.LogInformation("Gaming Cafe Client Agent Service stopped.");
+    }
+
+    private async Task RunAgentLoopAsync(CancellationToken stoppingToken)
+    {
         var retrySeconds = 1;
         while (!stoppingToken.IsCancellationRequested)
         {
@@ -153,6 +200,7 @@ public class AgentWorkerService : BackgroundService
                     bool registered = await TryRegisterAsync(stoppingToken);
                     if (!registered)
                     {
+                        await PublishConnectionStatusAsync(null, AgentBackendConnectionState.Disconnected);
                         await Task.Delay(5000, stoppingToken);
                         continue;
                     }
@@ -171,6 +219,7 @@ public class AgentWorkerService : BackgroundService
                 bool authenticated = await EnsureAuthenticatedAsync(backendDeviceId, stoppingToken);
                 if (!authenticated)
                 {
+                    await PublishConnectionStatusAsync(_hubConnection, AgentBackendConnectionState.Disconnected);
                     await Task.Delay(5000, stoppingToken);
                     continue;
                 }
@@ -181,14 +230,13 @@ public class AgentWorkerService : BackgroundService
 
                 // Heartbeat & Telemetry reporting loop
                 await RunHeartbeatLoopAsync(backendDeviceId, stoppingToken);
-                // Revalidate approval and authentication after a transport or heartbeat failure.
-                if (_hubConnection != null)
+                if (!stoppingToken.IsCancellationRequested)
                 {
-                    await _hubConnection.DisposeAsync();
-                    _hubConnection = null;
+                    await RetireConnectionAsync();
+                    await PublishConnectionStatusAsync(null, AgentBackendConnectionState.Disconnected);
+                    _currentJwtToken = null;
+                    await Task.Delay(TimeSpan.FromMilliseconds(Random.Shared.Next(500, 1501)), stoppingToken);
                 }
-                _currentJwtToken = null;
-                await Task.Delay(TimeSpan.FromMilliseconds(Random.Shared.Next(500, 1501)), stoppingToken);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
@@ -203,9 +251,6 @@ public class AgentWorkerService : BackgroundService
                 await Task.Delay(delayMs, stoppingToken);
             }
         }
-
-        await CleanupAsync();
-        _logger.LogInformation("Gaming Cafe Client Agent Service stopped.");
     }
 
     private async Task<bool> TryRegisterAsync(CancellationToken ct)
@@ -243,15 +288,34 @@ public class AgentWorkerService : BackgroundService
     private async Task<bool> EnsureApprovedAsync(Guid backendDeviceId, CancellationToken ct)
     {
         int backoffSeconds = 5;
+        bool revocationLockSent = false;
         while (!ct.IsCancellationRequested)
         {
             var status = await _apiClient.PollApprovalStatusAsync(
                 backendDeviceId, _identityManager.Identity.DeviceCode, ct);
 
+            var snapshot = status is null
+                ? _enrollment with { IsAvailable = false }
+                : new DeviceEnrollmentSnapshot(status.RegistrationStatus, status.CredentialStatus, true);
+
+            if (status != null && snapshot.IsAuthorizationDenied)
+            {
+                _currentJwtToken = null;
+                _tokenExpiresAtUtc = DateTime.MinValue;
+                _activeSessionId = Guid.Empty;
+                await RetireConnectionAsync();
+                await PublishConnectionStatusAsync(null, AgentBackendConnectionState.Disconnected);
+            }
+
+            if (snapshot != _enrollment)
+            {
+                _enrollment = snapshot;
+                await _ipcServer.BroadcastMessageAsync(DeviceEnrollmentSnapshot.MessageType, snapshot);
+            }
+
             if (status != null)
             {
-                if (status.RegistrationStatus == RegistrationStatuses.Approved &&
-                    status.CredentialStatus == CredentialStatuses.Active)
+                if (snapshot.IsAuthorized)
                 {
                     _logger.LogInformation("Device is APPROVED and credentials are ACTIVE!");
                     return true;
@@ -260,7 +324,13 @@ public class AgentWorkerService : BackgroundService
                 if (status.RegistrationStatus == RegistrationStatuses.Rejected ||
                     status.RegistrationStatus == RegistrationStatuses.Revoked)
                 {
-                    _logger.LogWarning("Device enrollment was {Status}. Polling paused.", status.RegistrationStatus);
+                    if (status.RegistrationStatus == RegistrationStatuses.Revoked && !revocationLockSent)
+                    {
+                        _currentJwtToken = null;
+                        await _ipcServer.BroadcastMessageAsync("LOCK", new { reason = "Device credential revoked" });
+                        revocationLockSent = true;
+                    }
+                    _logger.LogWarning("Device enrollment was {Status}. Checking again in 30 seconds.", status.RegistrationStatus);
                     await Task.Delay(30000, ct);
                     continue;
                 }
@@ -270,6 +340,7 @@ public class AgentWorkerService : BackgroundService
             else
             {
                 _logger.LogWarning("Unable to contact backend to verify approval status.");
+                await PublishConnectionStatusAsync(_hubConnection, AgentBackendConnectionState.Disconnected);
             }
 
             // Exponential backoff capped at 30 seconds
@@ -329,21 +400,52 @@ public class AgentWorkerService : BackgroundService
         if (_hubConnection != null && _hubConnection.State == HubConnectionState.Connected)
             return;
 
-        if (_hubConnection != null)
-        {
-            await _hubConnection.DisposeAsync();
-            _hubConnection = null;
-        }
+        await RetireConnectionAsync();
 
-        _hubConnection = new HubConnectionBuilder()
+        var connection = _connectionFactory?.Invoke() ?? new HubConnectionBuilder()
             .WithUrl(_configStore.Config.HubUrl, options =>
             {
                 options.AccessTokenProvider = () => Task.FromResult(_currentJwtToken);
             })
             .Build();
 
+        _hubConnection = connection;
+
+        async Task<bool> DeliverAckAsync(HubConnection activeConnection, CommandAckDto ack)
+        {
+            try
+            {
+                if (activeConnection.State == HubConnectionState.Connected)
+                {
+                    await activeConnection.InvokeAsync("AcknowledgeCommand", ack, ct);
+                    await _commandJournal.MarkAcknowledgedAsync(ack.CommandId);
+                    return true;
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "SignalR acknowledgement failed for {CommandId}", ack.CommandId);
+            }
+
+            try
+            {
+                if (_currentJwtToken is { } token && await _apiClient.AcknowledgeCommandAsync(ack, token, ct))
+                {
+                    await _commandJournal.MarkAcknowledgedAsync(ack.CommandId);
+                    return true;
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "HTTP acknowledgement failed for {CommandId}", ack.CommandId);
+            }
+
+            _logger.LogWarning("Acknowledgement could not be delivered for {CommandId}", ack.CommandId);
+            return false;
+        }
+
         // Register handlers for server-dispatched commands
-        _hubConnection.On<DeviceCommandDto>("ReceiveCommand", async cmd =>
+        async Task HandleCommandAsync(DeviceCommandDto cmd, Func<Task<CommandAckDto>> execute)
         {
             _logger.LogInformation("Received server command: {CommandType} (ID: {CommandId})", cmd.CommandType, cmd.CommandId);
             if (cmd.CommandId == Guid.Empty || cmd.DeviceId != _configStore.Config.BackendDeviceId)
@@ -354,120 +456,73 @@ public class AgentWorkerService : BackgroundService
             CommandAckDto ack;
             try
             {
-                ack = await _commandJournal.ExecuteOnceAsync(cmd, async () =>
-                {
-                if (!string.Equals(cmd.CommandType, CommandTypes.GetStatus, StringComparison.OrdinalIgnoreCase))
-                    return await _commandExecutor.ExecuteCommandAsync(cmd);
-                var result = new CommandAckDto { CommandId = cmd.CommandId, DeviceId = cmd.DeviceId, ExecutedAtUtc = DateTime.UtcNow };
-                try
-                {
-                    bool accepted = await SendHeartbeatAsync(_hubConnection, cmd.DeviceId, CancellationToken.None);
-                    result.Status = accepted ? "SUCCEEDED" : "FAILED";
-                    if (!accepted) result.ErrorMessage = "Server rejected the status report.";
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning(ex, "Status refresh failed for {CommandId}.", cmd.CommandId);
-                    result.Status = "FAILED";
-                    result.ErrorMessage = "Unable to send status to server.";
-                }
-                return result;
-                });
+                ack = await _commandJournal.ExecuteOnceAsync(cmd, execute);
             }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "Command journal failed; command {CommandId} will not be executed or acknowledged.", cmd.CommandId);
                 return;
             }
-            if (_hubConnection.State == HubConnectionState.Connected)
+            ack.ObservationEpoch ??= connection.ConnectionId;
+            await DeliverAckAsync(connection, ack);
+        }
+
+        async Task<CommandAckDto> ExecuteOrdinaryCommandAsync(DeviceCommandDto cmd)
+        {
+            if (!string.Equals(cmd.CommandType, CommandTypes.GetStatus, StringComparison.OrdinalIgnoreCase))
+                return await _commandExecutor.ExecuteCommandAsync(cmd);
+            var result = new CommandAckDto { CommandId = cmd.CommandId, DeviceId = cmd.DeviceId, ExecutedAtUtc = DateTime.UtcNow,
+                ResultPayload = BuildStatusObservation(cmd.DeviceId, connection) };
+            try
             {
-                await _hubConnection.InvokeAsync("AcknowledgeCommand", ack);
+                bool accepted = await SendHeartbeatAsync(connection, cmd.DeviceId, ct);
+                result.Status = accepted ? "SUCCEEDED" : "FAILED";
+                if (!accepted) result.ErrorMessage = "Server rejected the status report.";
             }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Status refresh failed for {CommandId}.", cmd.CommandId);
+                result.Status = "FAILED";
+                result.ErrorMessage = "Unable to send status to server.";
+            }
+            return result;
+        }
+
+        connection.On<DeviceCommandDto>("ReceiveCommand", async cmd =>
+        {
+            if (!string.Equals(cmd.CommandType, CommandTypes.Unlock, StringComparison.OrdinalIgnoreCase))
+            {
+                await HandleCommandAsync(cmd, () => ExecuteOrdinaryCommandAsync(cmd));
+                return;
+            }
+            // Take the same gate before entering the journal for both lock
+            // and unlock, so newer play can never be unlocked ahead of an
+            // old completion lock that is already executing on this Agent.
+            await _sessionGate.WaitAsync(ct);
+            try { await HandleCommandAsync(cmd, () => ExecuteOrdinaryCommandAsync(cmd)); }
+            finally { _sessionGate.Release(); }
+        });
+
+        connection.On<SessionCompletionLockDto>("ReceiveSessionCompletionLock", async cmd =>
+        {
+            var ack = await ExecuteCompletionLockAsync(connection, cmd, ct);
+            if (ack != null)
+                await DeliverAckAsync(connection, ack);
         });
 
         // Gaming Session lifecycle notifications
-        _hubConnection.On<ClientSessionNotificationDto>("SessionCreated", session => HandleSessionEventAsync(async () =>
-        {
-            _activeSessionId = session.SessionId;
-            _logger.LogInformation("Gaming Session Created for {Customer}.", session.CustomerName);
-            await _ipcServer.BroadcastMessageAsync("LOCK", new LockScreenTimeSyncPayload
-            {
-                SessionId = session.SessionId,
-                CustomerName = session.CustomerName,
-                RemainingSeconds = session.RemainingSeconds,
-                AllocatedDurationMinutes = session.AllocatedDurationMinutes,
-                SessionStatus = session.SessionStatus
-            });
-        }));
+        connection.On<ClientSessionNotificationDto>("SessionCreated", session => ReconcileNotificationAsync(connection, session, ct));
 
-        _hubConnection.On<ClientSessionNotificationDto>("SessionStarted", session => HandleSessionEventAsync(async () =>
-        {
-            _activeSessionId = session.SessionId;
-            _logger.LogInformation("Gaming Session Started! Customer: {Customer}, Duration: {Minutes}m",
-                session.CustomerName, session.AllocatedDurationMinutes);
-            await _ipcServer.BroadcastMessageAsync("UNLOCK", new LockScreenTimeSyncPayload
-            {
-                SessionId = session.SessionId,
-                CustomerName = session.CustomerName,
-                RemainingSeconds = session.RemainingSeconds,
-                AllocatedDurationMinutes = session.AllocatedDurationMinutes,
-                SessionStatus = session.SessionStatus
-            });
-        }));
+        connection.On<ClientSessionNotificationDto>("SessionStarted", session => ReconcileNotificationAsync(connection, session, ct));
 
-        _hubConnection.On<ClientSessionNotificationDto>("SessionUpdated", session => HandleSessionEventAsync(async () =>
-        {
-            _activeSessionId = session.SessionId;
-            _logger.LogDebug("Session timer update: {Remaining}s remaining.", session.RemainingSeconds);
-            await _ipcServer.BroadcastMessageAsync("TIMESYNC", new LockScreenTimeSyncPayload
-            {
-                SessionId = session.SessionId,
-                CustomerName = session.CustomerName,
-                RemainingSeconds = session.RemainingSeconds,
-                AllocatedDurationMinutes = session.AllocatedDurationMinutes,
-                SessionStatus = session.SessionStatus
-            });
-        }));
+        connection.On<ClientSessionNotificationDto>("SessionUpdated", session => ReconcileNotificationAsync(connection, session, ct));
 
-        _hubConnection.On<ClientSessionNotificationDto>("SessionPaused", session => HandleSessionEventAsync(async () =>
-        {
-            _logger.LogInformation("Gaming Session Paused.");
-            await _ipcServer.BroadcastMessageAsync("PAUSE", new LockScreenTimeSyncPayload
-            {
-                SessionId = session.SessionId,
-                CustomerName = session.CustomerName,
-                RemainingSeconds = session.RemainingSeconds,
-                AllocatedDurationMinutes = session.AllocatedDurationMinutes,
-                SessionStatus = session.SessionStatus
-            });
-        }));
+        connection.On<ClientSessionNotificationDto>("SessionPaused", session => ReconcileNotificationAsync(connection, session, ct));
 
-        _hubConnection.On<ClientSessionNotificationDto>("SessionResumed", session => HandleSessionEventAsync(async () =>
-        {
-            _logger.LogInformation("Gaming Session Resumed.");
-            await _ipcServer.BroadcastMessageAsync("RESUME", new LockScreenTimeSyncPayload
-            {
-                SessionId = session.SessionId,
-                CustomerName = session.CustomerName,
-                RemainingSeconds = session.RemainingSeconds,
-                AllocatedDurationMinutes = session.AllocatedDurationMinutes,
-                SessionStatus = session.SessionStatus
-            });
-        }));
+        connection.On<ClientSessionNotificationDto>("SessionResumed", session => ReconcileNotificationAsync(connection, session, ct));
 
-        _hubConnection.On<ClientSessionEndedNotificationDto>("SessionExpired", session => HandleSessionEventAsync(async () =>
-        {
-            _activeSessionId = Guid.Empty;
-            _logger.LogInformation("Gaming Session Expired! Locking station.");
-            await _ipcServer.BroadcastMessageAsync("LOCK", new { reason = session.Reason });
-        }));
-
-        _hubConnection.On<ClientSessionEndedNotificationDto>("SessionEnded", session => HandleSessionEventAsync(async () =>
-        {
-            _activeSessionId = Guid.Empty;
-            _logger.LogInformation("Gaming Session Completed! Reason: {Reason}", session.Reason);
-            await _ipcServer.BroadcastMessageAsync("LOCK", new { reason = session.Reason });
-        }));
+        connection.On<ClientSessionEndedNotificationDto>("SessionExpired", session => ReconcileEndedNotificationAsync(connection, session, ct));
+        connection.On<ClientSessionEndedNotificationDto>("SessionEnded", session => ReconcileEndedNotificationAsync(connection, session, ct));
 
         _hubConnection.On<ExtensionReviewNotificationDto>("ExtensionReviewed", async result =>
         {
@@ -477,12 +532,31 @@ public class AgentWorkerService : BackgroundService
 
         _hubConnection.On<System.Text.Json.JsonElement>("DeviceMaintenanceChanged", payload => HandleSessionEventAsync(async () =>
         {
+            if (payload.TryGetProperty("timestamp", out var timestamp) &&
+                timestamp.ValueKind == System.Text.Json.JsonValueKind.String &&
+                timestamp.TryGetDateTimeOffset(out var receivedAt))
+            {
+                if (receivedAt <= _lastMaintenanceNotificationAt)
+                    return;
+                _lastMaintenanceNotificationAt = receivedAt;
+            }
+
             bool isMaintenance = payload.TryGetProperty("isMaintenance", out var maintProp) && maintProp.ValueKind == System.Text.Json.JsonValueKind.True;
             string reason = payload.TryGetProperty("reason", out var reasonProp) ? (reasonProp.GetString() ?? "Station under maintenance") : "Station under maintenance";
             _logger.LogInformation("DeviceMaintenanceChanged received: isMaintenance={IsMaintenance}, reason={Reason}", isMaintenance, reason);
             if (isMaintenance && _activeSessionId == Guid.Empty)
             {
                 await _ipcServer.BroadcastMessageAsync("LOCK", new { reason });
+            }
+        }));
+
+        connection.On<System.Text.Json.JsonElement>("PlayerMessage", payload => HandleSessionEventAsync(async () =>
+        {
+            string message = payload.TryGetProperty("message", out var msgProp) ? (msgProp.GetString() ?? string.Empty) : string.Empty;
+            if (!string.IsNullOrWhiteSpace(message))
+            {
+                _logger.LogInformation("Forwarding admin PlayerMessage to LockScreen companion.");
+                await _ipcServer.BroadcastMessageAsync("PLAYER_MESSAGE", new { message });
             }
         }));
 
@@ -495,28 +569,355 @@ public class AgentWorkerService : BackgroundService
                 await _hubConnection.StopAsync();
         });
 
-        _hubConnection.On("RequestHeartbeat", async () =>
+        async Task<bool> SendRequestedHeartbeatAsync()
         {
-            if (_configStore.Config.BackendDeviceId.HasValue)
-            {
-                if (_hubConnection.State == HubConnectionState.Connected)
-                {
-                    if (!await SendHeartbeatAsync(_hubConnection, _configStore.Config.BackendDeviceId.Value, CancellationToken.None))
-                        _logger.LogWarning("Server rejected requested heartbeat.");
-                }
-            }
+            if (_configStore.Config.BackendDeviceId is not Guid deviceId ||
+                connection.State != HubConnectionState.Connected)
+                return false;
+
+            return await SendHeartbeatAsync(connection, deviceId, ct);
+        }
+
+        connection.On("RequestHeartbeat", async () =>
+        {
+            if (!await SendRequestedHeartbeatAsync())
+                _logger.LogWarning("Server rejected requested heartbeat.");
         });
 
-        _hubConnection.Closed += async error =>
+        connection.Reconnecting += _ => PublishConnectionStatusAsync(connection);
+        connection.Closed += error =>
         {
+            if (_maintenance is { } maintenance) maintenance.AdminLinkConnected = false;
             _logger.LogWarning("SignalR connection closed: {Error}", error?.Message);
-            await Task.CompletedTask;
+            return PublishConnectionStatusAsync(connection);
+        };
+        connection.Reconnected += connectionId =>
+        {
+            _logger.LogInformation("SignalR reconnected! ConnectionId: {Id}", connectionId);
+            return PublishConnectionStatusAsync(connection);
+        };
+        _hubConnection.Reconnecting += _ =>
+        {
+            if (_maintenance is { } maintenance) maintenance.AdminLinkConnected = false;
+            return Task.CompletedTask;
         };
 
-        await _hubConnection.StartAsync(ct);
+        await PublishConnectionStatusAsync(connection, AgentBackendConnectionState.Connecting);
+        try
+        {
+            await connection.StartAsync(ct);
+        }
+        catch
+        {
+            await PublishConnectionStatusAsync(connection);
+            throw;
+        }
+        await PublishConnectionStatusAsync(connection);
         _logger.LogInformation("SignalR connected to {HubUrl}! State: ONLINE.", _configStore.Config.HubUrl);
-        await RecoverSessionAsync(_hubConnection, ct);
-        await RequestCommandReplayAsync(_hubConnection, ct);
+        await RecoverSessionAsync(connection, ct);
+        await ReplayPendingAcknowledgementsAsync(connection, ct);
+        await RequestCommandReplayAsync(connection, ct);
+    }
+
+    internal async Task ReplayPendingAcknowledgementsAsync(HubConnection connection, CancellationToken ct)
+    {
+        if (_configStore.Config.BackendDeviceId is not Guid backendDeviceId || backendDeviceId == Guid.Empty)
+            return;
+
+        try
+        {
+            var pending = await _commandJournal.GetPendingAcknowledgementsAsync(backendDeviceId);
+            foreach (var entry in pending)
+            {
+                if (ct.IsCancellationRequested || connection.State != HubConnectionState.Connected)
+                    break;
+
+                CommandAckDto? ack = entry.Result;
+                if (entry.SessionId is Guid sessionId && sessionId != Guid.Empty && entry.DeviceRevision is long rev && rev > 0)
+                {
+                    var dto = new SessionCompletionLockDto
+                    {
+                        CommandId = entry.CommandId,
+                        DeviceId = entry.DeviceId,
+                        CommandType = entry.CommandType,
+                        Reason = entry.Reason,
+                        ExpiresAtUtc = entry.ExpiresAtUtc,
+                        SessionId = sessionId,
+                        DeviceRevision = rev,
+                        SessionRevision = entry.SessionRevision
+                    };
+                    if (ack == null || ack.Status is "FAILED" or "UNKNOWN")
+                    {
+                        ack = await ExecuteCompletionLockAsync(connection, dto, ct);
+                    }
+                    else
+                    {
+                        // Re-verify against current authoritative snapshot before replaying a prior result.
+                        ack = await RevalidateCompletionAckAsync(connection, dto, ack, ct);
+                    }
+                }
+                else if (ack == null)
+                {
+                    // Non-completion interrupted command: ExecuteOnceAsync preserves UNKNOWN without re-execution.
+                    ack = await _commandJournal.ExecuteOnceAsync(new DeviceCommandDto
+                    {
+                        CommandId = entry.CommandId, DeviceId = entry.DeviceId,
+                        CommandType = entry.CommandType, Reason = entry.Reason, ExpiresAtUtc = entry.ExpiresAtUtc
+                    }, () => Task.FromResult(new CommandAckDto
+                    {
+                        CommandId = entry.CommandId, DeviceId = entry.DeviceId, Status = "UNKNOWN"
+                    }));
+                }
+
+                if (ack == null) continue;
+                ack.ObservationEpoch ??= connection.ConnectionId;
+                try
+                {
+                    await connection.InvokeAsync("AcknowledgeCommand", ack, ct);
+                    await _commandJournal.MarkAcknowledgedAsync(ack.CommandId);
+                }
+                catch (Exception ex) when (!ct.IsCancellationRequested)
+                {
+                    _logger.LogDebug(ex, "Pending acknowledgement replay failed over SignalR for {CommandId}", ack.CommandId);
+                    if (_currentJwtToken is { } token && await _apiClient.AcknowledgeCommandAsync(ack, token, ct))
+                        await _commandJournal.MarkAcknowledgedAsync(ack.CommandId);
+                }
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Could not replay pending command acknowledgements.");
+        }
+    }
+
+    internal async Task<CommandAckDto?> ExecuteCompletionLockAsync(HubConnection connection, SessionCompletionLockDto cmd, CancellationToken ct)
+    {
+        if (cmd.CommandId == Guid.Empty || cmd.DeviceId != _configStore.Config.BackendDeviceId ||
+            cmd.SessionId == Guid.Empty || cmd.CommandType != CommandTypes.Lock || cmd.DeviceRevision <= 0)
+            return null;
+
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(8));
+        try
+        {
+            await _orderedQueryGate.WaitAsync(timeout.Token);
+            try
+            {
+                await _sessionGate.WaitAsync(timeout.Token);
+                try
+                {
+                    if (!ReferenceEquals(connection, _hubConnection)) return null;
+                    var preEventVersion = Interlocked.Read(ref _sessionEventVersion);
+                    var snapshot = await connection.InvokeAsync<OrderedSessionSnapshotDto>("GetOrderedSessionSnapshot", timeout.Token);
+                    if (snapshot is null || snapshot.TemporarilyUnavailable || snapshot.DeviceId != cmd.DeviceId)
+                        return null; // Retry later without journaling or locking.
+
+                    var localId = _identityManager.Identity.LocalDeviceId;
+                    if (localId == Guid.Empty) return null;
+                    if (!_orderingLoaded)
+                    {
+                        _ordering = _orderingStore.Load(localId, cmd.DeviceId);
+                        _orderingLoaded = true;
+                    }
+
+                    if (!IsOrderingCompatible(_ordering, snapshot))
+                    {
+                        return await _commandJournal.ExecuteCompletionLockOnceAsync(cmd, () => Task.FromResult(BuildCompletionAck(
+                            cmd, connection.ConnectionId, "REJECTED",
+                            _ipcServer.GetObservation(),
+                            "Ordered snapshot rejected as older than the local ordering watermark.")));
+                    }
+
+                    if (!CanApplyCompletionLock(cmd, snapshot))
+                    {
+                        return await _commandJournal.ExecuteCompletionLockOnceAsync(cmd, () => Task.FromResult(BuildCompletionAck(
+                            cmd, connection.ConnectionId, "CANCELLED",
+                            _ipcServer.GetObservation(),
+                            "Superseded by a newer session or device assignment.")));
+                    }
+
+                    var leaseUntil = _maintenance?.ExpiresAtUtc;
+                    if (leaseUntil is not null && leaseUntil > DateTimeOffset.UtcNow)
+                    {
+                        return await _commandJournal.ExecuteCompletionLockOnceAsync(cmd, () => Task.FromResult(BuildCompletionAck(
+                            cmd, connection.ConnectionId, "REJECTED",
+                            _ipcServer.GetObservation(),
+                            "Maintenance mode active; completion lock rejected.")));
+                    }
+
+                    return await _commandJournal.ExecuteCompletionLockOnceAsync(cmd, async () =>
+                    {
+                        if (preEventVersion != Interlocked.Read(ref _sessionEventVersion))
+                        {
+                            var raceSnapshot = await connection.InvokeAsync<OrderedSessionSnapshotDto>("GetOrderedSessionSnapshot", timeout.Token);
+                            if (raceSnapshot != null && !raceSnapshot.TemporarilyUnavailable && raceSnapshot.DeviceId == cmd.DeviceId &&
+                                !CanApplyCompletionLock(cmd, raceSnapshot))
+                            {
+                                return BuildCompletionAck(cmd, connection.ConnectionId, "CANCELLED",
+                                    _ipcServer.GetObservation(), "Superseded by a newer session notification prior to lock IPC.");
+                            }
+                        }
+
+                        var outcome = await _ipcServer.RequestCompletionLockAsync(
+                            cmd.Reason ?? "Session completed", TimeSpan.FromSeconds(5), timeout.Token);
+
+                        // Re-check ordered snapshot after IPC lock to ensure a newer
+                        // session did not commit while IPC execution was in flight.
+                        var postSnapshot = await connection.InvokeAsync<OrderedSessionSnapshotDto>("GetOrderedSessionSnapshot", timeout.Token);
+                        if (postSnapshot != null && !postSnapshot.TemporarilyUnavailable && postSnapshot.DeviceId == cmd.DeviceId &&
+                            !CanApplyCompletionLock(cmd, postSnapshot))
+                        {
+                            if (IsOrderingCompatible(_ordering, postSnapshot) && postSnapshot.Session is { } newer)
+                            {
+                                var updated = new LockScreen.SessionOrderingStore.Snapshot(1, localId, cmd.DeviceId,
+                                    postSnapshot.DeviceRevision, newer.SessionId, postSnapshot.SessionRevision, newer.SessionStatus);
+                                if (updated != _ordering) _orderingStore.Save(updated);
+                                _ordering = updated;
+                                _activeSessionId = newer.SessionId;
+                                UpdateSessionObservation(newer);
+                                var unlockAction = GetRecoveryAction(newer);
+                                await _ipcServer.BroadcastMessageAsync(unlockAction, new LockScreenTimeSyncPayload
+                                {
+                                    SessionId = newer.SessionId, CustomerName = newer.CustomerName,
+                                    RemainingSeconds = newer.RemainingSeconds, AllocatedDurationMinutes = newer.AllocatedDurationMinutes,
+                                    SessionStatus = newer.SessionStatus,
+                                    MayClearAdministrativeLock = unlockAction is "UNLOCK" or "RESUME"
+                                });
+                            }
+                            return BuildCompletionAck(cmd, connection.ConnectionId, "CANCELLED",
+                                outcome.Observation ?? _ipcServer.GetObservation(),
+                                "Superseded by a newer session during lock execution.");
+                        }
+
+                        _activeSessionId = Guid.Empty;
+                        _activeSessionStatus = "NONE";
+                        _activeSessionEndUtc = null;
+                        var idleRecord = new LockScreen.SessionOrderingStore.Snapshot(1, localId, cmd.DeviceId,
+                            snapshot.DeviceRevision, null, snapshot.SessionRevision, "IDLE");
+                        if (idleRecord != _ordering) _orderingStore.Save(idleRecord);
+                        _ordering = idleRecord;
+
+                        var observation = outcome.Observation ?? _ipcServer.GetObservation();
+                        var observedState = observation.State?.Trim().ToUpperInvariant() ?? "UNKNOWN";
+                        if (!outcome.Accepted)
+                        {
+                            return BuildCompletionAck(cmd, connection.ConnectionId, "FAILED", observation,
+                                "LockScreen IPC did not confirm completion lock; retry is scheduled.", recoverable: true);
+                        }
+
+                        if (!observation.CompanionConnected || !observation.OverlayVerified || observedState != "LOCKED")
+                        {
+                            return BuildCompletionAck(cmd, connection.ConnectionId, "UNKNOWN", observation with { State = "UNKNOWN" },
+                                "LockScreen accepted the lock request, but verified overlay lock state could not be confirmed.");
+                        }
+
+                        return BuildCompletionAck(cmd, connection.ConnectionId, "SUCCEEDED", observation, null);
+                    });
+                }
+                finally { _sessionGate.Release(); }
+            }
+            finally { _orderedQueryGate.Release(); }
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            _logger.LogWarning(ex, "Could not verify the current session for completion lock {CommandId}.", cmd.CommandId);
+            return null;
+        }
+    }
+
+    private async Task<CommandAckDto?> RevalidateCompletionAckAsync(
+        HubConnection connection, SessionCompletionLockDto cmd, CommandAckDto priorAck, CancellationToken ct)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(8));
+        await _orderedQueryGate.WaitAsync(timeout.Token);
+        try
+        {
+            await _sessionGate.WaitAsync(timeout.Token);
+            try
+            {
+                var snapshot = await connection.InvokeAsync<OrderedSessionSnapshotDto>("GetOrderedSessionSnapshot", timeout.Token);
+                if (snapshot is null || snapshot.TemporarilyUnavailable || snapshot.DeviceId != cmd.DeviceId)
+                    return null;
+                if (!CanApplyCompletionLock(cmd, snapshot))
+                {
+                    return BuildCompletionAck(cmd, connection.ConnectionId, "CANCELLED",
+                        _ipcServer.GetObservation(), "Superseded by a newer session before acknowledgement replay.");
+                }
+                var liveObservation = _ipcServer.GetObservation();
+                var liveState = liveObservation.State?.Trim().ToUpperInvariant() ?? "UNKNOWN";
+                if (priorAck.Status == "SUCCEEDED" && (!liveObservation.CompanionConnected || !liveObservation.OverlayVerified || liveState != "LOCKED"))
+                {
+                    return BuildCompletionAck(cmd, connection.ConnectionId, "UNKNOWN",
+                        liveObservation with { State = "UNKNOWN" },
+                        "Previous lock confirmation could not be re-verified on live companion reconnect.");
+                }
+
+                var replayedObservedState = priorAck.Status == "SUCCEEDED" ? "LOCKED" : priorAck.ObservedKioskState;
+                var replayedObservedAt = priorAck.Status == "SUCCEEDED" ? liveObservation.ObservedAtUtc : priorAck.ObservedAtUtc;
+                return new CommandAckDto
+                {
+                    CommandId = priorAck.CommandId,
+                    DeviceId = priorAck.DeviceId,
+                    SessionId = cmd.SessionId,
+                    DeviceRevision = cmd.DeviceRevision,
+                    SessionRevision = cmd.SessionRevision,
+                    ObservationEpoch = connection.ConnectionId,
+                    ObservedKioskState = replayedObservedState,
+                    ObservedAtUtc = replayedObservedAt,
+                    Status = priorAck.Status,
+                    ErrorMessage = priorAck.ErrorMessage,
+                    ResultPayload = priorAck.ResultPayload,
+                    ExecutedAtUtc = priorAck.ExecutedAtUtc
+                };
+            }
+            finally { _sessionGate.Release(); }
+        }
+        finally { _orderedQueryGate.Release(); }
+    }
+
+    private static CommandAckDto BuildCompletionAck(
+        SessionCompletionLockDto cmd,
+        string? connectionId,
+        string status,
+        LockScreenObservationSnapshot observation,
+        string? errorMessage,
+        bool recoverable = false)
+    {
+        var observedState = observation.State?.Trim().ToUpperInvariant() ?? "UNKNOWN";
+        var observedAt = observation.ObservedAtUtc == default ? DateTime.UtcNow : observation.ObservedAtUtc;
+        var payload = System.Text.Json.JsonSerializer.Serialize(new
+        {
+            commandId = cmd.CommandId,
+            sessionId = cmd.SessionId,
+            deviceRevision = cmd.DeviceRevision,
+            sessionRevision = cmd.SessionRevision,
+            observationEpoch = connectionId,
+            observedKioskState = observedState,
+            observedAtUtc = observedAt,
+            companionConnected = observation.CompanionConnected,
+            overlayVerified = observation.OverlayVerified,
+            observationSource = observation.Source ?? "LOCKSCREEN_IPC",
+            physicalAcceptance = false,
+            recoverable
+        });
+
+        return new CommandAckDto
+        {
+            CommandId = cmd.CommandId,
+            DeviceId = cmd.DeviceId,
+            SessionId = cmd.SessionId,
+            DeviceRevision = cmd.DeviceRevision,
+            SessionRevision = cmd.SessionRevision,
+            ObservationEpoch = connectionId,
+            ObservedKioskState = observedState,
+            ObservedAtUtc = observedAt,
+            Status = status,
+            ErrorMessage = errorMessage,
+            ResultPayload = payload,
+            ExecutedAtUtc = DateTime.UtcNow
+        };
     }
 
     private async Task RequestCommandReplayAsync(HubConnection connection, CancellationToken ct)
@@ -526,33 +927,93 @@ public class AgentWorkerService : BackgroundService
         catch (Exception ex) { _logger.LogWarning(ex, "Could not request outstanding commands."); }
     }
 
+    private async Task ReconcileNotificationAsync(HubConnection connection, ClientSessionNotificationDto? notification, CancellationToken ct)
+    {
+        if (!ShouldReconcileNotification(_configStore.Config.BackendDeviceId, notification) ||
+            !ReferenceEquals(connection, _hubConnection)) return;
+        Interlocked.Increment(ref _sessionEventVersion);
+        await RecoverSessionAsync(connection, ct);
+    }
+
+    private async Task ReconcileEndedNotificationAsync(HubConnection connection, ClientSessionEndedNotificationDto? notification, CancellationToken ct)
+    {
+        if (notification == null || notification.SessionId == Guid.Empty ||
+            notification.DeviceId != _configStore.Config.BackendDeviceId || !ReferenceEquals(connection, _hubConnection)) return;
+        Interlocked.Increment(ref _sessionEventVersion);
+        await RecoverSessionAsync(connection, ct);
+    }
+
+    internal static bool ShouldReconcileNotification(Guid? deviceId, ClientSessionNotificationDto? notification) =>
+        deviceId is Guid expected && expected != Guid.Empty && notification != null &&
+        notification.DeviceId == expected && notification.SessionId != Guid.Empty;
+
     private async Task RecoverSessionAsync(HubConnection connection, CancellationToken ct)
     {
+        await _orderedQueryGate.WaitAsync(ct);
         var version = Interlocked.Read(ref _sessionEventVersion);
         try
         {
-            var session = await connection.InvokeAsync<ClientSessionNotificationDto?>("GetCurrentSession", ct);
+            var started = System.Diagnostics.Stopwatch.GetTimestamp();
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(10));
+            OrderedSessionSnapshotDto snapshot;
+            try { snapshot = await connection.InvokeAsync<OrderedSessionSnapshotDto>("GetOrderedSessionSnapshot", timeout.Token); }
+            catch (Exception ex) when (ex is not HubException and not OperationCanceledException &&
+                connection.State != HubConnectionState.Connected && !ct.IsCancellationRequested)
+            { throw new SessionQueryUnavailableException(); }
+            if (_snapshotReceived is { } barrier) await barrier(snapshot, ct);
+            var elapsedSeconds = (int)Math.Ceiling(System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds);
             await _sessionGate.WaitAsync(ct);
             try
             {
-            if (version != Interlocked.Read(ref _sessionEventVersion)) return;
-            if (session != null && session.DeviceId != _configStore.Config.BackendDeviceId)
-                throw new InvalidOperationException("Server returned a session for a different device.");
+            if (!ReferenceEquals(connection, _hubConnection) || version != Interlocked.Read(ref _sessionEventVersion)) return;
+            var backendId = _configStore.Config.BackendDeviceId;
+            var localId = _identityManager.Identity.LocalDeviceId;
+            if (snapshot == null || backendId is not Guid expected || expected == Guid.Empty || localId == Guid.Empty ||
+                snapshot.DeviceId != expected || snapshot.DeviceRevision < 0 || snapshot.SessionRevision < 0 ||
+                (snapshot.Session != null && (snapshot.Session.DeviceId != expected || snapshot.Session.SessionId == Guid.Empty ||
+                    snapshot.SessionRevision == 0 || snapshot.Session.SessionStatus is not ("ACTIVE" or "PAUSED"))))
+                throw new InvalidDataException("Invalid ordered session snapshot.");
+            if (snapshot.TemporarilyUnavailable) throw new SessionQueryUnavailableException();
+            if (!_orderingLoaded)
+            {
+                _ordering = _orderingStore.Load(localId, expected);
+                _orderingLoaded = true;
+            }
+            var session = snapshot.Session;
+            var state = session?.SessionStatus ?? "IDLE";
+            if (!IsOrderingCompatible(_ordering, snapshot))
+                throw new InvalidDataException("The server session snapshot is older than the protected ordering record.");
+            var record = new LockScreen.SessionOrderingStore.Snapshot(1, localId, expected, snapshot.DeviceRevision,
+                session?.SessionId, snapshot.SessionRevision, state);
+            if (record != _ordering) _orderingStore.Save(record);
+            _ordering = record;
+            if (session is { SessionStatus: "ACTIVE" }) session.RemainingSeconds = Math.Max(0, session.RemainingSeconds - elapsedSeconds);
 
             var action = GetRecoveryAction(session);
             if (action == "LOCK")
             {
                 _activeSessionId = session?.SessionStatus == SessionStatuses.Created ? session.SessionId : Guid.Empty;
+                _activeSessionStatus = session?.SessionStatus ?? "NONE";
+                _activeSessionEndUtc = null;
                 await _ipcServer.BroadcastMessageAsync(action, new { reason = "No active session" });
                 return;
             }
 
-            _activeSessionId = session!.SessionId;
+            // Repeated snapshots of the same active session are timer updates,
+            // not new unlocks that may reset the existing monotonic deadline.
+            var repeatedActive = _activeSessionId == session!.SessionId &&
+                _activeSessionStatus == SessionStatuses.Active && action == "UNLOCK" &&
+                await _ipcServer.HasTrustedSessionAsync(session.SessionId, ct);
+            if (repeatedActive) action = "TIMESYNC";
+            _activeSessionId = session.SessionId;
+            UpdateSessionObservation(session);
             await _ipcServer.BroadcastMessageAsync(action, new LockScreenTimeSyncPayload
             {
                 SessionId = session.SessionId, CustomerName = session.CustomerName,
                 RemainingSeconds = session.RemainingSeconds, AllocatedDurationMinutes = session.AllocatedDurationMinutes,
-                SessionStatus = session.SessionStatus
+                SessionStatus = session.SessionStatus,
+                MayClearAdministrativeLock = action is "UNLOCK" or "RESUME"
             });
             }
             finally { _sessionGate.Release(); }
@@ -564,15 +1025,31 @@ public class AgentWorkerService : BackgroundService
             await _sessionGate.WaitAsync(ct);
             try
             {
-                if (version == Interlocked.Read(ref _sessionEventVersion))
+                if (ReferenceEquals(connection, _hubConnection) && version == Interlocked.Read(ref _sessionEventVersion))
                 {
-                    _activeSessionId = Guid.Empty;
-                    await _ipcServer.BroadcastMessageAsync("LOCK", new { reason = "Session state unavailable" });
+                    // A transport interruption must not terminate an already
+                    // trusted paid session. Do not reuse this path for an
+                    // explicit authorization or identity error.
+                    var transportFailure = CanRetainTrustedSessionAfterRecoveryError(ex, connection.State);
+                    if (!transportFailure || !await _ipcServer.HasTrustedSessionAsync(_activeSessionId, ct))
+                    {
+                        _activeSessionId = Guid.Empty;
+                        await _ipcServer.BroadcastMessageAsync("LOCK", new { reason = "Session state unavailable" });
+                    }
                 }
             }
             finally { _sessionGate.Release(); }
         }
+        finally { _orderedQueryGate.Release(); }
     }
+
+    internal static bool CanRetainTrustedSessionAfterRecoveryError(Exception error, HubConnectionState state)
+    {
+        if (error is HubException) return false;
+        return error is SessionQueryUnavailableException or OperationCanceledException;
+    }
+
+    internal sealed class SessionQueryUnavailableException : Exception { }
 
     private async Task HandleSessionEventAsync(Func<Task> apply)
     {
@@ -582,6 +1059,28 @@ public class AgentWorkerService : BackgroundService
         finally { _sessionGate.Release(); }
     }
 
+    internal static bool CanApplyCompletionLock(SessionCompletionLockDto command, OrderedSessionSnapshotDto snapshot) =>
+        command.SessionId != Guid.Empty && command.DeviceId == snapshot.DeviceId && !snapshot.TemporarilyUnavailable &&
+        command.DeviceRevision > 0 && command.DeviceRevision == snapshot.DeviceRevision && snapshot.Session is null;
+
+    internal static bool IsOrderingCompatible(LockScreen.SessionOrderingStore.Snapshot? previous, OrderedSessionSnapshotDto current)
+    {
+        if (previous == null) return true;
+        var id = current.Session?.SessionId;
+        var state = current.Session?.SessionStatus ?? "IDLE";
+        if (current.DeviceRevision < previous.DeviceRevision) return false;
+        if (id.HasValue && id == previous.SessionId && current.SessionRevision < previous.SessionRevision) return false;
+        return current.DeviceRevision != previous.DeviceRevision ||
+            (id == previous.SessionId && state == previous.State && current.SessionRevision == previous.SessionRevision);
+    }
+
+    private void RememberEndedSession(Guid sessionId)
+    {
+        if (!_endedSessions.Add(sessionId)) return;
+        _endedSessionOrder.Enqueue(sessionId);
+        if (_endedSessionOrder.Count > 256) _endedSessions.Remove(_endedSessionOrder.Dequeue());
+    }
+
     public static string GetRecoveryAction(ClientSessionNotificationDto? session) => session?.SessionStatus switch
     {
         SessionStatuses.Active when session.RemainingSeconds > 0 => "UNLOCK",
@@ -589,10 +1088,68 @@ public class AgentWorkerService : BackgroundService
         _ => "LOCK"
     };
 
+    internal static bool ShouldApplySessionEnd(Guid currentSessionId, Guid? configuredDeviceId, ClientSessionEndedNotificationDto? notification) =>
+        notification != null && configuredDeviceId is Guid deviceId && deviceId != Guid.Empty &&
+        notification.DeviceId == deviceId && notification.SessionId != Guid.Empty &&
+        (currentSessionId == Guid.Empty || notification.SessionId == currentSessionId);
+
+    internal static bool ShouldApplySessionNotification(Guid currentSessionId, Guid? configuredDeviceId, ClientSessionNotificationDto? notification) =>
+        notification != null && configuredDeviceId is Guid deviceId && deviceId != Guid.Empty &&
+        notification.DeviceId == deviceId && notification.SessionId != Guid.Empty &&
+        (currentSessionId == Guid.Empty || notification.SessionId == currentSessionId);
+
+    private async Task PublishConnectionStatusAsync(HubConnection? source, AgentBackendConnectionState? state = null)
+    {
+        await _connectionStatusGate.WaitAsync();
+        try
+        {
+            if (!ReferenceEquals(source, _hubConnection)) return;
+            var current = state ?? source?.State switch
+            {
+                HubConnectionState.Connecting => AgentBackendConnectionState.Connecting,
+                HubConnectionState.Connected => AgentBackendConnectionState.Connected,
+                HubConnectionState.Reconnecting => AgentBackendConnectionState.Reconnecting,
+                _ => AgentBackendConnectionState.Disconnected
+            };
+            if (current == _backendConnectionState) return;
+
+            await _ipcServer.BroadcastMessageAsync(AgentBackendConnectionSnapshot.MessageType,
+                new AgentBackendConnectionSnapshot(current));
+            _backendConnectionState = current;
+        }
+        finally
+        {
+            _connectionStatusGate.Release();
+        }
+    }
+
+    private async Task RetireConnectionAsync()
+    {
+        HubConnection? connection;
+        await _connectionStatusGate.WaitAsync();
+        try
+        {
+            connection = _hubConnection;
+            _hubConnection = null;
+        }
+        finally
+        {
+            _connectionStatusGate.Release();
+        }
+
+        if (connection != null) await connection.DisposeAsync();
+    }
+
     private async Task RunHeartbeatLoopAsync(Guid backendDeviceId, CancellationToken ct)
     {
-        while (!ct.IsCancellationRequested && _hubConnection?.State == HubConnectionState.Connected)
+        while (!ct.IsCancellationRequested && _hubConnection?.State is HubConnectionState.Connected or HubConnectionState.Reconnecting)
         {
+            if (_hubConnection.State == HubConnectionState.Reconnecting)
+            {
+                await Task.Delay(250, ct);
+                continue;
+            }
+
             // Token renewal check
             if (DateTime.UtcNow.AddSeconds(_configStore.Config.TokenRefreshMarginSeconds) >= _tokenExpiresAtUtc)
             {
@@ -608,19 +1165,45 @@ public class AgentWorkerService : BackgroundService
                     _logger.LogWarning("Server rejected heartbeat; reconnecting.");
                     break;
                 }
+                // Notifications are hints and may be lost. Poll the current
+                // ordered state so a committed end/transfer is reconciled even
+                // when its notification was not delivered.
+                await RecoverSessionAsync(_hubConnection, ct);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (Exception ex)
             {
                 _logger.LogWarning("Failed to send heartbeat over SignalR: {Message}", ex.Message);
-                break; // Break to reconnect
+                if (_hubConnection.State == HubConnectionState.Connected) break;
             }
+
+            if (_maintenance is { } maintenance)
+                await SyncMaintenanceAuditAsync(_hubConnection, maintenance, ct);
 
             int baseIntervalMs = Math.Max(1000, _configStore.Config.HeartbeatIntervalSeconds * 1000);
             // Introduce jitter (+/- 500ms) to prevent LAN-wide micro-thundering-herd synchronization
             int jitterMs = Random.Shared.Next(-500, 501);
             int intervalMs = Math.Max(1000, baseIntervalMs + jitterMs);
             await Task.Delay(intervalMs, ct);
+        }
+        if (_maintenance is { } disconnected)
+            disconnected.AdminLinkConnected = false;
+    }
+
+    private async Task SyncMaintenanceAuditAsync(HubConnection connection, MaintenanceAccess maintenance, CancellationToken ct)
+    {
+        try
+        {
+            var pending = maintenance.PendingEvents().Take(12).ToArray();
+            using var sync = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            sync.CancelAfter(TimeSpan.FromSeconds(4));
+            maintenance.AdminLinkConnected = await connection.InvokeAsync<bool>("SyncMaintenanceAudit", pending, sync.Token);
+            foreach (var entry in pending) maintenance.Acknowledge(entry.EventId);
+        }
+        catch (Exception) when (!ct.IsCancellationRequested)
+        {
+            maintenance.AdminLinkConnected = false;
+            _logger.LogDebug("Maintenance audit synchronization will retry.");
         }
     }
 
@@ -637,23 +1220,71 @@ public class AgentWorkerService : BackgroundService
                 _heartbeatSequence = 0;
             }
             var heartbeat = _hardwareMonitor.CollectTelemetry(deviceId, AgentVersion);
+            heartbeat.MaintenanceExpiresAtUtc = _maintenance?.ExpiresAtUtc;
             heartbeat.ConnectionId = connectionId;
             heartbeat.SequenceNumber = checked(++_heartbeatSequence);
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(TimeSpan.FromSeconds(10));
             var ack = await connection.InvokeAsync<HeartbeatAckDto>("SendHeartbeat", heartbeat, timeout.Token);
-            return ack.Accepted && ack.SequenceNumber == heartbeat.SequenceNumber;
+            if (IsAcceptedHeartbeat(heartbeat.SequenceNumber, ack))
+            {
+                try { await connection.InvokeAsync("ReportKioskState", _ipcServer.GetObservation().State, timeout.Token); }
+                catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+                { _logger.LogWarning("Unable to report current LockScreen observation: {ErrorType}", ex.GetType().Name); }
+            }
+            return IsAcceptedHeartbeat(heartbeat.SequenceNumber, ack);
         }
         finally { _heartbeatGate.Release(); }
     }
 
+    internal static bool IsAcceptedHeartbeat(long sequence, HeartbeatAckDto? ack) =>
+        ack is { Accepted: true } && ack.SequenceNumber == sequence;
+
+    private void UpdateSessionObservation(ClientSessionNotificationDto session)
+    {
+        _activeSessionStatus = string.IsNullOrWhiteSpace(session.SessionStatus) ? "UNKNOWN" : session.SessionStatus;
+        _activeSessionEndUtc = session.EndTimeUtc;
+    }
+
+    private string BuildStatusObservation(Guid deviceId, HubConnection connection)
+    {
+        var lockScreen = _ipcServer.GetObservation();
+        var remaining = _activeSessionEndUtc is DateTime end && _activeSessionStatus == "ACTIVE"
+            ? Math.Max(0, (int)(end - DateTime.UtcNow).TotalSeconds) : 0;
+        var capabilities = _commandExecutor.GetPowerCapabilities();
+        return System.Text.Json.JsonSerializer.Serialize(new
+        {
+            deviceId,
+            observationTimestampUtc = DateTime.UtcNow,
+            observationState = "CURRENT",
+            lockScreen = new { state = lockScreen.State, lockScreen.AdministrativeLock, lockScreen.CompanionConnected, lockScreen.ObservedAtUtc },
+            session = new { sessionId = _activeSessionId == Guid.Empty ? (Guid?)null : _activeSessionId, state = _activeSessionStatus,
+                remainingEntitlementSeconds = remaining },
+            connection = new { state = connection.State.ToString(), connected = connection.State == HubConnectionState.Connected },
+            windowsPowerCapabilities = new { capabilities.SleepAvailable, capabilities.HibernateAvailable }
+        });
+    }
+
     private async Task RunCompanionWatchdogAsync(CancellationToken ct)
     {
+        var policy = new LockScreen.UiWatchdogPolicy();
         while (!ct.IsCancellationRequested)
         {
             try
             {
-                _sessionLauncher?.EnsureCompanionRunning();
+                if (MaintenanceAccess.IsEnforcementEnabled() && _sessionLauncher != null)
+                {
+                    _sessionLauncher.EnsureCompanionRunning();
+                    var processId = _ipcServer.GetConnectedCompanionProcessId();
+                    var result = await _ipcServer.ProbeUiAsync(TimeSpan.FromSeconds(3), ct);
+                    if (policy.ShouldRestart(result, Environment.TickCount64) && processId is int pid &&
+                        _ipcServer.GetConnectedCompanionProcessId() == pid)
+                    {
+                        _logger.LogWarning("LockScreen dispatcher did not respond; enforcement remains unknown while recovery is attempted.");
+                        if (_sessionLauncher.StopUnresponsiveCompanion(pid))
+                            _sessionLauncher.EnsureCompanionRunning();
+                    }
+                }
             }
             catch (Exception ex)
             {
@@ -674,15 +1305,7 @@ public class AgentWorkerService : BackgroundService
     private async Task CleanupAsync()
     {
         _ipcServer.Stop();
-        if (_hubConnection != null)
-        {
-            try
-            {
-                await _hubConnection.StopAsync();
-                await _hubConnection.DisposeAsync();
-            }
-            catch { }
-            _hubConnection = null;
-        }
+        try { await RetireConnectionAsync(); }
+        catch (Exception ex) { _logger.LogDebug(ex, "Failed to dispose the Agent hub during shutdown."); }
     }
 }

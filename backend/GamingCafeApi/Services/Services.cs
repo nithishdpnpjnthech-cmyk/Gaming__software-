@@ -3,6 +3,9 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -12,6 +15,7 @@ using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using GamingCafe.Api.Authentication;
+using GamingCafe.Api.Data;
 using GamingCafe.Api.Hubs;
 using GamingCafe.Api.Interfaces;
 using GamingCafe.Api.Models;
@@ -111,14 +115,15 @@ public class AuthService : IAuthService
         }
 
         var credential = await _deviceRepo.GetCredentialByThumbprintAsync(request.CertificateThumbprint, ct);
-        if (credential == null || credential.DeviceId != device.Id || credential.CredentialStatus != CredentialStatuses.Active)
+        if (credential == null || credential.DeviceId != device.Id || credential.CredentialStatus != CredentialStatuses.Active ||
+            credential.ExpiresAt <= _clock.GetUtcNow().UtcDateTime)
         {
             await _logRepo.AddSecurityEventAsync(new SecurityEvent
             {
                 DeviceId = request.DeviceId,
                 EventType = "DEVICE_CHALLENGE_INVALID_CREDENTIAL",
                 Outcome = "DENIED",
-                Details = $"Credential for thumbprint {request.CertificateThumbprint} not active or mismatched"
+                Details = "The credential is inactive, expired, or bound to a different device."
             }, ct);
             return null;
         }
@@ -269,29 +274,52 @@ public interface IDeviceService
 {
     Task<DeviceRegistrationResponseDto> RegisterDeviceAsync(DeviceRegistrationRequestDto request, CancellationToken ct = default);
     Task<DeviceApprovalStatusDto> GetApprovalStatusAsync(Guid deviceId, string deviceCode, CancellationToken ct = default);
-    Task<bool> ApproveDeviceAsync(Guid deviceId, Guid adminUserId, CancellationToken ct = default);
-    Task<bool> RejectDeviceAsync(Guid deviceId, Guid adminUserId, CancellationToken ct = default);
+    Task<bool> ApproveDeviceAsync(Guid deviceId, Guid adminUserId, CancellationToken ct = default, int? enrollmentRevision = null);
+    Task<bool> RejectDeviceAsync(Guid deviceId, Guid adminUserId, CancellationToken ct = default, int? enrollmentRevision = null);
     Task<bool> RevokeDeviceAsync(Guid deviceId, Guid adminUserId, CancellationToken ct = default);
     Task<List<Device>> GetAllDevicesAsync(string? status = null, CancellationToken ct = default);
     Task<Device?> GetDeviceByIdAsync(Guid deviceId, CancellationToken ct = default);
     Task<bool> UpdateDisplayNameAsync(Guid deviceId, string displayName, CancellationToken ct = default);
-    Task<bool> SetMaintenanceModeAsync(Guid deviceId, bool isMaintenance, string? reason, Guid adminUserId, CancellationToken ct = default);
+    Task<bool> SetMaintenanceModeAsync(Guid deviceId, bool isMaintenance, string? reason, Guid adminUserId, CancellationToken ct = default, int? durationMinutes = null);
 }
+
+public sealed class DeviceReviewConflictException() : InvalidOperationException("This device is no longer pending review or its enrollment changed. Refresh the queue.");
 
 public class DeviceService : IDeviceService
 {
+    private readonly AgentConnections? _connections;
+    private readonly IHubContext<AgentHub>? _hub;
+    private readonly ILogger<DeviceService>? _logger;
     private readonly IDeviceRepository _deviceRepo;
     private readonly ILogRepository _logRepo;
 
-    public DeviceService(IDeviceRepository deviceRepo, ILogRepository logRepo)
+    private readonly GamingCafeDbContext? _db;
+
+    public DeviceService(IDeviceRepository deviceRepo, ILogRepository logRepo, GamingCafeDbContext? db = null,
+        AgentConnections? connections = null, IHubContext<AgentHub>? hub = null, ILogger<DeviceService>? logger = null)
     {
         _deviceRepo = deviceRepo;
         _logRepo = logRepo;
+        _db = db;
+        _connections = connections;
+        _hub = hub;
+        _logger = logger;
     }
 
     public async Task<DeviceRegistrationResponseDto> RegisterDeviceAsync(DeviceRegistrationRequestDto request, CancellationToken ct = default)
     {
-        var existing = await _deviceRepo.GetByCodeAsync(request.DeviceCode, ct);
+        var hostname = string.IsNullOrWhiteSpace(request.Hostname) ? null : request.Hostname.Trim();
+        var code = request.DeviceCode.ToUpperInvariant();
+        await using var transaction = await DeviceWriteTransaction.BeginAsync(_db, $"registration:{code}", ct);
+        if (_db?.Database.CurrentTransaction != null)
+        {
+            var existingId = await _db.Devices.Where(d => d.DeviceCode.ToUpper() == code)
+                .Select(d => (Guid?)d.Id).SingleOrDefaultAsync(ct);
+            if (existingId.HasValue)
+                await DeviceWriteTransaction.LockAsync(_db, existingId.Value.ToString(), ct);
+        }
+
+        var existing = await _deviceRepo.GetByCodeAsync(code, ct);
         if (existing != null)
         {
             var credentialMatches = existing.Credentials.Count == 1 &&
@@ -314,19 +342,24 @@ public class DeviceService : IDeviceService
 
             // Update registration details if pending or rejected
             existing.DisplayName = request.DisplayName;
-            existing.Hostname = request.Hostname;
+            existing.Hostname = hostname ?? existing.Hostname;
             existing.HardwareFingerprintHash = request.HardwareFingerprintHash;
             existing.AgentVersion = request.AgentVersion;
-            if (existing.RegistrationStatus == RegistrationStatuses.Rejected)
+            var resubmitted = existing.RegistrationStatus == RegistrationStatuses.Rejected;
+            if (resubmitted)
             {
+                existing.EnrollmentRevision = checked(existing.EnrollmentRevision + 1);
                 var rejectedCredential = existing.Credentials.First();
                 rejectedCredential.CredentialStatus = CredentialStatuses.Pending;
                 rejectedCredential.RevokedAt = null;
+                existing.RegistrationStatus = RegistrationStatuses.Pending;
+                DeviceNotifications.EnqueueStatus(_db, existing, false, existing.Status?.LastSeenAt);
             }
-            existing.RegistrationStatus = RegistrationStatuses.Pending;
             existing.UpdatedAt = DateTime.UtcNow;
 
             await _deviceRepo.UpdateAsync(existing, ct);
+            if (transaction != null) await transaction.CommitAsync(ct);
+            if (resubmitted) await NotifyEnrollmentChangedAsync(existing.Id);
 
             return new DeviceRegistrationResponseDto
             {
@@ -341,9 +374,9 @@ public class DeviceService : IDeviceService
         var newDevice = new Device
         {
             Id = Guid.NewGuid(),
-            DeviceCode = request.DeviceCode.ToUpper(),
+            DeviceCode = code,
             DisplayName = request.DisplayName,
-            Hostname = request.Hostname,
+            Hostname = hostname,
             HardwareFingerprintHash = request.HardwareFingerprintHash,
             AgentVersion = request.AgentVersion,
             RegistrationStatus = RegistrationStatuses.Pending,
@@ -356,6 +389,7 @@ public class DeviceService : IDeviceService
             }
         };
 
+        DeviceNotifications.EnqueueStatus(_db, newDevice, false, null);
         await _deviceRepo.AddAsync(newDevice, ct);
 
         // Add Credentials
@@ -396,6 +430,8 @@ public class DeviceService : IDeviceService
             Details = $"New device enrollment requested: {newDevice.DeviceCode} ({newDevice.DisplayName})"
         }, ct);
 
+        if (transaction != null) await transaction.CommitAsync(ct);
+        await NotifyEnrollmentChangedAsync(newDevice.Id);
         return new DeviceRegistrationResponseDto
         {
             BackendDeviceId = newDevice.Id,
@@ -433,17 +469,17 @@ public class DeviceService : IDeviceService
         };
     }
 
-    public async Task<bool> ApproveDeviceAsync(Guid deviceId, Guid adminUserId, CancellationToken ct = default)
+    public async Task<bool> ApproveDeviceAsync(Guid deviceId, Guid adminUserId, CancellationToken ct = default, int? enrollmentRevision = null)
     {
+        await using var transaction = await DeviceWriteTransaction.BeginAsync(_db, deviceId.ToString(), ct);
         var device = await _deviceRepo.GetByIdAsync(deviceId, ct);
         if (device == null) return false;
-        if (device.RegistrationStatus == RegistrationStatuses.Approved)
-            return true;
-        if (device.RegistrationStatus != RegistrationStatuses.Pending || device.Credentials.Count != 1)
-            return false;
+        EnsurePendingReview(device, enrollmentRevision);
+        if (device.Credentials.Count != 1)
+            throw new DeviceReviewConflictException();
         var credential = device.Credentials.First();
         if (credential.CredentialStatus != CredentialStatuses.Pending)
-            return false;
+            throw new DeviceReviewConflictException();
 
         device.RegistrationStatus = RegistrationStatuses.Approved;
         device.ApprovedBy = adminUserId;
@@ -453,9 +489,9 @@ public class DeviceService : IDeviceService
         credential.CredentialStatus = CredentialStatuses.Active;
         credential.IssuedAt = DateTime.UtcNow;
         credential.ExpiresAt = DateTime.UtcNow.AddYears(1);
-        await _deviceRepo.UpdateAsync(device, ct);
+        DeviceNotifications.EnqueueStatus(_db, device, false, device.Status?.LastSeenAt);
 
-        await _logRepo.AddAuditLogAsync(new AuditLog
+        await _deviceRepo.SaveEnrollmentReviewAsync(new AuditLog
         {
             UserId = adminUserId,
             Action = "DEVICE_APPROVED",
@@ -463,9 +499,7 @@ public class DeviceService : IDeviceService
             TargetId = device.Id,
             Details = JsonSerializer.Serialize(new { device.DeviceCode, device.DisplayName }),
             OccurredAt = DateTime.UtcNow
-        }, ct);
-
-        await _logRepo.AddSecurityEventAsync(new SecurityEvent
+        }, new SecurityEvent
         {
             DeviceId = device.Id,
             EventType = "DEVICE_CREDENTIAL_PROVISIONED",
@@ -473,26 +507,28 @@ public class DeviceService : IDeviceService
             Details = $"Device {device.DeviceCode} approved by admin {adminUserId}. Credential activated."
         }, ct);
 
+        if (transaction != null) await transaction.CommitAsync(ct);
+        await NotifyEnrollmentChangedAsync(deviceId);
         return true;
     }
 
-    public async Task<bool> RejectDeviceAsync(Guid deviceId, Guid adminUserId, CancellationToken ct = default)
+    public async Task<bool> RejectDeviceAsync(Guid deviceId, Guid adminUserId, CancellationToken ct = default, int? enrollmentRevision = null)
     {
+        await using var transaction = await DeviceWriteTransaction.BeginAsync(_db, deviceId.ToString(), ct);
         var device = await _deviceRepo.GetByIdAsync(deviceId, ct);
         if (device == null) return false;
+        EnsurePendingReview(device, enrollmentRevision);
 
         device.RegistrationStatus = RegistrationStatuses.Rejected;
         device.UpdatedAt = DateTime.UtcNow;
-        await _deviceRepo.UpdateAsync(device, ct);
-
+        DeviceNotifications.EnqueueStatus(_db, device, false, device.Status?.LastSeenAt);
         foreach (var cred in device.Credentials)
         {
             cred.CredentialStatus = CredentialStatuses.Revoked;
-            cred.RevokedAt = DateTime.UtcNow;
-            await _deviceRepo.UpdateCredentialAsync(cred, ct);
+            cred.RevokedAt = device.UpdatedAt;
         }
 
-        await _logRepo.AddAuditLogAsync(new AuditLog
+        await _deviceRepo.SaveEnrollmentReviewAsync(new AuditLog
         {
             UserId = adminUserId,
             Action = "DEVICE_REJECTED",
@@ -500,26 +536,42 @@ public class DeviceService : IDeviceService
             TargetId = device.Id,
             Details = JsonSerializer.Serialize(new { device.DeviceCode }),
             OccurredAt = DateTime.UtcNow
-        }, ct);
+        }, securityEvent: null, ct);
 
+        if (transaction != null) await transaction.CommitAsync(ct);
+        _connections?.Disconnect(deviceId);
+        await NotifyEnrollmentChangedAsync(deviceId);
         return true;
+    }
+
+    private static void EnsurePendingReview(Device device, int? enrollmentRevision)
+    {
+        // Legacy bodyless callers can review the first attempt. A resubmission always
+        // requires an explicit revision because the device ID itself has not changed.
+        if (device.RegistrationStatus != RegistrationStatuses.Pending ||
+            device.EnrollmentRevision != (enrollmentRevision ?? 1))
+            throw new DeviceReviewConflictException();
     }
 
     public async Task<bool> RevokeDeviceAsync(Guid deviceId, Guid adminUserId, CancellationToken ct = default)
     {
+        await using var transaction = await DeviceWriteTransaction.BeginAsync(_db, deviceId.ToString(), ct);
         var device = await _deviceRepo.GetByIdAsync(deviceId, ct);
         if (device == null) return false;
+        if (device.RegistrationStatus == RegistrationStatuses.Revoked) return true;
 
         device.RegistrationStatus = RegistrationStatuses.Revoked;
         device.UpdatedAt = DateTime.UtcNow;
-        await _deviceRepo.UpdateAsync(device, ct);
-
+        DeviceNotifications.EnqueueStatus(_db, device, false, device.Status?.LastSeenAt);
         foreach (var cred in device.Credentials)
         {
             cred.CredentialStatus = CredentialStatuses.Revoked;
-            cred.RevokedAt = DateTime.UtcNow;
-            await _deviceRepo.UpdateCredentialAsync(cred, ct);
+            cred.RevokedAt = device.UpdatedAt;
         }
+
+        // Save the loaded device and credentials in a single EF transaction.
+        await _deviceRepo.UpdateAsync(device, ct);
+        _connections?.Disconnect(deviceId);
 
         await _logRepo.AddAuditLogAsync(new AuditLog
         {
@@ -539,7 +591,23 @@ public class DeviceService : IDeviceService
             Details = $"Device {device.DeviceCode} credentials revoked by admin {adminUserId}"
         }, ct);
 
+        if (transaction != null) await transaction.CommitAsync(ct);
+        await NotifyEnrollmentChangedAsync(deviceId);
         return true;
+    }
+
+    private async Task NotifyEnrollmentChangedAsync(Guid deviceId)
+    {
+        if (_hub is null) return;
+
+        try
+        {
+            await _hub.Clients.Group("AdminDashboard").SendAsync("DeviceEnrollmentChanged", new { deviceId });
+        }
+        catch (Exception ex)
+        {
+            _logger?.LogWarning(ex, "Enrollment notification failed for device {DeviceId}", deviceId);
+        }
     }
 
     public async Task<List<Device>> GetAllDevicesAsync(string? status = null, CancellationToken ct = default)
@@ -559,15 +627,27 @@ public class DeviceService : IDeviceService
         return true;
     }
 
-    public async Task<bool> SetMaintenanceModeAsync(Guid deviceId, bool isMaintenance, string? reason, Guid adminUserId, CancellationToken ct = default)
+    public async Task<bool> SetMaintenanceModeAsync(Guid deviceId, bool isMaintenance, string? reason, Guid adminUserId, CancellationToken ct = default, int? durationMinutes = null)
     {
+        await using var transaction = await DeviceWriteTransaction.BeginAsync(_db, deviceId.ToString(), ct);
         var device = await _deviceRepo.GetByIdAsync(deviceId, ct);
         if (device == null) return false;
 
         var now = DateTime.UtcNow;
+        var maintenanceReason = isMaintenance
+            ? (string.IsNullOrWhiteSpace(reason) ? "Marked for maintenance by administrator" : reason.Trim())
+            : null;
+        DateTime? expiresAt = isMaintenance && durationMinutes.HasValue ? now.AddMinutes(durationMinutes.Value) : null;
+        if (device.IsMaintenance == isMaintenance && device.MaintenanceReason == maintenanceReason && device.MaintenanceUntilUtc == expiresAt)
+            return true;
+
         device.IsMaintenance = isMaintenance;
-        device.MaintenanceReason = isMaintenance ? (string.IsNullOrWhiteSpace(reason) ? "Marked for maintenance by administrator" : reason.Trim()) : null;
+        device.MaintenanceReason = maintenanceReason;
+        device.MaintenanceUntilUtc = expiresAt;
         device.UpdatedAt = now;
+        var payload = new { deviceId, isMaintenance, reason = maintenanceReason, expiresAtUtc = expiresAt, timestamp = now };
+        DeviceNotifications.Enqueue(_db, "DEVICE_MAINTENANCE_CHANGED", "AdminDashboard", "DeviceMaintenanceChanged", payload);
+        DeviceNotifications.Enqueue(_db, "DEVICE_MAINTENANCE_CHANGED", $"device_{deviceId}", "DeviceMaintenanceChanged", payload);
         await _deviceRepo.UpdateAsync(device, ct);
 
         await _logRepo.AddAuditLogAsync(new AuditLog
@@ -580,6 +660,7 @@ public class DeviceService : IDeviceService
             OccurredAt = now
         }, ct);
 
+        if (transaction != null) await transaction.CommitAsync(ct);
         return true;
     }
 }
@@ -593,81 +674,111 @@ public interface IDeviceCommandService
 
 public class DeviceCommandService : IDeviceCommandService
 {
+    private const int CompletionLockMaxAttempts = 5;
+    private readonly ISessionRepository? _sessions;
     private readonly ICommandRepository _commandRepo;
     private readonly IDeviceRepository _deviceRepo;
     private readonly ILogRepository _logRepo;
     private readonly IHubContext<AgentHub>? _hubContext;
+    private readonly AgentConnections? _connections;
+    private readonly GamingCafeDbContext? _db;
     private readonly IWakeOnLanSender? _wakeOnLan;
+    /// <summary>Sends the magic packet; returns null on success or the reason it could not be sent.</summary>
+    internal Func<Device, CancellationToken, Task<string?>> WakeSender { get; set; }
 
     public DeviceCommandService(
         ICommandRepository commandRepo,
         IDeviceRepository deviceRepo,
         ILogRepository logRepo,
-        IHubContext<AgentHub>? hubContext = null,
+        IHubContext<AgentHub>? hubContext = null, AgentConnections? connections = null,
+        ISessionRepository? sessions = null,
+        GamingCafeDbContext? db = null,
         IWakeOnLanSender? wakeOnLan = null)
     {
         _commandRepo = commandRepo;
         _deviceRepo = deviceRepo;
         _logRepo = logRepo;
         _hubContext = hubContext;
+        _connections = connections;
+        _sessions = sessions;
+        _db = db;
         _wakeOnLan = wakeOnLan;
+        // The registered server-side sender (directed + limited broadcast for every adapter) is used when
+        // available; the built-in single-adapter sender remains the fallback.
+        WakeSender = wakeOnLan is null ? SendWakeAsync : SendWakeThroughSenderAsync;
     }
 
     public async Task<DeviceCommand?> DispatchCommandAsync(
         Guid deviceId, Guid requestedBy, string commandType, string? reason, int expirySeconds = 300, CancellationToken ct = default)
     {
-        if (!CommandTypes.AllowedCommands.Contains(commandType.ToUpper()))
+        if (requestedBy == Guid.Empty)
+            throw new ArgumentException("A valid authenticated administrator is required.");
+        if (expirySeconds is < 1 or > 3600)
+            throw new ArgumentException("Command expiry must be between 1 and 3600 seconds.");
+        if (string.IsNullOrWhiteSpace(commandType) || !CommandTypes.AllowedCommands.Contains(commandType.ToUpperInvariant()))
             throw new ArgumentException($"Command '{commandType}' is not in the allowed command allowlist.");
 
         var device = await _deviceRepo.GetByIdAsync(deviceId, ct);
         if (device == null || device.RegistrationStatus != RegistrationStatuses.Approved)
             throw new InvalidOperationException("Commands can only be dispatched to approved devices.");
 
+        var disruptivePower = commandType.ToUpperInvariant() is "SHUTDOWN" or "RESTART" or "SLEEP" or "HIBERNATE";
+        if (disruptivePower && _sessions == null)
+            throw new InvalidOperationException("Session state is unavailable; power commands are disabled.");
+
+        var wake = string.Equals(commandType, CommandTypes.Wake, StringComparison.OrdinalIgnoreCase);
+        var connectionId = _connections?.Find(deviceId);
+        var offline = !wake && (connectionId is null || _hubContext is null);
+        var error = wake ? await WakeSender(device, ct) : offline ? "Device offline; command is queued until the agent reconnects." : null;
+        var dispatched = !offline && (!wake || error is null);
+        var now = DateTime.UtcNow;
         var command = new DeviceCommand
         {
             Id = Guid.NewGuid(),
             DeviceId = deviceId,
             RequestedBy = requestedBy,
             CommandType = commandType.ToUpper(),
-            CommandStatus = "DISPATCHED",
+            // UDP delivery proves only that this server emitted a magic packet;
+            // it cannot prove the target PC powered on. Keep it non-terminal
+            // until a later device observation/reconnection can be evaluated.
+            CommandStatus = wake && error is not null ? "FAILED" : offline ? "PENDING" : "DISPATCHED",
             Reason = reason,
-            RequestedAt = DateTime.UtcNow,
-            ExpiresAt = DateTime.UtcNow.AddSeconds(expirySeconds),
-            DispatchedAt = DateTime.UtcNow
+            RequestedAt = now,
+            ExpiresAt = now.AddSeconds(expirySeconds),
+            DispatchedAt = dispatched ? now : null,
+            CompletedAt = wake && error is not null ? now : null,
+            ErrorMessage = error ?? (wake ? "Wake-on-LAN magic packet transmitted; awaiting device reconnection." : null)
         };
-
-        await _commandRepo.AddCommandAsync(command, ct);
-
-        await _commandRepo.AddCommandLogAsync(new DeviceCommandLog
+        var commandLog = new DeviceCommandLog
         {
             CommandId = command.Id,
-            EventType = "DISPATCHED",
-            Details = $"Dispatched command {command.CommandType} to device {device.DeviceCode}",
+            // PENDING is a command state, while CREATED is the audited log
+            // event for an offline command that has been durably queued.
+            EventType = command.CommandStatus == "PENDING" ? "CREATED" : command.CommandStatus,
+            Details = command.ErrorMessage ?? $"Dispatched command {command.CommandType} to device {device.DeviceCode}",
             EventTime = DateTime.UtcNow
-        }, ct);
-
-        await _logRepo.AddAuditLogAsync(new AuditLog
+        };
+        var audit = new AuditLog
         {
             UserId = requestedBy,
-            Action = "COMMAND_DISPATCHED",
+            Action = command.CommandStatus == "FAILED" ? "COMMAND_DISPATCH_FAILED" : "COMMAND_DISPATCHED",
             TargetType = "DeviceCommand",
             TargetId = command.Id,
             Details = JsonSerializer.Serialize(new { deviceId, commandType, reason }),
             OccurredAt = DateTime.UtcNow
-        }, ct);
-
-        // A sleeping or powered-off PC cannot receive SignalR messages, so the server sends the
-        // magic packet itself and records the outcome. "Sent" does not prove the PC woke up:
-        // the PC's own heartbeat (Online status) is the confirmation.
-        if (command.CommandType == CommandTypes.Wake)
+        };
+        if (disruptivePower)
+            await _commandRepo.AddPowerCommandReservationAsync(command, commandLog, audit, ct);
+        else
         {
-            await CompleteWakeAsync(command, device, ct);
-            return command;
+            await _commandRepo.AddCommandAsync(command, ct);
+            await _commandRepo.AddCommandLogAsync(commandLog, ct);
+            await _logRepo.AddAuditLogAsync(audit, ct);
         }
 
-        if (_hubContext != null)
+        if (!wake && connectionId != null && _hubContext != null)
         {
-            await _hubContext.Clients.Group($"device_{deviceId}").SendAsync("ReceiveCommand", new DeviceCommandDto
+            await _hubContext.Clients.Client(connectionId).SendAsync("ReceiveCommand", new DeviceCommandDto
             {
                 CommandId = command.Id,
                 DeviceId = command.DeviceId,
@@ -680,66 +791,340 @@ public class DeviceCommandService : IDeviceCommandService
         return command;
     }
 
-    private async Task CompleteWakeAsync(DeviceCommand command, Device device, CancellationToken ct)
+    /// <summary>
+    /// Sends through the registered <see cref="IWakeOnLanSender"/> to every adapter with a valid MAC (primary first),
+    /// skipping adapters the agent reported as not supporting Wake-on-LAN.
+    /// </summary>
+    private async Task<string?> SendWakeThroughSenderAsync(Device device, CancellationToken ct)
     {
         var targets = device.NetworkInterfaces
-            .Where(n => WakeOnLanPacket.ParseMac(n.MacAddress) != null)
+            .Where(n => n.WolSupported != false && WakeOnLanPacket.ParseMac(n.MacAddress) != null)
             .OrderByDescending(n => n.IsPrimary)
             .Select(n => new WakeOnLanTarget(n.MacAddress, n.SubnetCidr))
             .ToList();
-
-        string? error = null;
-        int sent = 0;
         if (targets.Count == 0)
-            error = "No valid MAC address is on record for this device. The agent reports it at enrollment.";
-        else if (_wakeOnLan == null)
-            error = "Wake-on-LAN sending is not configured on this server.";
-        else
+            return "No Wake-on-LAN-enabled network interface is configured.";
+        try
         {
-            try { sent = await _wakeOnLan.SendAsync(targets, ct); }
-            catch (Exception ex) when (ex is System.Net.Sockets.SocketException or ObjectDisposedException)
-            { error = "The server could not send the Wake-on-LAN packet."; }
-            if (error == null && sent == 0) error = "The server could not send the Wake-on-LAN packet.";
+            return await _wakeOnLan!.SendAsync(targets, ct) > 0 ? null : "The server could not send the Wake-on-LAN packet.";
         }
-
-        command.CommandStatus = error == null ? "SUCCEEDED" : "FAILED";
-        command.CompletedAt = DateTime.UtcNow;
-        command.ErrorMessage = error;
-        await _commandRepo.UpdateCommandAsync(command, ct);
-        await _commandRepo.AddCommandLogAsync(new DeviceCommandLog
+        catch (Exception ex) when (ex is SocketException or ObjectDisposedException)
         {
-            CommandId = command.Id,
-            EventType = command.CommandStatus,
-            Details = error ?? $"Magic packet sent by the server for {sent} network interface(s). The PC shows Online once its agent reconnects.",
-            EventTime = DateTime.UtcNow
-        }, ct);
+            return "The server could not send the Wake-on-LAN packet.";
+        }
+    }
+
+    private static async Task<string?> SendWakeAsync(Device device, CancellationToken ct)
+    {
+        var nic = device.NetworkInterfaces.Where(nic => nic.WolEnabled && nic.WolSupported != false)
+            .OrderByDescending(nic => nic.IsPrimary)
+            .FirstOrDefault(nic => PhysicalAddress.TryParse(nic.MacAddress, out var mac) &&
+                mac.GetAddressBytes().Length == 6);
+        if (nic is null)
+            return "No Wake-on-LAN-enabled network interface is configured.";
+
+        var address = PhysicalAddress.Parse(nic.MacAddress).GetAddressBytes();
+        var packet = new byte[6 + (16 * address.Length)];
+        Array.Fill(packet, (byte)0xff, 0, 6);
+        for (var offset = 6; offset < packet.Length; offset += address.Length)
+            address.CopyTo(packet, offset);
+
+        try
+        {
+            using var udp = new UdpClient { EnableBroadcast = true };
+            // A configured CIDR gives a directed broadcast on routed LANs;
+            // fall back to limited broadcast only when it is unavailable.
+            await udp.SendAsync(packet, new IPEndPoint(GetWakeBroadcastAddress(nic), 9), ct);
+            return null;
+        }
+        catch (SocketException)
+        {
+            return "Wake-on-LAN packet could not be sent.";
+        }
+    }
+
+    private static IPAddress GetWakeBroadcastAddress(DeviceNetworkInterface nic)
+    {
+        if (!IPAddress.TryParse(nic.IpAddress, out var ip) || ip.AddressFamily != AddressFamily.InterNetwork)
+            return IPAddress.Broadcast;
+        var prefix = ParseCidrPrefix(nic.SubnetCidr);
+        if (prefix is not int validPrefix || validPrefix is < 0 or > 30) return IPAddress.Broadcast;
+        var bytes = ip.GetAddressBytes();
+        uint value = ((uint)bytes[0] << 24) | ((uint)bytes[1] << 16) | ((uint)bytes[2] << 8) | bytes[3];
+        var mask = uint.MaxValue << (32 - validPrefix);
+        var broadcast = (value & mask) | ~mask;
+        return new IPAddress(new[] { (byte)(broadcast >> 24), (byte)(broadcast >> 16), (byte)(broadcast >> 8), (byte)broadcast });
+    }
+
+    private static int? ParseCidrPrefix(string? cidr)
+    {
+        var separator = cidr?.LastIndexOf('/') ?? -1;
+        return separator >= 0 && int.TryParse(cidr![(separator + 1)..], out var prefix) ? prefix : null;
     }
 
     public async Task<bool> AcknowledgeCommandAsync(CommandAckDto ack, CancellationToken ct = default)
     {
-        var status = ack.Status?.ToUpperInvariant();
-        if (status is not ("SUCCEEDED" or "FAILED" or "EXPIRED")) return false;
+        if (ack == null || ack.CommandId == Guid.Empty || ack.DeviceId == Guid.Empty) return false;
+        var status = ack.Status?.Trim().ToUpperInvariant();
+        if (status is not ("SUCCEEDED" or "FAILED" or "EXPIRED" or "SCHEDULED" or "REJECTED" or "UNSUPPORTED" or "UNKNOWN" or "CANCELLED"))
+            return false;
+
+        string? normalizedObserved = null;
+        if (ack.ObservedKioskState is not null)
+        {
+            normalizedObserved = ack.ObservedKioskState.Trim().ToUpperInvariant();
+            if (!DeviceState.IsValidKioskState(normalizedObserved)) return false;
+        }
+
+        // JSONB requires a complete valid JSON value. Truncating an untrusted
+        // payload can turn it into invalid JSON and leave a command stuck.
+        if (ack.ResultPayload is { } payload)
+        {
+            if (payload.Length > 16_000) return false;
+            try { using var document = JsonDocument.Parse(payload); }
+            catch (JsonException) { return false; }
+        }
+
+        if (_db != null && _db.Database.IsNpgsql())
+            return await AcknowledgeCommandRelationalAsync(ack, status, normalizedObserved, ct);
+
         var command = await _commandRepo.GetByIdAsync(ack.CommandId, ct);
         if (command == null || command.DeviceId != ack.DeviceId) return false;
-        if (command.CommandStatus is "SUCCEEDED" or "FAILED" or "EXPIRED" or "CANCELLED")
-            return command.CommandStatus == status;
-        if (command.CommandStatus is not ("PENDING" or "DISPATCHED" or "ACKNOWLEDGED")) return false;
+        if (status == "SCHEDULED" && command.CommandType is not ("SHUTDOWN" or "RESTART")) return false;
+        if (command.CommandType == "WAKE") return false;
+        if (!ValidateCorrelation(command, status, normalizedObserved, ack)) return false;
+        if (command.CommandStatus == status && command.DispatchedAt.HasValue) return true;
+        if (command.CommandStatus != "DISPATCHED") return false;
 
+        var now = DateTime.UtcNow;
         command.CommandStatus = status;
-        command.CompletedAt = DateTime.UtcNow;
-        command.ErrorMessage = ack.ErrorMessage;
+        command.CompletedAt = now;
+        command.ErrorMessage = ack.ErrorMessage is { Length: > 1000 } ? ack.ErrorMessage[..1000] : ack.ErrorMessage;
+        command.ResultPayload = ack.ResultPayload;
 
-        try { await _commandRepo.UpdateCommandAsync(command, ct); }
-        catch (DbUpdateConcurrencyException) { return false; }
-
-        await _commandRepo.AddCommandLogAsync(new DeviceCommandLog
+        var applied = await _commandRepo.CompleteCommandAsync(command, new DeviceCommandLog
         {
             CommandId = command.Id,
             EventType = status,
-            Details = ack.ErrorMessage ?? "Command acknowledged by agent",
-            EventTime = DateTime.UtcNow
+            Details = command.ErrorMessage ?? "Command acknowledged by agent",
+            EventTime = now
         }, ct);
+        if (!applied)
+            return command.CommandStatus == status && command.DispatchedAt.HasValue;
 
+        if (_hubContext is not null)
+            await _hubContext.Clients.Group("AdminDashboard")
+                .SendAsync("CommandAcknowledged", new { ack.CommandId, ack.DeviceId }, ct);
+        return true;
+    }
+
+    private async Task<bool> AcknowledgeCommandRelationalAsync(
+        CommandAckDto ack, string status, string? normalizedObserved, CancellationToken ct)
+    {
+        var now = DateTime.UtcNow;
+        var shouldNotifyCommand = false;
+        object? kioskChangedPayload = null;
+        var result = false;
+
+        await using var transaction = await DeviceWriteTransaction.BeginAsync(_db!, ack.DeviceId.ToString(), ct);
+        var command = await _db!.DeviceCommands.FromSqlInterpolated($"""
+            SELECT * FROM device_commands WHERE id = {ack.CommandId} FOR UPDATE
+            """).SingleOrDefaultAsync(ct);
+
+        if (command == null || command.DeviceId != ack.DeviceId) return false;
+        if (status == "SCHEDULED" && command.CommandType is not ("SHUTDOWN" or "RESTART")) return false;
+        if (command.CommandType == "WAKE") return false;
+        if (!ValidateCorrelation(command, status, normalizedObserved, ack)) return false;
+
+        if (command.CompletionSessionId == null)
+        {
+            if (command.CommandStatus == status && command.DispatchedAt.HasValue) return true;
+            if (command.CommandStatus != "DISPATCHED") return false;
+
+            command.CommandStatus = status;
+            command.CompletedAt = now;
+            command.ErrorMessage = ack.ErrorMessage is { Length: > 1000 } ? ack.ErrorMessage[..1000] : ack.ErrorMessage;
+            command.ResultPayload = ack.ResultPayload;
+            _db.DeviceCommandLogs.Add(new DeviceCommandLog
+            {
+                CommandId = command.Id, EventType = status,
+                Details = command.ErrorMessage ?? "Command acknowledged by agent", EventTime = now
+            });
+            await _db.SaveChangesAsync(ct);
+            if (transaction != null) await transaction.CommitAsync(ct);
+            if (_hubContext is not null)
+                await _hubContext.Clients.Group("AdminDashboard")
+                    .SendAsync("CommandAcknowledged", new { ack.CommandId, ack.DeviceId }, ct);
+            return true;
+        }
+
+        // Durable completion-lock path: enforce revision & session occupancy rules atomically.
+        var device = await _db.Devices.Include(d => d.Status).SingleAsync(d => d.Id == command.DeviceId, ct);
+        var revision = await _db.Database.SqlQuery<long>($"""
+            SELECT revision AS "Value" FROM device_session_revisions WHERE device_id = {command.DeviceId}
+            """).SingleOrDefaultAsync(ct);
+        var occupied = await _db.GamingSessions.AnyAsync(s => s.DeviceId == command.DeviceId &&
+            (s.SessionStatus == "ACTIVE" || s.SessionStatus == "PAUSED"), ct);
+        var superseded = revision != command.CompletionDeviceRevision || occupied;
+
+        if (command.CommandStatus is "SUCCEEDED" or "FAILED" or "EXPIRED" or "REJECTED" or "UNSUPPORTED" or "UNKNOWN" or "CANCELLED")
+        {
+            if (command.CommandStatus == status && command.DispatchedAt.HasValue)
+                return true;
+            if (command.CommandStatus == "CANCELLED" && status == "CANCELLED")
+                return true;
+            return false;
+        }
+
+        if (superseded)
+        {
+            command.CommandStatus = "CANCELLED";
+            command.CompletedAt = now;
+            command.ErrorMessage = "Superseded by a newer session or device assignment.";
+            command.ResultPayload = ack.ResultPayload ?? JsonSerializer.Serialize(new
+            {
+                commandId = command.Id,
+                sessionId = command.CompletionSessionId,
+                deviceRevision = command.CompletionDeviceRevision,
+                currentRevision = revision,
+                superseded = true,
+                observedAtUtc = now
+            });
+            _db.DeviceCommandLogs.Add(new DeviceCommandLog
+            {
+                CommandId = command.Id, EventType = "CANCELLED",
+                Details = command.ErrorMessage, EventTime = now
+            });
+            shouldNotifyCommand = true;
+            result = true;
+        }
+        else if (command.CommandStatus != "DISPATCHED")
+        {
+            return false;
+        }
+        else if (status == "FAILED" && command.CompletionDispatchAttempts < CompletionLockMaxAttempts &&
+                 command.ExpiresAt > now && device.RegistrationStatus == RegistrationStatuses.Approved &&
+                 !DeviceState.IsInMaintenance(device, now))
+        {
+            var attempt = Math.Max(1, command.CompletionDispatchAttempts);
+            command.CommandStatus = "DISPATCHED";
+            command.CompletedAt = null;
+            command.CompletionNextAttemptUtc = now.AddSeconds(5 * (1 << (attempt - 1)));
+            var rawErr = string.IsNullOrWhiteSpace(ack.ErrorMessage) ? "LockScreen IPC unavailable" : ack.ErrorMessage.Trim();
+            var formatted = $"Recoverable lock failure on attempt {attempt}: {rawErr} Retry scheduled.";
+            command.ErrorMessage = formatted.Length > 1000 ? formatted[..1000] : formatted;
+            command.ResultPayload = ack.ResultPayload ?? JsonSerializer.Serialize(new
+            {
+                commandId = command.Id,
+                sessionId = command.CompletionSessionId,
+                deviceRevision = command.CompletionDeviceRevision,
+                attempt,
+                recoverable = true,
+                nextAttemptUtc = command.CompletionNextAttemptUtc,
+                observedKioskState = normalizedObserved ?? "UNKNOWN"
+            });
+            _db.DeviceCommandLogs.Add(new DeviceCommandLog
+            {
+                CommandId = command.Id, EventType = "DISPATCHED",
+                Details = command.ErrorMessage, EventTime = now
+            });
+            var observedForFailure = normalizedObserved is null or "LOCKED" ? "UNKNOWN" : normalizedObserved;
+            if (DeviceState.TryApplyObservedKioskState(device, observedForFailure, ack.ObservationEpoch, ack.ObservedAtUtc, now, out var changed) && changed)
+            {
+                kioskChangedPayload = new
+                {
+                    deviceId = device.Id,
+                    observedKioskState = device.ObservedKioskState,
+                    desiredKioskState = device.DesiredKioskState,
+                    timestamp = device.KioskStateUpdatedAtUtc
+                };
+                DeviceNotifications.Enqueue(_db, "KIOSK_STATE_UPDATED", "AdminDashboard", "KioskStateUpdated", kioskChangedPayload);
+            }
+            shouldNotifyCommand = true;
+            result = true;
+        }
+        else
+        {
+            var changed = false;
+            var observationAccepted = normalizedObserved != null &&
+                DeviceState.TryApplyObservedKioskState(device, normalizedObserved, ack.ObservationEpoch, ack.ObservedAtUtc, now, out changed);
+            if (status == "SUCCEEDED" && !observationAccepted)
+                return false;
+
+            command.CommandStatus = status;
+            command.CompletedAt = now;
+            command.ErrorMessage = ack.ErrorMessage is { Length: > 1000 } ? ack.ErrorMessage[..1000] : ack.ErrorMessage;
+            command.ResultPayload = ack.ResultPayload;
+            _db.DeviceCommandLogs.Add(new DeviceCommandLog
+            {
+                CommandId = command.Id, EventType = status,
+                Details = command.ErrorMessage ?? $"Completion lock {status} by agent", EventTime = now
+            });
+
+            if (observationAccepted && changed)
+            {
+                kioskChangedPayload = new
+                {
+                    deviceId = device.Id,
+                    observedKioskState = device.ObservedKioskState,
+                    desiredKioskState = device.DesiredKioskState,
+                    timestamp = device.KioskStateUpdatedAtUtc
+                };
+                DeviceNotifications.Enqueue(_db, "KIOSK_STATE_UPDATED", "AdminDashboard", "KioskStateUpdated", kioskChangedPayload);
+            }
+
+            shouldNotifyCommand = true;
+            result = true;
+        }
+
+        await _db.SaveChangesAsync(ct);
+        if (transaction != null) await transaction.CommitAsync(ct);
+        if (shouldNotifyCommand && _hubContext is not null)
+            await _hubContext.Clients.Group("AdminDashboard")
+                .SendAsync("CommandAcknowledged", new { ack.CommandId, ack.DeviceId }, ct);
+        return result;
+    }
+
+    private static bool ValidateCorrelation(DeviceCommand command, string status, string? normalizedObserved, CommandAckDto ack)
+    {
+        if (command.CompletionSessionId is null)
+        {
+            if (ack.SessionId.HasValue || ack.DeviceRevision.HasValue || status == "CANCELLED")
+                return false;
+            return true;
+        }
+
+        if (ack.SessionId is Guid suppliedSession && (suppliedSession == Guid.Empty || suppliedSession != command.CompletionSessionId.Value))
+            return false;
+        if (ack.DeviceRevision is long suppliedRev && suppliedRev != command.CompletionDeviceRevision)
+            return false;
+        if (status == "SUCCEEDED" && normalizedObserved != "LOCKED")
+            return false;
+        if (status == "SUCCEEDED" && !string.IsNullOrWhiteSpace(ack.ResultPayload))
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(ack.ResultPayload);
+                var root = doc.RootElement;
+                if (root.ValueKind != JsonValueKind.Object)
+                    return false;
+
+                var properties = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var property in root.EnumerateObject())
+                {
+                    if (!properties.Add(property.Name))
+                        return false;
+                    if (property.Name is "companionConnected" or "overlayVerified" &&
+                        property.Value.ValueKind != JsonValueKind.True)
+                        return false;
+                    if (property.Name == "observedKioskState" &&
+                        (property.Value.ValueKind != JsonValueKind.String ||
+                         !string.Equals(property.Value.GetString()?.Trim(), "LOCKED", StringComparison.OrdinalIgnoreCase)))
+                        return false;
+                }
+            }
+            catch (JsonException) { return false; }
+        }
         return true;
     }
 
@@ -760,6 +1145,7 @@ public class DashboardSummaryDto
 
 public class DeviceTelemetrySummaryDto
 {
+    public bool IsInMaintenance { get; set; }
     public Guid Id { get; set; }
     public string DeviceCode { get; set; } = string.Empty;
     public string DisplayName { get; set; } = string.Empty;
@@ -786,6 +1172,19 @@ public interface IDashboardService
     Task<DashboardSummaryDto> GetDashboardSummaryAsync(CancellationToken ct = default);
 }
 
+internal static class DevicePresence
+{
+    public static async Task<DateTime> GetCutoffAsync(ISystemSettingsRepository settings, CancellationToken ct)
+    {
+        var value = await settings.GetSettingValueAsync("heartbeat_timeout_seconds", ct);
+        var timeout = int.TryParse(value?.Trim('"', ' '), out var seconds) ? seconds : 15;
+        return DateTime.UtcNow.AddSeconds(-(double)timeout);
+    }
+
+    public static bool IsOnline(Device device, DateTime cutoff) =>
+        device.RegistrationStatus == RegistrationStatuses.Approved && device.Status?.LastSeenAt >= cutoff;
+}
+
 public class DashboardService : IDashboardService
 {
     private readonly IDeviceRepository _deviceRepo;
@@ -809,21 +1208,12 @@ public class DashboardService : IDashboardService
     {
         var devices = await _deviceRepo.GetAllAsync(null, ct);
 
-        int timeoutSeconds = 15;
-        var timeoutSetting = await _settingsRepo.GetSettingValueAsync("heartbeat_timeout_seconds", ct);
-        if (!string.IsNullOrEmpty(timeoutSetting))
-        {
-            if (int.TryParse(timeoutSetting.Trim('"', ' '), out var s))
-                timeoutSeconds = s;
-        }
-
-        var cutoff = DateTime.UtcNow.AddSeconds(-timeoutSeconds);
+        var timeoutSetting = await _settingsRepo.GetSettingValueAsync(DeviceConnectivity.SettingKey, ct);
+        var cutoff = DeviceConnectivity.Cutoff(DateTime.UtcNow, timeoutSetting);
 
         var deviceSummaries = devices.Select(d =>
         {
-            bool isOnline = d.RegistrationStatus == RegistrationStatuses.Approved &&
-                            d.Status?.LastSeenAt.HasValue == true &&
-                            d.Status.LastSeenAt.Value >= cutoff;
+            bool isOnline = DeviceConnectivity.IsOnline(d, cutoff);
 
             return new DeviceTelemetrySummaryDto
             {
@@ -832,6 +1222,7 @@ public class DashboardService : IDashboardService
                 DisplayName = d.DisplayName,
                 RegistrationStatus = d.RegistrationStatus,
                 IsOnline = isOnline,
+                IsInMaintenance = DeviceState.IsInMaintenance(d, DateTime.UtcNow),
                 LastSeenAt = d.Status?.LastSeenAt,
                 LastIpAddress = d.Status?.LastIpAddress,
                 ReportedPowerState = d.Status?.ReportedPowerState,
@@ -1128,13 +1519,13 @@ public class GamingSessionService : IGamingSessionService
     private readonly ISessionRepository _sessionRepo;
     private readonly IDeviceRepository _deviceRepo;
     private readonly IPricingEngine _pricingEngine;
-    private readonly ILogRepository _logRepo;
     private readonly IDeviceCommandService _cmdService;
     private readonly IHubContext<AgentHub>? _hubContext;
     private readonly ILogger<GamingSessionService>? _logger;
     private readonly ITaxConfigurationProvider? _taxConfigProvider;
     private ITaxConfigurationProvider _taxConfig => _taxConfigProvider
         ?? throw new InvalidOperationException("Binding quotes are not available: no tax configuration provider is registered.");
+    private readonly SessionPostCommitActions _postCommit;
 
     public GamingSessionService(
         ISessionRepository sessionRepo,
@@ -1144,36 +1535,51 @@ public class GamingSessionService : IGamingSessionService
         IDeviceCommandService cmdService,
         IHubContext<AgentHub>? hubContext = null,
         ILogger<GamingSessionService>? logger = null,
-        ITaxConfigurationProvider? taxConfig = null)
+        ITaxConfigurationProvider? taxConfig = null,
+        SessionPostCommitActions? postCommit = null)
     {
         _taxConfigProvider = taxConfig;
         _sessionRepo = sessionRepo;
         _deviceRepo = deviceRepo;
         _pricingEngine = pricingEngine;
-        _logRepo = logRepo;
         _cmdService = cmdService;
         _hubContext = hubContext;
         _logger = logger;
+        _postCommit = postCommit ?? new SessionPostCommitActions();
     }
 
     public async Task<GamingSessionDto> StartSessionAsync(StartSessionRequestDto request, Guid adminUserId, CancellationToken ct = default)
     {
-        var device = await _deviceRepo.GetByIdAsync(request.DeviceId, ct);
+        var deviceId = request.DeviceId;
+        if (request.StationId is Guid stationId)
+        {
+            var assignedDevice = await _sessionRepo.GetAssignedDeviceForStationAsync(stationId, ct);
+            if (!assignedDevice.HasValue ||
+                (deviceId != Guid.Empty && deviceId != assignedDevice.Value))
+                throw new InvalidOperationException("Select an active station with the approved device assigned.");
+            deviceId = assignedDevice.Value;
+        }
+
+        var device = await _deviceRepo.GetByIdAsync(deviceId, ct);
         if (device == null || device.RegistrationStatus != RegistrationStatuses.Approved)
             throw new InvalidOperationException("Session can only be started on an approved PC.");
-        if (device.IsMaintenance)
+        if (DeviceState.IsInMaintenance(device, DateTime.UtcNow))
             throw new InvalidOperationException($"PC {device.DeviceCode} is under maintenance and cannot start a new session.");
 
         // Check if there is already an active session on this PC
-        var existingActive = await _sessionRepo.GetActiveSessionForDeviceAsync(request.DeviceId, ct);
+        var existingActive = await _sessionRepo.GetActiveSessionForDeviceAsync(deviceId, ct);
         if (existingActive != null)
-            throw new InvalidOperationException($"PC {device.DeviceCode} already has an active or paused session ({existingActive.Id}).");
+            throw new SessionConflictException($"PC {device.DeviceCode} already has an active or paused session ({existingActive.Id}).");
 
         var customer = request.CustomerId is Guid customerId
             ? await _sessionRepo.GetCustomerByIdAsync(customerId, ct)
             : null;
         if (request.CustomerId.HasValue && customer?.IsActive != true)
             throw new InvalidOperationException("Select an active customer profile.");
+
+        var paymentMethod = request.PaymentMethod.ToUpperInvariant();
+        if (paymentMethod is not ("CASH" or "UPI" or "CARD" or "WALLET" or "SPLIT"))
+            throw new ArgumentException("Select a supported payment method.");
 
         var nowUtc = DateTime.UtcNow;
         PricingQuote? quote = null;
@@ -1202,12 +1608,15 @@ public class GamingSessionService : IGamingSessionService
         var customerType = request.CustomerId.HasValue ? CustomerTypes.Registered : CustomerTypes.Guest;
 
         int durationMinutes = pricing.DurationMinutes;
+        if (durationMinutes < 1 || durationMinutes > int.MaxValue / 60)
+            throw new ArgumentException("The session duration is outside the supported range.");
         var endUtc = nowUtc.AddMinutes(durationMinutes);
 
         var session = new GamingSession
         {
             Id = Guid.NewGuid(),
-            DeviceId = request.DeviceId,
+            DeviceId = deviceId,
+            StationId = request.StationId,
             CustomerId = request.CustomerId,
             CustomerName = customer?.Name ?? request.CustomerName,
             CustomerPhone = customer is null ? request.CustomerPhone : customer.Phone,
@@ -1238,7 +1647,7 @@ public class GamingSessionService : IGamingSessionService
             PricingCalculatedAtUtc = pricing.CalculatedAtUtc,
             QuoteId = quote?.Id,
             PaymentStatus = "PENDING",
-            PaymentMethod = request.PaymentMethod.ToUpper(),
+            PaymentMethod = paymentMethod,
             CreatedByUserId = adminUserId,
             Notes = request.Notes,
             CreatedAt = nowUtc,
@@ -1299,7 +1708,8 @@ public class GamingSessionService : IGamingSessionService
         }
 
         // Audit Log
-        await _sessionRepo.CreateSessionAsync(session, new AuditLog
+        device.DesiredKioskState = "UNLOCKED";
+        await _sessionRepo.CreateSessionWithPowerCommandGuardAsync(session, new AuditLog
         {
             UserId = adminUserId,
             Action = "SESSION_STARTED",
@@ -1310,26 +1720,29 @@ public class GamingSessionService : IGamingSessionService
         }, ct);
 
         // Send UNLOCK command and SessionStarted notification to Agent
-        try
+        await _postCommit.RunOrDeferAsync(async () =>
         {
-            await _cmdService.DispatchCommandAsync(device.Id, adminUserId, CommandTypes.Unlock, "Session started", 300, ct);
-            if (_hubContext != null)
+            try
             {
-                await _hubContext.Clients.Group($"device_{device.Id}").SendAsync("SessionStarted", new ClientSessionNotificationDto
+                await _cmdService.DispatchCommandAsync(device.Id, adminUserId, CommandTypes.Unlock, "Session started", 300, ct);
+                if (_hubContext != null)
                 {
-                    SessionId = session.Id,
-                    DeviceId = session.DeviceId,
-                    CustomerName = session.CustomerName,
-                    SessionStatus = session.SessionStatus,
-                    AllocatedDurationMinutes = session.AllocatedDurationMinutes,
-                    ElapsedSeconds = 0,
-                    RemainingSeconds = durationMinutes * 60,
-                    StartTimeUtc = session.StartTimeUtc,
-                    EndTimeUtc = session.EndTimeUtc
-                }, ct);
+                    await _hubContext.Clients.Group($"device_{device.Id}").SendAsync("SessionStarted", new ClientSessionNotificationDto
+                    {
+                        SessionId = session.Id,
+                        DeviceId = session.DeviceId,
+                        CustomerName = session.CustomerName,
+                        SessionStatus = session.SessionStatus,
+                        AllocatedDurationMinutes = session.AllocatedDurationMinutes,
+                        ElapsedSeconds = 0,
+                        RemainingSeconds = durationMinutes * 60,
+                        StartTimeUtc = session.StartTimeUtc,
+                        EndTimeUtc = session.EndTimeUtc
+                    }, ct);
+                }
             }
-        }
-        catch { }
+            catch { }
+        });
 
         return MapToDto(session, device.DeviceCode, device.DisplayName);
     }
@@ -1344,8 +1757,10 @@ public class GamingSessionService : IGamingSessionService
     public async Task<GamingSessionDto?> GetActiveSessionForDeviceAsync(Guid deviceId, CancellationToken ct = default)
     {
         var session = await _sessionRepo.GetActiveSessionForDeviceAsync(deviceId, ct);
-        if (session == null) return null;
-        return MapToDto(session, session.Device?.DeviceCode ?? "", session.Device?.DisplayName ?? "");
+        var now = DateTime.UtcNow;
+        return session != null && HasPlayableTime(session, now)
+            ? MapToDto(session, session.Device?.DeviceCode ?? "", session.Device?.DisplayName ?? "", now)
+            : null;
     }
 
     public async Task<List<GamingSessionDto>> GetAllSessionsAsync(string? status = null, int limit = 100, CancellationToken ct = default)
@@ -1357,7 +1772,10 @@ public class GamingSessionService : IGamingSessionService
     public async Task<List<GamingSessionDto>> GetActiveSessionsAsync(CancellationToken ct = default)
     {
         var sessions = await _sessionRepo.GetActiveSessionsAsync(ct);
-        return sessions.Select(s => MapToDto(s, s.Device?.DeviceCode ?? "", s.Device?.DisplayName ?? "")).ToList();
+        var now = DateTime.UtcNow;
+        return sessions.Where(s => HasPlayableTime(s, now))
+            .Select(s => MapToDto(s, s.Device?.DeviceCode ?? "", s.Device?.DisplayName ?? "", now))
+            .ToList();
     }
 
     public async Task<GamingSessionDto> PauseSessionAsync(Guid sessionId, Guid adminUserId, CancellationToken ct = default)
@@ -1365,31 +1783,30 @@ public class GamingSessionService : IGamingSessionService
         var session = await _sessionRepo.GetByIdAsync(sessionId, ct);
         if (session == null) throw new KeyNotFoundException("Session not found.");
         if (session.SessionStatus != SessionStatuses.Active)
-            throw new InvalidOperationException($"Cannot pause session in {session.SessionStatus} state.");
+            throw new SessionConflictException($"Cannot pause session in {session.SessionStatus} state.");
 
         var now = DateTime.UtcNow;
+        EnsurePlayable(session, now, "pause");
         session.SessionStatus = SessionStatuses.Paused;
         session.PausedAtUtc = now;
         session.UpdatedAt = now;
+        if (session.Device != null) session.Device.DesiredKioskState = "LOCKED";
+        var remaining = RemainingSeconds(session, now);
+        session.ElapsedSeconds = AllocatedSeconds(session) - remaining;
 
-        await _sessionRepo.UpdateSessionAsync(session, ct);
-
-        // Record Lifecycle Event
-        await _sessionRepo.RecordSessionEventAsync(new SessionEvent
+        var sessionEvent = new SessionEvent
         {
             SessionId = session.Id,
             DeviceId = session.DeviceId,
             EventType = "SESSION_PAUSED",
             ElapsedSecondsAtEvent = session.ElapsedSeconds,
-            RemainingSecondsAtEvent = Math.Max(0, (int)((session.EndTimeUtc ?? now) - now).TotalSeconds),
+            RemainingSecondsAtEvent = remaining,
             TriggeredByUserId = adminUserId,
             ActorType = "ADMIN",
             EventData = JsonSerializer.Serialize(new { pausedAt = now }),
             OccurredAt = now
-        }, ct);
-
-        // Audit Log
-        await _logRepo.AddAuditLogAsync(new AuditLog
+        };
+        var audit = new AuditLog
         {
             UserId = adminUserId,
             Action = "SESSION_PAUSED",
@@ -1397,30 +1814,34 @@ public class GamingSessionService : IGamingSessionService
             TargetId = session.Id,
             Details = JsonSerializer.Serialize(new { pausedAt = now }),
             OccurredAt = now
-        }, ct);
+        };
+        await _sessionRepo.SaveLifecycleAsync(session, sessionEvent, audit, ct);
 
         // Lock Workstation on Pause & notify Agent
-        try
+        await _postCommit.RunOrDeferAsync(async () =>
         {
-            await _cmdService.DispatchCommandAsync(session.DeviceId, adminUserId, CommandTypes.Lock, "Session paused", 300, ct);
-            if (_hubContext != null)
+            try
             {
-                await _hubContext.Clients.Group($"device_{session.DeviceId}").SendAsync("SessionPaused", new ClientSessionNotificationDto
+                await _cmdService.DispatchCommandAsync(session.DeviceId, adminUserId, CommandTypes.Lock, "Session paused", 300, ct);
+                if (_hubContext != null)
                 {
-                    SessionId = session.Id,
-                    DeviceId = session.DeviceId,
-                    CustomerName = session.CustomerName,
-                    SessionStatus = session.SessionStatus,
-                    AllocatedDurationMinutes = session.AllocatedDurationMinutes,
-                    ElapsedSeconds = session.ElapsedSeconds,
-                    RemainingSeconds = Math.Max(0, (int)((session.EndTimeUtc ?? now) - now).TotalSeconds),
-                    StartTimeUtc = session.StartTimeUtc,
-                    EndTimeUtc = session.EndTimeUtc,
-                    PausedAtUtc = session.PausedAtUtc
-                }, ct);
+                    await _hubContext.Clients.Group($"device_{session.DeviceId}").SendAsync("SessionPaused", new ClientSessionNotificationDto
+                    {
+                        SessionId = session.Id,
+                        DeviceId = session.DeviceId,
+                        CustomerName = session.CustomerName,
+                        SessionStatus = session.SessionStatus,
+                        AllocatedDurationMinutes = session.AllocatedDurationMinutes,
+                        ElapsedSeconds = session.ElapsedSeconds,
+                        RemainingSeconds = remaining,
+                        StartTimeUtc = session.StartTimeUtc,
+                        EndTimeUtc = session.EndTimeUtc,
+                        PausedAtUtc = session.PausedAtUtc
+                    }, ct);
+                }
             }
-        }
-        catch { }
+            catch { }
+        });
 
         return MapToDto(session, session.Device?.DeviceCode ?? "", session.Device?.DisplayName ?? "");
     }
@@ -1430,39 +1851,35 @@ public class GamingSessionService : IGamingSessionService
         var session = await _sessionRepo.GetByIdAsync(sessionId, ct);
         if (session == null) throw new KeyNotFoundException("Session not found.");
         if (session.SessionStatus != SessionStatuses.Paused)
-            throw new InvalidOperationException($"Cannot resume session in {session.SessionStatus} state.");
+            throw new SessionConflictException($"Cannot resume session in {session.SessionStatus} state.");
 
         var now = DateTime.UtcNow;
-        int pauseDurationSeconds = session.PausedAtUtc.HasValue ? (int)(now - session.PausedAtUtc.Value).TotalSeconds : 0;
+        EnsurePlayable(session, now, "resume");
+        var pauseDuration = now - session.PausedAtUtc!.Value;
+        int pauseDurationSeconds = (int)pauseDuration.TotalSeconds;
         session.TotalPausedSeconds += pauseDurationSeconds;
         session.PausedAtUtc = null;
         session.SessionStatus = SessionStatuses.Active;
+        if (session.Device != null) session.Device.DesiredKioskState = "UNLOCKED";
         
-        // Extend EndTimeUtc by the paused duration so customer doesn't lose paid time!
-        if (session.EndTimeUtc.HasValue)
-        {
-            session.EndTimeUtc = session.EndTimeUtc.Value.AddSeconds(pauseDurationSeconds);
-        }
+        session.EndTimeUtc = session.EndTimeUtc!.Value.Add(pauseDuration);
         session.UpdatedAt = now;
+        var remaining = RemainingSeconds(session, now);
+        session.ElapsedSeconds = AllocatedSeconds(session) - remaining;
 
-        await _sessionRepo.UpdateSessionAsync(session, ct);
-
-        // Record Lifecycle Event
-        await _sessionRepo.RecordSessionEventAsync(new SessionEvent
+        var sessionEvent = new SessionEvent
         {
             SessionId = session.Id,
             DeviceId = session.DeviceId,
             EventType = "SESSION_RESUMED",
             ElapsedSecondsAtEvent = session.ElapsedSeconds,
-            RemainingSecondsAtEvent = Math.Max(0, (int)((session.EndTimeUtc ?? now) - now).TotalSeconds),
+            RemainingSecondsAtEvent = remaining,
             TriggeredByUserId = adminUserId,
             ActorType = "ADMIN",
             EventData = JsonSerializer.Serialize(new { resumedAt = now, pauseDurationSeconds }),
             OccurredAt = now
-        }, ct);
-
-        // Audit Log
-        await _logRepo.AddAuditLogAsync(new AuditLog
+        };
+        var audit = new AuditLog
         {
             UserId = adminUserId,
             Action = "SESSION_RESUMED",
@@ -1470,29 +1887,33 @@ public class GamingSessionService : IGamingSessionService
             TargetId = session.Id,
             Details = JsonSerializer.Serialize(new { resumedAt = now, totalPausedSeconds = session.TotalPausedSeconds }),
             OccurredAt = now
-        }, ct);
+        };
+        await _sessionRepo.SaveLifecycleAsync(session, sessionEvent, audit, ct);
 
         // Unlock Workstation & notify Agent
-        try
+        await _postCommit.RunOrDeferAsync(async () =>
         {
-            await _cmdService.DispatchCommandAsync(session.DeviceId, adminUserId, CommandTypes.Unlock, "Session resumed", 300, ct);
-            if (_hubContext != null)
+            try
             {
-                await _hubContext.Clients.Group($"device_{session.DeviceId}").SendAsync("SessionResumed", new ClientSessionNotificationDto
+                await _cmdService.DispatchCommandAsync(session.DeviceId, adminUserId, CommandTypes.Unlock, "Session resumed", 300, ct);
+                if (_hubContext != null)
                 {
-                    SessionId = session.Id,
-                    DeviceId = session.DeviceId,
-                    CustomerName = session.CustomerName,
-                    SessionStatus = session.SessionStatus,
-                    AllocatedDurationMinutes = session.AllocatedDurationMinutes,
-                    ElapsedSeconds = session.ElapsedSeconds,
-                    RemainingSeconds = Math.Max(0, (int)((session.EndTimeUtc ?? now) - now).TotalSeconds),
-                    StartTimeUtc = session.StartTimeUtc,
-                    EndTimeUtc = session.EndTimeUtc
-                }, ct);
+                    await _hubContext.Clients.Group($"device_{session.DeviceId}").SendAsync("SessionResumed", new ClientSessionNotificationDto
+                    {
+                        SessionId = session.Id,
+                        DeviceId = session.DeviceId,
+                        CustomerName = session.CustomerName,
+                        SessionStatus = session.SessionStatus,
+                        AllocatedDurationMinutes = session.AllocatedDurationMinutes,
+                        ElapsedSeconds = session.ElapsedSeconds,
+                        RemainingSeconds = remaining,
+                        StartTimeUtc = session.StartTimeUtc,
+                        EndTimeUtc = session.EndTimeUtc
+                    }, ct);
+                }
             }
-        }
-        catch { }
+            catch { }
+        });
 
         return MapToDto(session, session.Device?.DeviceCode ?? "", session.Device?.DisplayName ?? "");
     }
@@ -1504,8 +1925,6 @@ public class GamingSessionService : IGamingSessionService
     {
         var session = await _sessionRepo.GetByIdAsync(sessionId, ct);
         if (session == null) throw new KeyNotFoundException("Session not found.");
-        if (session.SessionStatus != SessionStatuses.Active && session.SessionStatus != SessionStatuses.Paused)
-            throw new InvalidOperationException("Can only extend active or paused sessions.");
         if (extensionRequest != null && (extensionRequest.SessionId != session.Id || extensionRequest.DeviceId != session.DeviceId || extensionRequest.RequestStatus != ExtensionRequestStatuses.Pending))
             throw new InvalidOperationException("Extension request is not pending for this device and session.");
         if (request.AdditionalMinutes < 1 || request.AdditionalMinutes > 480)
@@ -1514,20 +1933,24 @@ public class GamingSessionService : IGamingSessionService
             throw new InvalidOperationException("Custom extension prices are not supported; configure the hourly rate.");
 
         var now = DateTime.UtcNow;
-        if (session.SessionStatus == SessionStatuses.Active && (!session.EndTimeUtc.HasValue || session.EndTimeUtc.Value <= now))
-            throw new InvalidOperationException("An expired session cannot be extended.");
+        EnsurePlayable(session, now, "extend");
+        // Extensions are charged at the rate and tax rules snapshotted when the session started.
         var pricing = await _pricingEngine.CalculateExtensionPriceAsync(session, request.AdditionalMinutes, now, ct);
         decimal price = pricing.TotalAmount;
         if (extensionRequest != null && extensionRequest.CalculatedAmount != price)
             throw new InvalidOperationException("The configured price has changed since the request; obtain a new quote before approval.");
 
+        now = DateTime.UtcNow;
+        EnsurePlayable(session, now, "extend");
+        if ((long)session.AllocatedDurationMinutes + request.AdditionalMinutes > int.MaxValue / 60)
+            throw new ArgumentException("The total session duration is too large.");
+
         session.AllocatedDurationMinutes += request.AdditionalMinutes;
-        if (session.EndTimeUtc.HasValue)
-        {
-            session.EndTimeUtc = session.EndTimeUtc.Value.AddMinutes(request.AdditionalMinutes);
-        }
+        session.EndTimeUtc = session.EndTimeUtc!.Value.AddMinutes(request.AdditionalMinutes);
+        var remaining = RemainingSeconds(session, now);
+        session.ElapsedSeconds = AllocatedSeconds(session) - remaining;
         session.BaseAmount += pricing.BaseAmount;
-        session.TotalAmount += pricing.TotalAmount;
+        session.TotalAmount += price;
         session.TaxAmount += pricing.TaxAmount;
         if (price > 0) session.PaymentStatus = session.PaymentStatus == PaymentStatuses.Paid ? "PARTIALLY_PAID" : "PENDING";
         session.UpdatedAt = now;
@@ -1555,7 +1978,7 @@ public class GamingSessionService : IGamingSessionService
             DeviceId = session.DeviceId,
             EventType = "EXTENSION_APPROVED",
             ElapsedSecondsAtEvent = session.ElapsedSeconds,
-            RemainingSecondsAtEvent = Math.Max(0, (int)((session.EndTimeUtc ?? now) - now).TotalSeconds),
+            RemainingSecondsAtEvent = remaining,
             TriggeredByUserId = adminUserId,
             ActorType = "ADMIN",
             EventData = JsonSerializer.Serialize(new { additionalMinutes = request.AdditionalMinutes, price }),
@@ -1583,6 +2006,28 @@ public class GamingSessionService : IGamingSessionService
         }
         await _sessionRepo.SaveExtensionAsync(session, extensionRequest, extInvoice, sessionEvent, audit, ct);
 
+        // Send the new remaining time to the PC now instead of waiting for the next timer tick.
+        try
+        {
+            if (_hubContext != null)
+            {
+                await _hubContext.Clients.Group($"device_{session.DeviceId}").SendAsync("SessionUpdated", new ClientSessionNotificationDto
+                {
+                    SessionId = session.Id,
+                    DeviceId = session.DeviceId,
+                    CustomerName = session.CustomerName,
+                    SessionStatus = session.SessionStatus,
+                    AllocatedDurationMinutes = session.AllocatedDurationMinutes,
+                    ElapsedSeconds = session.ElapsedSeconds,
+                    RemainingSeconds = remaining,
+                    StartTimeUtc = session.StartTimeUtc,
+                    EndTimeUtc = session.EndTimeUtc,
+                    PausedAtUtc = session.PausedAtUtc
+                }, ct);
+            }
+        }
+        catch { }
+
         return MapToDto(session, session.Device?.DeviceCode ?? "", session.Device?.DisplayName ?? "");
     }
 
@@ -1590,18 +2035,15 @@ public class GamingSessionService : IGamingSessionService
     {
         var session = await _sessionRepo.GetByIdAsync(sessionId, ct);
         if (session == null) throw new KeyNotFoundException("Session not found.");
-        if (session.SessionStatus == SessionStatuses.Completed || session.SessionStatus == SessionStatuses.Cancelled)
+        if (session.SessionStatus == SessionStatuses.Completed)
             return MapToDto(session, session.Device?.DeviceCode ?? "", session.Device?.DisplayName ?? "");
 
         var now = DateTime.UtcNow;
-        session.SessionStatus = SessionStatuses.Completed;
-        session.ActualEndTimeUtc = now;
-        session.UpdatedAt = now;
+        if (session.SessionStatus is not (SessionStatuses.Active or SessionStatuses.Paused))
+            throw new SessionConflictException($"Cannot end a session in {session.SessionStatus} state.");
+        CloseSession(session, SessionStatuses.Completed, now);
 
-        await _sessionRepo.UpdateSessionAsync(session, ct);
-
-        // Record Lifecycle Event
-        await _sessionRepo.RecordSessionEventAsync(new SessionEvent
+        var sessionEvent = new SessionEvent
         {
             SessionId = session.Id,
             DeviceId = session.DeviceId,
@@ -1612,10 +2054,8 @@ public class GamingSessionService : IGamingSessionService
             ActorType = "ADMIN",
             EventData = JsonSerializer.Serialize(new { reason }),
             OccurredAt = now
-        }, ct);
-
-        // Audit Log
-        await _logRepo.AddAuditLogAsync(new AuditLog
+        };
+        var audit = new AuditLog
         {
             UserId = adminUserId,
             Action = "SESSION_COMPLETED",
@@ -1623,24 +2063,27 @@ public class GamingSessionService : IGamingSessionService
             TargetId = session.Id,
             Details = JsonSerializer.Serialize(new { reason }),
             OccurredAt = now
-        }, ct);
+        };
+        await _sessionRepo.SaveLifecycleAsync(session, sessionEvent, audit, ct);
 
-        // Lock station upon completion & notify Agent
-        try
+        // The repository already committed the durable lock intent with completion.
+        await _postCommit.RunOrDeferAsync(async () =>
         {
-            await _cmdService.DispatchCommandAsync(session.DeviceId, adminUserId, CommandTypes.Lock, "Session completed", 300, ct);
-            if (_hubContext != null)
+            try
             {
-                await _hubContext.Clients.Group($"device_{session.DeviceId}").SendAsync("SessionEnded", new ClientSessionEndedNotificationDto
+                if (_hubContext != null)
                 {
-                    SessionId = session.Id,
-                    DeviceId = session.DeviceId,
-                    Reason = reason,
-                    EndedAtUtc = now
-                }, ct);
+                    await _hubContext.Clients.Group($"device_{session.DeviceId}").SendAsync("SessionEnded", new ClientSessionEndedNotificationDto
+                    {
+                        SessionId = session.Id,
+                        DeviceId = session.DeviceId,
+                        Reason = reason,
+                        EndedAtUtc = now
+                    }, ct);
+                }
             }
-        }
-        catch { }
+            catch (Exception ex) { _logger?.LogWarning(ex, "Session {SessionId} ended but its Agent notification failed.", session.Id); }
+        });
 
         return MapToDto(session, session.Device?.DeviceCode ?? "", session.Device?.DisplayName ?? "");
     }
@@ -1649,17 +2092,15 @@ public class GamingSessionService : IGamingSessionService
     {
         var session = await _sessionRepo.GetByIdAsync(sessionId, ct);
         if (session == null) throw new KeyNotFoundException("Session not found.");
-        if (session.SessionStatus == SessionStatuses.Cancelled)
-            throw new InvalidOperationException("Session is already cancelled.");
+        if (session.SessionStatus is not (SessionStatuses.Created or SessionStatuses.Active or SessionStatuses.Paused))
+            throw new SessionConflictException($"Cannot cancel a session in {session.SessionStatus} state.");
         var netPaid = session.Payments.Where(p => p.PaymentStatus is "PAID" or "REFUNDED").Sum(p => p.Amount);
         if (netPaid != 0)
-            throw new InvalidOperationException("Confirm any outstanding refund before cancelling this session.");
+            throw new SessionConflictException("Confirm any outstanding refund before cancelling this session.");
 
         var now = DateTime.UtcNow;
-        session.SessionStatus = SessionStatuses.Cancelled;
-        session.ActualEndTimeUtc = now;
+        CloseSession(session, SessionStatuses.Cancelled, now);
         session.PaymentStatus = session.Payments.Any(p => p.PaymentStatus == "REFUNDED") ? PaymentStatuses.Refunded : "PENDING";
-        session.UpdatedAt = now;
         var cancelledInvoices = session.Invoices.Where(i => i.InvoiceStatus is "ISSUED" or "PARTIALLY_PAID").ToList();
         foreach (var invoice in cancelledInvoices) { invoice.InvoiceStatus = "CANCELLED"; invoice.UpdatedAtUtc = now; }
 
@@ -1686,13 +2127,6 @@ public class GamingSessionService : IGamingSessionService
             OccurredAt = now
         };
         await _sessionRepo.SaveCancellationAsync(session, cancelledInvoices, sessionEvent, audit, ct);
-
-        // Lock station
-        try
-        {
-            await _cmdService.DispatchCommandAsync(session.DeviceId, adminUserId, CommandTypes.Lock, "Session cancelled", 300, ct);
-        }
-        catch { }
 
         return MapToDto(session, session.Device?.DeviceCode ?? "", session.Device?.DisplayName ?? "");
     }
@@ -1787,11 +2221,13 @@ public class GamingSessionService : IGamingSessionService
             throw new ArgumentException("Extension duration must be between 1 and 480 minutes.");
         var session = await _sessionRepo.GetByIdAsync(sessionId, ct);
         if (session == null) throw new KeyNotFoundException("Session not found.");
-        if (session.SessionStatus != SessionStatuses.Active && session.SessionStatus != SessionStatuses.Paused)
-            throw new InvalidOperationException("Can only request extension for active or paused sessions.");
+        EnsurePlayable(session, DateTime.UtcNow, "request an extension for");
 
         var pricing = await _pricingEngine.CalculateExtensionPriceAsync(session, additionalMinutes, DateTime.UtcNow, ct);
 
+        var now = DateTime.UtcNow;
+        EnsurePlayable(session, now, "request an extension for");
+        session.UpdatedAt = now;
         var extReq = new SessionExtensionRequest
         {
             Id = Guid.NewGuid(),
@@ -1800,10 +2236,10 @@ public class GamingSessionService : IGamingSessionService
             RequestedDurationMinutes = additionalMinutes,
             CalculatedAmount = pricing.TotalAmount,
             RequestStatus = ExtensionRequestStatuses.Pending,
-            RequestedAt = DateTime.UtcNow
+            RequestedAt = now
         };
 
-        await _sessionRepo.AddExtensionRequestAsync(extReq, ct);
+        await _sessionRepo.AddExtensionRequestAsync(session, extReq, ct);
 
         return new SessionExtensionRequestDto
         {
@@ -1843,7 +2279,7 @@ public class GamingSessionService : IGamingSessionService
         var req = await _sessionRepo.GetExtensionRequestByIdAsync(requestId, ct);
         if (req == null) throw new KeyNotFoundException("Extension request not found.");
         if (req.RequestStatus != ExtensionRequestStatuses.Pending)
-            throw new InvalidOperationException("Extension request already reviewed.");
+            throw new SessionConflictException("Extension request already reviewed.");
 
         var now = DateTime.UtcNow;
 
@@ -1904,47 +2340,49 @@ public class GamingSessionService : IGamingSessionService
 
         foreach (var session in activeSessions)
         {
-            if (session.SessionStatus == SessionStatuses.Active && session.EndTimeUtc.HasValue)
-            {
-                if (now >= session.EndTimeUtc.Value)
-                {
-                    // Session Expired! Automatically end and lock PC
-                    session.SessionStatus = SessionStatuses.Completed;
-                    session.ActualEndTimeUtc = now;
-                    session.UpdatedAt = now;
-                    await _sessionRepo.UpdateSessionAsync(session, ct);
+            if (session.SessionStatus != SessionStatuses.Active || session.EndTimeUtc is not DateTime deadline || deadline > now)
+                continue;
 
-                    // Record Lifecycle Event
-                    await _sessionRepo.RecordSessionEventAsync(new SessionEvent
+            CloseSession(session, SessionStatuses.Completed, deadline);
+            session.UpdatedAt = now;
+            var sessionEvent = new SessionEvent
+            {
+                SessionId = session.Id,
+                DeviceId = session.DeviceId,
+                EventType = "SESSION_EXPIRED",
+                ElapsedSecondsAtEvent = session.ElapsedSeconds,
+                RemainingSecondsAtEvent = 0,
+                ActorType = "SYSTEM",
+                EventData = JsonSerializer.Serialize(new { expiredAt = deadline }),
+                OccurredAt = now
+            };
+
+            try
+            {
+                await _sessionRepo.SaveLifecycleAsync(session, sessionEvent, null, ct);
+            }
+            catch (SessionConflictException)
+            {
+                // A concurrent operation changed the session. The next poll reads the committed state.
+                continue;
+            }
+
+            try
+            {
+                if (_hubContext != null)
+                {
+                    await _hubContext.Clients.Group($"device_{session.DeviceId}").SendAsync("SessionExpired", new ClientSessionEndedNotificationDto
                     {
                         SessionId = session.Id,
                         DeviceId = session.DeviceId,
-                        EventType = "SESSION_EXPIRED",
-                        ElapsedSecondsAtEvent = session.AllocatedDurationMinutes * 60,
-                        RemainingSecondsAtEvent = 0,
-                        ActorType = "SYSTEM",
-                        EventData = JsonSerializer.Serialize(new { expiredAt = now }),
-                        OccurredAt = now
+                        Reason = "Session duration expired",
+                        EndedAtUtc = deadline
                     }, ct);
-
-                    // Issue Lock command & SessionExpired to client PC
-                    try
-                    {
-                        var systemAdminId = session.CreatedByUserId ?? Guid.Empty;
-                        await _cmdService.DispatchCommandAsync(session.DeviceId, systemAdminId, CommandTypes.Lock, "Session duration expired", 300, ct);
-                        if (_hubContext != null)
-                        {
-                            await _hubContext.Clients.Group($"device_{session.DeviceId}").SendAsync("SessionExpired", new ClientSessionEndedNotificationDto
-                            {
-                                SessionId = session.Id,
-                                DeviceId = session.DeviceId,
-                                Reason = "Session duration expired",
-                                EndedAtUtc = now
-                            }, ct);
-                        }
-                    }
-                    catch { }
                 }
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                _logger?.LogWarning(ex, "Session {SessionId} expired but its Agent notification failed.", session.Id);
             }
         }
     }
@@ -2062,13 +2500,58 @@ public class GamingSessionService : IGamingSessionService
         QuoteExpiresAtUtc = q.ExpiresAtUtc
     };
 
-    private static GamingSessionDto MapToDto(GamingSession s, string deviceCode, string deviceDisplayName)
-    {
-        int remaining = 0;
-        if (s.EndTimeUtc.HasValue && s.SessionStatus == SessionStatuses.Active)
+    private static DateTime? TimerReference(GamingSession session, DateTime now) =>
+        session.SessionStatus switch
         {
-            remaining = Math.Max(0, (int)(s.EndTimeUtc.Value - DateTime.UtcNow).TotalSeconds);
-        }
+            SessionStatuses.Active => now,
+            SessionStatuses.Paused when session.PausedAtUtc <= now => session.PausedAtUtc,
+            _ => null
+        };
+
+    private static bool HasPlayableTime(GamingSession session, DateTime now) =>
+        session.ActualEndTimeUtc == null && TimerReference(session, now) is DateTime reference &&
+        session.EndTimeUtc > reference;
+
+    private static void EnsurePlayable(GamingSession session, DateTime now, string operation)
+    {
+        if (session.SessionStatus is not (SessionStatuses.Active or SessionStatuses.Paused))
+            throw new SessionConflictException($"Cannot {operation} a session in {session.SessionStatus} state.");
+        if (!HasPlayableTime(session, now))
+            throw new SessionConflictException($"Cannot {operation} this session because it has no recoverable play time.");
+    }
+
+    private static int AllocatedSeconds(GamingSession session) =>
+        (int)Math.Min(int.MaxValue, (long)session.AllocatedDurationMinutes * 60);
+
+    private static int RemainingSeconds(GamingSession session, DateTime now) =>
+        TimerReference(session, now) is DateTime reference && session.EndTimeUtc is DateTime deadline
+            ? (int)Math.Clamp(Math.Ceiling((deadline - reference).TotalSeconds), 0, AllocatedSeconds(session))
+            : 0;
+
+    private static void CloseSession(GamingSession session, string status, DateTime endedAt)
+    {
+        if (HasPlayableTime(session, endedAt))
+            session.ElapsedSeconds = AllocatedSeconds(session) - RemainingSeconds(session, endedAt);
+        else if (session.SessionStatus == SessionStatuses.Active && session.EndTimeUtc <= endedAt)
+            session.ElapsedSeconds = AllocatedSeconds(session);
+
+        if (session.SessionStatus == SessionStatuses.Paused && session.PausedAtUtc is DateTime pausedAt && pausedAt <= endedAt)
+            session.TotalPausedSeconds += (int)(endedAt - pausedAt).TotalSeconds;
+
+        session.PausedAtUtc = null;
+        session.SessionStatus = status;
+        session.ActualEndTimeUtc = endedAt;
+        session.UpdatedAt = endedAt;
+        if (session.Device != null) session.Device.DesiredKioskState = "LOCKED";
+    }
+
+    private static GamingSessionDto MapToDto(GamingSession s, string deviceCode, string deviceDisplayName, DateTime? evaluatedAt = null)
+    {
+        var now = evaluatedAt ?? DateTime.UtcNow;
+        var remaining = RemainingSeconds(s, now);
+        var elapsed = TimerReference(s, now).HasValue && s.EndTimeUtc.HasValue
+            ? AllocatedSeconds(s) - remaining
+            : s.ElapsedSeconds;
 
         return new GamingSessionDto
         {
@@ -2087,7 +2570,7 @@ public class GamingSessionService : IGamingSessionService
             PackageId = s.PackageId,
             PackageName = s.PackageNameSnapshot ?? s.Package?.Name,
             AllocatedDurationMinutes = s.AllocatedDurationMinutes,
-            ElapsedSeconds = s.ElapsedSeconds,
+            ElapsedSeconds = elapsed,
             RemainingSeconds = remaining,
             StartTimeUtc = s.StartTimeUtc,
             EndTimeUtc = s.EndTimeUtc,

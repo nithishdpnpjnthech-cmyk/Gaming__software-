@@ -1,7 +1,8 @@
+import { hasLiveSessionTime } from "../../../services/sessions";
 import { hourly, usage, minute } from "../../../services/session-billing";
 import { useState } from "react";
 import { motion } from "framer-motion";
-import { Activity, CalendarDays, X } from "lucide-react";
+import { Activity, CalendarDays, Wifi, WifiLow, WifiOff, X } from "lucide-react";
 import {
   EmptyState,
   FormField,
@@ -13,6 +14,8 @@ import { StationIcon } from "./ArenaPlan";
 import {
   bookingTime,
   durations,
+  HEARTBEAT_LATE_MS,
+  heartbeatLate,
   initials,
   specs,
   stationLabel,
@@ -32,7 +35,8 @@ interface Props {
   onClose: () => void;
   onRemove: (id: string) => void;
   onBook: () => void;
-  onStart: (member: string, mode: "Prepaid" | "Postpaid") => void;
+  onStart?: (member: string, mode: "Prepaid" | "Postpaid") => void;
+  canDispatchCommands: boolean;
   onAction: (action: "extend" | "transfer" | "message" | "end") => void;
   onChange: (op: "pause" | "lock") => void;
   onStatus: () => void;
@@ -51,9 +55,9 @@ function Summary({
   const percent = stations.length
     ? Math.round((live.length * 100) / stations.length)
     : 0;
-  const revenue = data.invoices
+  const revenue = (data.sessionPayments ?? data.invoices)
     .filter((i) => i.time <= now && i.time >= now - 3600000)
-    .reduce((sum, i) => sum + i.total, 0);
+    .reduce((sum, i) => sum + ("amount" in i ? i.amount : i.total), 0);
   const longest = live.reduce<ArenaStation | undefined>(
     (best, s) =>
       !best || s.session!.started < best.session!.started ? s : best,
@@ -80,13 +84,15 @@ function Summary({
         <strong>{percent}%</strong>
       </div>
       <p>
-        {live.length
-          ? live.length + " active of " + stations.length + " stations"
-          : "Quiet floor right now. Great time for maintenance!"}
+        {!stations.length
+          ? "No PCs registered yet."
+          : live.length
+            ? live.length + " active of " + stations.length + " PCs"
+            : "No active sessions on " + stations.length + " PCs."}
       </p>
       <dl className="arena-facts">
         <div>
-          <dt>Revenue this hour</dt>
+          <dt>{data.liveSummary ? "Net session payments this hour" : "Revenue this hour"}</dt>
           <dd>{money(revenue)}</dd>
         </div>
         <div>
@@ -127,7 +133,7 @@ function Summary({
           ))}
         </ul>
       ) : (
-        <p>No reservations coming up.</p>
+        <p>{data.liveSummary ? "Booking data is unavailable." : "No reservations coming up."}</p>
       )}
     </>
   );
@@ -194,7 +200,7 @@ function Available({
         >
           Book station
         </button>
-      ) : (
+      ) : props.onStart && (
         <>
           <FormField label="Find a member">
             <input
@@ -248,13 +254,61 @@ function Available({
           <button
             className="primary"
             disabled={props.busy || !props.selection.ids.length}
-            onClick={() => props.onStart(member, mode)}
+            onClick={() => props.onStart?.(member, mode)}
           >
             Start session
           </button>
         </>
       )}
     </>
+  );
+}
+export function since(time: number, now: number) {
+  const seconds = Math.max(0, Math.round((now - time) / 1000));
+  if (seconds < 60) return seconds + " s ago";
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return minutes + " min ago";
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return hours + " h ago";
+  return Math.floor(hours / 24) + " d ago";
+}
+const stamp = (time: number) =>
+  new Date(time).toLocaleString("en-IN", { day: "numeric", month: "short", hour: "numeric", minute: "2-digit", second: "2-digit" });
+export function Connection({ item, now }: { item: ArenaStation; now: number }) {
+  const link = item.connection;
+  if (!link) return null;
+  const late = heartbeatLate(item, now);
+  return (
+    <section className="stack arena-connection" aria-label="Connection information" data-late={late || undefined}>
+      <h3 className="row" role="status">
+        {late ? <WifiLow size={17} /> : link.online ? <Wifi size={17} /> : <WifiOff size={17} />}
+        {late ? "Heartbeat late" : link.online ? "Agent connected" : "Agent disconnected"}
+      </h3>
+      {late && <small>No heartbeat for over {HEARTBEAT_LATE_MS / 1000} s. The PC will show as offline if none arrives soon.</small>}
+      <dl className="arena-facts">
+        <div>
+          <dt>Last heartbeat</dt>
+          <dd title={link.lastHeartbeat ? stamp(link.lastHeartbeat) : undefined}>
+            {link.lastHeartbeat ? since(link.lastHeartbeat, now) + " · " + stamp(link.lastHeartbeat) : "Never received"}
+          </dd>
+        </div>
+        <div>
+          <dt>IP address</dt>
+          <dd>{link.ipAddress ?? "Unknown"}</dd>
+        </div>
+        <div>
+          <dt>Power state</dt>
+          <dd>
+            {link.powerState ?? "Unknown"}
+            {link.powerStateSince ? " since " + stamp(link.powerStateSince) : ""}
+          </dd>
+        </div>
+        <div>
+          <dt>Agent version</dt>
+          <dd>{link.agentVersion ?? "Unknown"}</dd>
+        </div>
+      </dl>
+    </section>
   );
 }
 function Live({ item, props }: { item: ArenaStation; props: Props }) {
@@ -282,8 +336,8 @@ function Live({ item, props }: { item: ArenaStation; props: Props }) {
           paused={session.state === "Paused" ? session.remaining : undefined}
         />
         <small>
-          {session.awaitingCheckout
-            ? "Time expired. Extend or end this session."
+          {!hasLiveSessionTime(session, props.now)
+            ? "Time is unavailable or expired. End this session if it is still open."
             : session.state === "Paused"
               ? "Paused"
               : "Time remaining"}
@@ -300,37 +354,37 @@ function Live({ item, props }: { item: ArenaStation; props: Props }) {
           <dd>{item.game ?? "Game not logged"}</dd>
         </div>
         <div>
-          <dt>Amount so far</dt>
-          <dd>{money(((usage(session) / minute) * hourly(session)) / 60)}</dd>
+          <dt>{props.data.liveSummary ? "Session amount (server)" : "Amount so far"}</dt>
+          <dd>{money(props.data.liveSummary ? session.amount : ((usage(session) / minute) * hourly(session)) / 60)}</dd>
         </div>
       </dl>
       <div className="arena-action-grid">
-        <button className="secondary" onClick={() => props.onAction("extend")}>
+        <button className="secondary" disabled={props.busy || !hasLiveSessionTime(session, props.now)} onClick={() => props.onAction("extend")}>
           Extend
         </button>
         <button
           className="secondary"
-          disabled={props.busy || session.awaitingCheckout}
+          disabled={props.busy || !hasLiveSessionTime(session, props.now)}
           onClick={() => props.onChange("pause")}
         >
           {session.state === "Paused" ? "Resume" : "Pause"}
         </button>
-        <button
+        {props.canDispatchCommands && <button
           className="secondary"
           onClick={() => props.onAction("transfer")}
         >
           Transfer
-        </button>
+        </button>}
         <button className="secondary" onClick={() => props.onAction("message")}>
           Message
         </button>
-        <button
+        {props.canDispatchCommands && <button
           className="secondary"
           disabled={props.busy || session.awaitingCheckout}
           onClick={() => props.onChange("lock")}
         >
           {item.locked ? "Unlock" : "Lock"}
-        </button>
+        </button>}
         <button className="primary" onClick={() => props.onAction("end")}>
           End session
         </button>
@@ -391,12 +445,13 @@ export function ArenaDetails(props: Props) {
                 Some selected stations are unavailable for this slot.
               </small>
             )}
-            <strong>
+            {!data.liveSummary && <strong>
               {money(props.selection.total)} <small>including tax</small>
-            </strong>
+            </strong>}
             <button
               className="primary"
-              disabled={props.selection.ids.length !== selected.length}
+              disabled={!!data.liveSummary || props.selection.ids.length !== selected.length}
+              title={data.liveSummary ? "Bookings are not connected to the server." : undefined}
               onClick={props.onBook}
             >
               Book {selected.length} stations
@@ -410,12 +465,13 @@ export function ArenaDetails(props: Props) {
               </span>
               <div>
                 <h2>{stationLabel(item)}</h2>
-                <span className="muted">{item.type}</span>
+                <span className="muted">Windows PC</span>
               </div>
             </div>
             <div>
               <StatusBadge status={item.status} />
             </div>
+            <Connection item={item} now={now} />
             {item.status === "Available" ? (
               <Available key={item.id} item={item} data={data} props={props} />
             ) : item.status === "In Use" ? (
@@ -484,7 +540,8 @@ export function ArenaDetails(props: Props) {
                 <small>{item.notes ?? "No staff notes recorded."}</small>
                 <button
                   className="primary"
-                  disabled={props.busy}
+                  disabled={props.busy || item.status === "Offline"}
+                  title={item.status === "Offline" ? "Offline devices cannot be marked available manually." : undefined}
                   onClick={props.onStatus}
                 >
                   Mark as available

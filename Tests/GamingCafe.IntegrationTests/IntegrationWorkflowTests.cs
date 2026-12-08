@@ -44,7 +44,7 @@ public class IntegrationWorkflowTests
         var authService = new AuthService(userRepo, deviceRepo, logRepo, jwt);
         var deviceService = new DeviceService(deviceRepo, logRepo);
         var cmdService = new DeviceCommandService(cmdRepo, deviceRepo, logRepo);
-        var dashboard = new DashboardService(deviceRepo, logRepo, settingsRepo);
+        var dashboard = new DashboardService(deviceRepo, logRepo, settingsRepo, new SessionRepository(db));
 
         return (db, deviceService, authService, cmdService, dashboard);
     }
@@ -68,7 +68,7 @@ public class IntegrationWorkflowTests
         await db.SaveChangesAsync();
 
         // 1. Agent Generates Local Identity
-        var agentIdentity = new DeviceIdentityManager();
+        var agentIdentity = new DeviceIdentityManager(System.IO.Directory.CreateTempSubdirectory("GamingCafeLegacyIntegration-").FullName);
         await agentIdentity.InitializeAsync();
         var localId = agentIdentity.Identity;
 
@@ -82,8 +82,7 @@ public class IntegrationWorkflowTests
             AgentVersion = "1.0.0",
             CertificateThumbprint = localId.CertificateThumbprint,
             CertificateSerialNumber = localId.CertificateSerialNumber,
-            CertificateSubject = localId.CertificateSubject,
-            PublicKeyPem = localId.PublicKeyPem
+            CertificateSubject = localId.CertificateSubject
         };
 
         var regResponse = await deviceService.RegisterDeviceAsync(regDto);
@@ -128,7 +127,8 @@ public class IntegrationWorkflowTests
             DeviceCode = localId.DeviceCode,
             CertificateThumbprint = localId.CertificateThumbprint,
             Challenge = challengeResponse.Challenge,
-            ChallengeSignature = signature
+            ChallengeSignature = signature,
+            CertificateBase64 = localId.CertificateBase64
         });
 
         authResult.Should().NotBeNull();

@@ -88,10 +88,12 @@ public class Device
     public string? HardwareFingerprintHash { get; set; }
     public string? AgentVersion { get; set; }
     public string RegistrationStatus { get; set; } = "PENDING"; // PENDING, APPROVED, REJECTED, REVOKED
+    public int EnrollmentRevision { get; set; } = 1;
     public Guid? ApprovedBy { get; set; }
     public User? ApprovedByUser { get; set; }
     public DateTime? ApprovedAt { get; set; }
-    public bool IsMaintenance { get; set; } = false;
+    public bool IsMaintenance { get; set; }
+    public DateTime? MaintenanceUntilUtc { get; set; }
     public string? MaintenanceReason { get; set; }
     public string DesiredKioskState { get; set; } = "LOCKED";
     public string ObservedKioskState { get; set; } = "UNKNOWN";
@@ -125,9 +127,11 @@ public class DeviceCredential
 
 public class DeviceStatus
 {
+    public DateTimeOffset? MaintenanceExpiresAtUtc { get; set; }
     public Guid DeviceId { get; set; }
     public Device? Device { get; set; }
     public DateTime? LastSeenAt { get; set; }
+    public string? ObservationEpoch { get; set; }
     public string? LastIpAddress { get; set; } // inet
     public string? ReportedPowerState { get; set; } // ON, SLEEP, HIBERNATE, SHUTDOWN, UNKNOWN
     public DateTime? LastStatusChangeAt { get; set; }
@@ -189,7 +193,7 @@ public class DeviceCommand
     public Guid Id { get; set; } = Guid.NewGuid();
     public Guid DeviceId { get; set; }
     public Device? Device { get; set; }
-    public Guid RequestedBy { get; set; }
+    public Guid? RequestedBy { get; set; }
     public User? RequestedByUser { get; set; }
     public string CommandType { get; set; } = string.Empty; // WAKE, SHUTDOWN, RESTART, SLEEP, HIBERNATE, LOCK, GET_STATUS
     public string CommandStatus { get; set; } = "PENDING"; // PENDING, DISPATCHED, ACKNOWLEDGED, SUCCEEDED, FAILED, EXPIRED, CANCELLED
@@ -199,12 +203,21 @@ public class DeviceCommand
     public DateTime? DispatchedAt { get; set; }
     public DateTime? CompletedAt { get; set; }
     public string? ErrorMessage { get; set; }
+    // Sanitised structured observation returned by GET_STATUS.  This is kept
+    // separately from ErrorMessage so an acknowledgement can be both useful
+    // and truthful without overloading a failure field.
+    public string? ResultPayload { get; set; }
+    public Guid? CompletionSessionId { get; set; }
+    public long? CompletionDeviceRevision { get; set; }
+    public int CompletionDispatchAttempts { get; set; }
+    public DateTime? CompletionNextAttemptUtc { get; set; }
 
     public ICollection<DeviceCommandLog> CommandLogs { get; set; } = new List<DeviceCommandLog>();
 }
 
 public class DeviceCommandLog
 {
+    public const string AgentReceipt = "Agent confirmed receipt before execution.";
     public long Id { get; set; }
     public Guid CommandId { get; set; }
     public DeviceCommand? Command { get; set; }
@@ -274,8 +287,23 @@ public class SessionPackage
     public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
 }
 
+public class Station
+{
+    public Guid Id { get; set; }
+    public Guid BranchId { get; set; }
+    public string Code { get; set; } = string.Empty;
+    public string DisplayName { get; set; } = string.Empty;
+    public string StationType { get; set; } = "PC_STANDARD";
+    public bool NeedsTypeReview { get; set; } = true;
+    public bool IsActive { get; set; } = true;
+    public Guid? DeviceId { get; set; }
+    public DateTime CreatedAt { get; set; }
+    public DateTime UpdatedAt { get; set; }
+}
+
 public class GamingSession
 {
+    public Guid? StationId { get; set; }
     public Guid Id { get; set; } = Guid.NewGuid();
     public Guid DeviceId { get; set; }
     public Device? Device { get; set; }

@@ -1,17 +1,27 @@
 import React, { useEffect, useState } from 'react';
-import { apiClient } from '../services/api';
+import { devices as deviceService } from '../services/devices';
 import { SecurityEvent } from '../types';
 import { ShieldAlert, RefreshCw } from 'lucide-react';
+import { ListPager, ListToolbar, useList } from '../components/ListControls';
 
 export const SecurityEventsPage: React.FC = () => {
   const [events, setEvents] = useState<SecurityEvent[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const list = useList(events, {
+    text: evt => [evt.deviceCode || 'SERVER', evt.eventType, evt.outcome ?? 'NOT APPLICABLE', evt.details ?? ''],
+    filters: [
+      { label: 'Event type', get: evt => evt.eventType },
+      { label: 'Outcome', get: evt => evt.outcome ?? 'NOT APPLICABLE' },
+    ],
+  });
+
+  const outcome = (event: SecurityEvent) => event.outcome ?? 'NOT APPLICABLE';
 
   const fetchEvents = async () => {
     setIsLoading(true);
     try {
-      const res = await apiClient.get<SecurityEvent[]>('/devices/logs/security?limit=100');
-      setEvents(res.data);
+      const res = await deviceService.securityEvents(100);
+      setEvents(res);
     } catch (err) {
       console.error(err);
     } finally {
@@ -41,6 +51,8 @@ export const SecurityEventsPage: React.FC = () => {
         </button>
       </div>
 
+      <ListToolbar list={list} placeholder="Search device code, event type or details" />
+
       <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden shadow-sm">
         <table className="w-full text-left text-xs">
           <thead className="bg-slate-950/50 text-slate-400 border-b border-slate-800 uppercase font-semibold">
@@ -53,8 +65,8 @@ export const SecurityEventsPage: React.FC = () => {
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-800/60 font-mono text-slate-300">
-            {events.length > 0 ? (
-              events.map((evt) => (
+            {list.rows.length > 0 ? (
+              list.rows.map((evt) => (
                 <tr key={evt.id} className="hover:bg-slate-800/30">
                   <td className="px-5 py-3.5 font-bold text-white">{evt.deviceCode || 'SERVER'}</td>
                   <td className="px-5 py-3.5 font-bold text-purple-400">{evt.eventType}</td>
@@ -63,10 +75,12 @@ export const SecurityEventsPage: React.FC = () => {
                       className={`px-2 py-0.5 rounded text-[11px] font-bold ${
                         evt.outcome === 'SUCCESS'
                           ? 'bg-emerald-500/10 text-emerald-400'
+                          : !evt.outcome
+                            ? 'bg-slate-700/50 text-slate-300'
                           : 'bg-rose-500/10 text-rose-400'
                       }`}
                     >
-                      {evt.outcome}
+                      {outcome(evt)}
                     </span>
                   </td>
                   <td className="px-5 py-3.5 text-slate-400 max-w-md truncate">{evt.details || '—'}</td>
@@ -78,13 +92,14 @@ export const SecurityEventsPage: React.FC = () => {
             ) : (
               <tr>
                 <td colSpan={5} className="py-12 text-center text-slate-500 font-sans">
-                  No security events recorded yet.
+                  {events.length ? 'No security events match your search or filters.' : 'No security events recorded yet.'}
                 </td>
               </tr>
             )}
           </tbody>
         </table>
       </div>
+      <ListPager list={list} />
     </div>
   );
 };

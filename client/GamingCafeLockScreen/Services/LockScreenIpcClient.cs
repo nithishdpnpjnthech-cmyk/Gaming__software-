@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.IO;
 using System.IO.Pipes;
 using System.Security.Principal;
@@ -26,6 +26,7 @@ public class LockScreenIpcClient : IDisposable
 
     public event Action<LockScreenIpcMessage>? OnMessageReceived;
     public event Func<LockScreenIpcMessage, Task<bool>>? OnCommandReceived;
+    public Func<LockScreenIpcMessage, LockScreenObservationSnapshot?>? ObservationProvider { get; set; }
     public event Action<bool>? OnConnectionChanged;
 
     public LockScreenIpcClient(string pipeName = "GamingCafe_IPC")
@@ -48,6 +49,12 @@ public class LockScreenIpcClient : IDisposable
         _cts = null;
     }
 
+    public void Reconnect()
+    {
+        lock (_writeLock)
+            _pipe?.Dispose();
+    }
+
     public async Task<bool> SendExtensionRequestAsync(int additionalMinutes)
     {
         var msg = new LockScreenIpcMessage
@@ -62,6 +69,9 @@ public class LockScreenIpcClient : IDisposable
 
     public async Task<bool> SendMessageAsync(LockScreenIpcMessage message)
     {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        try { await _sendGate.WaitAsync(timeout.Token); }
+        catch (OperationCanceledException) { return false; }
         try
         {
             StreamWriter? writer;
@@ -72,14 +82,17 @@ public class LockScreenIpcClient : IDisposable
 
             if (writer == null) return false;
             string json = JsonSerializer.Serialize(message);
-            await _sendGate.WaitAsync();
-            try { await writer.WriteLineAsync(json); await writer.FlushAsync(); }
-            finally { _sendGate.Release(); }
+            await writer.WriteLineAsync(json.AsMemory(), timeout.Token);
+            await writer.FlushAsync(timeout.Token);
             return true;
         }
         catch
         {
             return false;
+        }
+        finally
+        {
+            _sendGate.Release();
         }
     }
 
@@ -92,9 +105,14 @@ public class LockScreenIpcClient : IDisposable
             try
             {
                 using var pipe = new NamedPipeClientStream(".", _pipeName,
-                    PipeAccessRights.ReadWrite | PipeAccessRights.Synchronize, PipeOptions.Asynchronous,
+                    PipeAccessRights.ReadWrite | PipeAccessRights.Synchronize | PipeAccessRights.ReadPermissions,
+                    PipeOptions.Asynchronous,
                     TokenImpersonationLevel.Identification, HandleInheritability.None);
                 await pipe.ConnectAsync(3000, ct);
+                if (_pipeName == "GamingCafe_IPC" &&
+                    !(pipe.GetAccessControl().GetOwner(typeof(SecurityIdentifier)) is SecurityIdentifier owner &&
+                      owner.IsWellKnown(WellKnownSidType.LocalSystemSid)))
+                    throw new UnauthorizedAccessException();
 
                 lock (_writeLock)
                 {
@@ -126,10 +144,11 @@ public class LockScreenIpcClient : IDisposable
                                         succeeded = await handler(msg);
                                 }
                                 catch { succeeded = false; }
+                                var observation = succeeded ? ObservationProvider?.Invoke(msg) : null;
                                 await SendMessageAsync(new LockScreenIpcMessage
                                 {
                                     MessageType = "COMMAND_RESULT", CorrelationId = msg.CorrelationId,
-                                    Succeeded = succeeded
+                                    Succeeded = succeeded, Observation = observation
                                 });
                             }
                             else OnMessageReceived?.Invoke(msg);
@@ -193,10 +212,10 @@ public class LockScreenIpcClient : IDisposable
     {
         lock (_writeLock)
         {
-            try { _writer?.Dispose(); } catch { }
-            _writer = null;
             try { _pipe?.Dispose(); } catch { }
             _pipe = null;
+            try { _writer?.Dispose(); } catch { }
+            _writer = null;
         }
     }
 

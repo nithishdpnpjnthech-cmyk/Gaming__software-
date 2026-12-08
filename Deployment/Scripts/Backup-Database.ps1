@@ -11,7 +11,8 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$DatabaseName = "gamingcafe_gcms",
+    [Parameter(Mandatory = $true)]
+    [string]$DatabaseName,
     [string]$PgUser = "postgres",
     [string]$DbHost = "localhost",
     [int]$DbPort = 5432,
@@ -41,12 +42,22 @@ function Invoke-PgTool([string]$exe, [string[]]$arguments) {
     return [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = @($output) }
 }
 
+. (Join-Path $PSScriptRoot "DatabaseTargetGuard.ps1")
+# Validates the name (letters, digits, underscore). Backing up the operational database is allowed.
+$DatabaseName = Assert-SafeDatabaseName -DatabaseName $DatabaseName -AllowSourceDatabase
 $PgBinDir = Resolve-PgBinDir $PgBinDir
 $pgDump = Join-Path $PgBinDir "pg_dump.exe"
 $pgRestore = Join-Path $PgBinDir "pg_restore.exe"
 $pgDumpAll = Join-Path $PgBinDir "pg_dumpall.exe"
 foreach ($tool in @($pgDump, $pgRestore)) {
     if (-not (Test-Path $tool)) { throw "$(Split-Path -Leaf $tool) not found in $PgBinDir. Pass -PgBinDir with the installed PostgreSQL bin path." }
+}
+$psql = Join-Path $PgBinDir "psql.exe"
+if (Test-Path $psql) {
+    $actualDb = [string](& $psql -X -w -At -v ON_ERROR_STOP=1 -U $PgUser -d $safeDb -c "SELECT current_database();")
+    if ($LASTEXITCODE -ne 0 -or $actualDb.Trim() -cne $safeDb) {
+        throw "PostgreSQL current_database() verification failed for backup target '$safeDb'."
+    }
 }
 
 New-Item -ItemType Directory -Path $BackupDir -Force | Out-Null

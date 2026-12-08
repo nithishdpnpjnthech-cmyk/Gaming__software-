@@ -13,35 +13,44 @@ namespace GamingCafe.Api.BackgroundServices;
 
 public class SessionTimerBackgroundService : BackgroundService
 {
-    private readonly IServiceProvider _serviceProvider;
+    private readonly IServiceScopeFactory _scopeFactory;
+    private readonly IHostApplicationLifetime _lifetime;
     private readonly ILogger<SessionTimerBackgroundService> _logger;
 
     public SessionTimerBackgroundService(
-        IServiceProvider serviceProvider,
+        IServiceScopeFactory scopeFactory,
+        IHostApplicationLifetime lifetime,
         ILogger<SessionTimerBackgroundService> logger)
     {
-        _serviceProvider = serviceProvider;
+        _scopeFactory = scopeFactory;
+        _lifetime = lifetime;
         _logger = logger;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        if (!await ServerStartup.WaitAsync(_lifetime, stoppingToken)) return;
         _logger.LogInformation("SessionTimerBackgroundService started. Monitoring active gaming session timers...");
-        var sentEmptySnapshot = false;
-
         while (!stoppingToken.IsCancellationRequested)
         {
             try
             {
-                using var scope = _serviceProvider.CreateScope();
+                // Sync and expire sessions whose allocated duration has concluded
+                await using (var expiryScope = _scopeFactory.CreateAsyncScope())
+                {
+                    var expiry = expiryScope.ServiceProvider.GetRequiredService<IGamingSessionService>();
+                    await expiry.SyncSessionTimersAsync(stoppingToken);
+                }
+
+                // Read committed snapshots without reusing tracked entities from expiry.
+                await using var scope = _scopeFactory.CreateAsyncScope();
                 var sessionService = scope.ServiceProvider.GetRequiredService<IGamingSessionService>();
                 var hubContext = scope.ServiceProvider.GetRequiredService<IHubContext<AgentHub>>();
-
-                // Sync and expire sessions whose allocated duration has concluded
-                await sessionService.SyncSessionTimersAsync(stoppingToken);
-
-                // Broadcast live active session timers to connected clients and Admin Dashboard
                 var activeSessions = await sessionService.GetActiveSessionsAsync(stoppingToken);
+                // An idle snapshot repairs stale membership even if no active
+                // snapshot was sent between a start and a completion.
+                await hubContext.Clients.Group("AdminDashboard").SendAsync(AgentHub.ActiveSessionsUpdated, activeSessions, stoppingToken);
+
                 foreach (var session in activeSessions)
                 {
                     // Push timer sync to specific PC client group
@@ -60,14 +69,8 @@ public class SessionTimerBackgroundService : BackgroundService
                     }, stoppingToken);
                 }
 
-                // Broadcast summary to AdminDashboard
-                // An empty snapshot is a state change too: clients must learn when the
-                // last active session has expired or ended.
-                if (activeSessions.Count > 0 || !sentEmptySnapshot)
-                {
-                    await hubContext.Clients.Group("AdminDashboard").SendAsync("ActiveSessionsUpdated", activeSessions, stoppingToken);
-                    sentEmptySnapshot = activeSessions.Count == 0;
-                }
+                // High-precision server evaluation every 2 seconds
+                await Task.Delay(2000, stoppingToken);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
@@ -76,10 +79,15 @@ public class SessionTimerBackgroundService : BackgroundService
             catch (Exception ex)
             {
                 _logger.LogError(ex, "Error in SessionTimerBackgroundService loop.");
+                try
+                {
+                    await Task.Delay(2000, stoppingToken);
+                }
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+                {
+                    break;
+                }
             }
-
-            // High-precision server evaluation every 2 seconds
-            await Task.Delay(2000, stoppingToken);
         }
 
         _logger.LogInformation("SessionTimerBackgroundService stopped.");

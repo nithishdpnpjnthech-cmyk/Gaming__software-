@@ -28,8 +28,7 @@ Publish-Project 'client/GamingCafeClientAgent' 'Agent' @(
     '-p:PublishSingleFile=true', '-p:IncludeNativeLibrariesForSelfExtract=true'
 )
 Publish-Project 'client/GamingCafeLockScreen' 'LockScreen'
-$agentPayload = Join-Path $output 'Agent/GamingCafe.ClientAgent.exe'
-Publish-Project 'client/GamingCafeAgentSetup' 'Setup' @("-p:AgentPayloadPath=$agentPayload")
+Publish-Project 'client/GamingCafeAgentSetup' 'Setup'
 
 Push-Location (Join-Path $root 'frontend/GamingCafeAdmin')
 try {

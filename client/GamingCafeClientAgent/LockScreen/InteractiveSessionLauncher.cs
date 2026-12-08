@@ -11,6 +11,7 @@ public interface IInteractiveSessionLauncher
 {
     bool EnsureCompanionRunning();
     bool IsCompanionRunningInSession(uint sessionId);
+    bool StopUnresponsiveCompanion(int processId);
 }
 
 /// <summary>
@@ -79,6 +80,27 @@ public class InteractiveSessionLauncher : IInteractiveSessionLauncher
         }
 
         return LaunchInSession(activeSessionId, exePath);
+    }
+
+    public bool StopUnresponsiveCompanion(int processId)
+    {
+        var session = WTSGetActiveConsoleSessionId();
+        if (session is 0 or uint.MaxValue || processId <= 0) return false;
+        var installed = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+            "GamingCafe", "LockScreen", "GamingCafe.LockScreen.exe");
+        try
+        {
+            using var process = Process.GetProcessById(processId);
+            if (process.HasExited || (uint)process.SessionId != session ||
+                !string.Equals(process.MainModule?.FileName, installed, StringComparison.OrdinalIgnoreCase)) return false;
+            process.Kill();
+            return process.WaitForExit(5000);
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException)
+        {
+            _logger.LogWarning("Unable to stop unresponsive LockScreen process: {ErrorType}", ex.GetType().Name);
+            return false;
+        }
     }
 
     public string? ResolveCompanionExecutablePath()

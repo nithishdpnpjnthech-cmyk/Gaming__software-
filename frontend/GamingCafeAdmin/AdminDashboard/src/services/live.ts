@@ -1,97 +1,360 @@
+import { deviceOperationsKeys } from "./device-operations";
 import { useToasts } from "../../../shared-ui/src/store";
-import { useEffect, useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
-import { getSignalRConnection, startSignalR, subscribeSignalRState } from "../../../src/services/signalr";
+import { useEffect, useRef, useState } from "react";
+import { useQueryClient, type QueryClient } from "@tanstack/react-query";
+import type { HubConnection } from "@microsoft/signalr";
+import { getSignalRConnection, paymentEvents, startSignalR, subscribeSignalRState } from "../../../src/services/signalr";
 import { apiClient } from "../../../src/services/api";
+import { readApiError, sessionActionError } from "../../../src/services/api-error";
 import type { DashboardSummary, Device, GamingSession } from "../../../src/types";
-import type { Cafe, Session } from "../types";
+import type { Cafe, Session, StationType } from "../types";
 import { floorLayout } from "../../../shared-ui/src/floor";
 import axios from "axios";
+import { deadlineFrom, steadyDeadline } from "../../../src/services/session-clock";
 
-const events = [
+/** Events that change what the dashboard shows and need a reload of the live data. */
+export const refreshEvents = [
   "DeviceConnected",
   "DeviceDisconnected",
   "DeviceStatusChanged",
-  "HeartbeatReceived",
+  "DeviceMaintenanceChanged",
   "CommandAcknowledged",
   "ExtensionRequestReceived",
   "ExtensionReviewed",
-  "ActiveSessionsUpdated",
   "KioskStateUpdated",
+  ...paymentEvents,
 ];
+/** Reloads are at most this often, however many events arrive. */
+export const REFRESH_EVERY_MS = 3000;
 
-export function useLiveUpdates() {
-  const cache = useQueryClient();
-  const [state, setState] = useState("Connecting");
-  useEffect(() => {
+type HeartbeatEvent = { deviceId?: string; timestamp?: string };
+type ActiveSessionEvent = {
+  id: string;
+  sessionStatus?: string;
+  remainingSeconds?: number;
+  allocatedDurationMinutes?: number;
+};
+
+/**
+ * A heartbeat only moves the station's "last heartbeat" time, so patch it into the
+ * cached data instead of reloading six endpoints. Reload only when the heartbeat
+ * changes what the floor shows (unknown station, or an offline station came back).
+ */
+export function applyHeartbeat(cafe: Cafe, event: HeartbeatEvent): { cafe: Cafe; refresh: boolean } {
+  const station = cafe.stations.find(s => s.id === event.deviceId);
+  if (!station) return { cafe, refresh: true };
+  const time = event.timestamp ? Date.parse(event.timestamp) : Date.now();
+  const lastHeartbeat = Number.isNaN(time) ? Date.now() : time;
+  const refresh = station.status === "Offline" || station.connection?.online === false;
+  return {
+    refresh,
+    cafe: {
+      ...cafe,
+      stations: cafe.stations.map(s => s.id === station.id
+        ? { ...s, connection: { ...(s.connection ?? { online: true }), online: true, lastHeartbeat } }
+        : s),
+    },
+  };
+}
+
+/**
+ * The server re-sends every active session every 2 s (ActiveSessionsUpdated). Timers are
+ * patched from it straight away, so pause, resume and extend show without a reload and the
+ * floor counts the same time as the PC. A full reload is only asked for when a session
+ * started, ended, was paused/resumed or got more minutes (amounts and station status change).
+ * A session the server no longer lists is shown as ended at once.
+ */
+export function applyActiveSessions(cafe: Cafe, active: ActiveSessionEvent[], receivedAt = Date.now()): { cafe: Cafe; refresh: boolean } {
+  const live = new Map(active
+    .filter(next => next && (next.sessionStatus === "ACTIVE" || next.sessionStatus === "PAUSED"))
+    .map(next => [next.id, next]));
+  const shown = cafe.sessions.filter(s => s.state !== "Ended");
+  let refresh = shown.length !== live.size || shown.some(s => !live.has(s.id));
+  let touched = false;
+  const sessions = cafe.sessions.map(mine => {
+    if (mine.state === "Ended") return mine;
+    const next = live.get(mine.id);
+    if (!next) {
+      touched = true;
+      return { ...mine, state: "Ended" as const, remaining: 0 };
+    }
+    const state = next.sessionStatus === "PAUSED" ? "Paused" as const : "Active" as const;
+    const plannedMs = typeof next.allocatedDurationMinutes === "number" ? next.allocatedDurationMinutes * 60_000 : mine.plannedMs;
+    if (state !== mine.state || plannedMs !== mine.plannedMs) refresh = true;
+    const deadline = deadlineFrom(next.remainingSeconds, receivedAt);
+    if (!Number.isFinite(deadline)) return mine;
+    const ends = state === mine.state ? steadyDeadline(mine.ends, deadline) : deadline;
+    const remaining = deadline - receivedAt;
+    if (state === mine.state && ends === mine.ends && (state === "Active" || remaining === mine.remaining) && plannedMs === mine.plannedMs) return mine;
+    touched = true;
+    return { ...mine, state, ends, remaining, plannedMs };
+  });
+  return { cafe: touched ? { ...cafe, sessions } : cafe, refresh };
+}
+
+/** Runs `run` soon after the first call, then at most once per `wait` ms. */
+export function throttle(run: () => void, wait: number, lead = 300) {
+  let timer: number | undefined;
+  let last = -Infinity;
+  const schedule = () => {
+    if (timer !== undefined) return;
+    timer = window.setTimeout(() => {
+      timer = undefined;
+      last = Date.now();
+      run();
+    }, Math.max(lead, last + wait - Date.now()));
+  };
+  schedule.cancel = () => window.clearTimeout(timer);
+  return schedule;
+}
+
+type SharedLifecycle = { subscribe: (listener: (state: string) => void) => () => void; start: () => Promise<void> };
+export function subscribeToLiveUpdates(hub: HubConnection, cache: QueryClient, setState: (state: string) => void, lifecycle?: SharedLifecycle) {
     let disposed = false;
-    let refresh: number | undefined;
-    const hub = getSignalRConnection();
+    let refreshTimer: number | undefined;
+    let refreshInventory = false;
+    let refreshLayout = false;
+    let refreshHistory = false;
+    let recoveringConnection = false;
     const invalidate = () => {
-      if (disposed || refresh !== undefined) return;
-      refresh = window.setTimeout(() => {
-        refresh = undefined;
+      if (disposed || refreshTimer !== undefined) return;
+      refreshTimer = window.setTimeout(() => {
+        refreshTimer = undefined;
+        if (disposed) return;
+        if (refreshInventory) { refreshInventory = false; void cache.invalidateQueries({ queryKey: deviceOperationsKeys.devices }); }
+        if (refreshHistory) { refreshHistory = false; void cache.invalidateQueries({ queryKey: deviceOperationsKeys.history }); }
+        if (refreshLayout) {
+          refreshLayout = false;
+          void cache.invalidateQueries({ queryKey: ["server-layouts"] });
+          void cache.invalidateQueries({ queryKey: ["server-layout"] });
+        }
         void cache.invalidateQueries({ queryKey: ["cafe"] });
       }, 1000);
     };
+    const invalidateDevices = () => { if (!disposed) { refreshInventory = true; invalidate(); } };
+    const invalidateLayout = () => { if (!disposed) { refreshLayout = true; invalidate(); } };
+    const invalidateEnrollment = () => {
+      if (disposed) return;
+      void cache.invalidateQueries({ queryKey: deviceOperationsKeys.pending });
+      void cache.invalidateQueries({ queryKey: deviceOperationsKeys.devices });
+      invalidate();
+    };
+    const invalidateCommandHistory = () => {
+      if (disposed) return;
+      refreshHistory = true;
+      invalidate();
+    };
+    const onHeartbeat = (event: HeartbeatEvent) => {
+      let reload = false;
+      if (typeof cache.setQueriesData !== "function") { invalidateDevices(); return; }
+      cache.setQueriesData<Cafe>({ queryKey: ["cafe"] }, data => {
+        if (!data) return data;
+        const result = applyHeartbeat(data, event ?? {});
+        reload ||= result.refresh;
+        return result.cafe;
+      });
+      if (reload) invalidateDevices();
+    };
+    const onActiveSessions = (active: ActiveSessionEvent[]) => {
+      if (disposed || !Array.isArray(active)) return;
+      let reload = false;
+      const receivedAt = Date.now();
+      cache.setQueriesData<Cafe>({ queryKey: ["cafe"] }, data => {
+        if (!data) return data;
+        const result = applyActiveSessions(data, active, receivedAt);
+        reload ||= result.refresh;
+        return result.cafe;
+      });
+      if (reload) invalidate();
+    };
     const change = (value: string) => { if (!disposed) setState(value); };
-    events.forEach(event => hub.on(event, invalidate));
-    const unsubscribe = subscribeSignalRState(value => { change(value); if (value === "Connected") invalidate(); });
+    const presence = ["DeviceConnected", "DeviceDisconnected", "DeviceStatusChanged"];
+    refreshEvents.filter(event => !presence.includes(event) && event !== "CommandAcknowledged").forEach(event => hub.on(event, invalidate));
+    hub.on("CommandAcknowledged", invalidateCommandHistory);
+    presence.forEach(event => hub.on(event, invalidateDevices));
+    hub.on("DeviceEnrollmentChanged", invalidateEnrollment);
+    hub.on("LayoutChanged", invalidateLayout);
+    hub.on("HeartbeatReceived", onHeartbeat);
+    hub.on("ActiveSessionsUpdated", onActiveSessions);
+    const stateChanged = (value: string) => {
+      if (disposed) return;
+      change(value);
+      if (value === "Reconnecting" || value === "Offline") recoveringConnection = true;
+      if (value === "Connected") {
+        if (recoveringConnection) invalidateCommandHistory();
+        recoveringConnection = false;
+        // Reload the authoritative session state after a (re)connect; timers re-anchor to it.
+        void cache.invalidateQueries({ queryKey: ["session-manager", "active"] });
+        invalidateEnrollment();
+      }
+    };
+    let unsubscribe: (() => void) | undefined;
+    if (lifecycle) unsubscribe = lifecycle.subscribe(stateChanged);
+    else {
+      hub.onreconnecting(() => stateChanged("Reconnecting"));
+      hub.onreconnected(() => stateChanged("Connected"));
+      hub.onclose(() => stateChanged("Offline"));
+    }
     const start = async () => {
       if (disposed) return;
-      await startSignalR(() => change("Connected"));
+      if (lifecycle) { await lifecycle.start(); return; }
+      if (hub.state !== "Disconnected") return;
+      try { await hub.start(); stateChanged("Connected"); } catch { stateChanged("Offline"); }
     };
     void start();
     const retry = window.setInterval(() => void start(), 15000);
     return () => {
       disposed = true;
       window.clearInterval(retry);
-      window.clearTimeout(refresh);
-      events.forEach(event => hub.off(event, invalidate));
-      unsubscribe();
+      if (refreshTimer !== undefined) window.clearTimeout(refreshTimer);
+      refreshEvents.filter(event => !presence.includes(event) && event !== "CommandAcknowledged").forEach(event => hub.off(event, invalidate));
+      hub.off("CommandAcknowledged", invalidateCommandHistory);
+      presence.forEach(event => hub.off(event, invalidateDevices));
+      hub.off("DeviceEnrollmentChanged", invalidateEnrollment);
+      hub.off("LayoutChanged", invalidateLayout);
+      hub.off("HeartbeatReceived", onHeartbeat);
+      hub.off("ActiveSessionsUpdated", onActiveSessions);
+      unsubscribe?.();
     };
-  }, [cache]);
+}
+export function useLiveUpdates() {
+  const cache = useQueryClient();
+  const [state, setState] = useState("Connecting");
+  useEffect(() => subscribeToLiveUpdates(getSignalRConnection(), cache, setState,
+    { subscribe: subscribeSignalRState, start: () => startSignalR() }), [cache]);
   return state;
 }
 
 type Customer = { id: string; name: string; phone: string | null; isActive: boolean; createdAtUtc: string };
+const epoch = (iso?: string) => { const ms = iso ? Date.parse(iso) : NaN; return Number.isNaN(ms) ? undefined : ms; };
+
+// Station rows from /api/stations. A station links one approved device to its floor name and type.
+interface StationRecord {
+  id: string;
+  deviceId: string | null;
+  code: string;
+  displayName: string;
+  stationType: string;
+  isActive: boolean;
+}
+
+// Only Windows PCs running the client agent can register, so every floor station is a PC.
+// Old PS5/XBOX/VIP station rows stay in the database unchanged; the floor just shows them as PCs.
+export function floorType(_stationType?: string): StationType {
+  return "PC";
+}
+
+export function mergeSessionReads(history: GamingSession[], active: GamingSession[]): GamingSession[] {
+  const isActive = (session: GamingSession) => session.sessionStatus === "ACTIVE" || session.sessionStatus === "PAUSED";
+  const isTerminal = (session: GamingSession) =>
+    session.sessionStatus === "COMPLETED" || session.sessionStatus === "CANCELLED" || session.sessionStatus === "TERMINATED";
+  const sessions = new Map(history.filter(session => !isActive(session)).map(session => [session.id, session]));
+  for (const session of active) {
+    const historical = sessions.get(session.id);
+    if (isActive(session) && (!historical || !isTerminal(historical))) sessions.set(session.id, session);
+  }
+  return [...sessions.values()];
+}
 
 export async function loadLiveCafe(data: Cafe): Promise<Cafe> {
-  const [devices, sessions, active, customers, summary, payments] = await Promise.all([
+  const [devices, sessions, active, customers, summary, payments, settings, stationList] = await Promise.all([
     apiClient.get<Device[]>("/devices"),
     apiClient.get<GamingSession[]>("/sessions", { params: { limit: 100 } }),
     apiClient.get<GamingSession[]>("/sessions/active"),
     apiClient.get<Customer[]>("/customers", { params: { limit: 100 } }),
     apiClient.get<DashboardSummary>("/dashboard"),
     apiClient.get<{ time: string; amount: number }[]>("/dashboard/session-payments"),
+    // Only used to warn when the GST rate is missing; a failure here must not hide the dashboard.
+    apiClient.get<Record<string, string>>("/settings").catch(() => ({ data: undefined })),
+    // Older servers have no stations API; the floor then falls back to device names.
+    apiClient.get<StationRecord[]>("/stations").catch(() => ({ data: [] as StationRecord[] })),
   ]);
+  const stationByDevice = new Map(
+    (Array.isArray(stationList.data) ? stationList.data : [])
+      .filter(station => station.isActive && station.deviceId)
+      .map(station => [station.deviceId as string, station]),
+  );
   const all = new Map([...sessions.data, ...active.data].map(session => [session.id, session]));
-  const records: Session[] = [...all.values()].map(session => ({
-    id: session.id,
-    station: session.deviceId,
-    member: session.customerName,
-    started: Date.parse(session.startTimeUtc ?? session.createdAt),
-    ends: Date.parse(session.endTimeUtc ?? session.actualEndTimeUtc ?? session.createdAt),
-    mode: "Prepaid",
-    state: session.sessionStatus === "ACTIVE" ? "Active" : session.sessionStatus === "PAUSED" ? "Paused" : "Ended",
-    remaining: session.remainingSeconds * 1000,
-    amount: session.totalAmount,
-  }));
+  // Count down from the server's remainingSeconds, not endTimeUtc: the browser clock may differ from the server and the PC.
+  const receivedAt = Date.now();
+  const shownById = new Map(data.sessions.map(session => [session.id, session]));
+  const maintenanceStations = new Set((summary.data.devices ?? []).filter(device => device.isInMaintenance).map(device => device.id));
+  const records: Session[] = [...all.values()].map(session => {
+    const state = session.sessionStatus === "ACTIVE" ? "Active" : session.sessionStatus === "PAUSED" ? "Paused" : "Ended";
+    const deadline = state === "Ended" ? NaN : deadlineFrom(session.remainingSeconds, receivedAt);
+    const shown = shownById.get(session.id);
+    return {
+      id: session.id,
+      station: session.deviceId,
+      member: session.customerName,
+      started: Date.parse(session.startTimeUtc ?? session.createdAt),
+      ends: Number.isFinite(deadline)
+        ? (shown?.state === state ? steadyDeadline(shown.ends, deadline) : deadline)
+        : Date.parse(session.endTimeUtc ?? session.actualEndTimeUtc ?? session.createdAt),
+      plannedMs: Number.isFinite(session.allocatedDurationMinutes) ? session.allocatedDurationMinutes * 60_000 : undefined,
+      mode: "Prepaid",
+      state,
+      remaining: Math.max(0, session.remainingSeconds) * 1000,
+      amount: session.totalAmount,
+    };
+  });
   const stations: Cafe["stations"] = devices.data.filter(device => device.registrationStatus === "APPROVED").map(device => ({
     id: device.id,
-    name: device.displayName || device.deviceCode,
-    type: "PC",
-    status: device.isMaintenance ? "Maintenance" : !device.isOnline ? "Offline" : records.some(s => s.station === device.id && s.state !== "Ended") ? "In Use" : "Available",
+    name: stationByDevice.get(device.id)?.displayName || device.displayName || device.deviceCode,
+    type: floorType(stationByDevice.get(device.id)?.stationType),
+    status: (device.isMaintenance || maintenanceStations.has(device.id)) ? "Maintenance" : !device.isOnline ? "Offline" : records.some(s => s.station === device.id && s.state !== "Ended") ? "In Use" : "Available",
+    connection: {
+      online: device.isOnline === true,
+      lastHeartbeat: epoch(device.status?.lastSeenAt),
+      ipAddress: device.status?.lastIpAddress || undefined,
+      powerState: device.status?.reportedPowerState || undefined,
+      powerStateSince: epoch(device.status?.lastStatusChangeAt),
+      agentVersion: device.agentVersion || undefined,
+    },
   }));
   const stationIds = new Set(stations.map(station => station.id));
   const saved = data.floorLayout ?? [];
   const assigned = new Set(saved.flatMap(zone => zone.rows.flatMap(row => row.seats.filter((id): id is string => id !== null && stationIds.has(id)))));
   const layout = saved.map(zone => ({ ...zone, rows: zone.rows.map(row => ({ ...row, seats: row.seats.map(id => id && stationIds.has(id) ? id : null) })) }));
   const unassigned = stations.filter(station => !assigned.has(station.id));
+  const serverSettings = settings.data && typeof settings.data === "object" && !Array.isArray(settings.data)
+    ? settings.data
+    : undefined;
+  // Settings values are stored JSON encoded ("\"Cafe\"", "\"18\"").
+  const setting = (key: string) => serverSettings?.[key]?.replace(/"/g, "").trim();
+  const taxText = setting("billing.tax_percent");
+  const taxPercent = taxText ? Number(taxText) : NaN;
   return {
     ...data,
+    // Only server values; never fall back to settings kept in the browser.
+    settings: {
+      business: setting("cafe_name") || "",
+      hours: "", coupon: "", discount: 0, stationGroups: "", alerts: false,
+      tax: Number.isFinite(taxPercent) ? taxPercent : 0,
+    },
     liveSummary: summary.data,
+    // undefined = unknown (settings could not be read); false = no rate, sessions cannot be priced.
+    taxRateSet: settings.data && typeof settings.data === "object" && !Array.isArray(settings.data)
+      ? !!settings.data["billing.tax_percent"]?.trim()
+      : undefined,
     sessionPayments: payments.data.map(payment => ({ time: Date.parse(payment.time), amount: payment.amount })),
+    // The server currently supplies neither a games library nor cafe notices.
+    // Never mix browser-local demo records into a live snapshot.
+    games: [],
+    notices: [],
+    bookings: [],
+    menu: [],
+    orders: [],
+    staff: [],
+    tournaments: [],
+    plans: [],
+    invoices: [],
+    expenses: [],
+    shifts: [],
+    audit: [],
+    activity: [],
+    activityTimes: [],
+    lastBackup: undefined,
     stations,
     floorLayout: [...layout, ...floorLayout(unassigned).filter(zone => zone.rows.length > 0).map(zone => ({ ...zone, id: `live-${zone.id}` }))],
     sessions: records,
@@ -112,20 +375,28 @@ export function useSessionAction() {
   const cache = useQueryClient();
   const notify = useToasts(s => s.notify);
   const [busy, setBusy] = useState(false);
+  const submitting = useRef(false);
   async function act(path: string, payload?: object, onSuccess?: () => void) {
+    return run(() => apiClient.post(path, payload), onSuccess, path);
+  }
+  async function run(request: () => Promise<unknown>, onSuccess?: () => void, path?: string) {
     setBusy(true);
     try {
-      await apiClient.post(path, payload);
+      await request();
       void cache.invalidateQueries({ queryKey: ["cafe"] });
+      void cache.invalidateQueries({ queryKey: ["session-manager"] });
       onSuccess?.();
     } catch (error) {
       const body = axios.isAxiosError(error) ? error.response?.data : undefined;
       const validation = body?.errors && typeof body.errors === "object" ? Object.values(body.errors).flat().filter((item): item is string => typeof item === "string").join(" ") : "";
-      const message = typeof body?.message === "string" ? body.message : validation || (typeof body?.title === "string" ? body.title : "The action could not be completed. Check your permissions and station state.");
-      notify(message);
+      const info = readApiError(error);
+      const message = info.network ? info.message
+        : typeof body?.message === "string" ? body.message : validation || (typeof body?.title === "string" ? body.title : "The action could not be completed. Check your permissions and station state.");
+      notify(path ? sessionActionError(path, message) : message);
     } finally {
+      submitting.current = false;
       setBusy(false);
     }
   }
-  return { busy, act };
+  return { busy, act, run };
 }

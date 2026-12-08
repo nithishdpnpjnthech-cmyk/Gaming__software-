@@ -1,35 +1,46 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.Concurrent;
 using System.Linq;
 using System.Security.Claims;
 using System.Threading.Tasks;
+using System.Text.Json;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.Extensions.Logging;
+using GamingCafe.Api.Authentication;
 using GamingCafe.Api.Interfaces;
 using GamingCafe.Api.Models;
 using GamingCafe.Api.Services;
 using GamingCafe.Shared.Contracts;
 using GamingCafe.Shared.Constants;
 using GamingCafe.Shared.DTOs;
+using GamingCafe.Api.Data;
 
 namespace GamingCafe.Api.Hubs;
 
 [Authorize]
 public class AgentHub : Hub, IAgentHubServer
 {
+    internal const string ActiveSessionsUpdated = "ActiveSessionsUpdated";
     private sealed class HeartbeatState
     {
         public readonly System.Threading.SemaphoreSlim Gate = new(1, 1);
         public long LastSequence;
     }
     private const string HeartbeatStateKey = "heartbeat-sequence";
+    private static readonly ConcurrentDictionary<string, byte> AdminConnections = new();
     private readonly IDeviceRepository _deviceRepo;
     private readonly ICommandRepository _commandRepo;
     private readonly ILogRepository _logRepo;
     private readonly IDeviceCommandService _commandService;
+    private readonly AgentConnections _agentConnections;
     private readonly ILogger<AgentHub> _logger;
     private readonly DeviceConnectionTracker _connections;
+    private readonly GamingCafeDbContext? _db;
+    private readonly IGamingSessionService? _sessions;
 
     public AgentHub(
         IDeviceRepository deviceRepo,
@@ -37,7 +48,10 @@ public class AgentHub : Hub, IAgentHubServer
         ILogRepository logRepo,
         IDeviceCommandService commandService,
         ILogger<AgentHub> logger,
-        DeviceConnectionTracker? connections = null)
+        DeviceConnectionTracker? connections = null,
+        AgentConnections? agentConnections = null,
+        GamingCafeDbContext? db = null,
+        IGamingSessionService? sessions = null)
     {
         _deviceRepo = deviceRepo;
         _commandRepo = commandRepo;
@@ -45,15 +59,30 @@ public class AgentHub : Hub, IAgentHubServer
         _commandService = commandService;
         _logger = logger;
         _connections = connections ?? new DeviceConnectionTracker();
+        _agentConnections = agentConnections ?? new AgentConnections();
+        _db = db;
+        _sessions = sessions;
     }
 
     public override async Task OnConnectedAsync()
     {
+        try
+        {
+            await InitializeConnectionAsync();
+        }
+        catch
+        {
+            _agentConnections.Remove(Context.ConnectionId);
+            _connections.Remove(Context.ConnectionId, out _);
+            throw;
+        }
+    }
+
+    private async Task InitializeConnectionAsync()
+    {
         Context.Items[HeartbeatStateKey] = new HeartbeatState();
         var user = Context.User;
-        var tokenType = user?.FindFirstValue("token_type");
-
-        if (tokenType == "device" || user?.IsInRole("Device") == true)
+        if (DeviceEnrollment.IsDevice(user))
         {
             var deviceIdClaim = user?.FindFirstValue("device_id") ?? user?.FindFirstValue(ClaimTypes.NameIdentifier);
             if (!Guid.TryParse(deviceIdClaim, out var deviceId))
@@ -63,30 +92,76 @@ public class AgentHub : Hub, IAgentHubServer
                 return;
             }
 
-            var device = await GetAuthorizedDeviceAsync(deviceId);
-            if (device == null)
+            await using var transaction = await DeviceWriteTransaction.BeginAsync(
+                _db, deviceId.ToString(), Context.ConnectionAborted);
+            _agentConnections.Add(deviceId, Context);
+            var device = await DeviceEnrollment.IsCurrentAsync(user, _deviceRepo, Context.ConnectionAborted)
+                ? await _deviceRepo.GetByIdAsync(deviceId)
+                : null;
+            if (device == null || !_agentConnections.Authorize(Context.ConnectionId))
             {
+                _agentConnections.Remove(Context.ConnectionId);
                 _logger.LogWarning("Unapproved device {DeviceId} attempted SignalR connection. Aborting.", deviceId);
                 Context.Abort();
                 return;
             }
 
             var remoteIp = Context.GetHttpContext()?.Connection.RemoteIpAddress?.ToString();
-            _connections.Add(Context.ConnectionId, deviceId);
+            if (_db != null)
+            {
+                var status = device.Status;
+                if (status == null)
+                {
+                    status = new DeviceStatus { DeviceId = deviceId };
+                    _db.DeviceStatuses.Add(status);
+                }
+                status.ObservationEpoch = Context.ConnectionId;
+                var nowReconnect = DateTime.UtcNow;
+                var pendingCompletionLocks = await _db.DeviceCommands
+                    .Where(c => c.DeviceId == deviceId && c.CompletionSessionId != null &&
+                                (c.CommandStatus == "PENDING" || c.CommandStatus == "DISPATCHED") &&
+                                c.CompletionDispatchAttempts < 5 && c.ExpiresAt > nowReconnect &&
+                                c.CompletionNextAttemptUtc > nowReconnect)
+                    .ToListAsync(Context.ConnectionAborted);
+                foreach (var pendingLock in pendingCompletionLocks)
+                    pendingLock.CompletionNextAttemptUtc = nowReconnect;
+                await _db.SaveChangesAsync(Context.ConnectionAborted);
+            }
+            if (transaction != null) await transaction.CommitAsync(Context.ConnectionAborted);
+
+            // An authenticated reconnection observes the Agent online, but it
+            // cannot establish whether the previously sent packet caused it.
+            if (_db != null)
+            {
+                var observedAt = DateTime.UtcNow;
+                var wakes = await _db.DeviceCommands.Where(c => c.DeviceId == deviceId && c.CommandType == "WAKE" &&
+                    c.CommandStatus == "DISPATCHED" && c.DispatchedAt != null && c.DispatchedAt <= observedAt && c.ExpiresAt > observedAt)
+                    .ToListAsync(Context.ConnectionAborted);
+                foreach (var wake in wakes)
+                {
+                    wake.CommandStatus = "UNKNOWN";
+                    wake.CompletedAt = observedAt;
+                    wake.ErrorMessage = "Device reconnected after packet dispatch; the packet's effect cannot be verified.";
+                    _db.DeviceCommandLogs.Add(new DeviceCommandLog { CommandId = wake.Id, EventType = "UNKNOWN", Details = wake.ErrorMessage, EventTime = observedAt });
+                }
+                if (wakes.Count > 0)
+                {
+                    try
+                    {
+                        await _db.SaveChangesAsync(Context.ConnectionAborted);
+                        foreach (var wake in wakes)
+                            await Clients.Group("AdminDashboard").SendAsync("CommandAcknowledged", new { CommandId = wake.Id, DeviceId = deviceId });
+                    }
+                    catch (DbUpdateConcurrencyException)
+                    {
+                        _db.ChangeTracker.Clear(); // Another reconciliation won; never overwrite its result.
+                    }
+                }
+            }
 
             // Add to device-specific group
             await Groups.AddToGroupAsync(Context.ConnectionId, $"device_{deviceId}");
             await Groups.AddToGroupAsync(Context.ConnectionId, "AllDevices");
-
-            // Update device status
-            await _deviceRepo.UpdateDeviceStatusAsync(new DeviceStatus
-            {
-                DeviceId = deviceId,
-                LastSeenAt = DateTime.UtcNow,
-                LastIpAddress = remoteIp,
-                ReportedPowerState = "ON",
-                LastStatusChangeAt = DateTime.UtcNow
-            });
 
             // Log connection
             await _deviceRepo.AddConnectionLogAsync(new DeviceConnectionLog
@@ -107,19 +182,11 @@ public class AgentHub : Hub, IAgentHubServer
 
             _logger.LogInformation("Device {DeviceCode} ({DeviceId}) connected to AgentHub.", device.DeviceCode, deviceId);
 
-            // Notify Admin Dashboard
-            await Clients.Group("AdminDashboard").SendAsync("DeviceConnected", new
-            {
-                deviceId,
-                deviceCode = device.DeviceCode,
-                ipAddress = remoteIp,
-                timestamp = DateTime.UtcNow
-            });
-
             // Recover pending non-expired commands on reconnect
             var pendingCommands = await _commandRepo.GetPendingCommandsForDeviceAsync(deviceId);
             foreach (var cmd in pendingCommands)
             {
+                if (!await _commandRepo.MarkDispatchedAsync(cmd)) continue;
                 await Clients.Caller.SendAsync("ReceiveCommand", new DeviceCommandDto
                 {
                     CommandId = cmd.Id,
@@ -129,12 +196,29 @@ public class AgentHub : Hub, IAgentHubServer
                     ExpiresAtUtc = cmd.ExpiresAt
                 });
             }
+
+            Context.ConnectionAborted.ThrowIfCancellationRequested();
+            _connections.Add(Context.ConnectionId, deviceId, Context.Abort);
+            await Clients.Group("AdminDashboard").SendAsync("DeviceConnected", new
+            {
+                deviceId,
+                deviceCode = device.DeviceCode,
+                ipAddress = remoteIp,
+                timestamp = DateTime.UtcNow
+            });
         }
         else if (user?.IsInRole("SUPER_ADMIN") == true || user?.IsInRole("ADMIN") == true ||
                  user?.IsInRole("STAFF") == true)
         {
             // Admin connection
             await Groups.AddToGroupAsync(Context.ConnectionId, "AdminDashboard");
+            if (_sessions is not null)
+            {
+                var ct = Context.ConnectionAborted;
+                var active = await _sessions.GetActiveSessionsAsync(ct);
+                await Clients.Caller.SendAsync(ActiveSessionsUpdated, active, ct);
+            }
+            AdminConnections.TryAdd(Context.ConnectionId, 0);
             _logger.LogInformation("Admin user {User} joined AdminDashboard group.", Context.User?.Identity?.Name);
         }
         else
@@ -148,6 +232,8 @@ public class AgentHub : Hub, IAgentHubServer
 
     public override async Task OnDisconnectedAsync(Exception? exception)
     {
+        AdminConnections.TryRemove(Context.ConnectionId, out _);
+        _agentConnections.Remove(Context.ConnectionId);
         var registered = _connections.Remove(Context.ConnectionId, out var trackedDeviceId);
         var user = Context.User;
         var tokenType = user?.FindFirstValue("token_type");
@@ -180,12 +266,45 @@ public class AgentHub : Hub, IAgentHubServer
         var thumbprint = Context.User?.FindFirstValue("thumbprint");
         if (thumbprint is not { Length: 64 })
             return null;
-        var device = await _deviceRepo.GetByIdAsync(id);
+        var device = await _deviceRepo.GetByIdAsync(id, Context.ConnectionAborted);
         return device?.RegistrationStatus == RegistrationStatuses.Approved &&
             device.Credentials.Any(credential => credential.CertificateThumbprint == thumbprint &&
                 credential.CredentialStatus == CredentialStatuses.Active &&
                 (!credential.ExpiresAt.HasValue || credential.ExpiresAt.Value > DateTime.UtcNow))
             ? device : null;
+    }
+
+    [Authorize(Roles = "Device")]
+    public async Task<bool> SyncMaintenanceAudit(MaintenanceAuditEvent[] entries,
+        [FromServices] GamingCafeDbContext db)
+    {
+        if (!Guid.TryParse(Context.User?.FindFirstValue("device_id"), out var deviceId) ||
+            await GetAuthorizedDeviceAsync(deviceId) is not { } device)
+            throw new HubException("Device authorization required.");
+        if (entries is null || entries.Length > 12)
+            throw new HubException("Invalid maintenance audit batch.");
+
+        foreach (var entry in entries)
+        {
+            if (entry is null || entry.EventId == Guid.Empty || entry.LocalDeviceId == Guid.Empty ||
+                entry.TimestampUtc == default || entry.DeviceCode is not { Length: > 0 and <= 128 } ||
+                entry.DurationSeconds < 0 ||
+                entry.EventType is not ("AUTH_SUCCESS" or "AUTH_FAILURE" or "AUTH_THROTTLED" or
+                    "ADMIN_RELOCK" or "MANUAL_RELOCK" or "TIMEOUT_RELOCK" or "COMPANION_DISCONNECTED" or "INTERRUPTED" or "ENROLLMENT_DENIED"))
+                throw new HubException("Invalid maintenance audit record.");
+        }
+
+        foreach (var entry in entries)
+        {
+            var payload = JsonSerializer.Serialize(entry with { DeviceId = deviceId, DeviceCode = device.DeviceCode });
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                INSERT INTO maintenance_audit_events (device_id, event_id, event_type, occurred_at, payload)
+                VALUES ({deviceId}, {entry.EventId}, {entry.EventType}, {entry.TimestampUtc.UtcDateTime}, CAST({payload} AS jsonb))
+                ON CONFLICT (device_id, event_id) DO NOTHING
+                """, Context.ConnectionAborted);
+        }
+
+        return !AdminConnections.IsEmpty;
     }
 
     [Authorize(Roles = "Device")]
@@ -195,26 +314,39 @@ public class AgentHub : Hub, IAgentHubServer
         if (!Guid.TryParse(claim, out var deviceId))
             return;
 
-        var device = await GetAuthorizedDeviceAsync(deviceId);
-        if (device is null)
+        var receivedAt = DateTime.UtcNow;
+        var ct = Context.ConnectionAborted;
+        var normalized = observedState?.Trim().ToUpperInvariant();
+        if (normalized is not ("LOCKED" or "UNLOCKED" or "TRANSITIONING" or "ERROR" or "UNKNOWN"))
             return;
 
-        var normalized = (observedState ?? "UNKNOWN").Trim().ToUpperInvariant();
-        if (normalized is not ("LOCKED" or "UNLOCKED" or "TRANSITIONING" or "ERROR" or "UNKNOWN"))
-            normalized = "UNKNOWN";
+        await using var transaction = await DeviceWriteTransaction.BeginAsync(_db, deviceId.ToString(), ct);
+        var device = await GetAuthorizedDeviceAsync(deviceId);
+        if (device is null)
+        {
+            Context.Abort();
+            return;
+        }
 
-        var now = DateTime.UtcNow;
+        if ((_db != null && device.Status?.ObservationEpoch != Context.ConnectionId) ||
+            device.KioskStateUpdatedAtUtc >= receivedAt)
+            return;
+
+        var changed = device.ObservedKioskState != normalized;
         device.ObservedKioskState = normalized;
-        device.KioskStateUpdatedAtUtc = now;
-        await _deviceRepo.UpdateAsync(device, Context.ConnectionAborted);
-
-        await Clients.Group("AdminDashboard").SendAsync("KioskStateUpdated", new
+        device.KioskStateUpdatedAtUtc = receivedAt;
+        var payload = new
         {
             deviceId,
             observedKioskState = normalized,
             desiredKioskState = device.DesiredKioskState,
-            timestamp = now
-        }, Context.ConnectionAborted);
+            timestamp = receivedAt
+        };
+        if (changed)
+            DeviceNotifications.Enqueue(_db, "KIOSK_STATE_UPDATED", "AdminDashboard", "KioskStateUpdated", payload);
+
+        await _deviceRepo.UpdateAsync(device, ct);
+        if (transaction != null) await transaction.CommitAsync(ct);
     }
 
     [Authorize(Roles = "Device")]
@@ -225,11 +357,15 @@ public class AgentHub : Hub, IAgentHubServer
             throw new HubException("Device is not authorized.");
         var commands = await _commandRepo.GetUnresolvedCommandsForDeviceAsync(deviceId, Context.ConnectionAborted);
         foreach (var command in commands)
+        {
+            if (command.CommandStatus == "PENDING" && !await _commandRepo.MarkDispatchedAsync(command, Context.ConnectionAborted))
+                continue;
             await Clients.Caller.SendAsync("ReceiveCommand", new DeviceCommandDto
             {
                 CommandId = command.Id, DeviceId = command.DeviceId, CommandType = command.CommandType,
                 Reason = command.Reason, ExpiresAtUtc = command.ExpiresAt
             }, Context.ConnectionAborted);
+        }
     }
 
     [Authorize(Roles = "Device")]
@@ -252,6 +388,70 @@ public class AgentHub : Hub, IAgentHubServer
     }
 
     [Authorize(Roles = "Device")]
+    public async Task<OrderedSessionSnapshotDto> GetOrderedSessionSnapshot()
+    {
+        var claim = Context.User?.FindFirstValue("device_id") ?? Context.User?.FindFirstValue(ClaimTypes.NameIdentifier);
+        if (!Guid.TryParse(claim, out var deviceId))
+            throw new HubException("Device is not authorized.");
+        try { return await ReadOrderedSessionSnapshotAsync(deviceId); }
+        catch (Exception ex) when (ex is System.Data.Common.DbException or TimeoutException)
+        {
+            _logger.LogWarning("Ordered session state is temporarily unavailable ({ErrorType}).", ex.GetType().Name);
+            return new OrderedSessionSnapshotDto { DeviceId = deviceId, TemporarilyUnavailable = true };
+        }
+    }
+
+    private async Task<OrderedSessionSnapshotDto> ReadOrderedSessionSnapshotAsync(Guid deviceId)
+    {
+        if (await GetAuthorizedDeviceAsync(deviceId) is null)
+            throw new HubException("Device is not authorized.");
+        if (_db?.Database.IsNpgsql() != true) throw new HubException("Ordered sessions require PostgreSQL.");
+
+        var ct = Context.ConnectionAborted;
+        await _db.Database.OpenConnectionAsync(ct);
+        try
+        {
+            await using var command = _db.Database.GetDbConnection().CreateCommand();
+            command.CommandText = """
+                SELECT COALESCE(r.revision, 0), s.id, s.session_revision, s.customer_name,
+                       s.session_status, s.allocated_duration_minutes, s.start_time_utc,
+                       s.end_time_utc, s.paused_at_utc, statement_timestamp()
+                FROM devices d
+                LEFT JOIN device_session_revisions r ON r.device_id = d.id
+                LEFT JOIN LATERAL (
+                    SELECT * FROM gaming_sessions g WHERE g.device_id = d.id
+                    AND (g.session_status = 'PAUSED' OR
+                         (g.session_status = 'ACTIVE' AND g.end_time_utc > statement_timestamp()))
+                    ORDER BY g.created_at DESC LIMIT 1
+                ) s ON true WHERE d.id = @device
+                """;
+            var parameter = command.CreateParameter(); parameter.ParameterName = "device"; parameter.Value = deviceId;
+            command.Parameters.Add(parameter);
+            await using var reader = await command.ExecuteReaderAsync(ct);
+            if (!await reader.ReadAsync(ct)) throw new HubException("Device is unavailable.");
+            var result = new OrderedSessionSnapshotDto { DeviceId = deviceId, DeviceRevision = reader.GetInt64(0) };
+            if (!reader.IsDBNull(1))
+            {
+                var status = reader.GetString(4);
+                var deadline = reader.IsDBNull(7) ? (DateTime?)null : reader.GetDateTime(7);
+                var paused = reader.IsDBNull(8) ? (DateTime?)null : reader.GetDateTime(8);
+                var reference = status == "PAUSED" ? paused : reader.GetDateTime(9);
+                var remaining = deadline.HasValue && reference.HasValue
+                    ? (int)Math.Clamp(Math.Floor((deadline.Value - reference.Value).TotalSeconds), 0, int.MaxValue) : 0;
+                result.SessionRevision = reader.GetInt64(2);
+                result.Session = new ClientSessionNotificationDto
+                {
+                    SessionId = reader.GetGuid(1), DeviceId = deviceId, CustomerName = reader.GetString(3),
+                    SessionStatus = status, AllocatedDurationMinutes = reader.GetInt32(5), RemainingSeconds = remaining,
+                    StartTimeUtc = reader.IsDBNull(6) ? null : reader.GetDateTime(6), EndTimeUtc = deadline, PausedAtUtc = paused
+                };
+            }
+            return result;
+        }
+        finally { await _db.Database.CloseConnectionAsync(); }
+    }
+
+    [Authorize(Roles = "Device")]
     public async Task<HeartbeatAckDto> SendHeartbeat(HeartbeatDto heartbeat)
     {
         HeartbeatAckDto Reply(bool accepted, string status) => new()
@@ -267,83 +467,120 @@ public class AgentHub : Hub, IAgentHubServer
             return Reply(false, "UNAUTHORIZED");
         }
 
-        if (await GetAuthorizedDeviceAsync(deviceId) is null)
+        var receivedAt = DateTime.UtcNow;
+        var ct = Context.ConnectionAborted;
+        await using var transaction = await DeviceWriteTransaction.BeginAsync(_db, deviceId.ToString(), ct);
+        var device = await GetAuthorizedDeviceAsync(deviceId);
+        if (device is null)
         {
             Context.Abort();
             return Reply(false, "UNAUTHORIZED");
         }
 
+        if (!DeviceObservationValidation.IsValid(heartbeat))
+            return Reply(false, "INVALID");
         if (heartbeat.ConnectionId != Context.ConnectionId || heartbeat.SequenceNumber <= 0 ||
             !Context.Items.TryGetValue(HeartbeatStateKey, out var value) || value is not HeartbeatState state)
             return Reply(false, "INVALID_SEQUENCE");
-        await state.Gate.WaitAsync(Context.ConnectionAborted);
+
+        await state.Gate.WaitAsync(ct);
         try
         {
-        if (heartbeat.SequenceNumber <= state.LastSequence) return Reply(false, "STALE_SEQUENCE");
-        // Reserve before I/O so a failed partial write cannot be replayed as a new heartbeat.
-        state.LastSequence = heartbeat.SequenceNumber;
+            if ((_db != null && device.Status?.ObservationEpoch != Context.ConnectionId) ||
+                heartbeat.SequenceNumber <= state.LastSequence || device.Status?.LastSeenAt >= receivedAt)
+                return Reply(false, "STALE_SEQUENCE");
 
-        var remoteIp = Context.GetHttpContext()?.Connection.RemoteIpAddress?.ToString();
+            var remoteIp = Context.GetHttpContext()?.Connection.RemoteIpAddress?.ToString();
+            var timeout = _db == null ? null : await _db.SystemSettings
+                .Where(s => s.SettingKey == DeviceConnectivity.SettingKey)
+                .Select(s => s.SettingValue).SingleOrDefaultAsync(ct);
+            if (!DeviceConnectivity.IsOnline(device, DeviceConnectivity.Cutoff(receivedAt, timeout)))
+                DeviceNotifications.EnqueueStatus(_db, device, true, receivedAt);
 
-        // 1. Record in device_heartbeats
-        await _deviceRepo.AddHeartbeatAsync(new DeviceHeartbeat
-        {
-            DeviceId = deviceId,
-            ReceivedAt = DateTime.UtcNow,
-            AgentVersion = heartbeat.AgentVersion,
-            SourceIp = remoteIp
-        });
-
-        // 2. Update device_status
-        await _deviceRepo.UpdateDeviceStatusAsync(new DeviceStatus
-        {
-            DeviceId = deviceId,
-            LastSeenAt = DateTime.UtcNow,
-            LastIpAddress = remoteIp,
-            ReportedPowerState = heartbeat.PowerState,
-            LastStatusChangeAt = DateTime.UtcNow
-        });
-
-        // 3. Update network interfaces if provided
-        if (heartbeat.NetworkInterfaces != null && heartbeat.NetworkInterfaces.Count > 0)
-        {
-            var nics = heartbeat.NetworkInterfaces.Select(n => new DeviceNetworkInterface
+            await _deviceRepo.AddHeartbeatAsync(new DeviceHeartbeat
             {
                 DeviceId = deviceId,
-                InterfaceName = n.InterfaceName,
-                MacAddress = n.MacAddress,
-                IpAddress = n.IpAddress,
-                SubnetCidr = n.SubnetCidr,
-                IsPrimary = n.IsPrimary,
-                WolEnabled = n.WolEnabled,
-                WolSupported = n.WolSupported,
-                LastReportedAt = DateTime.UtcNow
-            });
-            await _deviceRepo.AddNetworkInterfacesAsync(nics);
-        }
+                ReceivedAt = receivedAt,
+                AgentVersion = heartbeat.AgentVersion,
+                SourceIp = remoteIp
+            }, ct);
 
-        // 4. Forward real-time telemetry to Admin Dashboard
-        await Clients.Group("AdminDashboard").SendAsync("HeartbeatReceived", new
-        {
-            deviceId,
-            timestamp = DateTime.UtcNow,
-            heartbeat.PowerState,
-            heartbeat.CpuUsagePercent,
-            heartbeat.RamUsagePercent,
-            heartbeat.DiskUsagePercent,
-            heartbeat.GpuName,
-            heartbeat.GpuUsagePercent,
-            heartbeat.ActiveWindowsUser,
-            ipAddress = remoteIp
-        });
-        return Reply(true, "ACCEPTED");
+            var receiptTime = new DateTimeOffset(receivedAt);
+            var maintenanceExpiry = heartbeat.MaintenanceExpiresAtUtc;
+            if (maintenanceExpiry <= receiptTime || maintenanceExpiry > receiptTime.AddHours(4).AddMinutes(5))
+                maintenanceExpiry = null;
+
+            await _deviceRepo.UpdateDeviceStatusAsync(new DeviceStatus
+            {
+                DeviceId = deviceId,
+                LastSeenAt = receivedAt,
+                LastIpAddress = remoteIp,
+                ReportedPowerState = heartbeat.PowerState,
+                MaintenanceExpiresAtUtc = maintenanceExpiry,
+                LastStatusChangeAt = receivedAt
+            }, ct);
+
+            if (heartbeat.NetworkInterfaces.Count > 0)
+            {
+                var nics = heartbeat.NetworkInterfaces.Select(n => new DeviceNetworkInterface
+                {
+                    DeviceId = deviceId,
+                    InterfaceName = n.InterfaceName,
+                    MacAddress = n.MacAddress,
+                    IpAddress = n.IpAddress,
+                    SubnetCidr = n.SubnetCidr,
+                    IsPrimary = n.IsPrimary,
+                    WolEnabled = n.WolEnabled,
+                    WolSupported = n.WolSupported,
+                    LastReportedAt = receivedAt
+                });
+                await _deviceRepo.AddNetworkInterfacesAsync(nics, ct);
+            }
+
+            var telemetry = new
+            {
+                deviceId,
+                timestamp = receivedAt,
+                heartbeat.PowerState,
+                MaintenanceExpiresAtUtc = maintenanceExpiry,
+                heartbeat.CpuUsagePercent,
+                heartbeat.RamUsagePercent,
+                heartbeat.DiskUsagePercent,
+                heartbeat.GpuName,
+                heartbeat.GpuUsagePercent,
+                heartbeat.ActiveWindowsUser,
+                ipAddress = remoteIp
+            };
+            if (_db != null)
+            {
+                var latest = await _db.Set<DeviceTelemetry>().FindAsync([deviceId], ct);
+                if (latest == null)
+                {
+                    latest = new DeviceTelemetry { DeviceId = deviceId };
+                    _db.Add(latest);
+                }
+                latest.ReceivedAtUtc = receivedAt;
+                latest.Payload = JsonSerializer.Serialize(telemetry, JsonSerializerOptions.Web);
+                await _db.SaveChangesAsync(ct);
+            }
+            if (transaction != null) await transaction.CommitAsync(ct);
+            state.LastSequence = heartbeat.SequenceNumber;
+
+            await Clients.Group("AdminDashboard").SendAsync("HeartbeatReceived", telemetry, ct);
+            return Reply(true, "ACCEPTED");
         }
-        finally { state.Gate.Release(); }
+        finally
+        {
+            state.Gate.Release();
+        }
     }
 
     [Authorize(Roles = "Device")]
     public async Task AcknowledgeCommand(CommandAckDto ack)
     {
+        if (ack == null || ack.CommandId == Guid.Empty)
+            throw new HubException("Command acknowledgement was not accepted.");
+
         var user = Context.User;
         var deviceIdClaim = user?.FindFirstValue("device_id") ?? user?.FindFirstValue(ClaimTypes.NameIdentifier);
 
@@ -351,7 +588,10 @@ public class AgentHub : Hub, IAgentHubServer
         {
             _logger.LogWarning("Command ack rejected: Authenticated ID {AuthId} does not match payload {PayloadId}",
                 deviceIdClaim, ack.DeviceId);
-            return;
+            if (Guid.TryParse(deviceIdClaim, out var authenticatedDevice) && await GetAuthorizedDeviceAsync(authenticatedDevice) is not null)
+                await _logRepo.AddSecurityEventAsync(new SecurityEvent { DeviceId = authenticatedDevice,
+                    EventType = "COMMAND_ACK_IDENTITY_MISMATCH", Outcome = "DENIED", Details = $"Command {ack.CommandId} acknowledgement identity mismatch." });
+            throw new HubException("Command acknowledgement was not accepted.");
         }
 
         if (await GetAuthorizedDeviceAsync(deviceId) is null)
@@ -359,14 +599,15 @@ public class AgentHub : Hub, IAgentHubServer
             Context.Abort();
             return;
         }
-        if (!await _commandService.AcknowledgeCommandAsync(ack))
+        ack.ObservationEpoch = Context.ConnectionId;
+        if (!await _commandService.AcknowledgeCommandAsync(ack, Context.ConnectionAborted))
         {
             _logger.LogWarning("Rejected invalid command acknowledgement for {CommandId}.", ack.CommandId);
+            await _logRepo.AddSecurityEventAsync(new SecurityEvent { DeviceId = deviceId,
+                EventType = "COMMAND_ACK_REJECTED", Outcome = "DENIED", Details = $"Command {ack.CommandId} acknowledgement rejected." });
             return;
         }
 
-        // Notify Admin Dashboard
-        await Clients.Group("AdminDashboard").SendAsync("CommandAcknowledged", ack);
     }
 
     [Authorize(Roles = "Device")]
@@ -378,11 +619,6 @@ public class AgentHub : Hub, IAgentHubServer
         if (!Guid.TryParse(deviceIdClaim, out var deviceId) || logs == null || logs.Count == 0)
             return;
 
-        if (await GetAuthorizedDeviceAsync(deviceId) is null)
-        {
-            Context.Abort();
-            return;
-        }
         var entities = logs.Select(l => new AgentLog
         {
             EventId = l.EventId == Guid.Empty ? Guid.NewGuid() : l.EventId,
@@ -407,12 +643,6 @@ public class AgentHub : Hub, IAgentHubServer
 
         if (!Guid.TryParse(deviceIdClaim, out var deviceId))
             return;
-
-        if (await GetAuthorizedDeviceAsync(deviceId) is null)
-        {
-            Context.Abort();
-            return;
-        }
 
         // Resolve IGamingSessionService from IServiceProvider
         var sessionService = Context.GetHttpContext()?.RequestServices.GetService<IGamingSessionService>();

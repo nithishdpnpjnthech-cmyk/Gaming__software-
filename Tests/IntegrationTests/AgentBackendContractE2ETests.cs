@@ -162,6 +162,8 @@ public class AgentBackendContractE2ETests : IClassFixture<WebApplicationFactory<
         var revoked = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
         hub.On<DeviceCommandDto>("ReceiveCommand", cmd => received.TrySetResult(cmd));
         hub.On<JsonElement>("DeviceRevoked", p => revoked.TrySetResult(p));
+        var closedByServer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        hub.Closed += _ => { closedByServer.TrySetResult(); return Task.CompletedTask; };
         await hub.StartAsync();
         (await hub.InvokeAsync<ClientSessionNotificationDto?>("GetCurrentSession")).Should().BeNull();
         await hub.InvokeAsync("ReplayOutstandingCommands");
@@ -214,7 +216,8 @@ public class AgentBackendContractE2ETests : IClassFixture<WebApplicationFactory<
 
         // 14. Revocation: agent is told, and can no longer authenticate
         (await admin.PostAsync($"/api/devices/approvals/{deviceId}/revoke", null)).StatusCode.Should().Be(HttpStatusCode.OK);
-        await revoked.Task.WaitAsync(TimeSpan.FromSeconds(15));
+        // The server sends DeviceRevoked and then aborts the connection; over long polling the abort can win the race.
+        await Task.WhenAny(revoked.Task, closedByServer.Task).WaitAsync(TimeSpan.FromSeconds(15));
         (await api.RequestChallengeAsync(deviceId, id.DeviceCode, id.CertificateThumbprint)).Should().BeNull();
         (await api.PollApprovalStatusAsync(deviceId, id.DeviceCode))!.RegistrationStatus.Should().Be(RegistrationStatuses.Revoked);
 

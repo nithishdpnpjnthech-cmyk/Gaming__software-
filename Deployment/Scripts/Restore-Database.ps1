@@ -28,6 +28,7 @@ param(
     [string]$Encoding = "UTF8",
     [switch]$ReplaceExistingDatabase,
     [switch]$SkipChecksumVerification,
+    [switch]$AllowSourceDatabase,
     [switch]$Force
 )
 
@@ -69,6 +70,9 @@ if (Test-Path $shaFile) {
     throw "Checksum file not found: $shaFile. Restore refused. Use -SkipChecksumVerification only if the archive was verified another way."
 }
 
+. (Join-Path $PSScriptRoot "DatabaseTargetGuard.ps1")
+# Validates the name and refuses the protected source database unless -AllowSourceDatabase is given.
+$DatabaseName = Assert-SafeDatabaseName -DatabaseName $DatabaseName -AllowSourceDatabase:$AllowSourceDatabase
 $PgBinDir = Resolve-PgBinDir $PgBinDir
 $pgRestore = Join-Path $PgBinDir "pg_restore.exe"
 $psql = Join-Path $PgBinDir "psql.exe"

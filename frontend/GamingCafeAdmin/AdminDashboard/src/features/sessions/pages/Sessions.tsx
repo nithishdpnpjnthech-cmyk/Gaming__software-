@@ -1,6 +1,10 @@
+import { apiClient } from "../../../../../src/services/api";
+import { verifySessionAction } from "../../../../../src/services/session-actions";
 import { useSessionAction } from "../../../services/live";
 import { useSearchParams } from "react-router-dom";
 import { useState } from "react";
+import { useAuth } from "../../../../../shared-ui/src/store";
+import { SessionHistory } from "../../../../../src/pages/SessionHistory";
 import {
   DataTable,
   FormField,
@@ -9,17 +13,11 @@ import {
   StatusBadge,
   Tabs,
   money,
+  useClock,
 } from "../../../../../shared-ui/src/ui";
 import { RecordForm } from "../../../components/ui/RecordForm";
 import { StartForm } from "../components/StartForm";
-import { useCafeUpdate } from "../../../services/cafe";
-import {
-  extendSession,
-  pauseSession,
-  resumeSession,
-  mayManageSessions,
-} from "../../../services/sessions";
-import { duration, usage } from "../../../services/session-billing";
+import { hasLiveSessionTime, mayManageSessions, mayStartSession } from "../../../services/sessions";
 import { useSessionCheckout } from "../components/EndSession";
 import type { Cafe, Session } from "../../../types";
 export function ExtendForm({
@@ -29,13 +27,21 @@ export function ExtendForm({
   session: Session;
   close: () => void;
 }) {
-  const { act, busy } = useSessionAction();
+  const { run, busy } = useSessionAction();
+  const now = useClock();
   return (
     <RecordForm
       title="Extend session"
       close={close}
       busy={busy}
-      submit={(v) => void act("/sessions/" + session.id + "/extend", { additionalMinutes: Number(v.minutes), paymentMethod: String(v.payment) }, close)}
+      disabled={!hasLiveSessionTime(session, now)}
+      submit={(v) => {
+        if (!mayManageSessions() || !hasLiveSessionTime(session)) return;
+        void run(async () => {
+          await verifySessionAction(session.id, "extend");
+          return apiClient.post("/sessions/" + session.id + "/extend", { additionalMinutes: Number(v.minutes) });
+        }, close);
+      }}
     >
       <FormField label="Additional minutes">
         <input
@@ -47,17 +53,19 @@ export function ExtendForm({
           required
         />
       </FormField>
-      <FormField label="Payment received"><select name="payment"><option value="CASH">Cash</option><option value="UPI">UPI</option><option value="CARD">Card</option></select></FormField>
+      <p>Extending issues an unpaid invoice. Record payment separately in Billing.</p>
     </RecordForm>
   );
 }
 export function Sessions({ data }: { data: Cafe }) {
   const [search] = useSearchParams();
+  const canStart = useAuth(state => mayStartSession(state.user?.role));
   const [starting, setStarting] = useState(search.has("new"));
   const [extending, setExtending] = useState<Session | null>(null);
   const [chosen, setChosen] = useState<string[]>([]);
   const open = useSessionCheckout((s) => s.open);
-  const { act, busy } = useSessionAction();
+  const { run, busy } = useSessionAction();
+  const now = useClock();
   const active = data.sessions.filter((s) => s.state !== "Ended");
   const selected = active.filter((s) => chosen.includes(s.id));
   const canManage = mayManageSessions();
@@ -110,11 +118,11 @@ export function Sessions({ data }: { data: Cafe }) {
       <PageHeading
         title="Sessions"
         description="Track play time and review completed visits."
-        actions={
+        actions={canStart && (
           <button className="primary" onClick={() => setStarting(true)}>
             Start session
           </button>
-        }
+        )}
       />
       <Tabs
         items={[
@@ -176,15 +184,22 @@ export function Sessions({ data }: { data: Cafe }) {
                       </label>
                       <button
                         className="secondary"
-                        disabled={!canManage}
+                        disabled={busy || !canManage || !hasLiveSessionTime(s, now)}
                         onClick={() => setExtending(s)}
                       >
                         Extend
                       </button>
                       <button
                         className="secondary"
-                        disabled={busy || !canManage || s.awaitingCheckout}
-                        onClick={() => void act("/sessions/" + s.id + (s.state === "Paused" ? "/resume" : "/pause"))}
+                        disabled={busy || !canManage || !hasLiveSessionTime(s, now)}
+                        onClick={() => {
+                          if (!mayManageSessions() || !hasLiveSessionTime(s)) return;
+                          const action = s.state === "Paused" ? "resume" : "pause";
+                          void run(async () => {
+                            await verifySessionAction(s.id, action);
+                            return apiClient.post("/sessions/" + s.id + "/" + action);
+                          });
+                        }}
                       >
                         {s.state === "Paused" ? "Resume" : "Pause"}
                       </button>
@@ -203,46 +218,11 @@ export function Sessions({ data }: { data: Cafe }) {
           },
           {
             label: "History",
-            content: (
-              <DataTable
-                rows={data.sessions.filter((s) => s.state === "Ended")}
-                columns={[
-                  ...columns,
-                  {
-                    label: "Duration used",
-                    value: (s) => usage(s),
-                    render: (s) => duration(usage(s)),
-                  },
-                  {
-                    label: "Completed at",
-                    value: (s) => s.ends,
-                    render: (s) => new Date(s.ends).toLocaleString("en-IN"),
-                  },
-                  { label: "Payment", value: (s) => s.payment ?? "?" },
-                ]}
-                actions={(s) => {
-                  const invoice = data.invoices.find(
-                    (i) => i.id === s.invoiceId,
-                  );
-                  return (
-                    invoice && (
-                      <button
-                        className="secondary"
-                        onClick={() =>
-                          useSessionCheckout.getState().show([invoice])
-                        }
-                      >
-                        Receipt
-                      </button>
-                    )
-                  );
-                }}
-              />
-            ),
+            content: <SessionHistory />,
           },
         ]}
       />
-      {starting && <StartForm data={data} close={() => setStarting(false)} />}{" "}
+      {canStart && starting && <StartForm data={data} close={() => setStarting(false)} />}
       {extending && (
         <ExtendForm session={extending} close={() => setExtending(null)} />
       )}

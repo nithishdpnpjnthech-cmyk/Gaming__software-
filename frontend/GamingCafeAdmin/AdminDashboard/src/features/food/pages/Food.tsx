@@ -1,279 +1,176 @@
-import { useSearchParams } from "react-router-dom";
-import { useState } from "react";
-import {
-  DataTable,
-  FormField,
-  PageHeading,
-  StatusBadge,
-  Tabs,
-  money,
-} from "../../../../../shared-ui/src/ui";
-import { RecordForm } from "../../../components/ui/RecordForm";
-import { useCafeUpdate } from "../../../services/cafe";
-import type { Cafe, MenuItem, Order } from "../../../types";
-export function Food({ data }: { data: Cafe }) {
-  const [edit, setEdit] = useState<MenuItem | null>(null);
-  const [remove, setRemove] = useState<MenuItem | null>(null);
-  const [search] = useSearchParams();
-  const [order, setOrder] = useState(search.has("new"));
-  const { save, busy } = useCafeUpdate();
-  const blank: MenuItem = {
-    id: "",
-    name: "",
-    category: "Snacks",
-    price: 0,
-    stock: 0,
-  };
-  const columns = [
-    { label: "Item", value: (m: MenuItem) => m.name },
-    { label: "Category", value: (m: MenuItem) => m.category },
-    {
-      label: "Price",
-      value: (m: MenuItem) => m.price,
-      render: (m: MenuItem) => money(m.price),
-    },
-    {
-      label: "Stock",
-      value: (m: MenuItem) => m.stock,
-      render: (m: MenuItem) => (
-        <span className={m.stock < 5 ? "danger" : ""}>
-          {m.stock}
-          {m.stock < 5 ? " · Low stock" : ""}
-        </span>
-      ),
-    },
-  ];
-  const next: Partial<Record<Order["state"], Order["state"]>> = {
-    Pending: "Preparing",
-    Preparing: "Delivered",
-  };
+import { useState, type FormEvent } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { DataTable, PageHeading, money } from "../../../../../shared-ui/src/ui";
+import { posApi } from "../../../services/modulesApi";
+import { readApiError } from "../../../../../src/services/api-error";
+
+export function Food() {
+  const cache = useQueryClient();
+  const categories = useQuery({ queryKey: ["pos-categories"], queryFn: posApi.categories });
+  const products = useQuery({ queryKey: ["pos-products"], queryFn: posApi.products });
+  const orders = useQuery({ queryKey: ["pos-orders"], queryFn: posApi.orders });
+  const movements = useQuery({ queryKey: ["pos-movements"], queryFn: () => posApi.movements() });
+
+  const [catName, setCatName] = useState("");
+  const [prodCatId, setProdCatId] = useState("");
+  const [prodName, setProdName] = useState("");
+  const [prodPrice, setProdPrice] = useState("");
+  const [prodStock, setProdStock] = useState("10");
+  const [cart, setCart] = useState<Record<string, number>>({});
+  const [payMethod, setPayMethod] = useState("CASH");
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
+
+  async function refresh() {
+    await Promise.all([
+      cache.invalidateQueries({ queryKey: ["pos-categories"] }),
+      cache.invalidateQueries({ queryKey: ["pos-products"] }),
+      cache.invalidateQueries({ queryKey: ["pos-orders"] }),
+      cache.invalidateQueries({ queryKey: ["pos-movements"] }),
+    ]);
+  }
+
+  async function addCategory(e: FormEvent) {
+    e.preventDefault();
+    setBusy(true); setMessage("");
+    try {
+      const created = await posApi.createCategory(catName.trim());
+      setCatName(""); setProdCatId(created.id);
+      await refresh();
+      setMessage("POS category created.");
+    } catch (err) { setMessage(readApiError(err).message || "Could not create category."); }
+    finally { setBusy(false); }
+  }
+
+  async function addProduct(e: FormEvent) {
+    e.preventDefault();
+    setBusy(true); setMessage("");
+    try {
+      await posApi.createProduct({
+        categoryId: prodCatId, name: prodName, sellingPrice: Number(prodPrice), stockQuantity: Number(prodStock), isAvailable: true,
+      });
+      setProdName(""); setProdPrice("");
+      await refresh();
+      setMessage("Product added.");
+    } catch (err) { setMessage(readApiError(err).message || "Could not add product."); }
+    finally { setBusy(false); }
+  }
+
+  async function restock(id: string, name: string, price: number, isAvailable: boolean) {
+    const raw = window.prompt(`Restock quantity to add for ${name}:`, "10");
+    const delta = Number(raw);
+    if (!Number.isInteger(delta) || delta === 0) return;
+    setBusy(true); setMessage("");
+    try {
+      await posApi.updateProduct(id, { name, sellingPrice: price, isAvailable, restockDelta: delta, reason: "Manual restock" });
+      await refresh();
+      setMessage("Inventory updated.");
+    } catch (err) { setMessage(readApiError(err).message || "Could not update stock."); }
+    finally { setBusy(false); }
+  }
+
+  async function submitOrder() {
+    const items = Object.entries(cart).filter(([, q]) => q > 0).map(([productId, quantity]) => ({ productId, quantity }));
+    if (items.length === 0) return;
+    setBusy(true); setMessage("");
+    try {
+      const order = await posApi.createOrder({ items, paymentMethod: payMethod });
+      setCart({});
+      await refresh();
+      setMessage(`Order ${order.orderNumber} recorded (${money(order.totalAmount)}).`);
+    } catch (err) { setMessage(readApiError(err).message || "Could not complete POS order."); }
+    finally { setBusy(false); }
+  }
+
+  async function cancelOrder(id: string) {
+    const reason = window.prompt("Cancellation reason:");
+    if (!reason?.trim()) return;
+    setBusy(true); setMessage("");
+    try {
+      await posApi.cancelOrder(id, reason.trim());
+      await refresh();
+      setMessage("Order cancelled and stock restored.");
+    } catch (err) { setMessage(readApiError(err).message || "Could not cancel order."); }
+    finally { setBusy(false); }
+  }
+
   return (
-    <>
-      <PageHeading
-        title="Food & beverage"
-        description="Manage the menu, kitchen queue and stock."
-        actions={
-          <div className="row">
-            <button className="secondary" onClick={() => setOrder(true)}>
-              New order
-            </button>
-            <button className="primary" onClick={() => setEdit(blank)}>
-              Add menu item
-            </button>
-          </div>
-        }
-      />
-      <Tabs
-        items={[
-          {
-            label: "Menu",
-            content: (
-              <DataTable
-                rows={data.menu}
-                columns={columns}
-                actions={(m) => (
-                  <div className="row">
-                    <button className="secondary" onClick={() => setEdit(m)}>
-                      Edit
-                    </button>
-                    <button
-                      className="secondary danger"
-                      onClick={() => setRemove(m)}
-                    >
-                      Delete
-                    </button>
-                  </div>
-                )}
-              />
-            ),
-          },
-          {
-            label: "Order queue",
-            content: (
-              <DataTable
-                rows={data.orders}
-                columns={[
-                  { label: "Order", value: (o) => o.id },
-                  { label: "Item", value: (o) => o.item },
-                  {
-                    label: "Station",
-                    value: (o) =>
-                      data.stations.find((s) => s.id === o.station)?.name ??
-                      o.station,
-                  },
-                  {
-                    label: "State",
-                    value: (o) => o.state,
-                    render: (o) => <StatusBadge status={o.state} />,
-                  },
-                ]}
-                actions={(o) => {
-                  const state = next[o.state];
-                  return (
-                    state && (
-                      <button
-                        className="secondary"
-                        disabled={busy}
-                        onClick={() =>
-                          save((d) => {
-                            const current = d.orders.find((r) => r.id === o.id);
-                            if (!current || current.state !== o.state)
-                              throw new Error("The order has already changed.");
-                            current.state = state;
-                          }, "Order marked " + state.toLowerCase())
-                        }
-                      >
-                        Mark {state.toLowerCase()}
-                      </button>
-                    )
-                  );
-                }}
-              />
-            ),
-          },
-          {
-            label: "Inventory",
-            content: (
-              <DataTable
-                rows={[...data.menu].sort((a, b) => a.stock - b.stock)}
-                columns={columns}
-                actions={(m) => (
-                  <button className="secondary" onClick={() => setEdit(m)}>
-                    Adjust stock
-                  </button>
-                )}
-              />
-            ),
-          },
-        ]}
-      />
-      {edit && (
-        <RecordForm
-          title={edit.id ? "Edit menu item" : "Add menu item"}
-          close={() => setEdit(null)}
-          busy={busy}
-          submit={(v) =>
-            save(
-              (d) => {
-                const item = {
-                  id: edit.id || crypto.randomUUID(),
-                  name: String(v.name).trim(),
-                  category: String(v.category),
-                  price: Number(v.price),
-                  stock: Number(v.stock),
-                };
-                if (!item.name) throw new Error("Enter an item name.");
-                d.menu = edit.id
-                  ? d.menu.map((m) => (m.id === edit.id ? item : m))
-                  : [item, ...d.menu];
-              },
-              "Menu saved",
-              () => setEdit(null),
-            )
-          }
-        >
-          <FormField label="Name">
-            <input name="name" required defaultValue={edit.name} />
-          </FormField>
-          <FormField label="Category">
-            <select name="category" defaultValue={edit.category}>
-              {["Snacks", "Drinks", "Desserts"].map((c) => (
-                <option key={c}>{c}</option>
-              ))}
-            </select>
-          </FormField>
-          <FormField label="Price (₹)">
-            <input
-              name="price"
-              type="number"
-              min="1"
-              step=".01"
-              required
-              defaultValue={edit.price || undefined}
-            />
-          </FormField>
-          <FormField label="Stock">
-            <input
-              name="stock"
-              type="number"
-              min="0"
-              required
-              defaultValue={edit.stock}
-            />
-          </FormField>
-        </RecordForm>
-      )}
-      {remove && (
-        <RecordForm
-          title="Delete menu item"
-          label="Delete"
-          close={() => setRemove(null)}
-          busy={busy}
-          submit={() =>
-            save(
-              (d) => {
-                d.menu = d.menu.filter((m) => m.id !== remove.id);
-              },
-              "Menu item deleted",
-              () => setRemove(null),
-            )
-          }
-        >
-          <p>Remove {remove.name} from the menu?</p>
-        </RecordForm>
-      )}
-      {order && (
-        <RecordForm
-          title="New food order"
-          label="Place order"
-          close={() => setOrder(false)}
-          busy={busy}
-          submit={(v) =>
-            save(
-              (d) => {
-                const item = d.menu.find((m) => m.id === v.item);
-                if (!item || item.stock < 1)
-                  throw new Error("That item is out of stock.");
-                item.stock -= 1;
-                d.orders.unshift({
-                  id: "O-" + crypto.randomUUID().slice(0, 6),
-                  item: item.name,
-                  price: item.price,
-                  sessionId:
-                    d.sessions.find(
-                      (s) => s.station === v.station && s.state !== "Ended",
-                    )?.id ?? "",
-                  station: String(v.station),
-                  state: "Pending",
-                });
-              },
-              "Order placed",
-              () => setOrder(false),
-            )
-          }
-        >
-          <FormField label="Menu item">
-            <select name="item" required>
-              {data.menu
-                .filter((m) => m.stock > 0)
-                .map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.name}
-                  </option>
-                ))}
-            </select>
-          </FormField>
-          <FormField label="Station">
-            <select name="station" required>
-              {data.stations.map((s) => (
-                <option key={s.id} value={s.id}>
-                  {s.name}
-                </option>
-              ))}
-            </select>
-          </FormField>
-        </RecordForm>
-      )}
-    </>
+    <div className="stack">
+      <PageHeading title="Food & POS" description="Transactional product catalog, inventory stock movements, POS orders, and receipts." />
+      {message && <p role="status">{message}</p>}
+      {(products.isError || orders.isError) && <p role="alert">Could not load POS data from the server.</p>}
+
+      <form className="panel row" onSubmit={addCategory}>
+        <input required placeholder="New POS category" value={catName} onChange={e => setCatName(e.target.value)} />
+        <button className="secondary" disabled={busy}>Add category</button>
+      </form>
+
+      <form className="panel row" onSubmit={addProduct}>
+        <select required aria-label="Product category" value={prodCatId} onChange={e => setProdCatId(e.target.value)}>
+          <option value="">Category</option>
+          {(categories.data ?? []).map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+        </select>
+        <input required placeholder="Product name" value={prodName} onChange={e => setProdName(e.target.value)} />
+        <input type="number" step="0.01" min="0" required placeholder="Price" value={prodPrice} onChange={e => setProdPrice(e.target.value)} />
+        <input type="number" min="0" required placeholder="Stock" value={prodStock} onChange={e => setProdStock(e.target.value)} />
+        <button className="primary" disabled={busy || !prodCatId}>Add product</button>
+      </form>
+
+      <section className="panel stack">
+        <h3>Products & Cart</h3>
+        <DataTable
+          rows={products.data ?? []}
+          columns={[
+            { label: "Category", value: r => r.category?.name ?? "-" },
+            { label: "Product", value: r => r.name },
+            { label: "Price", value: r => money(r.sellingPrice) },
+            { label: "Stock", value: r => String(r.stockQuantity) },
+          ]}
+          actions={r => (
+            <span className="row">
+              <input type="number" min="0" max={r.stockQuantity} value={cart[r.id] ?? 0} onChange={e => setCart(c => ({ ...c, [r.id]: Number(e.target.value) || 0 }))} style={{ width: 64 }} />
+              <button className="secondary" disabled={busy} onClick={() => void restock(r.id, r.name, r.sellingPrice, r.isAvailable)}>Restock</button>
+            </span>
+          )}
+        />
+        <div className="row">
+          <select value={payMethod} onChange={e => setPayMethod(e.target.value)}>
+            <option value="CASH">Cash</option>
+            <option value="UPI">UPI</option>
+            <option value="CARD">Card</option>
+          </select>
+          <button className="primary" disabled={busy || Object.values(cart).every(q => q <= 0)} onClick={() => void submitOrder()}>Create POS order</button>
+        </div>
+      </section>
+
+      <section className="panel stack">
+        <h3>Orders & Receipts</h3>
+        <DataTable
+          rows={orders.data ?? []}
+          columns={[
+            { label: "Order #", value: r => r.orderNumber },
+            { label: "Items", value: r => r.items.map(i => `${i.productNameSnapshot} ×${i.quantity}`).join(", ") },
+            { label: "Total", value: r => money(r.totalAmount) },
+            { label: "Method", value: r => r.paymentMethod },
+            { label: "Status", value: r => r.paymentStatus === "CANCELLED" ? `CANCELLED (${r.cancellationReason ?? ""})` : r.paymentStatus },
+          ]}
+          actions={r => r.paymentStatus === "PAID" ? <button className="secondary" disabled={busy} onClick={() => void cancelOrder(r.id)}>Cancel</button> : null}
+        />
+      </section>
+
+      <section className="panel stack">
+        <h3>Stock movement history</h3>
+        <DataTable
+          rows={movements.data ?? []}
+          columns={[
+            { label: "Time", value: r => new Date(r.occurredAtUtc).toLocaleString() },
+            { label: "Product", value: r => r.product?.name ?? "-" },
+            { label: "Type", value: r => r.movementType },
+            { label: "Delta", value: r => String(r.quantityDelta) },
+            { label: "Reason", value: r => r.reason },
+          ]}
+        />
+      </section>
+    </div>
   );
 }

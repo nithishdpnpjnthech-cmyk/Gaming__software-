@@ -10,9 +10,16 @@
         ShowInTaskbar="False"
         Background="#090D16"
         Closing="Window_Closing"
-        KeyDown="Window_KeyDown">
+        PreviewKeyDown="Window_KeyDown">
 
     <Grid>
+        <Border x:Name="MaintenancePanel" Visibility="Collapsed" Background="#0F172A"
+                BorderBrush="#334155" BorderThickness="1" Padding="12">
+            <DockPanel>
+                <Button DockPanel.Dock="Right" Content="Re-lock" Click="Relock_Click" Padding="10,4" />
+                <TextBlock Text="Maintenance mode" Foreground="#E2E8F0" VerticalAlignment="Center" />
+            </DockPanel>
+        </Border>
         <!-- Fullscreen Lock / Paused / Expired Presentation -->
         <Grid x:Name="LockOverlayPanel" Visibility="Visible">
             <Grid.Background>
@@ -43,7 +50,10 @@
                                 <TextBlock x:Name="TxtConnectionStatus" Text="Agent IPC: Connecting..." FontSize="12" FontWeight="SemiBold" Foreground="#E2E8F0" />
                             </StackPanel>
                         </Border>
-                        <Button Content="Admin Recovery" Click="BtnAdminRecovery_Click" Background="#1E293B" Foreground="#94A3B8" BorderBrush="#334155" BorderThickness="1" Padding="12,6" FontSize="11" Cursor="Hand" />
+                        <Border Background="#1E293B" CornerRadius="14" Padding="14,6" Margin="0,0,12,0">
+                            <TextBlock x:Name="TxtBackendConnectionStatus" Text="Backend: Unavailable" FontSize="12" FontWeight="SemiBold" Foreground="#E2E8F0" />
+                        </Border>
+                        <Button Content="Windows Admin Recovery" Click="BtnAdminRecovery_Click" Background="#1E293B" Foreground="#94A3B8" BorderBrush="#334155" BorderThickness="1" Padding="12,6" FontSize="11" Cursor="Hand" />
                     </StackPanel>
                 </Grid>
             </Border>
@@ -55,12 +65,15 @@
                     <Border x:Name="StatusPill" Background="#EF444422" BorderBrush="#EF4444" BorderThickness="1" CornerRadius="16" Padding="18,6" HorizontalAlignment="Center" Margin="0,0,0,18">
                         <TextBlock x:Name="TxtSessionStatus" Text="LOCKED" FontSize="14" FontWeight="Black" Foreground="#F87171" />
                     </Border>
+                    <TextBlock x:Name="TxtEnrollmentStatus" Text="Enrollment: Unavailable" Foreground="#CBD5E1" HorizontalAlignment="Center" Margin="0,0,0,8" />
 
                     <TextBlock x:Name="TxtCustomerName" Text="No Active Session" FontSize="24" FontWeight="Bold" Foreground="White" HorizontalAlignment="Center" Margin="0,0,0,8" />
 
                     <TextBlock x:Name="TxtNotificationBanner"
                                Text="Station Locked. Please contact the counter to start a session."
                                FontSize="14" Foreground="#CBD5E1" TextWrapping="Wrap" TextAlignment="Center" MaxWidth="500" Margin="0,0,0,26" />
+                    <TextBlock x:Name="TxtConnectionGuidance" Visibility="Collapsed" FontSize="14" Foreground="#FCD34D"
+                               TextWrapping="Wrap" TextAlignment="Center" MaxWidth="500" Margin="0,0,0,18" />
 
                     <Border Background="#090D16" BorderBrush="#1E293B" BorderThickness="1" CornerRadius="14" Padding="36,18" Margin="0,0,0,26">
                         <StackPanel HorizontalAlignment="Center">
@@ -78,7 +91,7 @@
 
             <!-- Footer -->
             <TextBlock VerticalAlignment="Bottom" HorizontalAlignment="Center" Margin="0,0,0,20"
-                       Text="Protected by GamingCafe Client Agent  |  Authorized Admin Recovery: Ctrl+Shift+Alt+F12"
+                       Text="Emergency Maintenance Access: Right Ctrl + Right Alt + F12"
                        FontSize="11" Foreground="#475569" />
         </Grid>
 
@@ -95,6 +108,10 @@
                         <Ellipse x:Name="HudConnDot" Width="8" Height="8" Fill="#10B981" Margin="0,0,6,0" VerticalAlignment="Center" />
                         <TextBlock x:Name="TxtHudCustomer" Text="Player" FontSize="12" FontWeight="Bold" Foreground="White" />
                     </StackPanel>
+                    <TextBlock x:Name="TxtHudIpcStatus" Text="Agent IPC: Connecting" FontSize="11" Foreground="#CBD5E1" />
+                    <TextBlock x:Name="TxtHudBackendStatus" Text="Backend: Unavailable" FontSize="11" Foreground="#CBD5E1" />
+                    <TextBlock x:Name="TxtHudConnectionGuidance" Visibility="Collapsed" FontSize="11" Foreground="#FCD34D" TextWrapping="Wrap" />
+                    <TextBlock x:Name="TxtHudNotification" Visibility="Collapsed" FontSize="11" Foreground="#93C5FD" TextWrapping="Wrap" Margin="0,2,0,2" />
                     <TextBlock x:Name="TxtHudTimer" Text="00:00:00" FontSize="22" FontFamily="Consolas" FontWeight="Black" Foreground="#10B981" />
                 </StackPanel>
                 <Button Grid.Column="1" Content="+30m" Click="BtnExtend_Click"

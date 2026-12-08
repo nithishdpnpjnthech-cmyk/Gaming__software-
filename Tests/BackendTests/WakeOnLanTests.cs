@@ -66,21 +66,23 @@ public class WakeOnLanTests
     }
 
     [Fact]
-    public async Task Wake_IsSentByTheServer_AndRecordedAsSucceeded()
+    public async Task Wake_IsSentByTheServer_AndAwaitsTheDeviceReconnecting()
     {
         var (db, deviceId) = await SeedAsync(
             new DeviceNetworkInterface { MacAddress = "AA:BB:CC:DD:EE:01", SubnetCidr = "192.168.1.20/24", IsPrimary = true },
             new DeviceNetworkInterface { MacAddress = "00:00:00:00:00:00" });
         var sender = new RecordingSender();
-        var service = new DeviceCommandService(new CommandRepository(db), new DeviceRepository(db), new LogRepository(db), null, sender);
+        var service = new DeviceCommandService(new CommandRepository(db), new DeviceRepository(db), new LogRepository(db), wakeOnLan: sender);
 
         var command = await service.DispatchCommandAsync(deviceId, Guid.NewGuid(), CommandTypes.Wake, "Open for the day");
 
         sender.Targets.Should().ContainSingle().Which.MacAddress.Should().Be("AA:BB:CC:DD:EE:01");
         var stored = await db.DeviceCommands.FindAsync(command!.Id);
-        stored!.CommandStatus.Should().Be("SUCCEEDED");
-        stored.CompletedAt.Should().NotBeNull();
-        (await db.DeviceCommandLogs.CountAsync(l => l.CommandId == command.Id && l.EventType == "SUCCEEDED")).Should().Be(1);
+        // A sent packet does not prove the PC woke up: the command stays DISPATCHED until the device reconnects.
+        stored!.CommandStatus.Should().Be("DISPATCHED");
+        stored.CompletedAt.Should().BeNull();
+        stored.ErrorMessage.Should().Contain("awaiting device reconnection");
+        (await db.DeviceCommandLogs.CountAsync(l => l.CommandId == command.Id && l.EventType == "DISPATCHED")).Should().Be(1);
         (await db.AuditLogs.CountAsync(a => a.Action == "COMMAND_DISPATCHED")).Should().Be(1);
     }
 
@@ -89,14 +91,14 @@ public class WakeOnLanTests
     {
         var (db, deviceId) = await SeedAsync();
         var sender = new RecordingSender();
-        var service = new DeviceCommandService(new CommandRepository(db), new DeviceRepository(db), new LogRepository(db), null, sender);
+        var service = new DeviceCommandService(new CommandRepository(db), new DeviceRepository(db), new LogRepository(db), wakeOnLan: sender);
 
         var command = await service.DispatchCommandAsync(deviceId, Guid.NewGuid(), CommandTypes.Wake, null);
 
         sender.Targets.Should().BeEmpty();
         var stored = await db.DeviceCommands.FindAsync(command!.Id);
         stored!.CommandStatus.Should().Be("FAILED");
-        stored.ErrorMessage.Should().Contain("No valid MAC address");
+        stored.ErrorMessage.Should().Be("No Wake-on-LAN-enabled network interface is configured.");
     }
 
     [Fact]

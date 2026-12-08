@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { Link } from "react-router-dom";
 import { useAuth } from "../../../../../shared-ui/src/store";
 import { Activity, IndianRupee, Monitor, Receipt, Users } from "lucide-react";
 import {
@@ -167,42 +168,48 @@ export function Overview({ data }: { data: Cafe }) {
           })}
         />
         <div className="overview-hero-metrics">
-          <StatCard
-            label={data.liveSummary ? "Net session payments today" : "Demo revenue today"}
-            value={todayStats.amount}
-            format={money}
-            icon={<IndianRupee size={18} />}
-            detail={
-              <Sparkline
-                label="Recorded revenue over the last seven days"
-                values={history("amount")}
-              />
-            }
-          />
-          <StatCard
-            label="Active sessions"
-            value={active}
-            icon={<Activity size={18} />}
-            detail={
-              <Sparkline
-                label="Open sessions over the last seven days"
-                values={history("active")}
-              />
-            }
-          />
-          <StatCard
-            label="Free stations"
-            value={free}
-            icon={<Monitor size={18} />}
-            detail={data.liveSummary
-              ? `${data.liveSummary.totalDevices} registered · ${data.liveSummary.onlineDevices} online · ${data.liveSummary.offlineDevices} offline · ${data.liveSummary.pendingApprovals} pending`
-              : data.stations.length + " demo stations total"}
-          />
+          <Link className="overview-card-link" to="/billing" title="Open details">
+            <StatCard
+              label={"Net session payments today"}
+              value={todayStats.amount}
+              format={money}
+              icon={<IndianRupee size={18} />}
+              detail={
+                <Sparkline
+                  label="Recorded revenue over the last seven days"
+                  values={history("amount")}
+                />
+              }
+            />
+          </Link>
+          <Link className="overview-card-link" to="/sessions" title="Open details">
+            <StatCard
+              label="Active sessions"
+              value={active}
+              icon={<Activity size={18} />}
+              detail={
+                <Sparkline
+                  label="Open sessions over the last seven days"
+                  values={history("active")}
+                />
+              }
+            />
+          </Link>
+          <Link className="overview-card-link" to="/floor" title="Open details">
+            <StatCard
+              label="Free stations"
+              value={free}
+              icon={<Monitor size={18} />}
+              detail={data.liveSummary
+                ? `${data.liveSummary.totalDevices} registered · ${data.liveSummary.onlineDevices} online · ${data.liveSummary.offlineDevices} offline · ${data.liveSummary.pendingApprovals} pending`
+                : data.stations.length + " stations total"}
+            />
+          </Link>
         </div>
       </div>
       <div className="overview-primary">
         <ChartCard
-          title={data.liveSummary ? "Net session payments" : "Demo revenue"}
+          title={"Net session payments"}
           actions={
             <div className="tabs" role="group" aria-label="Revenue period">
               {periods.map((option) => (
@@ -339,7 +346,7 @@ export function Overview({ data }: { data: Cafe }) {
               </li>
             ))}
           </ol>
-          {!data.games.length && <EmptyState title="No games in the library" />}
+          {!data.games.length && <EmptyState title={data.liveSummary ? "Games library unavailable" : "No games in the library"} detail={data.liveSummary ? "The server does not provide game library data." : undefined} />}
         </ChartCard>
       </div>
       <div className="dashboard-grid">
@@ -374,28 +381,32 @@ export function Overview({ data }: { data: Cafe }) {
         </ChartCard>
       </div>
       <div className="overview-secondary-metrics">
-        <StatCard
-          label={data.liveSummary ? "New customer profiles today" : "New members today"}
-          value={todayStats.joins}
-          icon={<Users size={18} />}
-          detail={
-            <Sparkline
-              label="New members over the last seven days"
-              values={history("joins")}
-            />
-          }
-        />
-        <StatCard
-          label={data.liveSummary ? "Session payments received today" : "Recorded sales today"}
-          value={todayStats.count}
-          icon={<Receipt size={18} />}
-          detail={
-            <Sparkline
-              label="Sales over the last seven days"
-              values={history("count")}
-            />
-          }
-        />
+        <Link className="overview-card-link" to="/customers" title="Open details">
+          <StatCard
+            label={data.liveSummary ? "New customer profiles today" : "New members today"}
+            value={todayStats.joins}
+            icon={<Users size={18} />}
+            detail={
+              <Sparkline
+                label="New members over the last seven days"
+                values={history("joins")}
+              />
+            }
+          />
+        </Link>
+        <Link className="overview-card-link" to="/billing" title="Open details">
+          <StatCard
+            label={data.liveSummary ? "Session payments received today" : "Recorded sales today"}
+            value={todayStats.count}
+            icon={<Receipt size={18} />}
+            detail={
+              <Sparkline
+                label="Sales over the last seven days"
+                values={history("count")}
+              />
+            }
+          />
+        </Link>
       </div>
     </section>
   );

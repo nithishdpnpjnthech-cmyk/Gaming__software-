@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.EntityFrameworkCore;
@@ -8,6 +9,7 @@ using Npgsql;
 using GamingCafe.Api.Data;
 using GamingCafe.Api.Interfaces;
 using GamingCafe.Api.Models;
+using GamingCafe.Shared.Constants;
 
 namespace GamingCafe.Api.Repositories;
 
@@ -74,6 +76,16 @@ public class DeviceRepository : IDeviceRepository
     private readonly GamingCafeDbContext _db;
     public DeviceRepository(GamingCafeDbContext db) => _db = db;
 
+    public Task<bool> HasActiveCredentialAsync(Guid id, string thumbprint, CancellationToken ct = default)
+    {
+        var now = DateTime.UtcNow;
+        return _db.Devices.AnyAsync(device => device.Id == id &&
+            device.RegistrationStatus == RegistrationStatuses.Approved &&
+            device.Credentials.Any(credential => credential.CertificateThumbprint == thumbprint &&
+                credential.CredentialStatus == CredentialStatuses.Active &&
+                (credential.ExpiresAt == null || credential.ExpiresAt > now)), ct);
+    }
+
     public async Task<Device?> GetByIdAsync(Guid id, CancellationToken ct = default)
         => await _db.Devices
             .Include(d => d.Status)
@@ -119,7 +131,18 @@ public class DeviceRepository : IDeviceRepository
     public async Task UpdateAsync(Device device, CancellationToken ct = default)
     {
         device.UpdatedAt = DateTime.UtcNow;
-        _db.Devices.Update(device);
+        if (_db.Entry(device).State == EntityState.Detached)
+            _db.Devices.Update(device);
+        await _db.SaveChangesAsync(ct);
+    }
+
+    public async Task SaveEnrollmentReviewAsync(AuditLog auditLog, SecurityEvent? securityEvent, CancellationToken ct = default)
+    {
+        // GetByIdAsync tracks the device and its credentials in this context.
+        // Save the review, including the audit records, in one EF transaction.
+        _db.AuditLogs.Add(auditLog);
+        if (securityEvent is not null)
+            _db.SecurityEvents.Add(securityEvent);
         await _db.SaveChangesAsync(ct);
     }
 
@@ -161,6 +184,7 @@ public class DeviceRepository : IDeviceRepository
             existing.LastSeenAt = status.LastSeenAt;
             existing.LastIpAddress = status.LastIpAddress;
             existing.ReportedPowerState = status.ReportedPowerState;
+            existing.MaintenanceExpiresAtUtc = status.MaintenanceExpiresAtUtc;
             // A heartbeat refreshes liveness, not the time at which the device's power
             // state changed. Rewriting this on every heartbeat makes the dashboard imply
             // that a device changed state every few seconds.
@@ -186,24 +210,52 @@ public class DeviceRepository : IDeviceRepository
 
     public async Task AddNetworkInterfacesAsync(IEnumerable<DeviceNetworkInterface> nics, CancellationToken ct = default)
     {
+        // The macaddr column treats 02-00-..., 02:00:... and 0200... as the same address, so compare
+        // in the canonical form the column reads back as. Otherwise a NIC stored at registration is
+        // missed and re-inserted, the unique (device_id, mac_address) key fails and the whole
+        // heartbeat is rejected. Malformed MACs are dropped instead of failing the heartbeat.
         var reported = nics
-            .Where(n => n.DeviceId != Guid.Empty && !string.IsNullOrWhiteSpace(n.MacAddress))
-            .GroupBy(n => (n.DeviceId, MacAddress: n.MacAddress.Trim()), new DeviceNicKeyComparer())
+            .Where(n => n.DeviceId != Guid.Empty)
+            .Select(n => (Nic: n, Mac: MacAddressFormat.Normalize(n.MacAddress)))
+            .Where(x => x.Mac != null)
+            .Select(x => { x.Nic.MacAddress = x.Mac!; return x.Nic; })
+            .GroupBy(n => (n.DeviceId, n.MacAddress), new DeviceNicKeyComparer())
             .Select(group => group.Last())
             .ToList();
         if (reported.Count == 0)
             return;
 
         var deviceIds = reported.Select(n => n.DeviceId).Distinct().ToArray();
-        var macAddresses = reported.Select(n => n.MacAddress.Trim()).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         var existingByKey = (await _db.DeviceNetworkInterfaces
-                .Where(n => deviceIds.Contains(n.DeviceId) && macAddresses.Contains(n.MacAddress))
+                .Where(n => deviceIds.Contains(n.DeviceId))
                 .ToListAsync(ct))
-            .ToDictionary(n => (n.DeviceId, n.MacAddress), new DeviceNicKeyComparer());
+            .GroupBy(n => (n.DeviceId, MacAddressFormat.Normalize(n.MacAddress) ?? n.MacAddress), new DeviceNicKeyComparer())
+            .ToDictionary(group => group.Key, group => group.First(), new DeviceNicKeyComparer());
+
+        var primaryChanged = false;
+        foreach (var deviceNics in reported.GroupBy(n => n.DeviceId))
+        {
+            var primary = deviceNics.FirstOrDefault(n => n.IsPrimary);
+            if (primary == null)
+                continue;
+
+            foreach (var nic in deviceNics)
+                nic.IsPrimary = nic == primary;
+
+            var previous = existingByKey.Values.FirstOrDefault(n => n.DeviceId == primary.DeviceId && n.IsPrimary);
+            if (previous != null && !string.Equals(previous.MacAddress, primary.MacAddress, StringComparison.OrdinalIgnoreCase))
+            {
+                previous.IsPrimary = false;
+                primaryChanged = true;
+            }
+        }
+
+        // PostgreSQL checks the partial unique index at each statement.
+        if (primaryChanged)
+            await _db.SaveChangesAsync(ct);
 
         foreach (var nic in reported)
         {
-            nic.MacAddress = nic.MacAddress.Trim();
             existingByKey.TryGetValue((nic.DeviceId, nic.MacAddress), out var existing);
 
             if (existing != null)
@@ -214,7 +266,7 @@ public class DeviceRepository : IDeviceRepository
                 existing.IsPrimary = nic.IsPrimary;
                 existing.WolEnabled = nic.WolEnabled;
                 existing.WolSupported = nic.WolSupported;
-                existing.LastReportedAt = DateTime.UtcNow;
+                existing.LastReportedAt = nic.LastReportedAt ?? DateTime.UtcNow;
             }
             else
             {
@@ -224,6 +276,11 @@ public class DeviceRepository : IDeviceRepository
         await _db.SaveChangesAsync(ct);
     }
 
+    private static string NormalizeMac(string value) =>
+        System.Net.NetworkInformation.PhysicalAddress.TryParse(value.Trim().ToUpperInvariant(), out var mac)
+            ? string.Join(":", mac.GetAddressBytes().Select(b => b.ToString("X2")))
+            : value.Trim();
+
     private sealed class DeviceNicKeyComparer : IEqualityComparer<(Guid DeviceId, string MacAddress)>
     {
         public bool Equals((Guid DeviceId, string MacAddress) x, (Guid DeviceId, string MacAddress) y) =>
@@ -231,6 +288,21 @@ public class DeviceRepository : IDeviceRepository
 
         public int GetHashCode((Guid DeviceId, string MacAddress) key) =>
             HashCode.Combine(key.DeviceId, StringComparer.OrdinalIgnoreCase.GetHashCode(key.MacAddress));
+    }
+}
+
+/// <summary>Canonical MAC address text, matching how the PostgreSQL macaddr column is read back.</summary>
+public static class MacAddressFormat
+{
+    /// <summary>Returns "AA:BB:CC:DD:EE:FF" for any common 6-byte format, or null if it is not a MAC address.</summary>
+    public static string? Normalize(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+            return null;
+        var hex = new string(value.Trim().Where(c => c is not (':' or '-' or '.')).ToArray());
+        if (hex.Length != 12 || !hex.All(Uri.IsHexDigit))
+            return null;
+        return string.Join(":", Enumerable.Range(0, 6).Select(i => hex.Substring(i * 2, 2).ToUpperInvariant()));
     }
 }
 
@@ -248,6 +320,8 @@ public class CommandRepository : ICommandRepository
 
     public async Task<List<DeviceCommand>> GetByDeviceIdAsync(Guid deviceId, int limit = 50, CancellationToken ct = default)
         => await _db.DeviceCommands
+            .Include(c => c.RequestedByUser)
+            .Include(c => c.CommandLogs.Where(log => log.EventType == "ACKNOWLEDGED" && log.Details == DeviceCommandLog.AgentReceipt))
             .Where(c => c.DeviceId == deviceId)
             .OrderByDescending(c => c.RequestedAt)
             .Take(limit)
@@ -255,13 +329,14 @@ public class CommandRepository : ICommandRepository
 
     public async Task<List<DeviceCommand>> GetPendingCommandsForDeviceAsync(Guid deviceId, CancellationToken ct = default)
         => await _db.DeviceCommands
-            .Where(c => c.DeviceId == deviceId && c.CommandStatus == "PENDING" && c.ExpiresAt > DateTime.UtcNow)
+            .Where(c => c.DeviceId == deviceId && c.CompletionSessionId == null && c.CommandStatus == "PENDING" && c.ExpiresAt > DateTime.UtcNow)
             .OrderBy(c => c.RequestedAt)
             .ToListAsync(ct);
 
     public async Task<List<DeviceCommand>> GetUnresolvedCommandsForDeviceAsync(Guid deviceId, CancellationToken ct = default)
         => await _db.DeviceCommands
-            .Where(c => c.DeviceId == deviceId && (c.CommandStatus == "PENDING" || c.CommandStatus == "DISPATCHED"))
+            .Where(c => c.DeviceId == deviceId && c.CompletionSessionId == null && c.CommandType != "WAKE" &&
+                (c.CommandStatus == "PENDING" || c.CommandStatus == "DISPATCHED") && c.ExpiresAt > DateTime.UtcNow)
             .OrderBy(c => c.RequestedAt)
             .ToListAsync(ct);
 
@@ -271,10 +346,80 @@ public class CommandRepository : ICommandRepository
         await _db.SaveChangesAsync(ct);
     }
 
-    public async Task UpdateCommandAsync(DeviceCommand command, CancellationToken ct = default)
+    public async Task AddPowerCommandReservationAsync(DeviceCommand command, DeviceCommandLog log, AuditLog auditLog, CancellationToken ct = default)
     {
-        _db.DeviceCommands.Update(command);
+        // A PostgreSQL transaction-scoped advisory lock serializes the two
+        // competing business operations (start a paid session / reserve a
+        // disruptive power command) without holding a process-local lock.
+        await using var transaction = await DeviceWriteTransaction.BeginAsync(_db, $"session-power:{command.DeviceId}", ct);
+        var now = DateTime.UtcNow;
+        await ExpireReservationsAsync(command.DeviceId, now, ct);
+        var sessionExists = await _db.GamingSessions.AnyAsync(session => session.DeviceId == command.DeviceId &&
+            (session.SessionStatus == "CREATED" || session.SessionStatus == "ACTIVE" || session.SessionStatus == "PAUSED"), ct);
+        if (sessionExists)
+            throw new InvalidOperationException("Power commands are disabled while a session is active or reserved.");
+
+        var activePowerReservation = await _db.DeviceCommands.AnyAsync(existing => existing.DeviceId == command.DeviceId &&
+            (existing.CommandType == "SHUTDOWN" || existing.CommandType == "RESTART" || existing.CommandType == "SLEEP" || existing.CommandType == "HIBERNATE") &&
+            existing.ExpiresAt > now &&
+            (existing.CommandStatus == "PENDING" || existing.CommandStatus == "DISPATCHED" || existing.CommandStatus == "ACKNOWLEDGED" || existing.CommandStatus == "SCHEDULED"), ct);
+        if (activePowerReservation)
+            throw new InvalidOperationException("A disruptive power command is already pending or in progress for this device.");
+
+        _db.DeviceCommands.Add(command);
+        _db.DeviceCommandLogs.Add(log);
+        _db.AuditLogs.Add(auditLog);
         await _db.SaveChangesAsync(ct);
+        if (transaction != null) await transaction.CommitAsync(ct);
+    }
+
+    private async Task ExpireReservationsAsync(Guid deviceId, DateTime now, CancellationToken ct)
+    {
+        var reservations = await _db.DeviceCommands.Where(command => command.DeviceId == deviceId &&
+            command.ExpiresAt <= now && (command.CommandStatus == "PENDING" || command.CommandStatus == "DISPATCHED" || command.CommandStatus == "ACKNOWLEDGED" || command.CommandStatus == "SCHEDULED"))
+            .ToListAsync(ct);
+        foreach (var reservation in reservations)
+        {
+            var neverDispatched = reservation.CommandStatus == "PENDING";
+            reservation.CommandStatus = neverDispatched ? "EXPIRED" : "UNKNOWN";
+            reservation.CompletedAt = now;
+            reservation.ErrorMessage = neverDispatched
+                ? "Command expired before dispatch."
+                : "Command was dispatched but its execution outcome was not confirmed before the deadline.";
+            _db.DeviceCommandLogs.Add(new DeviceCommandLog { CommandId = reservation.Id, EventType = reservation.CommandStatus,
+                Details = reservation.ErrorMessage, EventTime = now });
+        }
+    }
+
+    public async Task<bool> MarkDispatchedAsync(DeviceCommand command, CancellationToken ct = default)
+    {
+        var now = DateTime.UtcNow;
+        if (command.CommandStatus != "PENDING" || command.ExpiresAt <= now) return false;
+        command.CommandStatus = "DISPATCHED";
+        command.DispatchedAt = now;
+        return await CompleteCommandAsync(command, new DeviceCommandLog
+        {
+            CommandId = command.Id,
+            EventType = "DISPATCHED",
+            Details = "Dispatch attempted for a pending command on reconnect",
+            EventTime = command.DispatchedAt.Value
+        }, ct);
+    }
+
+    public async Task<bool> CompleteCommandAsync(DeviceCommand command, DeviceCommandLog log, CancellationToken ct = default)
+    {
+        _db.DeviceCommandLogs.Add(log);
+        try
+        {
+            await _db.SaveChangesAsync(ct);
+            return true;
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            _db.Entry(log).State = EntityState.Detached;
+            await _db.Entry(command).ReloadAsync(ct);
+            return false;
+        }
     }
 
     public async Task AddCommandLogAsync(DeviceCommandLog log, CancellationToken ct = default)
@@ -345,21 +490,30 @@ public class SystemSettingsRepository : ISystemSettingsRepository
         var existing = await _db.SystemSettings.FindAsync([key], ct);
         if (existing == null)
         {
-            await _db.SystemSettings.AddAsync(new SystemSetting
+            var added = await _db.SystemSettings.AddAsync(new SystemSetting
             {
                 SettingKey = key,
                 SettingValue = jsonValue,
                 UpdatedBy = updatedBy,
                 UpdatedAt = DateTime.UtcNow
             }, ct);
+            try
+            {
+                await _db.SaveChangesAsync(ct);
+                return;
+            }
+            catch (DbUpdateException ex) when (ex.InnerException is PostgresException { SqlState: PostgresErrorCodes.UniqueViolation })
+            {
+                // Another writer inserted the same key first: drop our insert and update the row it created.
+                added.State = EntityState.Detached;
+                existing = await _db.SystemSettings.FindAsync([key], ct)
+                    ?? throw new InvalidOperationException($"Setting '{key}' could not be saved.", ex);
+            }
         }
-        else
-        {
-            existing.SettingValue = jsonValue;
-            existing.UpdatedBy = updatedBy;
-            existing.UpdatedAt = DateTime.UtcNow;
-            _db.SystemSettings.Update(existing);
-        }
+        existing.SettingValue = jsonValue;
+        existing.UpdatedBy = updatedBy;
+        existing.UpdatedAt = DateTime.UtcNow;
+        _db.SystemSettings.Update(existing);
         await _db.SaveChangesAsync(ct);
     }
 
@@ -387,6 +541,7 @@ public class SessionRepository : ISessionRepository
 
     public async Task<GamingSession?> GetActiveSessionForDeviceAsync(Guid deviceId, CancellationToken ct = default)
         => await _db.GamingSessions
+            .AsNoTracking()
             .Include(s => s.Device)
             .Include(s => s.Package)
             .Include(s => s.CreatedByUser)
@@ -417,7 +572,30 @@ public class SessionRepository : ISessionRepository
             .Where(s => s.SessionStatus == "ACTIVE" || s.SessionStatus == "PAUSED")
             .ToListAsync(ct);
 
+    public Task<Guid?> GetAssignedDeviceForStationAsync(Guid stationId, CancellationToken ct = default)
+        => _db.Stations.Where(station => station.Id == stationId && station.IsActive)
+            .Select(station => station.DeviceId).SingleOrDefaultAsync(ct);
+
     public async Task CreateSessionAsync(GamingSession session, AuditLog auditLog, CancellationToken ct = default)
+    {
+        await SaveSessionAsync(session, auditLog, ct);
+    }
+
+    public async Task CreateSessionWithPowerCommandGuardAsync(GamingSession session, AuditLog auditLog, CancellationToken ct = default)
+    {
+        await using var transaction = await DeviceWriteTransaction.BeginAsync(_db, $"session-power:{session.DeviceId}", ct);
+        var now = DateTime.UtcNow;
+        var reservation = await _db.DeviceCommands.AnyAsync(command => command.DeviceId == session.DeviceId &&
+            command.ExpiresAt > now &&
+            (command.CommandType == "SHUTDOWN" || command.CommandType == "RESTART" || command.CommandType == "SLEEP" || command.CommandType == "HIBERNATE") &&
+            (command.CommandStatus == "PENDING" || command.CommandStatus == "DISPATCHED" || command.CommandStatus == "SCHEDULED" || command.CommandStatus == "UNKNOWN"), ct);
+        if (reservation)
+            throw new InvalidOperationException("A disruptive power command is reserved for this PC; wait for its terminal outcome before starting a session.");
+        await SaveSessionAsync(session, auditLog, ct);
+        if (transaction != null) await transaction.CommitAsync(ct);
+    }
+
+    private async Task SaveSessionAsync(GamingSession session, AuditLog auditLog, CancellationToken ct)
     {
         _db.GamingSessions.Add(session);
         _db.AuditLogs.Add(auditLog);
@@ -432,10 +610,18 @@ public class SessionRepository : ISessionRepository
         catch (DbUpdateException ex) when (ex.InnerException is PostgresException
         {
             SqlState: PostgresErrorCodes.UniqueViolation,
-            ConstraintName: "uq_single_active_session_per_device"
+            ConstraintName: "uq_single_active_session_per_device" or "uq_single_active_session_per_station"
         })
         {
-            throw new InvalidOperationException("This PC already has an active or paused session.", ex);
+            throw new SessionConflictException("This PC or station already has an active or paused session.", ex);
+        }
+        catch (DbUpdateException ex) when (ex.InnerException is PostgresException
+        {
+            SqlState: PostgresErrorCodes.CheckViolation,
+            ConstraintName: "ck_gaming_sessions_current_station"
+        })
+        {
+            throw new InvalidOperationException("Select an active station with the approved device assigned.", ex);
         }
     }
 
@@ -464,6 +650,22 @@ public class SessionRepository : ISessionRepository
         await _db.SaveChangesAsync(ct);
     }
 
+    public async Task SaveLifecycleAsync(GamingSession session, SessionEvent sessionEvent, AuditLog? audit, CancellationToken ct = default)
+    {
+        _db.SessionEvents.Add(sessionEvent);
+        if (audit != null) _db.AuditLogs.Add(audit);
+
+        try { await SaveLifecycleChangesAsync(session, sessionEvent, ct); }
+        catch (DbUpdateConcurrencyException ex)
+        {
+            // Remove this failed write so a timer batch can continue with other sessions.
+            _db.Entry(sessionEvent).State = EntityState.Detached;
+            if (audit != null) _db.Entry(audit).State = EntityState.Detached;
+            _db.Entry(session).State = EntityState.Detached;
+            throw new SessionConflictException("The session changed. Refresh its state and retry.", ex);
+        }
+    }
+
     public async Task SaveExtensionAsync(GamingSession session, SessionExtensionRequest? request, SessionInvoice invoice, SessionEvent sessionEvent, AuditLog audit, CancellationToken ct = default)
     {
         _db.Entry(session).State = EntityState.Modified;
@@ -473,7 +675,7 @@ public class SessionRepository : ISessionRepository
         _db.AuditLogs.Add(audit);
         // EF Core wraps one SaveChanges in a transaction on relational providers.
         try { await _db.SaveChangesAsync(ct); }
-        catch (DbUpdateConcurrencyException ex) { throw new InvalidOperationException("The session or extension request changed; refresh and retry.", ex); }
+        catch (DbUpdateConcurrencyException ex) { throw new SessionConflictException("The session or extension request changed; refresh and retry.", ex); }
     }
 
     public async Task SaveCancellationAsync(GamingSession session, IReadOnlyCollection<SessionInvoice> invoices, SessionEvent sessionEvent, AuditLog audit, CancellationToken ct = default)
@@ -482,8 +684,84 @@ public class SessionRepository : ISessionRepository
         foreach (var invoice in invoices) _db.Entry(invoice).State = EntityState.Modified;
         _db.SessionEvents.Add(sessionEvent);
         _db.AuditLogs.Add(audit);
-        try { await _db.SaveChangesAsync(ct); }
-        catch (DbUpdateConcurrencyException ex) { throw new InvalidOperationException("Session or billing changed; refresh and retry cancellation.", ex); }
+        try { await SaveLifecycleChangesAsync(session, sessionEvent, ct); }
+        catch (DbUpdateConcurrencyException ex) { throw new SessionConflictException("Session or billing changed; refresh and retry cancellation.", ex); }
+    }
+
+    private async Task SaveLifecycleChangesAsync(GamingSession session, SessionEvent sessionEvent, CancellationToken ct)
+    {
+        var reason = sessionEvent.EventType switch
+        {
+            "SESSION_TERMINATED" => "Session completed",
+            "SESSION_CANCELLED" => "Session cancelled",
+            "SESSION_EXPIRED" => "Session duration expired",
+            _ => null
+        };
+        if (reason is null)
+        {
+            await _db.SaveChangesAsync(ct);
+            return;
+        }
+
+        // Keyed HTTP requests already own a transaction. The completed session
+        // update also locks the device watermark until this transaction commits.
+        var postgres = _db.Database.IsNpgsql();
+        await using var transaction = postgres && _db.Database.CurrentTransaction is null
+            ? await _db.Database.BeginTransactionAsync(ct) : null;
+        await _db.SaveChangesAsync(ct);
+        var revision = postgres
+            ? await _db.Database.SqlQuery<long>($"""
+                SELECT revision AS "Value" FROM device_session_revisions WHERE device_id = {session.DeviceId}
+                """).SingleAsync(ct)
+            : 0;
+        var now = DateTime.UtcNow;
+        var command = new DeviceCommand
+        {
+            DeviceId = session.DeviceId,
+            RequestedBy = sessionEvent.TriggeredByUserId ?? session.CreatedByUserId,
+            CommandType = "LOCK",
+            CommandStatus = "PENDING",
+            Reason = reason,
+            RequestedAt = now,
+            ExpiresAt = now.AddHours(24),
+            ErrorMessage = "Waiting for an eligible Agent connection.",
+            CompletionSessionId = session.Id,
+            CompletionDeviceRevision = revision,
+            CompletionNextAttemptUtc = now
+        };
+        command.CommandLogs.Add(new DeviceCommandLog
+        {
+            CommandId = command.Id, EventType = "CREATED", Details = "Session completion lock queued.", EventTime = now
+        });
+        _db.DeviceCommands.Add(command);
+        // The terminal write already owns the session row. Invoice issuance
+        // through an extension also updates that row, so membership is stable
+        // here without locking invoices or reading mutable settlement totals.
+        var invoiceIds = await _db.SessionInvoices.Where(invoice => invoice.SessionId == session.Id)
+            .OrderBy(invoice => invoice.Id).Select(invoice => invoice.Id).ToArrayAsync(ct);
+        var completionReason = reason;
+        if (sessionEvent.EventType is "SESSION_TERMINATED" or "SESSION_CANCELLED" &&
+            sessionEvent.EventData is { } payload)
+        {
+            using var details = JsonDocument.Parse(payload);
+            if (details.RootElement.TryGetProperty("reason", out var value) && value.ValueKind == JsonValueKind.String)
+                completionReason = value.GetString() ?? reason;
+        }
+        _db.Set<SessionInvoiceFinalization>().Add(new SessionInvoiceFinalization
+        {
+            SessionId = session.Id,
+            SessionEventId = sessionEvent.Id,
+            TerminalStatus = session.SessionStatus,
+            Reason = completionReason,
+            CompletedAtUtc = session.ActualEndTimeUtc!.Value,
+            FinalizedAtUtc = now,
+            InvoiceIds = invoiceIds,
+            ActorUserId = sessionEvent.TriggeredByUserId,
+            CorrelationId = command.Id
+        });
+        await _db.SaveChangesAsync(ct);
+        if (transaction is not null)
+            await transaction.CommitAsync(ct);
     }
 
     public async Task<List<SessionPackage>> GetActivePackagesAsync(CancellationToken ct = default)
@@ -516,10 +794,13 @@ public class SessionRepository : ISessionRepository
             .OrderByDescending(e => e.RequestedAt)
             .ToListAsync(ct);
 
-    public async Task AddExtensionRequestAsync(SessionExtensionRequest request, CancellationToken ct = default)
+    public async Task AddExtensionRequestAsync(GamingSession session, SessionExtensionRequest request, CancellationToken ct = default)
     {
-        await _db.SessionExtensionRequests.AddAsync(request, ct);
-        await _db.SaveChangesAsync(ct);
+        // Persist the request with the session's optimistic concurrency check.
+        _db.Entry(session).Property(s => s.UpdatedAt).IsModified = true;
+        _db.SessionExtensionRequests.Add(request);
+        try { await _db.SaveChangesAsync(ct); }
+        catch (DbUpdateConcurrencyException ex) { throw new SessionConflictException("The session changed before the extension was requested.", ex); }
     }
 
     public async Task UpdateExtensionRequestAsync(SessionExtensionRequest request, CancellationToken ct = default)
@@ -533,7 +814,7 @@ public class SessionRepository : ISessionRepository
         _db.Entry(request).State = EntityState.Modified;
         _db.AuditLogs.Add(audit);
         try { await _db.SaveChangesAsync(ct); }
-        catch (DbUpdateConcurrencyException ex) { throw new InvalidOperationException("The extension request was already reviewed.", ex); }
+        catch (DbUpdateConcurrencyException ex) { throw new SessionConflictException("The extension request was already reviewed.", ex); }
     }
 
     public async Task AddTransactionAsync(SessionTransaction transaction, CancellationToken ct = default)

@@ -1,0 +1,191 @@
+using System.Text.Json;
+using GamingCafe.Api.Data;
+using GamingCafe.Api.Hubs;
+using GamingCafe.Api.Models;
+using GamingCafe.Shared.DTOs;
+using Microsoft.AspNetCore.SignalR;
+using Microsoft.EntityFrameworkCore;
+
+namespace GamingCafe.Api.Services;
+
+public sealed class ArenaActionsService(
+    GamingCafeDbContext db,
+    IHubContext<AgentHub> hubContext,
+    DeviceConnectionTracker? connectionTracker = null)
+{
+    private bool IsConnected(Guid deviceId) => (connectionTracker?.CountForDevice(deviceId) ?? 0) > 0;
+
+    public async Task<SessionTransfer> TransferSessionAsync(Guid sessionId, Guid targetDeviceId, string? reason, Guid adminUserId, CancellationToken ct = default)
+    {
+        var useTx = db.Database.IsRelational();
+        await using var tx = useTx ? await db.Database.BeginTransactionAsync(ct) : null;
+
+        var session = await db.GamingSessions.FirstOrDefaultAsync(s => s.Id == sessionId, ct)
+            ?? throw new KeyNotFoundException("Session not found.");
+        if (session.SessionStatus is not ("ACTIVE" or "PAUSED"))
+            throw new InvalidOperationException("Only active or paused sessions can be transferred.");
+        if (session.DeviceId == targetDeviceId)
+            throw new InvalidOperationException("Destination PC must be different from the current PC.");
+
+        var targetDevice = await db.Devices.Include(d => d.Status).FirstOrDefaultAsync(d => d.Id == targetDeviceId, ct)
+            ?? throw new KeyNotFoundException("Destination device not found.");
+        if (targetDevice.RegistrationStatus != "APPROVED")
+            throw new InvalidOperationException("Destination PC is not approved.");
+        if (targetDevice.IsMaintenance)
+            throw new InvalidOperationException("Destination PC is in maintenance mode.");
+        if (!IsConnected(targetDeviceId))
+            throw new InvalidOperationException("Destination PC must be online to receive a transferred session.");
+
+        bool targetBusy = await db.GamingSessions.AnyAsync(s => s.DeviceId == targetDeviceId && (s.SessionStatus == "ACTIVE" || s.SessionStatus == "PAUSED"), ct);
+        if (targetBusy)
+            throw new InvalidOperationException("Destination PC already has an active or paused session.");
+
+        var fromDeviceId = session.DeviceId;
+        var fromDevice = await db.Devices.FirstOrDefaultAsync(d => d.Id == fromDeviceId, ct);
+        var now = DateTime.UtcNow;
+        int remainingSeconds = session.SessionStatus == "PAUSED" && session.EndTimeUtc.HasValue && session.PausedAtUtc.HasValue
+            ? Math.Max(0, (int)(session.EndTimeUtc.Value - session.PausedAtUtc.Value).TotalSeconds)
+            : (session.EndTimeUtc.HasValue
+                ? Math.Max(0, (int)(session.EndTimeUtc.Value - now).TotalSeconds)
+                : Math.Max(0, session.AllocatedDurationMinutes * 60 - session.ElapsedSeconds));
+
+        session.DeviceId = targetDeviceId;
+        session.UpdatedAt = now;
+        if (fromDevice != null) fromDevice.DesiredKioskState = "LOCKED";
+        targetDevice.DesiredKioskState = session.SessionStatus == "ACTIVE" ? "UNLOCKED" : "LOCKED";
+
+        var transfer = new SessionTransfer
+        {
+            Id = Guid.NewGuid(),
+            SessionId = session.Id,
+            FromDeviceId = fromDeviceId,
+            ToDeviceId = targetDeviceId,
+            TransferredByUserId = adminUserId,
+            Reason = reason?.Trim(),
+            TransferredAtUtc = now
+        };
+        db.SessionTransfers.Add(transfer);
+        db.SessionEvents.Add(new SessionEvent
+        {
+            SessionId = session.Id,
+            DeviceId = targetDeviceId,
+            EventType = "SESSION_TRANSFERRED",
+            RemainingSecondsAtEvent = remainingSeconds,
+            TriggeredByUserId = adminUserId,
+            ActorType = "ADMIN",
+            EventData = JsonSerializer.Serialize(new { fromDeviceId, toDeviceId = targetDeviceId, transfer.Reason }),
+            OccurredAt = now
+        });
+        db.AuditLogs.Add(new AuditLog
+        {
+            UserId = adminUserId,
+            Action = "SESSION_TRANSFERRED",
+            TargetType = "GamingSession",
+            TargetId = session.Id,
+            Details = JsonSerializer.Serialize(new { fromDeviceId, toDeviceId = targetDeviceId, transfer.Reason }),
+            OccurredAt = now
+        });
+
+        await db.SaveChangesAsync(ct);
+        if (tx != null) await tx.CommitAsync(ct);
+
+        await hubContext.Clients.Group($"device_{fromDeviceId}").SendAsync("SessionEnded", new ClientSessionEndedNotificationDto
+        {
+            SessionId = session.Id,
+            DeviceId = fromDeviceId,
+            Reason = "Transferred to another PC",
+            EndedAtUtc = now
+        }, ct);
+
+        await hubContext.Clients.Group($"device_{targetDeviceId}").SendAsync("SessionStarted", new ClientSessionNotificationDto
+        {
+            SessionId = session.Id,
+            DeviceId = targetDeviceId,
+            CustomerName = session.CustomerName,
+            RemainingSeconds = remainingSeconds,
+            AllocatedDurationMinutes = session.AllocatedDurationMinutes,
+            SessionStatus = session.SessionStatus
+        }, ct);
+
+        await hubContext.Clients.Group("AdminDashboard").SendAsync("DeviceStatusChanged", new { fromDeviceId, toDeviceId = targetDeviceId, sessionId = session.Id }, ct);
+        return transfer;
+    }
+
+    public Task<List<SessionTransfer>> ListTransfersAsync(int limit = 50, CancellationToken ct = default) =>
+        db.SessionTransfers.AsNoTracking()
+            .Include(t => t.FromDevice)
+            .Include(t => t.ToDevice)
+            .OrderByDescending(t => t.TransferredAtUtc)
+            .Take(Math.Clamp(limit, 1, 100))
+            .ToListAsync(ct);
+
+    public async Task<PlayerMessage> SendPlayerMessageAsync(Guid deviceId, string messageText, Guid adminUserId, CancellationToken ct = default)
+    {
+        var text = (messageText ?? string.Empty).Trim();
+        if (string.IsNullOrWhiteSpace(text) || text.Length > 500)
+            throw new ArgumentException("Message text must be between 1 and 500 characters.");
+
+        var device = await db.Devices.FirstOrDefaultAsync(d => d.Id == deviceId && d.RegistrationStatus == "APPROVED", ct)
+            ?? throw new KeyNotFoundException("Approved target device not found.");
+
+        var activeSession = await db.GamingSessions.AsNoTracking()
+            .FirstOrDefaultAsync(s => s.DeviceId == deviceId && (s.SessionStatus == "ACTIVE" || s.SessionStatus == "PAUSED"), ct);
+
+        var now = DateTime.UtcNow;
+        var msg = new PlayerMessage
+        {
+            Id = Guid.NewGuid(),
+            DeviceId = deviceId,
+            SessionId = activeSession?.Id,
+            MessageText = text,
+            SentByUserId = adminUserId,
+            SentAtUtc = now
+        };
+
+        if (!IsConnected(deviceId))
+        {
+            msg.DeliveryStatus = "FAILED";
+            msg.FailureReason = "Target PC is not connected to SignalR.";
+        }
+        else
+        {
+            try
+            {
+                await hubContext.Clients.Group($"device_{deviceId}").SendAsync("PlayerMessage", new
+                {
+                    messageId = msg.Id,
+                    deviceId,
+                    sessionId = msg.SessionId,
+                    message = text,
+                    sentAtUtc = now
+                }, ct);
+                msg.DeliveryStatus = "DELIVERED";
+            }
+            catch (Exception ex)
+            {
+                msg.DeliveryStatus = "FAILED";
+                msg.FailureReason = ex.Message.Length > 300 ? ex.Message[..300] : ex.Message;
+            }
+        }
+
+        db.PlayerMessages.Add(msg);
+        db.AuditLogs.Add(new AuditLog
+        {
+            UserId = adminUserId,
+            Action = "PLAYER_MESSAGE_SENT",
+            TargetType = "Device",
+            TargetId = device.Id,
+            Details = JsonSerializer.Serialize(new { msg.Id, msg.DeliveryStatus, msg.FailureReason }),
+            OccurredAt = now
+        });
+        await db.SaveChangesAsync(ct);
+        return msg;
+    }
+
+    public Task<List<PlayerMessage>> ListMessagesAsync(Guid? deviceId, int limit = 50, CancellationToken ct = default)
+    {
+        var query = db.PlayerMessages.AsNoTracking().Include(m => m.Device).AsQueryable();
+        if (deviceId.HasValue) query = query.Where(m => m.DeviceId == deviceId.Value);
+        return query.OrderByDescending(m => m.SentAtUtc).Take(Math.Clamp(limit, 1, 100)).ToListAsync(ct);
+    }
+}

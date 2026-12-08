@@ -1,3 +1,7 @@
+import { commands } from "../../../../../src/services/commands";
+import { verifySessionAction } from "../../../../../src/services/session-actions";
+import { apiClient } from "../../../../../src/services/api";
+import { arenaApi } from "../../../services/modulesApi";
 import { useSessionAction } from "../../../services/live";
 import { useState, type MouseEvent } from "react";
 import { useNavigate, useParams } from "react-router-dom";
@@ -12,12 +16,12 @@ import { ExtendForm } from "../../sessions/pages/Sessions";
 import { useCafeUpdate } from "../../../services/cafe";
 import {
   activeFor,
-  cleanExpired,
-  pauseSession,
-  resumeSession,
+  hasLiveSessionTime,
+  mayManageSessions,
+  mayStartSession,
   start,
 } from "../../../services/sessions";
-import type { Cafe, StationType, Status } from "../../../types";
+import type { Cafe, Status } from "../../../types";
 
 import { useAuth } from "../../../../../shared-ui/src/store";
 import { useClock } from "../../../../../shared-ui/src/ui";
@@ -26,7 +30,11 @@ import {
   overlaps,
   type FloorSelection,
 } from "../../../../../shared-ui/src/floor";
-import { LayoutEditor } from "../components/LayoutEditor";
+import { ServerLayoutEditor } from "../components/ServerLayoutEditor";
+import { ServerArenaPlan } from "../components/ServerArenaPlan";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { deviceOperationsKeys } from "../../../services/device-operations";
+import { layoutsApi, layoutRows } from "../../../services/layouts";
 import { GroupBooking, floorStatus } from "../components/GroupBooking";
 
 import { useToasts } from "../../../../../shared-ui/src/store";
@@ -35,21 +43,16 @@ import { ArenaSlot } from "../components/ArenaSlot";
 import { ArenaDetails } from "../components/ArenaDetails";
 import { ArenaViews } from "../components/ArenaViews";
 import { StartForm } from "../../sessions/components/StartForm";
+import { PendingPcReviewPanel } from "../../device-operations";
 import {
   bookingTime,
+  heartbeatLate,
   stationLabel,
   statuses,
   type ArenaStation,
 } from "../components/arena";
 import "../arena.css";
 const viewNames = ["Floor Plan", "Cards", "List"] as const;
-const stationTypes: ("All" | StationType)[] = [
-  "All",
-  "PC",
-  "PS5",
-  "Xbox",
-  "VIP room",
-];
 export function Floor({ data }: { data: Cafe }) {
   const navigate = useNavigate();
   const { stationId: id = "" } = useParams();
@@ -57,10 +60,14 @@ export function Floor({ data }: { data: Cafe }) {
     navigate(value ? "/floor/" + value : "/floor");
   const [group, setGroup] = useState<FloorSelection | null>(null);
   const [editing, setEditing] = useState(false);
+  const [chosenLayout, setChosenLayoutState] = useState(() => localStorage.getItem("gcms-selected-layout") ?? "");
+  const setChosenLayout = (id: string) => { setChosenLayoutState(id); if (id) localStorage.setItem("gcms-selected-layout", id); else localStorage.removeItem("gcms-selected-layout"); };
+  const serverLayouts = useQuery({ queryKey: ["server-layouts"], queryFn: layoutsApi.list, enabled: !!data.liveSummary });
+  const selectedLayout = serverLayouts.data?.some(l => l.id === chosenLayout) ? chosenLayout : (serverLayouts.data?.length === 1 ? serverLayouts.data[0].id : "");
+  const serverLayout = useQuery({ queryKey: ["server-layout", selectedLayout], queryFn: () => layoutsApi.get(selectedLayout), enabled: !!data.liveSummary && !!selectedLayout });
   const [view, setView] = useState<(typeof viewNames)[number]>(() =>
     window.matchMedia("(max-width: 680px)").matches ? "Cards" : "Floor Plan",
   );
-  const [type, setType] = useState<StationType | "All">("All");
   const [status, setStatus] = useState<Status | "All">("All");
   const [slot, setSlot] = useState("");
   const [hours, setHours] = useState(1);
@@ -68,13 +75,15 @@ export function Floor({ data }: { data: Cafe }) {
   const [groupMode, setGroupMode] = useState(false);
   const notify = useToasts((s) => s.notify);
   const role = useAuth((s) => s.user?.role);
+  const canStart = mayStartSession(role);
   const now = useClock();
   const [action, setAction] = useState("");
   const [starting, setStarting] = useState(false);
   const openCheckout = useSessionCheckout((s) => s.open);
   const stop = (sessionId: string) => openCheckout([sessionId]);
   const { save, busy: localBusy } = useCafeUpdate();
-  const { act, busy: liveBusy } = useSessionAction();
+  const cache = useQueryClient();
+  const { run, busy: liveBusy } = useSessionAction();
   const busy = localBusy || liveBusy;
   const station = data.stations.find((s) => s.id === id);
   const session = activeFor(data, id);
@@ -82,16 +91,30 @@ export function Floor({ data }: { data: Cafe }) {
   function change(operation: "pause" | "lock") {
     if (!station || !session) return;
     if (operation === "lock") {
-      void act("/devices/commands/dispatch", {
-        deviceId: station.id, commandType: station.locked ? "UNLOCK" : "LOCK",
-        reason: "Floor operator action", expirySeconds: 300,
-      }, () => { notify("Command queued."); close(); });
+      if (!canStart || busy) return;
+      void run(async () => {
+        const result = await commands.dispatch({
+          deviceId: station.id, commandType: station.locked ? "UNLOCK" : "LOCK",
+          reason: "Floor operator action", expirySeconds: 300,
+        });
+        void cache.invalidateQueries({ queryKey: deviceOperationsKeys.history });
+        const status = result.commandStatus;
+        notify(result.errorMessage || (status === "PENDING" ? "Command queued."
+          : status === "DISPATCHED" ? "Dispatch attempted. Check command history for the device outcome."
+          : status ? `Server reported ${status}. Check command history for details.`
+          : "Dispatch outcome unavailable. Check command history."));
+      }, close);
       return;
     }
-    void act("/sessions/" + session.id + (session.state === "Paused" ? "/resume" : "/pause"), undefined, close);
+    if (!mayManageSessions() || !hasLiveSessionTime(session)) return;
+    const action = session.state === "Paused" ? "resume" : "pause";
+    void run(async () => {
+      await verifySessionAction(session.id, action);
+      return apiClient.post("/sessions/" + session.id + "/" + action);
+    }, close);
   }
 
-  const zones = data.floorLayout ?? floorLayout(data.stations);
+  const zones = serverLayout.data ? layoutRows(serverLayout.data, data.stations.map(s => s.id)) : data.floorLayout ?? floorLayout(data.stations);
   const zoneByStation = new Map(
     zones.flatMap((zone) =>
       zone.rows.flatMap((row) => row.seats.map((id) => [id, zone] as const)),
@@ -133,6 +156,7 @@ export function Floor({ data }: { data: Cafe }) {
       reservation,
       remaining,
       progress,
+      late: heartbeatLate({ ...station, status: state }, now),
       game:
         session && games.length
           ? games[Math.abs(session.started) % games.length]?.name
@@ -145,7 +169,7 @@ export function Floor({ data }: { data: Cafe }) {
   );
   const selectionItems = selected.filter((s) => s.status === "Available");
   const seatPrices = Object.fromEntries(
-    selectionItems.map((s) => [s.id, (s.zone?.rate ?? 120) * hours]),
+    selectionItems.map((s) => [s.id, (s.zone?.rate ?? 0) * hours]),
   );
   const subtotal = Object.values(seatPrices).reduce((a, b) => a + b, 0);
   const selection: FloorSelection = {
@@ -157,7 +181,8 @@ export function Floor({ data }: { data: Cafe }) {
     slot,
     total: Math.round(subtotal * (100 + data.settings.tax)) / 100,
   };
-  const typed = items.filter((s) => type === "All" || s.type === type);
+  // Every floor station is a registered Windows PC, so there is no type filter.
+  const typed = items;
   const visible = typed.filter((s) => status === "All" || s.status === status);
   function clear() {
     setExtra([]);
@@ -197,12 +222,19 @@ export function Floor({ data }: { data: Cafe }) {
     setExtra(rest.slice(1));
     if (value === id) setId(rest[0] ?? "");
   }
-  function startSelected(member: string, mode: "Prepaid" | "Postpaid") {
-    // The server owns session creation and pricing. Open the real start form
-    // instead of modifying the browser-local floor data.
-    setStarting(true);
-  }
   function markAvailable() {
+    if (data.liveSummary) {
+      if (station?.status === "Offline") {
+        notify("Offline devices cannot be marked available manually.");
+        return;
+      }
+      if (session) {
+        notify("Cannot clear maintenance while a session is active.");
+        return;
+      }
+      void run(() => apiClient.patch(`/devices/${id}/maintenance`, { isMaintenance: false }), () => notify("Maintenance mode cleared."));
+      return;
+    }
     save((d) => {
       const target = d.stations.find((s) => s.id === id);
       if (!target || activeFor(d, id))
@@ -250,7 +282,7 @@ export function Floor({ data }: { data: Cafe }) {
           booking.member,
           duration * 60,
           "Prepaid",
-          (zoneByStation.get(id)?.rate ?? 120) * duration,
+          (zoneByStation.get(id)?.rate ?? 0) * duration,
         );
         booking.state = "Checked in";
       },
@@ -264,20 +296,18 @@ export function Floor({ data }: { data: Cafe }) {
     <div className="arena-page stack">
       <PageHeading
         title="Live floor map"
-        description="Arena layout, live sessions and reservations."
-        actions={
-          (role === "Owner" || role === "Manager") &&
-          !editing && (
-            <button className="secondary" onClick={() => setEditing(true)}>
-              Floor layout editor
-            </button>
-          )
-        }
+        description="Live stations and sessions from the server."
       />
       {editing ? (
-        <LayoutEditor data={data} close={() => setEditing(false)} />
+        <ServerLayoutEditor selectedId={selectedLayout} onSelect={setChosenLayout} close={() => setEditing(false)} />
       ) : (
         <>
+          {data.liveSummary && <div className="row">
+            {serverLayouts.isError ? <p role="alert">Server layouts could not be loaded; the displayed positions are local. <button onClick={() => void serverLayouts.refetch()}>Retry</button></p> : <label>Server layout <select value={selectedLayout} onChange={e => setChosenLayout(e.target.value)}><option value="">{serverLayouts.data?.length ? "Choose a layout" : "No server layout"}</option>{serverLayouts.data?.map(l => <option key={l.id} value={l.id}>{l.name}</option>)}</select></label>}
+            {serverLayout.isError && <p role="alert">The selected server layout could not be loaded; displayed positions are local.</p>}
+            {!selectedLayout && !serverLayouts.isError && <span>Showing local positions until a server layout is selected.</span>}
+          </div>}
+          <PendingPcReviewPanel />
           <section
             className="panel arena-toolbar stack"
             aria-label="Floor controls"
@@ -313,30 +343,6 @@ export function Floor({ data }: { data: Cafe }) {
                 ))}
               </div>
             </div>
-            <div className="row spread">
-              <div className="row arena-chips" aria-label="Station type">
-                {stationTypes.map((value) => (
-                  <button
-                    key={value}
-                    className="secondary"
-                    aria-pressed={type === value}
-                    onClick={() => setType(value)}
-                  >
-                    {value === "VIP room" ? "VIP" : value}
-                  </button>
-                ))}
-              </div>
-              <div className="row">
-                <button
-                  className="secondary"
-                  aria-pressed={groupMode}
-                  onClick={() => setGroupMode(!groupMode)}
-                >
-                  Group select
-                </button>
-                <ArenaSlot value={slot} onChange={setSlot} />
-              </div>
-            </div>
             <div className="row arena-chips" aria-label="Station status filter">
               {(["All", ...statuses] as const).map((value) => (
                 <button
@@ -357,9 +363,16 @@ export function Floor({ data }: { data: Cafe }) {
           </section>
           <div className="arena-main">
             <div className="arena-primary stack">
-              {view === "Floor Plan" ? (
+              {!data.stations.length ? (
+                <section className="panel">
+                  <EmptyState
+                    title="No PCs registered"
+                    detail="Only approved Windows PCs running the client agent appear here. Approve a PC in Devices to add it to the floor."
+                  />
+                </section>
+              ) : view === "Floor Plan" ? (
                 visible.length ? (
-                  <ArenaPlan
+                  serverLayout.data ? <ServerArenaPlan layout={serverLayout.data} stations={visible} selected={selectedIds} onPick={pick} onStop={stop} /> : <ArenaPlan
                     zones={zones}
                     stations={visible}
                     selected={selectedIds}
@@ -401,13 +414,18 @@ export function Floor({ data }: { data: Cafe }) {
               onClose={clear}
               onRemove={remove}
               onBook={() => {
+                if (data.liveSummary) {
+                  navigate(id ? `/bookings?deviceId=${id}` : "/bookings");
+                  return;
+                }
                 if (slot && Date.parse(slot) <= Date.now()) {
                   notify("Choose a future booking slot.");
                   return;
                 }
                 setGroup(selection);
               }}
-              onStart={startSelected}
+              onStart={canStart ? () => setStarting(true) : undefined}
+              canDispatchCommands={canStart}
               onAction={(next) => {
                 if (next === "end" && session) {
                   stop(session.id);
@@ -433,7 +451,7 @@ export function Floor({ data }: { data: Cafe }) {
           }}
         />
       )}
-      {starting && <StartForm data={data} station={id} close={() => setStarting(false)} />}
+      {canStart && starting && <StartForm data={data} station={id} close={() => setStarting(false)} />}
       {action === "extend" && session && (
         <ExtendForm session={session} close={close} />
       )}{" "}
@@ -442,7 +460,18 @@ export function Floor({ data }: { data: Cafe }) {
           title="Transfer session"
           close={close}
           busy={busy}
-          submit={(v) =>
+          submit={(v) => {
+            if (data.liveSummary && session) {
+              void run(
+                () => arenaApi.transfer(session.id, String(v.station)),
+                () => {
+                  notify("Session transferred.");
+                  close();
+                  setId(String(v.station));
+                },
+              );
+              return;
+            }
             save(
               (d) => {
                 const from = d.stations.find((s) => s.id === id);
@@ -461,8 +490,8 @@ export function Floor({ data }: { data: Cafe }) {
                 close();
                 setId(String(v.station));
               },
-            )
-          }
+            );
+          }}
         >
           <FormField label="New station">
             <select name="station" required>
@@ -484,7 +513,14 @@ export function Floor({ data }: { data: Cafe }) {
           label="Send message"
           close={close}
           busy={busy}
-          submit={(v) =>
+          submit={(v) => {
+            if (data.liveSummary) {
+              void run(async () => {
+                const res = await arenaApi.sendMessage(id, String(v.message));
+                notify(res.deliveryStatus === "DELIVERED" ? "Message delivered to station." : `Delivery failed: ${res.failureReason ?? "Station offline"}`);
+              }, close);
+              return;
+            }
             save(
               (d) => {
                 d.notices.unshift({
@@ -496,8 +532,8 @@ export function Floor({ data }: { data: Cafe }) {
               },
               "Station message sent",
               close,
-            )
-          }
+            );
+          }}
         >
           <FormField label="Message">
             <textarea name="message" maxLength={240} required />

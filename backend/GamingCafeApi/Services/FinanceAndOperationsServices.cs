@@ -1,0 +1,567 @@
+using System.Text.Json;
+using GamingCafe.Api.Data;
+using GamingCafe.Api.Models;
+using Microsoft.EntityFrameworkCore;
+
+namespace GamingCafe.Api.Services;
+
+public sealed class CashDrawerService(GamingCafeDbContext db)
+{
+    public Task<CashDrawerShift?> GetOpenShiftAsync(CancellationToken ct = default) =>
+        db.CashDrawerShifts.AsNoTracking()
+            .Include(s => s.OpenedByUser)
+            .Include(s => s.Movements)
+            .FirstOrDefaultAsync(s => s.Status == "OPEN", ct);
+
+    public Task<List<CashDrawerShift>> ListShiftsAsync(int limit = 50, CancellationToken ct = default) =>
+        db.CashDrawerShifts.AsNoTracking()
+            .Include(s => s.OpenedByUser)
+            .Include(s => s.ClosedByUser)
+            .Include(s => s.Movements)
+            .OrderByDescending(s => s.OpenedAtUtc)
+            .Take(Math.Clamp(limit, 1, 100))
+            .ToListAsync(ct);
+
+    public async Task<CashDrawerShift> OpenShiftAsync(decimal openingBalance, string? notes, Guid userId, CancellationToken ct = default)
+    {
+        if (openingBalance < 0) throw new ArgumentException("Opening balance cannot be negative.");
+        if (await db.CashDrawerShifts.AnyAsync(s => s.Status == "OPEN", ct))
+            throw new InvalidOperationException("An open cash drawer shift already exists.");
+
+        var now = DateTime.UtcNow;
+        var shift = new CashDrawerShift
+        {
+            Id = Guid.NewGuid(),
+            OpenedByUserId = userId,
+            OpeningBalance = decimal.Round(openingBalance, 2),
+            ExpectedClosingCash = decimal.Round(openingBalance, 2),
+            Status = "OPEN",
+            Notes = notes?.Trim(),
+            OpenedAtUtc = now
+        };
+        db.CashDrawerShifts.Add(shift);
+        db.AuditLogs.Add(new AuditLog
+        {
+            UserId = userId,
+            Action = "CASH_SHIFT_OPENED",
+            TargetType = "CashDrawerShift",
+            TargetId = shift.Id,
+            Details = JsonSerializer.Serialize(new { shift.OpeningBalance, shift.Notes }),
+            OccurredAt = now
+        });
+        await db.SaveChangesAsync(ct);
+        return shift;
+    }
+
+    public async Task<CashDrawerMovement> RecordMovementAsync(Guid shiftId, string movementType, decimal amount, string reason, Guid userId, CancellationToken ct = default)
+    {
+        var type = (movementType ?? string.Empty).Trim().ToUpperInvariant();
+        if (type is not ("ADDITION" or "WITHDRAWAL" or "PAYMENT"))
+            throw new ArgumentException("Movement type must be ADDITION, WITHDRAWAL, or PAYMENT.");
+        if (amount <= 0) throw new ArgumentException("Movement amount must be positive.");
+        if (string.IsNullOrWhiteSpace(reason)) throw new ArgumentException("Reason is required.");
+
+        var shift = await db.CashDrawerShifts.FirstOrDefaultAsync(s => s.Id == shiftId, ct)
+            ?? throw new KeyNotFoundException("Cash drawer shift not found.");
+        if (shift.Status != "OPEN")
+            throw new InvalidOperationException("Cannot record movements on a closed cash drawer shift.");
+
+        var now = DateTime.UtcNow;
+        var rounded = decimal.Round(amount, 2);
+        var movement = new CashDrawerMovement
+        {
+            Id = Guid.NewGuid(),
+            ShiftId = shift.Id,
+            MovementType = type,
+            Amount = rounded,
+            Reason = reason.Trim(),
+            RecordedByUserId = userId,
+            OccurredAtUtc = now
+        };
+
+        shift.ExpectedClosingCash = type == "WITHDRAWAL"
+            ? shift.ExpectedClosingCash - rounded
+            : shift.ExpectedClosingCash + rounded;
+
+        db.CashDrawerMovements.Add(movement);
+        db.AuditLogs.Add(new AuditLog
+        {
+            UserId = userId,
+            Action = $"CASH_DRAWER_{type}",
+            TargetType = "CashDrawerShift",
+            TargetId = shift.Id,
+            Details = JsonSerializer.Serialize(new { movement.Id, movement.Amount, movement.Reason, shift.ExpectedClosingCash }),
+            OccurredAt = now
+        });
+        await db.SaveChangesAsync(ct);
+        return movement;
+    }
+
+    public async Task<CashDrawerShift> CloseShiftAsync(Guid shiftId, decimal actualClosingCash, string? notes, Guid userId, CancellationToken ct = default)
+    {
+        if (actualClosingCash < 0) throw new ArgumentException("Actual closing cash cannot be negative.");
+        var shift = await db.CashDrawerShifts.Include(s => s.Movements).FirstOrDefaultAsync(s => s.Id == shiftId, ct)
+            ?? throw new KeyNotFoundException("Cash drawer shift not found.");
+        if (shift.Status != "OPEN")
+            throw new InvalidOperationException("Cash drawer shift is already closed.");
+
+        var now = DateTime.UtcNow;
+        var cashPaymentsDuringShift = await db.SessionPayments
+            .Where(p => p.PaymentMethod == "CASH" && p.PaymentStatus == "PAID" && p.PaidAt >= shift.OpenedAtUtc && p.PaidAt <= now)
+            .SumAsync(p => (decimal?)p.Amount, ct) ?? 0m;
+        var refundsDuringShift = await db.SessionPayments
+            .Where(p => p.PaymentMethod == "CASH" && p.PaymentStatus == "REFUNDED" && p.PaidAt >= shift.OpenedAtUtc && p.PaidAt <= now)
+            .SumAsync(p => (decimal?)p.Amount, ct) ?? 0m;
+
+        var additions = shift.Movements.Where(m => m.MovementType is "ADDITION" or "PAYMENT").Sum(m => m.Amount);
+        var withdrawals = shift.Movements.Where(m => m.MovementType == "WITHDRAWAL").Sum(m => m.Amount);
+        var expected = decimal.Round(shift.OpeningBalance + cashPaymentsDuringShift + refundsDuringShift + additions - withdrawals, 2);
+        var actual = decimal.Round(actualClosingCash, 2);
+
+        shift.ExpectedClosingCash = expected;
+        shift.ActualClosingCash = actual;
+        shift.Discrepancy = decimal.Round(actual - expected, 2);
+        shift.Status = "CLOSED";
+        shift.ClosedByUserId = userId;
+        shift.ClosedAtUtc = now;
+        if (!string.IsNullOrWhiteSpace(notes)) shift.Notes = notes.Trim();
+
+        db.AuditLogs.Add(new AuditLog
+        {
+            UserId = userId,
+            Action = "CASH_SHIFT_CLOSED",
+            TargetType = "CashDrawerShift",
+            TargetId = shift.Id,
+            Details = JsonSerializer.Serialize(new { shift.ExpectedClosingCash, shift.ActualClosingCash, shift.Discrepancy }),
+            OccurredAt = now
+        });
+        await db.SaveChangesAsync(ct);
+        return shift;
+    }
+}
+
+public sealed class ExpenseService(GamingCafeDbContext db)
+{
+    public Task<List<ExpenseCategory>> ListCategoriesAsync(CancellationToken ct = default) =>
+        db.ExpenseCategories.AsNoTracking().OrderBy(c => c.Name).ToListAsync(ct);
+
+    public async Task<ExpenseCategory> CreateCategoryAsync(string name, Guid userId, CancellationToken ct = default)
+    {
+        var trimmed = (name ?? string.Empty).Trim();
+        if (string.IsNullOrWhiteSpace(trimmed)) throw new ArgumentException("Category name is required.");
+        if (await db.ExpenseCategories.AnyAsync(c => c.Name.ToLower() == trimmed.ToLower(), ct))
+            throw new InvalidOperationException("An expense category with this name already exists.");
+
+        var cat = new ExpenseCategory { Id = Guid.NewGuid(), Name = trimmed, IsActive = true, CreatedAtUtc = DateTime.UtcNow };
+        db.ExpenseCategories.Add(cat);
+        db.AuditLogs.Add(new AuditLog { UserId = userId, Action = "EXPENSE_CATEGORY_CREATED", TargetType = "ExpenseCategory", TargetId = cat.Id, Details = JsonSerializer.Serialize(new { cat.Name }), OccurredAt = DateTime.UtcNow });
+        await db.SaveChangesAsync(ct);
+        return cat;
+    }
+
+    public async Task<List<Expense>> ListExpensesAsync(DateTime? fromUtc, DateTime? toUtc, CancellationToken ct = default)
+    {
+        var query = db.Expenses.AsNoTracking().Include(e => e.Category).Include(e => e.StaffUser).AsQueryable();
+        if (fromUtc.HasValue) query = query.Where(e => e.ExpenseDateUtc >= fromUtc.Value);
+        if (toUtc.HasValue) query = query.Where(e => e.ExpenseDateUtc <= toUtc.Value);
+        return await query.OrderByDescending(e => e.ExpenseDateUtc).ThenByDescending(e => e.CreatedAtUtc).Take(200).ToListAsync(ct);
+    }
+
+    public async Task<Expense> CreateExpenseAsync(Guid categoryId, decimal amount, string description, DateTime expenseDateUtc, Guid staffUserId, CancellationToken ct = default)
+    {
+        if (amount <= 0) throw new ArgumentException("Expense amount must be positive.");
+        if (string.IsNullOrWhiteSpace(description)) throw new ArgumentException("Description is required.");
+        var category = await db.ExpenseCategories.FirstOrDefaultAsync(c => c.Id == categoryId && c.IsActive, ct)
+            ?? throw new KeyNotFoundException("Expense category not found or inactive.");
+
+        var now = DateTime.UtcNow;
+        var expense = new Expense
+        {
+            Id = Guid.NewGuid(),
+            CategoryId = category.Id,
+            Amount = decimal.Round(amount, 2),
+            Description = description.Trim(),
+            ExpenseDateUtc = expenseDateUtc.Kind == DateTimeKind.Utc ? expenseDateUtc : expenseDateUtc.ToUniversalTime(),
+            StaffUserId = staffUserId,
+            Status = "RECORDED",
+            CreatedAtUtc = now
+        };
+        db.Expenses.Add(expense);
+        db.AuditLogs.Add(new AuditLog
+        {
+            UserId = staffUserId,
+            Action = "EXPENSE_RECORDED",
+            TargetType = "Expense",
+            TargetId = expense.Id,
+            Details = JsonSerializer.Serialize(new { expense.Amount, category = category.Name, expense.Description }),
+            OccurredAt = now
+        });
+        await db.SaveChangesAsync(ct);
+        return expense;
+    }
+
+    public async Task<Expense> ReverseExpenseAsync(Guid expenseId, string reason, Guid userId, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(reason)) throw new ArgumentException("Reversal reason is required.");
+        var expense = await db.Expenses.FirstOrDefaultAsync(e => e.Id == expenseId, ct)
+            ?? throw new KeyNotFoundException("Expense not found.");
+        if (expense.Status == "REVERSED")
+            throw new InvalidOperationException("Expense has already been reversed.");
+
+        var now = DateTime.UtcNow;
+        expense.Status = "REVERSED";
+        expense.ReversedByUserId = userId;
+        expense.ReversalReason = reason.Trim();
+        expense.ReversedAtUtc = now;
+
+        db.AuditLogs.Add(new AuditLog
+        {
+            UserId = userId,
+            Action = "EXPENSE_REVERSED",
+            TargetType = "Expense",
+            TargetId = expense.Id,
+            Details = JsonSerializer.Serialize(new { expense.Amount, expense.ReversalReason }),
+            OccurredAt = now
+        });
+        await db.SaveChangesAsync(ct);
+        return expense;
+    }
+}
+
+public sealed class OfferService(GamingCafeDbContext db)
+{
+    public Task<List<Offer>> ListOffersAsync(CancellationToken ct = default) =>
+        db.Offers.AsNoTracking().OrderByDescending(o => o.CreatedAtUtc).ToListAsync(ct);
+
+    public async Task<Offer> CreateOfferAsync(string name, string code, string discountType, decimal discountValue, DateTime validFromUtc, DateTime validToUtc, Guid userId, CancellationToken ct = default)
+    {
+        var type = (discountType ?? string.Empty).Trim().ToUpperInvariant();
+        if (type is not ("PERCENTAGE" or "FIXED")) throw new ArgumentException("Discount type must be PERCENTAGE or FIXED.");
+        if (discountValue <= 0 || (type == "PERCENTAGE" && discountValue > 100))
+            throw new ArgumentException("Discount value is out of valid range.");
+        if (validToUtc < validFromUtc) throw new ArgumentException("ValidToUtc must be on or after ValidFromUtc.");
+        var cleanCode = (code ?? string.Empty).Trim().ToUpperInvariant();
+        if (string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(cleanCode))
+            throw new ArgumentException("Offer name and code are required.");
+        if (await db.Offers.AnyAsync(o => o.Code == cleanCode, ct))
+            throw new InvalidOperationException("An offer with this code already exists.");
+
+        var now = DateTime.UtcNow;
+        var offer = new Offer
+        {
+            Id = Guid.NewGuid(),
+            Name = name.Trim(),
+            Code = cleanCode,
+            DiscountType = type,
+            DiscountValue = decimal.Round(discountValue, 2),
+            ValidFromUtc = validFromUtc.ToUniversalTime(),
+            ValidToUtc = validToUtc.ToUniversalTime(),
+            IsActive = true,
+            CreatedByUserId = userId,
+            CreatedAtUtc = now,
+            UpdatedAtUtc = now
+        };
+        db.Offers.Add(offer);
+        db.AuditLogs.Add(new AuditLog { UserId = userId, Action = "OFFER_CREATED", TargetType = "Offer", TargetId = offer.Id, Details = JsonSerializer.Serialize(new { offer.Code, offer.DiscountType, offer.DiscountValue }), OccurredAt = now });
+        await db.SaveChangesAsync(ct);
+        return offer;
+    }
+
+    public async Task<Offer> SetOfferActiveAsync(Guid offerId, bool isActive, Guid userId, CancellationToken ct = default)
+    {
+        var offer = await db.Offers.FirstOrDefaultAsync(o => o.Id == offerId, ct)
+            ?? throw new KeyNotFoundException("Offer not found.");
+        offer.IsActive = isActive;
+        offer.UpdatedAtUtc = DateTime.UtcNow;
+        db.AuditLogs.Add(new AuditLog { UserId = userId, Action = isActive ? "OFFER_ENABLED" : "OFFER_DISABLED", TargetType = "Offer", TargetId = offer.Id, OccurredAt = offer.UpdatedAtUtc });
+        await db.SaveChangesAsync(ct);
+        return offer;
+    }
+
+    public async Task<OfferApplication> ApplyOfferToInvoiceAsync(Guid invoiceId, string code, Guid userId, CancellationToken ct = default)
+    {
+        var cleanCode = (code ?? string.Empty).Trim().ToUpperInvariant();
+        var now = DateTime.UtcNow;
+        var offer = await db.Offers.FirstOrDefaultAsync(o => o.Code == cleanCode, ct)
+            ?? throw new KeyNotFoundException("Offer code not found.");
+        if (!offer.IsActive || now < offer.ValidFromUtc || now > offer.ValidToUtc)
+            throw new InvalidOperationException("Offer is not active or outside its validity window.");
+
+        var invoice = await db.SessionInvoices.Include(i => i.Payments).FirstOrDefaultAsync(i => i.Id == invoiceId, ct)
+            ?? throw new KeyNotFoundException("Invoice not found.");
+        if (invoice.InvoiceStatus != "ISSUED" || invoice.Payments.Any(p => p.PaymentStatus == "PAID"))
+            throw new InvalidOperationException("Offers can only be applied to unpaid ISSUED invoices.");
+        if (await db.OfferApplications.AnyAsync(a => a.InvoiceId == invoiceId, ct))
+            throw new InvalidOperationException("An offer has already been applied to this invoice.");
+
+        decimal rawDiscount = offer.DiscountType == "PERCENTAGE"
+            ? decimal.Round(invoice.TotalAmount * (offer.DiscountValue / 100m), 2)
+            : decimal.Round(offer.DiscountValue, 2);
+        decimal appliedDiscount = Math.Min(invoice.TotalAmount, Math.Max(0m, rawDiscount));
+
+        invoice.DiscountAmount = decimal.Round(invoice.DiscountAmount + appliedDiscount, 2);
+        invoice.TotalAmount = decimal.Round(Math.Max(0m, invoice.TotalAmount - appliedDiscount), 2);
+        invoice.UpdatedAtUtc = now;
+
+        var application = new OfferApplication
+        {
+            Id = Guid.NewGuid(),
+            OfferId = offer.Id,
+            InvoiceId = invoice.Id,
+            DiscountAmount = appliedDiscount,
+            AppliedByUserId = userId,
+            AppliedAtUtc = now
+        };
+        db.OfferApplications.Add(application);
+        db.AuditLogs.Add(new AuditLog
+        {
+            UserId = userId,
+            Action = "OFFER_APPLIED",
+            TargetType = "SessionInvoice",
+            TargetId = invoice.Id,
+            Details = JsonSerializer.Serialize(new { offer.Code, appliedDiscount, newTotal = invoice.TotalAmount }),
+            OccurredAt = now
+        });
+        await db.SaveChangesAsync(ct);
+        return application;
+    }
+}
+
+public sealed class PosService(GamingCafeDbContext db)
+{
+    public Task<List<PosCategory>> ListCategoriesAsync(CancellationToken ct = default) =>
+        db.PosCategories.AsNoTracking().OrderBy(c => c.Name).ToListAsync(ct);
+
+    public async Task<PosCategory> CreateCategoryAsync(string name, Guid userId, CancellationToken ct = default)
+    {
+        var trimmed = (name ?? string.Empty).Trim();
+        if (string.IsNullOrWhiteSpace(trimmed)) throw new ArgumentException("Category name is required.");
+        if (await db.PosCategories.AnyAsync(c => c.Name.ToLower() == trimmed.ToLower(), ct))
+            throw new InvalidOperationException("Product category already exists.");
+        var cat = new PosCategory { Id = Guid.NewGuid(), Name = trimmed, IsActive = true, CreatedAtUtc = DateTime.UtcNow };
+        db.PosCategories.Add(cat);
+        db.AuditLogs.Add(new AuditLog { UserId = userId, Action = "POS_CATEGORY_CREATED", TargetType = "PosCategory", TargetId = cat.Id, Details = JsonSerializer.Serialize(new { cat.Name }), OccurredAt = DateTime.UtcNow });
+        await db.SaveChangesAsync(ct);
+        return cat;
+    }
+
+    public Task<List<PosProduct>> ListProductsAsync(CancellationToken ct = default) =>
+        db.PosProducts.AsNoTracking().Include(p => p.Category).OrderBy(p => p.Name).ToListAsync(ct);
+
+    public async Task<PosProduct> CreateProductAsync(Guid categoryId, string name, decimal sellingPrice, int stockQuantity, bool isAvailable, Guid userId, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(name)) throw new ArgumentException("Product name is required.");
+        if (sellingPrice < 0) throw new ArgumentException("Selling price cannot be negative.");
+        if (stockQuantity < 0) throw new ArgumentException("Stock quantity cannot be negative.");
+        if (!await db.PosCategories.AnyAsync(c => c.Id == categoryId, ct))
+            throw new KeyNotFoundException("Product category not found.");
+
+        var now = DateTime.UtcNow;
+        var product = new PosProduct
+        {
+            Id = Guid.NewGuid(),
+            CategoryId = categoryId,
+            Name = name.Trim(),
+            SellingPrice = decimal.Round(sellingPrice, 2),
+            StockQuantity = stockQuantity,
+            IsAvailable = isAvailable,
+            CreatedAtUtc = now,
+            UpdatedAtUtc = now
+        };
+        db.PosProducts.Add(product);
+        if (stockQuantity > 0)
+        {
+            db.PosStockMovements.Add(new PosStockMovement
+            {
+                Id = Guid.NewGuid(),
+                ProductId = product.Id,
+                MovementType = "RESTOCK",
+                QuantityDelta = stockQuantity,
+                Reason = "Initial stock",
+                RecordedByUserId = userId,
+                OccurredAtUtc = now
+            });
+        }
+        db.AuditLogs.Add(new AuditLog { UserId = userId, Action = "POS_PRODUCT_CREATED", TargetType = "PosProduct", TargetId = product.Id, Details = JsonSerializer.Serialize(new { product.Name, product.SellingPrice, product.StockQuantity }), OccurredAt = now });
+        await db.SaveChangesAsync(ct);
+        return product;
+    }
+
+    public async Task<PosProduct> UpdateProductAsync(Guid productId, string name, decimal sellingPrice, bool isAvailable, int? restockDelta, string? reason, Guid userId, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(name)) throw new ArgumentException("Product name is required.");
+        if (sellingPrice < 0) throw new ArgumentException("Selling price cannot be negative.");
+
+        var product = await db.PosProducts.FirstOrDefaultAsync(p => p.Id == productId, ct)
+            ?? throw new KeyNotFoundException("Product not found.");
+        var now = DateTime.UtcNow;
+        product.Name = name.Trim();
+        product.SellingPrice = decimal.Round(sellingPrice, 2);
+        product.IsAvailable = isAvailable;
+        product.UpdatedAtUtc = now;
+
+        if (restockDelta.HasValue && restockDelta.Value != 0)
+        {
+            int nextQty = product.StockQuantity + restockDelta.Value;
+            if (nextQty < 0) throw new InvalidOperationException("Inventory quantity cannot become negative.");
+            product.StockQuantity = nextQty;
+            db.PosStockMovements.Add(new PosStockMovement
+            {
+                Id = Guid.NewGuid(),
+                ProductId = product.Id,
+                MovementType = restockDelta.Value > 0 ? "RESTOCK" : "ADJUSTMENT",
+                QuantityDelta = restockDelta.Value,
+                Reason = string.IsNullOrWhiteSpace(reason) ? "Manual stock adjustment" : reason.Trim(),
+                RecordedByUserId = userId,
+                OccurredAtUtc = now
+            });
+        }
+
+        db.AuditLogs.Add(new AuditLog { UserId = userId, Action = "POS_PRODUCT_UPDATED", TargetType = "PosProduct", TargetId = product.Id, OccurredAt = now });
+        await db.SaveChangesAsync(ct);
+        return product;
+    }
+
+    public Task<List<PosOrder>> ListOrdersAsync(int limit = 50, CancellationToken ct = default) =>
+        db.PosOrders.AsNoTracking().Include(o => o.Items).Include(o => o.Customer)
+            .OrderByDescending(o => o.CreatedAtUtc).Take(Math.Clamp(limit, 1, 100)).ToListAsync(ct);
+
+    public Task<List<PosStockMovement>> ListStockMovementsAsync(Guid? productId, CancellationToken ct = default)
+    {
+        var query = db.PosStockMovements.AsNoTracking().Include(m => m.Product).AsQueryable();
+        if (productId.HasValue) query = query.Where(m => m.ProductId == productId.Value);
+        return query.OrderByDescending(m => m.OccurredAtUtc).Take(100).ToListAsync(ct);
+    }
+
+    public async Task<PosOrder> CreateOrderAsync(List<(Guid ProductId, int Quantity)> items, string paymentMethod, Guid? customerId, Guid? sessionId, Guid userId, CancellationToken ct = default)
+    {
+        if (items == null || items.Count == 0) throw new ArgumentException("At least one order item is required.");
+        if (string.IsNullOrWhiteSpace(paymentMethod)) throw new ArgumentException("Payment method is required.");
+
+        var useTx = db.Database.IsRelational();
+        await using var tx = useTx ? await db.Database.BeginTransactionAsync(ct) : null;
+
+        var now = DateTime.UtcNow;
+        var order = new PosOrder
+        {
+            Id = Guid.NewGuid(),
+            OrderNumber = $"POS-{now:yyyyMMdd}-{Guid.NewGuid().ToString("N")[..6].ToUpperInvariant()}",
+            CustomerId = customerId,
+            SessionId = sessionId,
+            PaymentMethod = paymentMethod.Trim().ToUpperInvariant(),
+            PaymentStatus = "PAID",
+            CreatedByUserId = userId,
+            CreatedAtUtc = now
+        };
+
+        decimal total = 0m;
+        foreach (var (productId, quantity) in items)
+        {
+            if (quantity <= 0) throw new ArgumentException("Item quantity must be positive.");
+            var product = await db.PosProducts.FirstOrDefaultAsync(p => p.Id == productId, ct)
+                ?? throw new KeyNotFoundException($"Product {productId} not found.");
+            if (!product.IsAvailable)
+                throw new InvalidOperationException($"Product '{product.Name}' is currently unavailable.");
+            if (product.StockQuantity < quantity)
+                throw new InvalidOperationException($"Insufficient stock for '{product.Name}' (available: {product.StockQuantity}).");
+
+            product.StockQuantity -= quantity;
+            product.UpdatedAtUtc = now;
+
+            decimal lineTotal = decimal.Round(product.SellingPrice * quantity, 2);
+            total += lineTotal;
+
+            order.Items.Add(new PosOrderItem
+            {
+                Id = Guid.NewGuid(),
+                OrderId = order.Id,
+                ProductId = product.Id,
+                ProductNameSnapshot = product.Name,
+                UnitPriceSnapshot = product.SellingPrice,
+                Quantity = quantity,
+                LineTotal = lineTotal
+            });
+
+            db.PosStockMovements.Add(new PosStockMovement
+            {
+                Id = Guid.NewGuid(),
+                ProductId = product.Id,
+                MovementType = "SALE",
+                QuantityDelta = -quantity,
+                ReferenceId = order.Id,
+                Reason = $"Order {order.OrderNumber}",
+                RecordedByUserId = userId,
+                OccurredAtUtc = now
+            });
+        }
+
+        order.TotalAmount = decimal.Round(total, 2);
+        db.PosOrders.Add(order);
+        db.AuditLogs.Add(new AuditLog
+        {
+            UserId = userId,
+            Action = "POS_ORDER_CREATED",
+            TargetType = "PosOrder",
+            TargetId = order.Id,
+            Details = JsonSerializer.Serialize(new { order.OrderNumber, order.TotalAmount, order.PaymentMethod }),
+            OccurredAt = now
+        });
+
+        await db.SaveChangesAsync(ct);
+        if (tx != null) await tx.CommitAsync(ct);
+        return order;
+    }
+
+    public async Task<PosOrder> CancelOrderAsync(Guid orderId, string reason, Guid userId, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(reason)) throw new ArgumentException("Cancellation reason is required.");
+        var useTx = db.Database.IsRelational();
+        await using var tx = useTx ? await db.Database.BeginTransactionAsync(ct) : null;
+
+        var order = await db.PosOrders.Include(o => o.Items).FirstOrDefaultAsync(o => o.Id == orderId, ct)
+            ?? throw new KeyNotFoundException("POS order not found.");
+        if (order.PaymentStatus == "CANCELLED")
+            throw new InvalidOperationException("POS order is already cancelled.");
+
+        var now = DateTime.UtcNow;
+        foreach (var item in order.Items)
+        {
+            var product = await db.PosProducts.FirstOrDefaultAsync(p => p.Id == item.ProductId, ct);
+            if (product != null)
+            {
+                product.StockQuantity += item.Quantity;
+                product.UpdatedAtUtc = now;
+            }
+            db.PosStockMovements.Add(new PosStockMovement
+            {
+                Id = Guid.NewGuid(),
+                ProductId = item.ProductId,
+                MovementType = "REVERSAL",
+                QuantityDelta = item.Quantity,
+                ReferenceId = order.Id,
+                Reason = $"Cancelled {order.OrderNumber}: {reason.Trim()}",
+                RecordedByUserId = userId,
+                OccurredAtUtc = now
+            });
+        }
+
+        order.PaymentStatus = "CANCELLED";
+        order.CancelledByUserId = userId;
+        order.CancellationReason = reason.Trim();
+        order.CancelledAtUtc = now;
+
+        db.AuditLogs.Add(new AuditLog
+        {
+            UserId = userId,
+            Action = "POS_ORDER_CANCELLED",
+            TargetType = "PosOrder",
+            TargetId = order.Id,
+            Details = JsonSerializer.Serialize(new { order.OrderNumber, order.CancellationReason }),
+            OccurredAt = now
+        });
+
+        await db.SaveChangesAsync(ct);
+        if (tx != null) await tx.CommitAsync(ct);
+        return order;
+    }
+}

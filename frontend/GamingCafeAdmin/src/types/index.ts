@@ -18,6 +18,18 @@ export interface NetworkInterface {
   wolSupported?: boolean;
 }
 
+export interface LatestCompletionLock {
+  commandId: string;
+  completionSessionId: string;
+  completionDeviceRevision?: number | null;
+  commandStatus: string;
+  dispatchAttempts: number;
+  nextAttemptUtc?: string | null;
+  errorMessage?: string | null;
+  completedAt?: string | null;
+  expiresAt: string;
+}
+
 export interface Device {
   id: string;
   deviceCode: string;
@@ -34,6 +46,8 @@ export interface Device {
   desiredKioskState?: string;
   observedKioskState?: string;
   kioskStateUpdatedAtUtc?: string;
+  lockState?: string;
+  latestCompletionLock?: LatestCompletionLock | null;
   createdAt: string;
   updatedAt: string;
   isOnline?: boolean;
@@ -47,6 +61,7 @@ export interface Device {
 }
 
 export interface DeviceTelemetrySummary {
+  isInMaintenance?: boolean;
   id: string;
   deviceCode: string;
   displayName: string;
@@ -63,7 +78,7 @@ export interface SecurityEvent {
   deviceId?: string;
   deviceCode?: string;
   eventType: string;
-  outcome: 'SUCCESS' | 'FAILURE' | 'DENIED';
+  outcome?: 'SUCCESS' | 'FAILURE' | 'DENIED';
   details?: string;
   occurredAt: string;
 }
@@ -87,9 +102,15 @@ export interface DeviceCommand {
   reason?: string;
   requestedAt: string;
   expiresAt: string;
+  acknowledgedAt?: string | null;
   dispatchedAt?: string;
   completedAt?: string;
   errorMessage?: string;
+  resultPayload?: string;
+  completionSessionId?: string | null;
+  completionDeviceRevision?: number | null;
+  completionDispatchAttempts?: number;
+  completionNextAttemptUtc?: string | null;
   requestedByUsername?: string;
 }
 
@@ -126,7 +147,7 @@ export interface GamingSession {
   discountAmount: number;
   taxAmount: number;
   totalAmount: number;
-  paymentStatus: 'PENDING' | 'PAID' | 'REFUNDED' | 'FAILED';
+  paymentStatus: 'PENDING' | 'PARTIALLY_PAID' | 'PAID' | 'REFUNDED' | 'FAILED';
   paymentMethod: string;
   notes?: string;
   createdAt: string;
