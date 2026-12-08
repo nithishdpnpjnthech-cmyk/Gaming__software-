@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { devices as deviceService } from '../services/devices';
 import { AuditLog } from '../types';
-import { FileText, RefreshCw, User } from 'lucide-react';
+import { RefreshCw, User } from 'lucide-react';
 import { ListPager, ListToolbar, useList } from '../components/ListControls';
 
 export const AuditLogsPage: React.FC = () => {

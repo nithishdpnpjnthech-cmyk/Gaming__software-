@@ -1,11 +1,10 @@
 import React, { useEffect, useState } from 'react';
 import { apiClient } from '../services/api';
-import { Settings, Save, Check } from 'lucide-react';
+import { Settings, Save } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 
 export const SettingsPage: React.FC = () => {
   const { user } = useAuth();
-  const [settings, setSettings] = useState<Record<string, string>>({});
   const [heartbeatInterval, setHeartbeatInterval] = useState('5');
   const [heartbeatTimeout, setHeartbeatTimeout] = useState('15');
   const [cafeName, setCafeName] = useState('Elite Gaming Lounge');
@@ -21,7 +20,6 @@ export const SettingsPage: React.FC = () => {
     const fetchSettings = async () => {
       try {
         const res = await apiClient.get<Record<string, string>>('/settings');
-        setSettings(res.data);
         if (res.data['billing.tax_percent'] !== undefined) setTaxPercent(res.data['billing.tax_percent']);
         if (res.data['billing.tax_method'] !== undefined) setTaxMethod(res.data['billing.tax_method'].replace(/"/g, ''));
         if (res.data['billing.quote_validity_minutes'] !== undefined) setQuoteValidity(res.data['billing.quote_validity_minutes']);
