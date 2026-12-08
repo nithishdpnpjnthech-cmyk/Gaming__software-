@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+﻿import React, { useState, useEffect, useRef } from 'react';
 import { useLocation } from 'react-router-dom';
 import { useIsFetching, useMutation, useMutationState, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useAuth } from '../contexts/AuthContext';
@@ -11,10 +11,24 @@ import { formatSessionTime, SessionHistory, sessionHistoryKey } from './SessionH
 import { canActOnSession, verifySessionAction } from '../services/session-actions';
 import { readActiveSessions, useStartSessionCheck } from '../services/operational-state';
 import { mergeActiveSessions, type TimedSession } from '../services/session-clock';
-import { Device, GamingSession, SessionPackage, SessionExtensionRequest } from '../types';
-import { 
-  Play, Pause, PlayCircle, Clock, PlusCircle, XCircle, 
-  RefreshCw, CheckCircle2, ShieldAlert,
+import {
+  applyOfferToInvoice,
+  confirmCashPayment,
+  createIdempotencyKey,
+  fetchSessionPriceQuote,
+  listInvoices,
+  listSessionRates,
+  PREPAID_WALLET_STATUS,
+  resolveInvoicePaidAmount,
+  resolveInvoiceRemainingBalance,
+  searchCustomers,
+  startGamingSession,
+  validateServerQuote,
+} from '../services/session-billing-api';
+import { CustomerSummary, Device, GamingSession, InvoiceDetail, PriceQuote, SessionPackage, SessionExtensionRequest } from '../types';
+import {
+  Play, Pause, PlayCircle, Clock, PlusCircle, XCircle,
+  RefreshCw, CheckCircle2, ShieldAlert, Receipt,
   Laptop, User as UserIcon
 } from 'lucide-react';
 
@@ -52,6 +66,11 @@ export const SessionsPage: React.FC = () => {
     queryFn: async () => (await apiClient.get<SessionPackage[]>('/sessions/packages')).data,
     enabled: canStartOrReview,
   });
+  const ratesQuery = useQuery({
+    queryKey: [...managerKey, 'rates'],
+    queryFn: () => listSessionRates(),
+    enabled: canStartOrReview,
+  });
   const extensionsQuery = useQuery({
     queryKey: extensionsKey,
     queryFn: async () => (await apiClient.get<SessionExtensionRequest[]>('/sessions/extension-requests/pending')).data,
@@ -60,6 +79,7 @@ export const SessionsPage: React.FC = () => {
   const devices = devicesQuery.data ?? [];
   const activeSessions = activeQuery.data ?? [];
   const packages = packagesQuery.data ?? [];
+  const rates = ratesQuery.data ?? [];
   const extensionRequests = extensionsQuery.data ?? [];
   const stations = new Map<string, { device?: Device; session?: TimedSession }>();
   devices.forEach(device => stations.set(device.id, { device }));
@@ -97,14 +117,32 @@ export const SessionsPage: React.FC = () => {
   // Start Session Modal State
   const [isStartModalOpen, setIsStartModalOpen] = useState(false);
   const startCheck = useStartSessionCheck(canStartOrReview && isStartModalOpen ? selectedDevice?.id ?? '' : '');
+  const [customerSearch, setCustomerSearch] = useState('');
+  const [customerResults, setCustomerResults] = useState<CustomerSummary[]>([]);
+  const [customerSearchError, setCustomerSearchError] = useState('');
   const [customerName, setCustomerName] = useState('');
   const [customerPhone, setCustomerPhone] = useState('');
   const [pricingType, setPricingType] = useState<'HOURLY' | 'PACKAGE'>('HOURLY');
+  const [selectedRateId, setSelectedRateId] = useState('');
   const [selectedPackageId, setSelectedPackageId] = useState('');
   const [durationMinutes, setDurationMinutes] = useState(60);
   const [discountAmount, setDiscountAmount] = useState(0);
-  const [calculatedPrice, setCalculatedPrice] = useState<number | null>(null);
-  const [quoteError, setQuoteError] = useState(false);
+  const [settlementMode, setSettlementMode] = useState<'POSTPAID' | 'CASH_NOW'>('POSTPAID');
+  const [quote, setQuote] = useState<PriceQuote | null>(null);
+  const [quoteError, setQuoteError] = useState('');
+  const [quoteRefreshKey, setQuoteRefreshKey] = useState(0);
+
+  // Post-start / Session Invoice & Cash Settlement Modal State
+  const [lastStartedSession, setLastStartedSession] = useState<GamingSession | null>(null);
+  const [invoiceTarget, setInvoiceTarget] = useState<GamingSession | null>(null);
+  const [sessionInvoice, setSessionInvoice] = useState<InvoiceDetail | null>(null);
+  const [invoiceLoading, setInvoiceLoading] = useState(false);
+  const [invoiceError, setInvoiceError] = useState('');
+  const [cashAmountInput, setCashAmountInput] = useState('');
+  const [cashNotes, setCashNotes] = useState('');
+  const [offerCodeInput, setOfferCodeInput] = useState('');
+  const [invoiceBusy, setInvoiceBusy] = useState(false);
+  const [invoiceFeedback, setInvoiceFeedback] = useState('');
 
   // Extend Session Modal State
   const [isExtendModalOpen, setIsExtendModalOpen] = useState(false);
@@ -167,18 +205,84 @@ export const SessionsPage: React.FC = () => {
   }, [cache, canManage]);
 
   useEffect(() => {
-    setCalculatedPrice(null);
-    setQuoteError(false);
+    if (isStartModalOpen && pricingType === 'HOURLY' && rates.length > 0 && !rates.some(r => r.id === selectedRateId)) {
+      const preferred = rates.find(r => r.isDefault) ?? rates[0];
+      setSelectedRateId(preferred.id);
+    }
+  }, [isStartModalOpen, pricingType, rates, selectedRateId]);
+
+  useEffect(() => {
+    if (!isStartModalOpen || customer || !customerSearch.trim()) {
+      setCustomerResults([]);
+      setCustomerSearchError('');
+      return;
+    }
+    const request = new AbortController();
+    setCustomerSearchError('');
+    searchCustomers(customerSearch.trim(), request.signal)
+      .then(list => setCustomerResults(list))
+      .catch(() => { if (!request.signal.aborted) setCustomerSearchError('Customer search unavailable.'); });
+    return () => request.abort();
+  }, [isStartModalOpen, customer, customerSearch]);
+
+  const effectiveDuration = pricingType === 'PACKAGE'
+    ? (packages.find(p => p.id === selectedPackageId)?.durationMinutes ?? durationMinutes)
+    : durationMinutes;
+
+  useEffect(() => {
+    setQuote(null);
+    setQuoteError('');
     if (!isStartModalOpen || (pricingType === 'PACKAGE' && !selectedPackageId)) return;
+    if (pricingType === 'HOURLY' && (!Number.isFinite(effectiveDuration) || effectiveDuration < 1 || effectiveDuration > 720)) {
+      setQuoteError('Duration must be between 1 and 720 minutes.');
+      return;
+    }
 
     const request = new AbortController();
-    apiClient.get<{ totalAmount: number }>('/sessions/calculate-price', {
-      params: { pricingType, durationMinutes, packageId: selectedPackageId || undefined, discount: discountAmount },
-      signal: request.signal,
-    }).then(response => setCalculatedPrice(response.data.totalAmount))
-      .catch(() => { if (!request.signal.aborted) setQuoteError(true); });
+    fetchSessionPriceQuote({
+      pricingType,
+      durationMinutes: effectiveDuration,
+      packageId: pricingType === 'PACKAGE' ? selectedPackageId : undefined,
+      rateId: pricingType === 'HOURLY' && selectedRateId ? selectedRateId : undefined,
+      discount: discountAmount,
+    }, request.signal)
+      .then(data => setQuote(data))
+      .catch(err => {
+        if (!request.signal.aborted) {
+          setQuoteError(readApiError(err).message || 'Price unavailable');
+        }
+      });
     return () => request.abort();
-  }, [isStartModalOpen, pricingType, selectedPackageId, durationMinutes, discountAmount]);
+  }, [isStartModalOpen, pricingType, selectedPackageId, selectedRateId, effectiveDuration, discountAmount, quoteRefreshKey]);
+
+  const quoteValidation = validateServerQuote(
+    quote,
+    { pricingType, durationMinutes: effectiveDuration },
+    now,
+  );
+
+  const openSessionInvoiceModal = async (target: GamingSession) => {
+    setInvoiceTarget(target);
+    setSessionInvoice(null);
+    setInvoiceError('');
+    setInvoiceFeedback('');
+    setCashNotes('');
+    setOfferCodeInput('');
+    setInvoiceLoading(true);
+    try {
+      const matches = await listInvoices({ sessionId: target.id });
+      const inv = matches[0] ?? null;
+      setSessionInvoice(inv);
+      if (inv) {
+        const remaining = resolveInvoiceRemainingBalance(inv);
+        setCashAmountInput(remaining > 0 ? String(remaining) : '');
+      }
+    } catch (err) {
+      setInvoiceError(readApiError(err).message || 'Unable to load session invoice.');
+    } finally {
+      setInvoiceLoading(false);
+    }
+  };
 
   useEffect(() => {
     setExtendQuote(null);
@@ -219,7 +323,8 @@ export const SessionsPage: React.FC = () => {
 
   const handleStartSession = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedDevice || !canStartOn(selectedDevice) || calculatedPrice === null || startCheck.reason) return;
+    if (!selectedDevice || !canStartOn(selectedDevice) || !quoteValidation.valid || startCheck.reason) return;
+    if (pricingType === 'HOURLY' && rates.length > 0 && !selectedRateId) return;
     const request = {
       deviceId: selectedDevice.id,
       customerId: customer?.id,
@@ -227,18 +332,33 @@ export const SessionsPage: React.FC = () => {
       customerPhone: customer ? customer.phone : customerPhone,
       pricingType,
       packageId: pricingType === 'PACKAGE' ? selectedPackageId : null,
-      durationMinutes: pricingType === 'PACKAGE' ? (packages.find(p => p.id === selectedPackageId)?.durationMinutes ?? durationMinutes) : durationMinutes,
+      rateId: pricingType === 'HOURLY' && selectedRateId ? selectedRateId : null,
+      durationMinutes: effectiveDuration,
       discountAmount,
+      quoteReference: quote?.quoteReference ?? null,
     };
+    const nextSettlement = settlementMode;
+    let started: GamingSession | null = null;
     void runSessionAction(async () => {
       await startCheck.verify();
-      return apiClient.post('/sessions/start', request);
+      started = await startGamingSession(request);
+      return started;
     }, () => {
       setIsStartModalOpen(false);
       setCustomerName('');
       setCustomerPhone('');
+      setCustomerSearch('');
+      setCustomerResults([]);
       setCustomer(null);
       setSelectedDeviceId('');
+      setQuote(null);
+      void cache.invalidateQueries({ queryKey: ['billing', 'invoices'] });
+      if (started) {
+        setLastStartedSession(started);
+        if (nextSettlement === 'CASH_NOW') {
+          void openSessionInvoiceModal(started);
+        }
+      }
     }, '/sessions/start');
   };
 
@@ -315,19 +435,19 @@ export const SessionsPage: React.FC = () => {
             {extensionRequests.map(req => (
               <div key={req.id} className="flex justify-between items-center bg-slate-900/90 border border-amber-900/40 p-3 rounded-lg text-sm">
                 <div>
-                  <span className="font-bold text-white">{req.deviceCode}</span> – {req.customerName} requests 
-                  <span className="font-bold text-amber-400 ml-1">+{req.requestedDurationMinutes} mins</span> 
-                  (₹{req.calculatedAmount})
+                  <span className="font-bold text-white">{req.deviceCode}</span> â€“ {req.customerName} requests
+                  <span className="font-bold text-amber-400 ml-1">+{req.requestedDurationMinutes} mins</span>
+                  (â‚¹{req.calculatedAmount})
                 </div>
                 {canStartOrReview && <div className="flex gap-2">
-                  <button 
+                  <button
                     disabled={busy}
                     onClick={() => void submit('/sessions/extension-requests/' + req.id + '/review', { approved: true, adminNotes: 'Approved by admin' })}
                     className="px-3 py-1 bg-emerald-600 hover:bg-emerald-500 text-white font-bold rounded-lg text-xs"
                   >
                     Approve & Extend
                   </button>
-                  <button 
+                  <button
                     disabled={busy}
                     onClick={() => void submit('/sessions/extension-requests/' + req.id + '/review', { approved: false, adminNotes: 'Rejected by admin' })}
                     className="px-3 py-1 bg-red-600 hover:bg-red-500 text-white font-bold rounded-lg text-xs"
@@ -338,6 +458,26 @@ export const SessionsPage: React.FC = () => {
               </div>
             ))}
           </div>
+        </div>
+      )}
+
+      {lastStartedSession && (
+        <div className="bg-emerald-950/30 border border-emerald-500/30 rounded-xl p-4 flex flex-wrap justify-between items-center gap-3 text-sm">
+          <div>
+            <span className="font-bold text-emerald-300">Session started:</span>{' '}
+            <span className="text-white">{lastStartedSession.customerName}</span> on{' '}
+            <span className="font-mono text-slate-300">{lastStartedSession.deviceCode}</span> â€”{' '}
+            <span className="text-emerald-200">Total â‚¹{Number(lastStartedSession.totalAmount ?? 0).toFixed(2)} ({lastStartedSession.paymentStatus})</span>
+          </div>
+          {canStartOrReview && (
+            <button
+              type="button"
+              onClick={() => void openSessionInvoiceModal(lastStartedSession)}
+              className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-xs font-bold flex items-center gap-1.5"
+            >
+              <Receipt className="w-3.5 h-3.5" /> View Invoice & Collect Cash
+            </button>
+          )}
         </div>
       )}
 
@@ -369,14 +509,14 @@ export const SessionsPage: React.FC = () => {
             ? session.remainingSeconds * 1000 : undefined;
 
           return (
-            <div 
+            <div
               key={id}
               className={`rounded-2xl border transition-all duration-300 p-5 flex flex-col justify-between shadow-xl ${
                 !device?.isOnline
                   ? 'bg-slate-900/40 border-slate-800/80 opacity-70'
                   : isPaused
                     ? 'bg-amber-950/20 border-amber-500/40 ring-1 ring-amber-500/20'
-                    : isOccupied 
+                    : isOccupied
                       ? 'bg-indigo-950/20 border-indigo-500/40 ring-1 ring-indigo-500/20'
                       : 'bg-slate-900 border-slate-800 hover:border-slate-700'
               }`}
@@ -429,7 +569,7 @@ export const SessionsPage: React.FC = () => {
                           ? <SessionTimer ends={deadline} paused={paused} /> : 'Time unavailable'}
                       </div>
                       <div className="text-xs text-slate-400 mt-1">
-                        Allocated: {session.allocatedDurationMinutes}m | Total: ₹{session.totalAmount}
+                        Allocated: {session.allocatedDurationMinutes}m | Total: â‚¹{session.totalAmount}
                       <div>Payment status: {session.paymentStatus.replace(/_/g, ' ')}</div>
                       </div>
                     </div>
@@ -443,45 +583,57 @@ export const SessionsPage: React.FC = () => {
               </div>
 
               {/* Action Buttons */}
-              <div className="pt-3 border-t border-slate-800/80">
+              <div className="pt-3 border-t border-slate-800/80 space-y-2">
                 {isOccupied ? (
-                  <div className="grid grid-cols-3 gap-2">
-                    {isPaused ? (
-                      <button 
-                        disabled={busy || !canResume}
-                        onClick={() => handleTransition(session, 'resume')}
-                        className="flex items-center justify-center gap-1.5 py-2 px-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold transition shadow"
-                        title="Resume Session & Unlock PC"
+                  <>
+                    <div className="grid grid-cols-3 gap-2">
+                      {isPaused ? (
+                        <button
+                          disabled={busy || !canResume}
+                          onClick={() => handleTransition(session, 'resume')}
+                          className="flex items-center justify-center gap-1.5 py-2 px-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold transition shadow"
+                          title="Resume Session & Unlock PC"
+                        >
+                          <PlayCircle className="w-3.5 h-3.5" /> Resume
+                        </button>
+                      ) : (
+                        <button
+                          disabled={busy || !canPause}
+                          onClick={() => handleTransition(session, 'pause')}
+                          className="flex items-center justify-center gap-1.5 py-2 px-2 bg-amber-600 hover:bg-amber-500 text-white rounded-xl text-xs font-bold transition shadow"
+                          title="Pause Session & Lock PC"
+                        >
+                          <Pause className="w-3.5 h-3.5" /> Pause
+                        </button>
+                      )}
+                      <button
+                        disabled={busy || !canExtend || pendingExtensions.includes(session.id)}
+                        onClick={() => { setActionError(''); setExtendSessionTarget(session); setIsExtendModalOpen(true); }}
+                        className="flex items-center justify-center gap-1.5 py-2 px-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-xs font-bold transition shadow"
+                        title="Add Duration"
                       >
-                        <PlayCircle className="w-3.5 h-3.5" /> Resume
+                        <PlusCircle className="w-3.5 h-3.5" /> Extend
                       </button>
-                    ) : (
-                      <button 
-                        disabled={busy || !canPause}
-                        onClick={() => handleTransition(session, 'pause')}
-                        className="flex items-center justify-center gap-1.5 py-2 px-2 bg-amber-600 hover:bg-amber-500 text-white rounded-xl text-xs font-bold transition shadow"
-                        title="Pause Session & Lock PC"
+                      <button
+                        disabled={busy || !activeQuery.isSuccess || !canActOnSession(session, 'end')}
+                        onClick={() => handleEndSession(session.id)}
+                        className="flex items-center justify-center gap-1.5 py-2 px-2 bg-red-600/80 hover:bg-red-600 text-white rounded-xl text-xs font-bold transition shadow"
+                        title="End Session & Release PC"
                       >
-                        <Pause className="w-3.5 h-3.5" /> Pause
+                        <XCircle className="w-3.5 h-3.5" /> End
+                      </button>
+                    </div>
+                    {canStartOrReview && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void openSessionInvoiceModal(session)}
+                        className="w-full py-1.5 px-3 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5"
+                      >
+                        <Receipt className="w-3.5 h-3.5" /> Invoice & Collect Cash
                       </button>
                     )}
-                    <button 
-                      disabled={busy || !canExtend || pendingExtensions.includes(session.id)}
-                      onClick={() => { setActionError(''); setExtendSessionTarget(session); setIsExtendModalOpen(true); }}
-                      className="flex items-center justify-center gap-1.5 py-2 px-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-xs font-bold transition shadow"
-                      title="Add Duration"
-                    >
-                      <PlusCircle className="w-3.5 h-3.5" /> Extend
-                    </button>
-                    <button 
-                      disabled={busy || !activeQuery.isSuccess || !canActOnSession(session, 'end')}
-                      onClick={() => handleEndSession(session.id)}
-                      className="flex items-center justify-center gap-1.5 py-2 px-2 bg-red-600/80 hover:bg-red-600 text-white rounded-xl text-xs font-bold transition shadow"
-                      title="End Session & Release PC"
-                    >
-                      <XCircle className="w-3.5 h-3.5" /> End
-                    </button>
-                  </div>
+                  </>
                 ) : canStartOrReview && device && (
                   <button
                     disabled={busy || !canStartOn(device)}
@@ -517,26 +669,60 @@ export const SessionsPage: React.FC = () => {
               </p>}
               {customer && (
                 <div className="flex justify-between gap-3">
-                  <span>Customer profile · {customer.name}</span>
+                  <span>Customer profile Â· {customer.name}</span>
                   <button type="button" className="underline" onClick={() => setCustomer(null)}>Use a guest</button>
                 </div>
               )}
+              {!customer && (
+                <div className="space-y-2">
+                  <label className="block text-xs font-bold text-slate-300">Search Registered Customer</label>
+                  <input
+                    type="search"
+                    value={customerSearch}
+                    onChange={e => setCustomerSearch(e.target.value)}
+                    placeholder="Search customer name, code, or phone"
+                    className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-white text-sm focus:outline-none focus:border-indigo-500"
+                  />
+                  {customerSearchError && <p className="text-xs text-amber-400">{customerSearchError}</p>}
+                  {customerResults.length > 0 && (
+                    <div className="max-h-28 overflow-y-auto bg-slate-950 border border-slate-800 rounded-xl divide-y divide-slate-800">
+                      {customerResults.map(c => (
+                        <button
+                          key={c.id}
+                          type="button"
+                          disabled={!c.isActive}
+                          onClick={() => {
+                            setCustomer({ id: c.id, name: c.name, phone: c.phone });
+                            setCustomerSearch('');
+                            setCustomerResults([]);
+                          }}
+                          className="w-full text-left px-3 py-1.5 text-xs hover:bg-slate-800 disabled:opacity-50 flex justify-between"
+                        >
+                          <span>{c.name} ({c.customerCode})</span>
+                          <span className="text-slate-400">{c.isActive ? (c.phone ?? 'No phone') : 'Inactive'}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
               {!customer && <div>
                 <label className="block text-xs font-bold text-slate-300 mb-1">Customer Name *</label>
-                <input 
-                  type="text" 
+                <input
+                  type="text"
                   required
                   value={customerName}
                   onChange={e => setCustomerName(e.target.value)}
-                  placeholder="e.g. Rahul Sharma"
+                  placeholder="e.g. Rahul Sharma (or Walk-in Guest)"
                   className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-white text-sm focus:outline-none focus:border-indigo-500"
                 />
               </div>}
 
               {!customer && <div>
                 <label className="block text-xs font-bold text-slate-300 mb-1">Customer Phone (Optional)</label>
-                <input 
-                  type="text" 
+                <input
+                  type="text"
                   value={customerPhone}
                   onChange={e => setCustomerPhone(e.target.value)}
                   placeholder="e.g. +91 9876543210"
@@ -544,12 +730,14 @@ export const SessionsPage: React.FC = () => {
                 />
               </div>}
 
+              {ratesQuery.isError && <p role="alert" className="text-xs text-red-400">Approved hourly rates could not be loaded.</p>}
+
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-bold text-slate-300 mb-1">Pricing Scheme</label>
-                  <select 
+                  <select
                     value={pricingType}
-                    onChange={e => setPricingType(e.target.value as any)}
+                    onChange={e => setPricingType(e.target.value as 'HOURLY' | 'PACKAGE')}
                     className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-white text-sm focus:outline-none focus:border-indigo-500"
                   >
                     <option value="HOURLY">Hourly Billing</option>
@@ -560,24 +748,25 @@ export const SessionsPage: React.FC = () => {
                 {pricingType === 'PACKAGE' ? (
                   <div>
                     <label className="block text-xs font-bold text-slate-300 mb-1">Select Package</label>
-                    <select 
+                    <select
                       value={selectedPackageId}
                       onChange={e => setSelectedPackageId(e.target.value)}
                       className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-white text-sm focus:outline-none focus:border-indigo-500"
                     >
                       <option value="">Choose Package...</option>
                       {packages.map(p => (
-                        <option key={p.id} value={p.id}>{p.name} ({p.durationMinutes}m - ₹{p.price})</option>
+                        <option key={p.id} value={p.id}>{p.name} ({p.durationMinutes}m - â‚¹{p.price})</option>
                       ))}
                     </select>
                   </div>
                 ) : (
                   <div>
                     <label className="block text-xs font-bold text-slate-300 mb-1">Duration (Minutes)</label>
-                    <input 
+                    <input
                       type="number"
-                      min="15"
-                      step="15"
+                      min="1"
+                      max="720"
+                      step="1"
                       value={durationMinutes}
                       onChange={e => setDurationMinutes(Number(e.target.value))}
                       className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-white text-sm focus:outline-none focus:border-indigo-500"
@@ -586,10 +775,47 @@ export const SessionsPage: React.FC = () => {
                 )}
               </div>
 
+              {pricingType === 'HOURLY' && (
+                <div className="space-y-2">
+                  {rates.length > 0 && (
+                    <div>
+                      <label className="block text-xs font-bold text-slate-300 mb-1">Hourly Rate Plan</label>
+                      <select
+                        value={selectedRateId}
+                        onChange={e => setSelectedRateId(e.target.value)}
+                        className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-white text-sm focus:outline-none focus:border-indigo-500"
+                      >
+                        {rates.map(rate => (
+                          <option key={rate.id} value={rate.id}>
+                            {rate.name} â€” â‚¹{rate.hourlyRate}/hr{rate.isDefault ? ' (Default)' : ''}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+                  <div className="flex gap-2 flex-wrap">
+                    {[30, 60, 120, 180].map(preset => (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() => setDurationMinutes(preset)}
+                        className={`px-2.5 py-1 rounded-lg text-xs font-semibold border ${
+                          durationMinutes === preset
+                            ? 'bg-indigo-600 border-indigo-500 text-white'
+                            : 'bg-slate-950 border-slate-800 text-slate-300 hover:border-slate-700'
+                        }`}
+                      >
+                        {preset}m
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-bold text-slate-300 mb-1">Discount (₹)</label>
-                  <input 
+                  <label className="block text-xs font-bold text-slate-300 mb-1">Discount (â‚¹)</label>
+                  <input
                     type="number"
                     min="0"
                     value={discountAmount}
@@ -597,19 +823,63 @@ export const SessionsPage: React.FC = () => {
                     className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-white text-sm focus:outline-none focus:border-indigo-500"
                   />
                 </div>
-                <p className="text-xs text-slate-400">Starting creates an unpaid invoice. Confirm cash receipt separately in Billing.</p>
+                <div>
+                  <label className="block text-xs font-bold text-slate-300 mb-1">Settlement Mode</label>
+                  <select
+                    value={settlementMode}
+                    onChange={e => setSettlementMode(e.target.value as 'POSTPAID' | 'CASH_NOW')}
+                    className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-white text-sm focus:outline-none focus:border-indigo-500"
+                  >
+                    <option value="POSTPAID">Postpaid Invoice (ISSUED)</option>
+                    <option value="CASH_NOW">Collect Cash After Start</option>
+                    <option value="WALLET" disabled>{PREPAID_WALLET_STATUS.label}</option>
+                  </select>
+                </div>
               </div>
+              <p className="text-xs text-slate-400">{PREPAID_WALLET_STATUS.detail}</p>
 
-              {/* Total Calculation Display */}
-              <div className="bg-slate-950 border border-slate-800 rounded-xl p-3 flex justify-between items-center">
-                <span className="text-sm font-semibold text-slate-400">Total Payable Amount:</span>
-                <span className="text-emerald-400" role="status">{calculatedPrice === null
-                  ? quoteError ? 'Price unavailable' : 'Awaiting quote'
-                  : `₹${calculatedPrice.toFixed(2)}`}</span>
+              {/* Server Quote Breakdown */}
+              <div className="bg-slate-950 border border-slate-800 rounded-xl p-3 space-y-1.5 text-xs">
+                <div className="flex justify-between items-center">
+                  <span className="text-sm font-semibold text-slate-400">Total Payable Amount:</span>
+                  <span className="text-emerald-400 font-bold text-base" role="status">{quote === null
+                    ? quoteError ? 'Price unavailable' : 'Awaiting quote'
+                    : `â‚¹${quote.totalAmount.toFixed(2)}`}</span>
+                </div>
+                {quoteError && (
+                  <div className="flex justify-between items-center text-red-400">
+                    <span>{quoteError}</span>
+                    <button type="button" onClick={() => setQuoteRefreshKey(k => k + 1)} className="underline">Retry quote</button>
+                  </div>
+                )}
+                {quote && (
+                  <div className="grid grid-cols-2 gap-x-4 gap-y-0.5 text-slate-300 pt-1 border-t border-slate-800/80">
+                    {quote.appliedRateName && <><span>Plan / Rate</span><span className="text-right">{quote.appliedRateName}</span></>}
+                    {typeof quote.baseAmount === 'number' && <><span>Subtotal</span><span className="text-right">â‚¹{quote.baseAmount.toFixed(2)}</span></>}
+                    {typeof quote.discountAmount === 'number' && quote.discountAmount > 0 && <><span>Discount</span><span className="text-right">-â‚¹{quote.discountAmount.toFixed(2)}</span></>}
+                    {typeof quote.taxAmount === 'number' && <><span>Tax{typeof (quote.gstPercentage ?? quote.taxPercentage) === 'number' ? ` (${quote.gstPercentage ?? quote.taxPercentage}%)` : ''}</span><span className="text-right">â‚¹{quote.taxAmount.toFixed(2)}</span></>}
+                    {quote.taxPolicy && <><span>Tax policy</span><span className="text-right">{quote.taxPolicy}</span></>}
+                    {quote.quoteReference && <><span>Quote ref</span><span className="text-right font-mono truncate">{quote.quoteReference.slice(0, 12)}</span></>}
+                    {quoteValidation.secondsRemaining !== null && (
+                      <>
+                        <span>Quote validity</span>
+                        <span className={`text-right ${quoteValidation.expired ? 'text-red-400 font-semibold' : 'text-slate-300'}`}>
+                          {quoteValidation.expired ? 'Expired' : `Expires in ${quoteValidation.secondsRemaining}s`}
+                        </span>
+                      </>
+                    )}
+                  </div>
+                )}
+                {quoteValidation.expired && (
+                  <div className="flex justify-between items-center text-red-400 pt-1">
+                    <span>{quoteValidation.reason}</span>
+                    <button type="button" onClick={() => setQuoteRefreshKey(k => k + 1)} className="underline font-semibold">Refresh quote</button>
+                  </div>
+                )}
               </div>
 
               <div className="flex justify-end gap-3 pt-3">
-                <button 
+                <button
                   type="button"
                   disabled={busy}
                   onClick={() => setIsStartModalOpen(false)}
@@ -617,9 +887,17 @@ export const SessionsPage: React.FC = () => {
                 >
                   Cancel
                 </button>
-                <button 
+                <button
                   type="submit"
-                  disabled={busy || calculatedPrice === null || !selectedDevice || !canStartOn(selectedDevice) || !!startCheck.reason}
+                  disabled={
+                    busy ||
+                    !quoteValidation.valid ||
+                    (pricingType === 'HOURLY' && rates.length > 0 && !selectedRateId) ||
+                    (pricingType === 'PACKAGE' && !selectedPackageId) ||
+                    !selectedDevice ||
+                    !canStartOn(selectedDevice) ||
+                    !!startCheck.reason
+                  }
                   className="px-5 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-sm font-bold"
                 >
                   Confirm & Start Session
@@ -645,7 +923,7 @@ export const SessionsPage: React.FC = () => {
               {actionError && <p role="alert">{actionError}</p>}
               <div>
                 <label className="block text-xs font-bold text-slate-300 mb-1">Additional Minutes</label>
-                <select 
+                <select
                   value={extendMinutes}
                   onChange={e => setExtendMinutes(Number(e.target.value))}
                   className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-white text-sm focus:outline-none focus:border-indigo-500"
@@ -657,12 +935,12 @@ export const SessionsPage: React.FC = () => {
                 </select>
                 <p className="text-xs text-slate-400 mt-2">
                   {extendQuoteError ? 'Price unavailable. Check the configured rate.' :
-                    extendQuote === null ? 'Calculating price…' : `Estimated charge: ₹${extendQuote.toFixed(2)}. Approval creates an unpaid invoice; the charge is recalculated on confirmation.`}
+                    extendQuote === null ? 'Calculating priceâ€¦' : `Estimated charge: â‚¹${extendQuote.toFixed(2)}. Approval creates an unpaid invoice; the charge is recalculated on confirmation.`}
                 </p>
               </div>
 
               <div className="flex justify-end gap-3 pt-3">
-                <button 
+                <button
                   type="button"
                   disabled={busy}
                   onClick={() => setIsExtendModalOpen(false)}
@@ -670,7 +948,7 @@ export const SessionsPage: React.FC = () => {
                 >
                   Cancel
                 </button>
-                <button 
+                <button
                   type="submit"
                   disabled={busy || extendQuote === null || !activeQuery.isSuccess ||
                     !canActOnSession(activeSessions.find(session => session.id === extendSessionTarget.id), 'extend', now) ||
@@ -681,6 +959,157 @@ export const SessionsPage: React.FC = () => {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Session Invoice & Cash Settlement Modal */}
+      {invoiceTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-md w-full p-6 shadow-2xl space-y-4">
+            <div className="flex justify-between items-start">
+              <div>
+                <h2 className="text-xl font-bold text-white flex items-center gap-2">
+                  <Receipt className="w-5 h-5 text-emerald-400" /> Session Invoice & Settlement
+                </h2>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  {invoiceTarget.customerName} â€” {invoiceTarget.deviceDisplayName || invoiceTarget.deviceCode}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={invoiceBusy}
+                onClick={() => setInvoiceTarget(null)}
+                className="text-xs text-slate-400 hover:text-white"
+              >
+                Close
+              </button>
+            </div>
+
+            {invoiceLoading && <p className="text-sm text-slate-300">Loading persisted invoice...</p>}
+            {invoiceError && <p role="alert" className="text-sm text-red-400">{invoiceError}</p>}
+            {invoiceFeedback && <p role="status" className="text-sm text-emerald-400">{invoiceFeedback}</p>}
+
+            {sessionInvoice && (() => {
+              const paidAmount = resolveInvoicePaidAmount(sessionInvoice);
+              const remainingBalance = resolveInvoiceRemainingBalance(sessionInvoice);
+              const canCollect = remainingBalance > 0 && sessionInvoice.invoiceStatus !== 'CANCELLED' && sessionInvoice.invoiceStatus !== 'REFUNDED';
+              return (
+                <div className="space-y-3 text-xs">
+                  <dl className="bg-slate-950 border border-slate-800 rounded-xl p-3 space-y-1">
+                    <div className="flex justify-between"><dt className="text-slate-400">Invoice</dt><dd className="font-mono text-white">{sessionInvoice.invoiceNumber}</dd></div>
+                    <div className="flex justify-between"><dt className="text-slate-400">Status</dt><dd className="font-semibold text-indigo-300">{sessionInvoice.invoiceStatus}</dd></div>
+                    <div className="flex justify-between"><dt className="text-slate-400">Subtotal</dt><dd>{sessionInvoice.currency} {sessionInvoice.subtotal.toFixed(2)}</dd></div>
+                    <div className="flex justify-between"><dt className="text-slate-400">Discount</dt><dd>{sessionInvoice.currency} {sessionInvoice.discountAmount.toFixed(2)}</dd></div>
+                    <div className="flex justify-between"><dt className="text-slate-400">Tax{sessionInvoice.taxPercentageSnapshot !== null ? ` (${sessionInvoice.taxPercentageSnapshot}%)` : ''}</dt><dd>{sessionInvoice.currency} {sessionInvoice.taxAmount.toFixed(2)}</dd></div>
+                    <div className="flex justify-between font-bold text-white"><dt>Total</dt><dd>{sessionInvoice.currency} {sessionInvoice.totalAmount.toFixed(2)}</dd></div>
+                    <div className="flex justify-between text-emerald-400"><dt>Paid</dt><dd>{sessionInvoice.currency} {paidAmount.toFixed(2)}</dd></div>
+                    <div className="flex justify-between font-bold text-amber-300"><dt>Remaining Balance</dt><dd>{sessionInvoice.currency} {remainingBalance.toFixed(2)}</dd></div>
+                  </dl>
+
+                  {canCollect && (
+                    <div className="space-y-2 border-t border-slate-800 pt-3">
+                      <label className="block text-xs font-semibold text-slate-300">
+                        Apply Offer Code
+                        <div className="flex gap-2 mt-1">
+                          <input
+                            type="text"
+                            value={offerCodeInput}
+                            onChange={e => setOfferCodeInput(e.target.value)}
+                            placeholder="Offer code"
+                            className="flex-1 bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-white"
+                          />
+                          <button
+                            type="button"
+                            disabled={invoiceBusy || !offerCodeInput.trim()}
+                            onClick={async () => {
+                              setInvoiceBusy(true);
+                              setInvoiceError('');
+                              setInvoiceFeedback('');
+                              try {
+                                const updated = await applyOfferToInvoice(sessionInvoice.id, offerCodeInput.trim());
+                                setSessionInvoice(updated);
+                                setCashAmountInput(String(resolveInvoiceRemainingBalance(updated)));
+                                setOfferCodeInput('');
+                                setInvoiceFeedback('Offer applied to invoice.');
+                                void cache.invalidateQueries({ queryKey: activeKey });
+                                void cache.invalidateQueries({ queryKey: ['billing', 'invoices'] });
+                              } catch (err) {
+                                setInvoiceError(readApiError(err).message || 'Unable to apply offer.');
+                              } finally {
+                                setInvoiceBusy(false);
+                              }
+                            }}
+                            className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-white rounded-lg font-semibold"
+                          >
+                            Apply
+                          </button>
+                        </div>
+                      </label>
+
+                      <label className="block text-xs font-semibold text-slate-300">
+                        Cash Amount ({sessionInvoice.currency})
+                        <input
+                          type="number"
+                          min="0.01"
+                          step="0.01"
+                          max={remainingBalance}
+                          value={cashAmountInput}
+                          onChange={e => setCashAmountInput(e.target.value)}
+                          className="mt-1 w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-white"
+                        />
+                      </label>
+                      <input
+                        type="text"
+                        value={cashNotes}
+                        onChange={e => setCashNotes(e.target.value)}
+                        placeholder="Cash receipt notes (optional)"
+                        className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-white"
+                      />
+                      <button
+                        type="button"
+                        disabled={invoiceBusy}
+                        onClick={async () => {
+                          const parsed = Number(cashAmountInput);
+                          if (!Number.isFinite(parsed) || parsed <= 0 || parsed > remainingBalance) {
+                            setInvoiceError(`Enter an amount between 0.01 and ${remainingBalance.toFixed(2)}.`);
+                            return;
+                          }
+                          setInvoiceBusy(true);
+                          setInvoiceError('');
+                          setInvoiceFeedback('');
+                          try {
+                            const updated = await confirmCashPayment(sessionInvoice.id, {
+                              amount: parsed,
+                              allowPartial: parsed < remainingBalance,
+                              idempotencyKey: createIdempotencyKey(),
+                              notes: cashNotes || undefined,
+                            });
+                            setSessionInvoice(updated);
+                            const nextBalance = resolveInvoiceRemainingBalance(updated);
+                            setCashAmountInput(nextBalance > 0 ? String(nextBalance) : '');
+                            setCashNotes('');
+                            setInvoiceFeedback('Cash payment recorded.');
+                            void cache.invalidateQueries({ queryKey: activeKey });
+                            void cache.invalidateQueries({ queryKey: sessionHistoryKey });
+                            void cache.invalidateQueries({ queryKey: ['billing', 'invoices'] });
+                          } catch (err) {
+                            setInvoiceError(readApiError(err).message || 'Cash confirmation failed.');
+                          } finally {
+                            setInvoiceBusy(false);
+                          }
+                        }}
+                        className="w-full py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl font-bold"
+                      >
+                        Confirm Cash Received
+                      </button>
+                    </div>
+                  )}
+
+                  <p className="text-slate-400">{PREPAID_WALLET_STATUS.label}: {PREPAID_WALLET_STATUS.detail}</p>
+                </div>
+              );
+            })()}
           </div>
         </div>
       )}

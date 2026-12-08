@@ -129,12 +129,14 @@ export interface GamingSession {
   deviceId: string;
   deviceCode: string;
   deviceDisplayName: string;
+  customerId?: string;
   customerName: string;
   customerPhone?: string;
   sessionStatus: 'CREATED' | 'ACTIVE' | 'PAUSED' | 'COMPLETED' | 'CANCELLED' | 'TERMINATED';
   pricingType: 'HOURLY' | 'PACKAGE' | 'CUSTOM';
   packageId?: string;
   packageName?: string;
+  appliedRateName?: string;
   allocatedDurationMinutes: number;
   elapsedSeconds: number;
   remainingSeconds: number;
@@ -160,6 +162,98 @@ export interface SessionPackage {
   durationMinutes: number;
   price: number;
   isActive: boolean;
+}
+
+export interface CustomerSummary {
+  id: string;
+  customerCode: string;
+  name: string;
+  phone: string | null;
+  email: string | null;
+  isActive: boolean;
+}
+
+export interface SessionRate {
+  id: string;
+  name: string;
+  description?: string | null;
+  hourlyRate: number;
+  weekendRate?: number | null;
+  peakRate?: number | null;
+  peakStartHour?: number | null;
+  peakEndHour?: number | null;
+  isActive: boolean;
+  isDefault: boolean;
+}
+
+export interface PriceQuote {
+  pricingType?: string;
+  rateTypeApplied?: string;
+  durationMinutes?: number;
+  baseAmount?: number;
+  additionalCharges?: number;
+  discountAmount?: number;
+  taxAmount?: number;
+  taxPercentage?: number;
+  gstPercentage?: number;
+  totalAmount: number;
+  appliedRateName?: string | null;
+  rateDescription?: string | null;
+  taxPolicy?: string | null;
+  quoteReference?: string | null;
+  quotedAtUtc?: string | null;
+  quoteExpiresAtUtc?: string | null;
+}
+
+export interface StartSessionRequest {
+  deviceId: string;
+  customerId?: string;
+  customerName: string;
+  customerPhone?: string | null;
+  pricingType: 'HOURLY' | 'PACKAGE';
+  packageId?: string | null;
+  rateId?: string | null;
+  durationMinutes: number;
+  discountAmount: number;
+  quoteReference?: string | null;
+  notes?: string | null;
+}
+
+export interface InvoicePayment {
+  id: string;
+  amount: number;
+  paymentMethod: string;
+  paymentStatus: string;
+  paidAt: string;
+}
+
+export interface InvoiceDetail {
+  id: string;
+  invoiceNumber: string;
+  sessionId: string;
+  subtotal: number;
+  discountAmount: number;
+  taxAmount: number;
+  taxPercentageSnapshot: number | null;
+  totalAmount: number;
+  paidAmount?: number;
+  remainingBalance?: number;
+  currency: string;
+  invoiceStatus: string;
+  createdAtUtc: string;
+  customerId?: string | null;
+  customerName?: string | null;
+  customerPhone?: string | null;
+  deviceCode?: string | null;
+  deviceDisplayName?: string | null;
+  pricingType?: string | null;
+  appliedRateName?: string | null;
+  packageName?: string | null;
+  allocatedDurationMinutes?: number | null;
+  sessionStatus?: string | null;
+  sessionPaymentStatus?: string | null;
+  paymentReference?: string | null;
+  payments?: InvoicePayment[];
 }
 
 export interface SessionExtensionRequest {

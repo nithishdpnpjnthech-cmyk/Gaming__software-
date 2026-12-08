@@ -14,9 +14,9 @@ public sealed class BillingController(BillingService billing) : ControllerBase
     public record PaymentFailureRequest(decimal Amount, string IdempotencyKey, string Reason);
 
     [HttpGet]
-    public async Task<IActionResult> List([FromQuery] int offset = 0, [FromQuery] int limit = 50, CancellationToken ct = default)
+    public async Task<IActionResult> List([FromQuery] int offset = 0, [FromQuery] int limit = 50, [FromQuery] Guid? sessionId = null, CancellationToken ct = default)
     {
-        try { return Ok((await billing.ListInvoicesAsync(offset, limit, ct)).Select(ToResponse)); }
+        try { return Ok((await billing.ListInvoicesAsync(offset, limit, ct, sessionId)).Select(ToResponse)); }
         catch (ArgumentException ex) { return BadRequest(new { message = ex.Message }); }
     }
 
@@ -58,10 +58,38 @@ public sealed class BillingController(BillingService billing) : ControllerBase
         catch (InvalidOperationException ex) { return Conflict(new { message = ex.Message }); }
     }
 
-    private static object ToResponse(GamingCafe.Api.Models.SessionInvoice invoice) => new
+    private static object ToResponse(GamingCafe.Api.Models.SessionInvoice invoice)
     {
-        invoice.Id, invoice.SessionId, invoice.InvoiceNumber, invoice.Subtotal, invoice.DiscountAmount,
-        invoice.TaxAmount, invoice.TaxPercentageSnapshot, invoice.TotalAmount, invoice.Currency, invoice.InvoiceStatus, invoice.CreatedAtUtc,
-        Payments = invoice.Payments.Select(p => new { p.Id, p.Amount, p.PaymentMethod, p.PaymentStatus, p.PaidAt })
-    };
+        var paidAmount = decimal.Round(
+            invoice.Payments.Where(p => p.PaymentStatus is "PAID" or "REFUNDED").Sum(p => p.Amount), 2);
+        var remainingBalance = Math.Max(0m, decimal.Round(invoice.TotalAmount - paidAmount, 2));
+        return new
+        {
+            invoice.Id,
+            invoice.SessionId,
+            invoice.InvoiceNumber,
+            invoice.Subtotal,
+            invoice.DiscountAmount,
+            invoice.TaxAmount,
+            invoice.TaxPercentageSnapshot,
+            invoice.TotalAmount,
+            PaidAmount = paidAmount,
+            RemainingBalance = remainingBalance,
+            invoice.Currency,
+            invoice.InvoiceStatus,
+            invoice.CreatedAtUtc,
+            CustomerId = invoice.Session?.CustomerId,
+            CustomerName = invoice.Session?.CustomerName,
+            CustomerPhone = invoice.Session?.CustomerPhone,
+            DeviceCode = invoice.Session?.Device?.DeviceCode,
+            DeviceDisplayName = invoice.Session?.Device?.DisplayName,
+            PricingType = invoice.Session?.PricingType,
+            AppliedRateName = invoice.Session?.AppliedRateName,
+            PackageName = invoice.Session?.PackageNameSnapshot,
+            AllocatedDurationMinutes = invoice.Session?.AllocatedDurationMinutes,
+            SessionStatus = invoice.Session?.SessionStatus,
+            SessionPaymentStatus = invoice.Session?.PaymentStatus,
+            Payments = invoice.Payments.Select(p => new { p.Id, p.Amount, p.PaymentMethod, p.PaymentStatus, p.PaymentReference, p.PaidAt })
+        };
+    }
 }

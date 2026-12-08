@@ -22,9 +22,9 @@ public sealed class PackagedMigrationTests
     private sealed class BarrierPricing(IPricingEngine inner, TaskCompletionSource entered, TaskCompletionSource release) : IPricingEngine
     {
         public async Task<PriceCalculationResultDto> CalculateSessionPriceAsync(string pricingType, int durationMinutes,
-            Guid? packageId = null, decimal discountAmount = 0, DateTime? calculationTimeUtc = null, CancellationToken ct = default)
+            Guid? packageId = null, decimal discountAmount = 0, DateTime? calculationTimeUtc = null, CancellationToken ct = default, Guid? rateId = null)
         {
-            var result = await inner.CalculateSessionPriceAsync(pricingType, durationMinutes, packageId, discountAmount, calculationTimeUtc, ct);
+            var result = await inner.CalculateSessionPriceAsync(pricingType, durationMinutes, packageId, discountAmount, calculationTimeUtc, ct, rateId);
             entered.TrySetResult();
             await release.Task.WaitAsync(ct);
             return result;

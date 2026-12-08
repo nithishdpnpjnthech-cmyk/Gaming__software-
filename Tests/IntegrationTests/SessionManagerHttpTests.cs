@@ -224,6 +224,127 @@ public sealed class SessionManagerHttpTests(WebApplicationFactory<Program> facto
         Assert.Equal(SessionStatuses.Cancelled, cancelledHistory![0].SessionStatus);
     }
 
+    [Fact]
+    public async Task PricingQuoteToSessionStartAndPartialThenFullCashInvoiceWorkflow_PersistsAndValidatesOverHttp()
+    {
+        using var client = factory.CreateClient();
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+        var admin = await IntegrationTestUser.CreateAsync(db);
+        await new SystemSettingsRepository(db).SetSettingValueAsync("billing.tax_percent", "18");
+
+        var customer = new Customer
+        {
+            Id = Guid.NewGuid(),
+            CustomerCode = $"GC-{Guid.NewGuid():N}"[..12],
+            Name = "E2E Quote Player",
+            Phone = "9876501234",
+            IsActive = true
+        };
+        var vipRate = new SessionRate
+        {
+            Id = Guid.NewGuid(),
+            Name = "Arena Gold",
+            Description = "E2E HTTP test tier",
+            HourlyRate = 200m,
+            IsActive = true,
+            IsDefault = false
+        };
+        var device = new Device
+        {
+            Id = Guid.NewGuid(),
+            DeviceCode = $"E2E-{Guid.NewGuid():N}"[..12],
+            DisplayName = "E2E Arena PC",
+            RegistrationStatus = RegistrationStatuses.Approved
+        };
+        db.Customers.Add(customer);
+        db.SessionRates.Add(vipRate);
+        db.Devices.Add(device);
+        await db.SaveChangesAsync();
+
+        var tokens = scope.ServiceProvider.GetRequiredService<IJwtTokenService>();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer",
+            tokens.GenerateUserToken(admin, ["ADMIN"], []));
+
+        var rates = await client.GetFromJsonAsync<SessionRateDto[]>("/api/sessions/rates");
+        Assert.Contains(rates!, r => r.Id == vipRate.Id && r.HourlyRate == 200m);
+
+        var quote = await client.GetFromJsonAsync<PriceCalculationResultDto>(
+            $"/api/sessions/calculate-price?pricingType=HOURLY&durationMinutes=60&rateId={vipRate.Id}&discount=20");
+        Assert.NotNull(quote);
+        Assert.Equal(180m, quote!.TotalAmount);
+        Assert.False(string.IsNullOrWhiteSpace(quote.QuoteReference));
+        Assert.True(quote.QuoteExpiresAtUtc > quote.QuotedAtUtc);
+
+        // Tampered quote must fail cleanly with 400 and leave no session
+        using var badStart = await client.PostAsJsonAsync("/api/sessions/start", new StartSessionRequestDto
+        {
+            DeviceId = device.Id,
+            CustomerId = customer.Id,
+            CustomerName = customer.Name,
+            PricingType = "HOURLY",
+            RateId = vipRate.Id,
+            DurationMinutes = 60,
+            DiscountAmount = 20m,
+            QuoteReference = quote.QuoteReference + "invalid"
+        });
+        Assert.Equal(HttpStatusCode.BadRequest, badStart.StatusCode);
+
+        // Valid quote succeeds and persists invoice
+        using var startRes = await client.PostAsJsonAsync("/api/sessions/start", new StartSessionRequestDto
+        {
+            DeviceId = device.Id,
+            CustomerId = customer.Id,
+            CustomerName = customer.Name,
+            CustomerPhone = customer.Phone,
+            PricingType = "HOURLY",
+            RateId = vipRate.Id,
+            DurationMinutes = 60,
+            DiscountAmount = 20m,
+            QuoteReference = quote.QuoteReference
+        });
+        startRes.EnsureSuccessStatusCode();
+        var started = Assert.IsType<GamingSessionDto>(await startRes.Content.ReadFromJsonAsync<GamingSessionDto>());
+        Assert.Equal(180m, started.TotalAmount);
+        Assert.Equal("PENDING", started.PaymentStatus);
+
+        var invoices = await client.GetFromJsonAsync<System.Text.Json.JsonElement[]>($"/api/billing/invoices?sessionId={started.Id}");
+        Assert.NotNull(invoices);
+        var inv = Assert.Single(invoices!);
+        var invoiceId = inv.GetProperty("id").GetGuid();
+        Assert.Equal("ISSUED", inv.GetProperty("invoiceStatus").GetString());
+        Assert.Equal(180m, inv.GetProperty("totalAmount").GetDecimal());
+        Assert.Equal(0m, inv.GetProperty("paidAmount").GetDecimal());
+        Assert.Equal(180m, inv.GetProperty("remainingBalance").GetDecimal());
+        Assert.Equal(customer.Name, inv.GetProperty("customerName").GetString());
+
+        // Partial cash confirmation with idempotency protection
+        var partialKey = Guid.NewGuid().ToString("N");
+        using var partialRes = await client.PostAsJsonAsync($"/api/billing/invoices/{invoiceId}/cash-confirmations",
+            new { amount = 80m, idempotencyKey = partialKey, allowPartial = true });
+        partialRes.EnsureSuccessStatusCode();
+
+        // Duplicate idempotency key does not double-credit
+        using var dupPartialRes = await client.PostAsJsonAsync($"/api/billing/invoices/{invoiceId}/cash-confirmations",
+            new { amount = 80m, idempotencyKey = partialKey, allowPartial = true });
+        dupPartialRes.EnsureSuccessStatusCode();
+
+        var afterPartial = await client.GetFromJsonAsync<System.Text.Json.JsonElement>($"/api/billing/invoices/{invoiceId}");
+        Assert.Equal("PARTIALLY_PAID", afterPartial.GetProperty("invoiceStatus").GetString());
+        Assert.Equal(80m, afterPartial.GetProperty("paidAmount").GetDecimal());
+        Assert.Equal(100m, afterPartial.GetProperty("remainingBalance").GetDecimal());
+
+        // Final remaining payment marks invoice and session PAID
+        using var finalRes = await client.PostAsJsonAsync($"/api/billing/invoices/{invoiceId}/cash-confirmations",
+            new { amount = 100m, idempotencyKey = Guid.NewGuid().ToString("N"), allowPartial = false });
+        finalRes.EnsureSuccessStatusCode();
+
+        var afterFinal = await client.GetFromJsonAsync<System.Text.Json.JsonElement>($"/api/billing/invoices/{invoiceId}");
+        Assert.Equal("PAID", afterFinal.GetProperty("invoiceStatus").GetString());
+        Assert.Equal(180m, afterFinal.GetProperty("paidAmount").GetDecimal());
+        Assert.Equal(0m, afterFinal.GetProperty("remainingBalance").GetDecimal());
+    }
+
     private static async Task<GamingSessionDto> PostSessionAsync(HttpClient client, string path)
     {
         using var response = await client.PostAsync(path, null);

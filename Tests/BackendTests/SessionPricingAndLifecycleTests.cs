@@ -752,4 +752,170 @@ public class SessionPricingAndLifecycleTests
         afterPaused.RemainingSeconds.Should().Be(paused.RemainingSeconds);
         afterPaused.EndTimeUtc.Should().Be(paused.EndTimeUtc);
     }
+
+    [Fact]
+    public async Task PricingEngine_SelectsRequestedRateAndIncludesSignedQuoteMetadata()
+    {
+        var (db, pricingEngine, _, _, _, _) = CreateContext();
+        var vipRate = new SessionRate
+        {
+            Id = Guid.NewGuid(),
+            Name = "VIP RTX 4090",
+            Description = "Flagship 240Hz station",
+            HourlyRate = 150m,
+            IsActive = true
+        };
+        var disabledRate = new SessionRate
+        {
+            Id = Guid.NewGuid(),
+            Name = "Retired Rate",
+            HourlyRate = 40m,
+            IsActive = false
+        };
+        db.SessionRates.AddRange(vipRate, disabledRate);
+        await db.SaveChangesAsync();
+
+        var quote = await pricingEngine.CalculateSessionPriceAsync("HOURLY", 60, null, 10m, DateTime.UtcNow, default, vipRate.Id);
+        quote.AppliedRateName.Should().Be("VIP RTX 4090");
+        quote.RateDescription.Should().Be("Flagship 240Hz station");
+        quote.BaseAmount.Should().Be(150m);
+        quote.DiscountAmount.Should().Be(10m);
+        quote.TotalAmount.Should().Be(140m);
+        quote.QuoteReference.Should().NotBeNullOrWhiteSpace();
+        quote.QuoteExpiresAtUtc.Should().BeAfter(quote.QuotedAtUtc);
+        quote.TaxPolicy.Should().Contain("18%");
+
+        await FluentActions.Invoking(() => pricingEngine.CalculateSessionPriceAsync("HOURLY", 60, null, 0m, DateTime.UtcNow, default, disabledRate.Id))
+            .Should().ThrowAsync<InvalidOperationException>();
+        await FluentActions.Invoking(() => pricingEngine.CalculateSessionPriceAsync("HOURLY", 900))
+            .Should().ThrowAsync<ArgumentException>();
+    }
+
+    [Fact]
+    public async Task StartSession_ValidatesSignedQuoteAndRejectsTamperedExpiredOrChangedRates()
+    {
+        var (db, pricingEngine, sessionRepo, deviceRepo, cmdRepo, logRepo) = CreateContext();
+        var cmdService = new DeviceCommandService(cmdRepo, deviceRepo, logRepo, sessions: sessionRepo);
+        var vipRate = new SessionRate
+        {
+            Id = Guid.NewGuid(),
+            Name = "VIP",
+            HourlyRate = 120m,
+            IsActive = true
+        };
+        var device = new Device
+        {
+            Id = Guid.NewGuid(),
+            DeviceCode = "PC-QUOTE-01",
+            DisplayName = "Quote Station",
+            RegistrationStatus = "APPROVED",
+            CreatedAt = DateTime.UtcNow,
+            UpdatedAt = DateTime.UtcNow
+        };
+        var admin = new User
+        {
+            Id = Guid.NewGuid(),
+            Username = "quote-admin",
+            PasswordHash = "hash",
+            IsActive = true
+        };
+        db.SessionRates.Add(vipRate);
+        db.Devices.Add(device);
+        db.Users.Add(admin);
+        await db.SaveChangesAsync();
+
+        var quote = await pricingEngine.CalculateSessionPriceAsync("HOURLY", 60, null, 0m, DateTime.UtcNow, default, vipRate.Id);
+        var sessionService = new GamingSessionService(sessionRepo, deviceRepo, pricingEngine, logRepo, cmdService);
+
+        // Tampered quote signature rejected
+        await FluentActions.Invoking(() => sessionService.StartSessionAsync(new Shared.DTOs.StartSessionRequestDto
+        {
+            DeviceId = device.Id,
+            CustomerName = "Quote Tester",
+            PricingType = "HOURLY",
+            RateId = vipRate.Id,
+            DurationMinutes = 60,
+            QuoteReference = quote.QuoteReference + "tampered"
+        }, admin.Id)).Should().ThrowAsync<ArgumentException>().WithMessage("*session quote is invalid*");
+
+        // Duration mismatch against signed quote rejected
+        await FluentActions.Invoking(() => sessionService.StartSessionAsync(new Shared.DTOs.StartSessionRequestDto
+        {
+            DeviceId = device.Id,
+            CustomerName = "Quote Tester",
+            PricingType = "HOURLY",
+            RateId = vipRate.Id,
+            DurationMinutes = 120,
+            QuoteReference = quote.QuoteReference
+        }, admin.Id)).Should().ThrowAsync<GamingCafe.Api.Interfaces.SessionConflictException>().WithMessage("*Refresh the quote*");
+
+        // Expired quote rejected cleanly
+        var expiredQuote = await pricingEngine.CalculateSessionPriceAsync("HOURLY", 60, null, 0m, DateTime.UtcNow.AddMinutes(-15), default, vipRate.Id);
+        await FluentActions.Invoking(() => sessionService.StartSessionAsync(new Shared.DTOs.StartSessionRequestDto
+        {
+            DeviceId = device.Id,
+            CustomerName = "Quote Tester",
+            PricingType = "HOURLY",
+            RateId = vipRate.Id,
+            DurationMinutes = 60,
+            QuoteReference = expiredQuote.QuoteReference
+        }, admin.Id)).Should().ThrowAsync<InvalidOperationException>().WithMessage("*expired*");
+
+        // Valid quote succeeds with backend rate and persists invoice
+        var started = await sessionService.StartSessionAsync(new Shared.DTOs.StartSessionRequestDto
+        {
+            DeviceId = device.Id,
+            CustomerName = "Quote Tester",
+            PricingType = "HOURLY",
+            RateId = vipRate.Id,
+            DurationMinutes = 60,
+            QuoteReference = quote.QuoteReference
+        }, admin.Id);
+        started.TotalAmount.Should().Be(120m);
+        (await sessionRepo.GetInvoicesForSessionAsync(started.Id)).Should().ContainSingle(i => i.TotalAmount == 120m && i.InvoiceStatus == "ISSUED");
+    }
+
+    [Fact]
+    public async Task BillingController_FiltersBySessionIdAndComputesServerPaidAndRemainingBalance()
+    {
+        var (db, _, _, _, _, _) = CreateContext();
+        var device = new Device { Id = Guid.NewGuid(), DeviceCode = "PC-BILL-01", DisplayName = "Billing Rig", RegistrationStatus = "APPROVED" };
+        var sessionA = new GamingSession
+        {
+            Id = Guid.NewGuid(),
+            DeviceId = device.Id,
+            CustomerName = "Billing Player",
+            PricingType = "HOURLY",
+            AppliedRateName = "VIP RTX",
+            AllocatedDurationMinutes = 90,
+            SessionStatus = "ACTIVE",
+            PaymentStatus = "PENDING"
+        };
+        var sessionB = new GamingSession { Id = Guid.NewGuid(), DeviceId = device.Id, CustomerName = "Other Player", SessionStatus = "ACTIVE" };
+        var invoiceA = new SessionInvoice { Id = Guid.NewGuid(), SessionId = sessionA.Id, InvoiceNumber = "INV-BILL-A", TotalAmount = 150m, InvoiceStatus = "ISSUED" };
+        var invoiceB = new SessionInvoice { Id = Guid.NewGuid(), SessionId = sessionB.Id, InvoiceNumber = "INV-BILL-B", TotalAmount = 80m, InvoiceStatus = "ISSUED" };
+        db.Devices.Add(device);
+        db.GamingSessions.AddRange(sessionA, sessionB);
+        db.SessionInvoices.AddRange(invoiceA, invoiceB);
+        await db.SaveChangesAsync();
+
+        var billingService = new BillingService(db);
+        var staffId = Guid.NewGuid();
+        await billingService.ConfirmCashAsync(invoiceA.Id, 60m, "cash-partial-1", staffId, default, allowPartial: true);
+
+        var controller = new GamingCafe.Api.Controllers.BillingController(billingService);
+        var actionResult = await controller.List(offset: 0, limit: 50, sessionId: sessionA.Id);
+        var ok = actionResult.Should().BeOfType<Microsoft.AspNetCore.Mvc.OkObjectResult>().Subject;
+        var json = System.Text.Json.JsonDocument.Parse(System.Text.Json.JsonSerializer.Serialize(ok.Value!));
+        var rows = json.RootElement.EnumerateArray().ToList();
+        rows.Should().ContainSingle();
+        var row = rows[0];
+        row.GetProperty("InvoiceNumber").GetString().Should().Be("INV-BILL-A");
+        row.GetProperty("PaidAmount").GetDecimal().Should().Be(60m);
+        row.GetProperty("RemainingBalance").GetDecimal().Should().Be(90m);
+        row.GetProperty("InvoiceStatus").GetString().Should().Be("PARTIALLY_PAID");
+        row.GetProperty("CustomerName").GetString().Should().Be("Billing Player");
+        row.GetProperty("DeviceCode").GetString().Should().Be("PC-BILL-01");
+        row.GetProperty("AppliedRateName").GetString().Should().Be("VIP RTX");
+    }
 }

@@ -7,15 +7,26 @@ namespace GamingCafe.Api.Services;
 
 public sealed class BillingService(GamingCafeDbContext db)
 {
-    public async Task<List<SessionInvoice>> ListInvoicesAsync(int offset, int limit, CancellationToken ct)
+    public async Task<List<SessionInvoice>> ListInvoicesAsync(int offset, int limit, CancellationToken ct, Guid? sessionId = null)
     {
         if (offset < 0 || limit < 1 || limit > 100) throw new ArgumentException("Invalid pagination.");
-        return await db.SessionInvoices.AsNoTracking().OrderByDescending(x => x.CreatedAtUtc).ThenByDescending(x => x.Id)
+        var query = db.SessionInvoices.AsNoTracking()
+            .Include(x => x.Payments)
+            .Include(x => x.Session)
+                .ThenInclude(s => s!.Device)
+            .AsQueryable();
+        if (sessionId.HasValue)
+            query = query.Where(x => x.SessionId == sessionId.Value);
+        return await query.OrderByDescending(x => x.CreatedAtUtc).ThenByDescending(x => x.Id)
             .Skip(offset).Take(limit).ToListAsync(ct);
     }
 
     public Task<SessionInvoice?> GetInvoiceAsync(Guid id, CancellationToken ct) =>
-        db.SessionInvoices.AsNoTracking().Include(x => x.Payments).FirstOrDefaultAsync(x => x.Id == id, ct);
+        db.SessionInvoices.AsNoTracking()
+            .Include(x => x.Payments)
+            .Include(x => x.Session)
+                .ThenInclude(s => s!.Device)
+            .FirstOrDefaultAsync(x => x.Id == id, ct);
 
     public async Task<SessionPayment> ConfirmCashAsync(Guid invoiceId, decimal amount, string key, Guid staffId, CancellationToken ct, bool allowPartial = false)
     {

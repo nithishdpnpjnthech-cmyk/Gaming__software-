@@ -1236,18 +1236,71 @@ public interface IPricingEngine
         Guid? packageId = null,
         decimal discountAmount = 0,
         DateTime? calculationTimeUtc = null,
-        CancellationToken ct = default);
+        CancellationToken ct = default,
+        Guid? rateId = null);
+}
+
+internal static class SessionQuoteSigner
+{
+    private static readonly byte[] FallbackKey = RandomNumberGenerator.GetBytes(32);
+
+    internal sealed record QuotePayload(
+        string PricingType,
+        Guid? RateId,
+        Guid? PackageId,
+        int DurationMinutes,
+        decimal DiscountAmount,
+        decimal TotalAmount,
+        decimal GstPercentage,
+        long QuotedAtTicks,
+        long ExpiresAtTicks);
+
+    private static byte[] ResolveKey(IConfiguration? configuration)
+    {
+        var secret = configuration?["Jwt:SecretKey"];
+        return !string.IsNullOrWhiteSpace(secret) ? SHA256.HashData(Encoding.UTF8.GetBytes(secret)) : FallbackKey;
+    }
+
+    public static string Sign(QuotePayload payload, IConfiguration? configuration)
+    {
+        var json = JsonSerializer.SerializeToUtf8Bytes(payload);
+        var mac = HMACSHA256.HashData(ResolveKey(configuration), json);
+        return $"GCMS-Q.{Convert.ToBase64String(json)}.{Convert.ToBase64String(mac)}";
+    }
+
+    public static bool TryValidate(string? quoteReference, IConfiguration? configuration, out QuotePayload? payload)
+    {
+        payload = null;
+        if (string.IsNullOrWhiteSpace(quoteReference)) return false;
+        var parts = quoteReference.Split('.', 3);
+        if (parts.Length != 3 || parts[0] != "GCMS-Q") return false;
+        try
+        {
+            var json = Convert.FromBase64String(parts[1]);
+            var mac = Convert.FromBase64String(parts[2]);
+            var expected = HMACSHA256.HashData(ResolveKey(configuration), json);
+            if (!CryptographicOperations.FixedTimeEquals(mac, expected)) return false;
+            payload = JsonSerializer.Deserialize<QuotePayload>(json);
+            return payload is not null;
+        }
+        catch
+        {
+            return false;
+        }
+    }
 }
 
 public class PricingEngine : IPricingEngine
 {
     private readonly ISessionRepository _sessionRepo;
     private readonly ISystemSettingsRepository _settingsRepo;
+    private readonly IConfiguration? _configuration;
 
-    public PricingEngine(ISessionRepository sessionRepo, ISystemSettingsRepository settingsRepo)
+    public PricingEngine(ISessionRepository sessionRepo, ISystemSettingsRepository settingsRepo, IConfiguration? configuration = null)
     {
         _sessionRepo = sessionRepo;
         _settingsRepo = settingsRepo;
+        _configuration = configuration;
     }
 
     public async Task<PriceCalculationResultDto> CalculateSessionPriceAsync(
@@ -1256,7 +1309,8 @@ public class PricingEngine : IPricingEngine
         Guid? packageId = null,
         decimal discountAmount = 0,
         DateTime? calculationTimeUtc = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        Guid? rateId = null)
     {
         if (durationMinutes <= 0)
             throw new ArgumentException("Duration must be greater than zero.", nameof(durationMinutes));
@@ -1273,7 +1327,9 @@ public class PricingEngine : IPricingEngine
         if (taxRate < 0 || taxRate > 100 || decimal.Round(taxRate, 2) != taxRate)
             throw new InvalidOperationException("The GST rate in Settings must be between 0 and 100 with at most two decimal places (billing.tax_percent).");
 
-        var calcTime = calculationTimeUtc ?? DateTime.UtcNow;
+        var calcTime = (calculationTimeUtc ?? DateTime.UtcNow).ToUniversalTime();
+        var expiresAt = calcTime.AddMinutes(5);
+        var taxPolicy = $"Tax inclusive ({taxRate:0.##}%)";
 
         // Convert UTC to Asia/Kolkata (IST = UTC + 5:30)
         TimeZoneInfo istTz;
@@ -1285,7 +1341,7 @@ public class PricingEngine : IPricingEngine
         {
             istTz = TimeZoneInfo.CreateCustomTimeZone("IST", TimeSpan.FromHours(5.5), "India Standard Time", "IST");
         }
-        DateTime localTime = TimeZoneInfo.ConvertTimeFromUtc(calcTime.Kind == DateTimeKind.Utc ? calcTime : calcTime.ToUniversalTime(), istTz);
+        DateTime localTime = TimeZoneInfo.ConvertTimeFromUtc(calcTime, istTz);
 
         if (pricingType.Equals("PACKAGE", StringComparison.OrdinalIgnoreCase) && packageId.HasValue)
         {
@@ -1294,23 +1350,31 @@ public class PricingEngine : IPricingEngine
             {
                 decimal pkgBase = package.Price;
                 decimal pkgDiscount = Math.Min(discountAmount, pkgBase);
-                decimal pkgTotal = Math.Max(0, pkgBase - pkgDiscount);
+                decimal pkgTotal = Math.Round(Math.Max(0, pkgBase - pkgDiscount), 2);
                 decimal tax = Math.Round(pkgTotal * taxRate / (100m + taxRate), 2);
 
                 return new PriceCalculationResultDto
                 {
                     BaseAmount = pkgBase,
                     DiscountAmount = pkgDiscount,
+                    AdditionalCharges = 0m,
                     TaxAmount = tax,
-                    TotalAmount = Math.Round(pkgTotal, 2),
+                    TotalAmount = pkgTotal,
                     Currency = "INR",
                     RateTypeApplied = "PACKAGE",
                     DurationMinutes = package.DurationMinutes,
                     PackageId = package.Id,
                     PackageName = package.Name,
                     AppliedRateName = $"Package: {package.Name}",
+                    RateDescription = package.Description,
                     AppliedHourlyRate = package.DurationMinutes > 0 ? Math.Round(package.Price / (package.DurationMinutes / 60.0m), 2) : package.Price,
-                    GstPercentage = taxRate
+                    GstPercentage = taxRate,
+                    TaxPolicy = taxPolicy,
+                    QuotedAtUtc = calcTime,
+                    QuoteExpiresAtUtc = expiresAt,
+                    QuoteReference = SessionQuoteSigner.Sign(
+                        new("PACKAGE", null, package.Id, package.DurationMinutes, pkgDiscount, pkgTotal, taxRate, calcTime.Ticks, expiresAt.Ticks),
+                        _configuration)
                 };
             }
             throw new InvalidOperationException("The selected package is unavailable.");
@@ -1318,10 +1382,15 @@ public class PricingEngine : IPricingEngine
 
         if (!pricingType.Equals("HOURLY", StringComparison.OrdinalIgnoreCase))
             throw new ArgumentException("A valid pricing type and package are required.", nameof(pricingType));
+        if (durationMinutes > 720)
+            throw new ArgumentException("Hourly session duration cannot exceed 720 minutes.", nameof(durationMinutes));
 
         // Standard, Peak, or Weekend Hourly Pricing
-        var rate = await _sessionRepo.GetDefaultRateAsync(ct);
-        if (rate == null) throw new InvalidOperationException("No default hourly rate is configured.");
+        var rate = rateId.HasValue
+            ? await _sessionRepo.GetRateByIdAsync(rateId.Value, ct)
+            : await _sessionRepo.GetDefaultRateAsync(ct);
+        if (rate == null || !rate.IsActive)
+            throw new InvalidOperationException(rateId.HasValue ? "The selected pricing rate is unavailable." : "No default hourly rate is configured.");
         decimal hourlyRate = rate.HourlyRate;
         string rateName = rate.Name;
         string rateType = "STANDARD";
@@ -1329,13 +1398,13 @@ public class PricingEngine : IPricingEngine
         // Check weekend
         if (localTime.DayOfWeek == DayOfWeek.Saturday || localTime.DayOfWeek == DayOfWeek.Sunday)
         {
-            if (rate?.WeekendRate.HasValue == true && rate.WeekendRate.Value > 0)
+            if (rate.WeekendRate.HasValue && rate.WeekendRate.Value > 0)
             {
                 hourlyRate = rate.WeekendRate.Value;
                 rateType = "WEEKEND";
             }
         }
-        else if (rate?.PeakRate.HasValue == true && rate.PeakRate.Value > 0)
+        else if (rate.PeakRate.HasValue && rate.PeakRate.Value > 0)
         {
             int currentHour = localTime.Hour;
             int peakStart = rate.PeakStartHour ?? 18;
@@ -1351,22 +1420,30 @@ public class PricingEngine : IPricingEngine
         decimal hours = (decimal)durationMinutes / 60.0m;
         decimal baseAmount = Math.Round(hours * hourlyRate, 2);
         decimal appliedDiscount = Math.Min(discountAmount, baseAmount);
-        decimal finalTotal = Math.Max(0, baseAmount - appliedDiscount);
+        decimal finalTotal = Math.Round(Math.Max(0, baseAmount - appliedDiscount), 2);
         decimal gstTax = Math.Round(finalTotal * taxRate / (100m + taxRate), 2);
 
         return new PriceCalculationResultDto
         {
             BaseAmount = baseAmount,
             DiscountAmount = appliedDiscount,
+            AdditionalCharges = 0m,
             TaxAmount = gstTax,
-            TotalAmount = Math.Round(finalTotal, 2),
+            TotalAmount = finalTotal,
             Currency = "INR",
             RateTypeApplied = rateType,
             DurationMinutes = durationMinutes,
-            RateId = rate?.Id,
+            RateId = rate.Id,
             AppliedRateName = rateName,
+            RateDescription = rate.Description,
             AppliedHourlyRate = hourlyRate,
-            GstPercentage = taxRate
+            GstPercentage = taxRate,
+            TaxPolicy = taxPolicy,
+            QuotedAtUtc = calcTime,
+            QuoteExpiresAtUtc = expiresAt,
+            QuoteReference = SessionQuoteSigner.Sign(
+                new("HOURLY", rate.Id, null, durationMinutes, appliedDiscount, finalTotal, taxRate, calcTime.Ticks, expiresAt.Ticks),
+                _configuration)
         };
     }
 }
@@ -1388,7 +1465,7 @@ public interface IGamingSessionService
     Task<List<SessionPackageDto>> GetPackagesAsync(CancellationToken ct = default);
     Task<List<SessionRateDto>> GetRatesAsync(CancellationToken ct = default);
     Task<List<SessionEventDto>> GetSessionEventsAsync(Guid sessionId, CancellationToken ct = default);
-    Task<PriceCalculationResultDto> CalculatePriceAsync(string pricingType, int durationMinutes, Guid? packageId = null, decimal discount = 0, CancellationToken ct = default);
+    Task<PriceCalculationResultDto> CalculatePriceAsync(string pricingType, int durationMinutes, Guid? packageId = null, decimal discount = 0, CancellationToken ct = default, Guid? rateId = null);
 
     // Extension Requests
     Task<SessionExtensionRequestDto> RequestExtensionAsync(Guid sessionId, int additionalMinutes, CancellationToken ct = default);
@@ -1407,6 +1484,7 @@ public class GamingSessionService : IGamingSessionService
     private readonly IHubContext<AgentHub>? _hubContext;
     private readonly ILogger<GamingSessionService>? _logger;
     private readonly SessionPostCommitActions _postCommit;
+    private readonly IConfiguration? _configuration;
 
     public GamingSessionService(
         ISessionRepository sessionRepo,
@@ -1416,7 +1494,8 @@ public class GamingSessionService : IGamingSessionService
         IDeviceCommandService cmdService,
         IHubContext<AgentHub>? hubContext = null,
         ILogger<GamingSessionService>? logger = null,
-        SessionPostCommitActions? postCommit = null)
+        SessionPostCommitActions? postCommit = null,
+        IConfiguration? configuration = null)
     {
         _sessionRepo = sessionRepo;
         _deviceRepo = deviceRepo;
@@ -1425,6 +1504,7 @@ public class GamingSessionService : IGamingSessionService
         _hubContext = hubContext;
         _logger = logger;
         _postCommit = postCommit ?? new SessionPostCommitActions();
+        _configuration = configuration;
     }
 
     public async Task<GamingSessionDto> StartSessionAsync(StartSessionRequestDto request, Guid adminUserId, CancellationToken ct = default)
@@ -1461,7 +1541,28 @@ public class GamingSessionService : IGamingSessionService
             throw new ArgumentException("Select a supported payment method.");
 
         var pricing = await _pricingEngine.CalculateSessionPriceAsync(
-            request.PricingType, request.DurationMinutes, request.PackageId, request.DiscountAmount, DateTime.UtcNow, ct);
+            request.PricingType, request.DurationMinutes, request.PackageId, request.DiscountAmount, DateTime.UtcNow, ct, request.RateId);
+
+        if (!string.IsNullOrWhiteSpace(request.QuoteReference))
+        {
+            if (!SessionQuoteSigner.TryValidate(request.QuoteReference, _configuration, out var quoted) || quoted is null)
+                throw new ArgumentException("The session quote is invalid. Generate a new quote before starting.");
+            if (quoted.ExpiresAtTicks <= DateTime.UtcNow.Ticks)
+                throw new SessionConflictException("The session quote has expired. Generate a fresh quote before starting.");
+            var requestedType = request.PricingType.Trim().ToUpperInvariant();
+            if (!string.Equals(quoted.PricingType, requestedType, StringComparison.OrdinalIgnoreCase) ||
+                quoted.PackageId != request.PackageId ||
+                (request.RateId.HasValue && quoted.RateId != request.RateId) ||
+                quoted.DurationMinutes != pricing.DurationMinutes ||
+                quoted.DiscountAmount != pricing.DiscountAmount)
+            {
+                throw new SessionConflictException("Session selections changed after the quote was generated. Refresh the quote before starting.");
+            }
+            if (quoted.TotalAmount != pricing.TotalAmount || quoted.GstPercentage != pricing.GstPercentage)
+            {
+                throw new SessionConflictException("Configured pricing or tax changed since the quote was generated. Refresh the quote before starting.");
+            }
+        }
 
         int durationMinutes = pricing.DurationMinutes;
         if (durationMinutes < 1 || durationMinutes > int.MaxValue / 60)
@@ -2026,8 +2127,8 @@ public class GamingSessionService : IGamingSessionService
         }).ToList();
     }
 
-    public async Task<PriceCalculationResultDto> CalculatePriceAsync(string pricingType, int durationMinutes, Guid? packageId = null, decimal discount = 0, CancellationToken ct = default)
-        => await _pricingEngine.CalculateSessionPriceAsync(pricingType, durationMinutes, packageId, discount, DateTime.UtcNow, ct);
+    public async Task<PriceCalculationResultDto> CalculatePriceAsync(string pricingType, int durationMinutes, Guid? packageId = null, decimal discount = 0, CancellationToken ct = default, Guid? rateId = null)
+        => await _pricingEngine.CalculateSessionPriceAsync(pricingType, durationMinutes, packageId, discount, DateTime.UtcNow, ct, rateId);
 
     public async Task<SessionExtensionRequestDto> RequestExtensionAsync(Guid sessionId, int additionalMinutes, CancellationToken ct = default)
     {
@@ -2225,12 +2326,14 @@ public class GamingSessionService : IGamingSessionService
         {
             Id = r.Id,
             Name = r.Name,
+            Description = r.Description,
             HourlyRate = r.HourlyRate,
             WeekendRate = r.WeekendRate,
             PeakRate = r.PeakRate,
             PeakStartHour = r.PeakStartHour,
             PeakEndHour = r.PeakEndHour,
-            IsActive = r.IsActive
+            IsActive = r.IsActive,
+            IsDefault = r.IsDefault
         }).ToList();
     }
 
