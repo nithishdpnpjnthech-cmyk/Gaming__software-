@@ -55,12 +55,14 @@ public class BillingServiceTests
         fail.PaymentStatus.Should().Be("FAILED");
         (await db.SessionInvoices.FindAsync(invoice.Id))!.InvoiceStatus.Should().Be("ISSUED");
 
-        var part1 = await service.ConfirmCashAsync(invoice.Id, 40m, "part-1", staff, default, allowPartial: true);
+        var part1 = await service.ConfirmCashAsync(invoice.Id, 40m, "part-1", staff, default, allowPartial: true, reference: "CASH-PART-1");
         part1.PaymentStatus.Should().Be("PAID");
+        part1.PaymentReference.Should().Be("CASH-PART-1");
         (await db.SessionInvoices.FindAsync(invoice.Id))!.InvoiceStatus.Should().Be("PARTIALLY_PAID");
 
-        var part2 = await service.ConfirmCashAsync(invoice.Id, 60m, "part-2", staff, default, allowPartial: true);
+        var part2 = await service.ConfirmCashAsync(invoice.Id, 60m, "part-2", staff, default, allowPartial: true, reference: "CASH-PART-2");
         part2.PaymentStatus.Should().Be("PAID");
+        part2.PaymentReference.Should().Be("CASH-PART-2");
         (await db.SessionInvoices.FindAsync(invoice.Id))!.InvoiceStatus.Should().Be("PAID");
         (await db.NotificationOutbox.CountAsync()).Should().Be(3);
     }

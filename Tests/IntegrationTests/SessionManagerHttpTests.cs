@@ -332,38 +332,47 @@ public sealed class SessionManagerHttpTests(WebApplicationFactory<Program> facto
         Assert.Equal(180m, inv.GetProperty("remainingBalance").GetDecimal());
         Assert.Equal(customer.Name, inv.GetProperty("customerName").GetString());
 
-        // Partial cash confirmation with idempotency protection
+        // Partial cash confirmation with idempotency protection and receipt reference persistence
         var partialKey = Guid.NewGuid().ToString("N");
         using var partialRes = await client.PostAsJsonAsync($"/api/billing/invoices/{invoiceId}/cash-confirmations",
-            new { amount = 80m, idempotencyKey = partialKey, allowPartial = true });
+            new { amount = 80m, idempotencyKey = partialKey, allowPartial = true, reference = "CASH-PART-01" });
         partialRes.EnsureSuccessStatusCode();
+        var partialJson = await partialRes.Content.ReadFromJsonAsync<System.Text.Json.JsonElement>();
+        Assert.Equal("CASH-PART-01", partialJson.GetProperty("paymentReference").GetString());
 
         // Duplicate idempotency key does not double-credit
         using var dupPartialRes = await client.PostAsJsonAsync($"/api/billing/invoices/{invoiceId}/cash-confirmations",
-            new { amount = 80m, idempotencyKey = partialKey, allowPartial = true });
+            new { amount = 80m, idempotencyKey = partialKey, allowPartial = true, reference = "CASH-PART-01" });
         dupPartialRes.EnsureSuccessStatusCode();
+        var dupJson = await dupPartialRes.Content.ReadFromJsonAsync<System.Text.Json.JsonElement>();
+        Assert.Equal(partialJson.GetProperty("id").GetGuid(), dupJson.GetProperty("id").GetGuid());
 
         var afterPartial = await client.GetFromJsonAsync<System.Text.Json.JsonElement>($"/api/billing/invoices/{invoiceId}");
         Assert.Equal("PARTIALLY_PAID", afterPartial.GetProperty("invoiceStatus").GetString());
         Assert.Equal(80m, afterPartial.GetProperty("paidAmount").GetDecimal());
         Assert.Equal(100m, afterPartial.GetProperty("remainingBalance").GetDecimal());
+        Assert.Equal(1, (await db.SessionPayments.AsNoTracking().CountAsync(p => p.InvoiceId == invoiceId && p.PaymentStatus == "PAID")));
 
         // Final remaining payment marks invoice and session PAID
         using var finalRes = await client.PostAsJsonAsync($"/api/billing/invoices/{invoiceId}/cash-confirmations",
-            new { amount = 100m, idempotencyKey = Guid.NewGuid().ToString("N"), allowPartial = false });
+            new { amount = 100m, idempotencyKey = Guid.NewGuid().ToString("N"), allowPartial = false, reference = "CASH-FINAL-02" });
         finalRes.EnsureSuccessStatusCode();
 
         var afterFinal = await client.GetFromJsonAsync<System.Text.Json.JsonElement>($"/api/billing/invoices/{invoiceId}");
         Assert.Equal("PAID", afterFinal.GetProperty("invoiceStatus").GetString());
         Assert.Equal(180m, afterFinal.GetProperty("paidAmount").GetDecimal());
         Assert.Equal(0m, afterFinal.GetProperty("remainingBalance").GetDecimal());
+        Assert.Equal(18m, afterFinal.GetProperty("taxPercentageSnapshot").GetDecimal());
 
-        // Payment history endpoint returns persisted records with filters & actor metadata
+        // Payment history endpoint returns persisted records with filters, reference & actor metadata
         var payments = await client.GetFromJsonAsync<System.Text.Json.JsonElement[]>($"/api/billing/invoices/payments?sessionId={started.Id}&status=PAID");
         Assert.NotNull(payments);
         Assert.Equal(2, payments!.Length);
-        Assert.Contains(payments, p => p.GetProperty("amount").GetDecimal() == 80m && p.GetProperty("invoiceNumber").GetString() != null);
-        Assert.Contains(payments, p => p.GetProperty("amount").GetDecimal() == 100m);
+        Assert.Contains(payments, p => p.GetProperty("amount").GetDecimal() == 80m && p.GetProperty("paymentReference").GetString() == "CASH-PART-01" && p.GetProperty("invoiceNumber").GetString() != null);
+        Assert.Contains(payments, p => p.GetProperty("amount").GetDecimal() == 100m && p.GetProperty("paymentReference").GetString() == "CASH-FINAL-02");
+        var persistedPayments = await db.SessionPayments.AsNoTracking().Where(p => p.InvoiceId == invoiceId).ToListAsync();
+        Assert.Equal(2, persistedPayments.Count);
+        Assert.Equal(180m, persistedPayments.Sum(p => p.Amount));
     }
 
     [Fact]

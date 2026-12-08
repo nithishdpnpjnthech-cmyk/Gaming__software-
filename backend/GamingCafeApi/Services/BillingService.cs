@@ -124,11 +124,14 @@ public sealed class BillingService(GamingCafeDbContext db)
             .Skip(offset).Take(limit).ToListAsync(ct);
     }
 
-    public async Task<SessionPayment> ConfirmCashAsync(Guid invoiceId, decimal amount, string key, Guid staffId, CancellationToken ct, bool allowPartial = false)
+    public async Task<SessionPayment> ConfirmCashAsync(Guid invoiceId, decimal amount, string key, Guid staffId, CancellationToken ct, bool allowPartial = false, string? reference = null)
     {
         if (staffId == Guid.Empty || amount <= 0 || decimal.Round(amount, 2) != amount ||
             string.IsNullOrWhiteSpace(key) || key.Length > 128)
             throw new ArgumentException("A staff identity, positive amount with at most two decimals and idempotency key are required.");
+
+        var cleanRef = string.IsNullOrWhiteSpace(reference) ? null : reference.Trim();
+        var boundedRef = cleanRef != null && cleanRef.Length > 100 ? cleanRef[..100] : cleanRef;
 
         var existing = await db.SessionPayments.AsNoTracking().FirstOrDefaultAsync(x => x.IdempotencyKey == key, ct);
         if (existing != null)
@@ -166,6 +169,7 @@ public sealed class BillingService(GamingCafeDbContext db)
             Amount = amount,
             Currency = invoice.Currency,
             PaymentMethod = "CASH",
+            PaymentReference = boundedRef,
             PaymentStatus = "PAID",
             IdempotencyKey = key,
             RecordedByUserId = staffId,
@@ -188,7 +192,7 @@ public sealed class BillingService(GamingCafeDbContext db)
             Action = isFullPayment ? "CASH_PAYMENT_CONFIRMED" : "PARTIAL_CASH_PAYMENT_CONFIRMED",
             TargetType = "SessionInvoice",
             TargetId = invoice.Id,
-            Details = JsonSerializer.Serialize(new { paymentId = payment.Id, amount, currency = invoice.Currency, invoiceStatus = invoice.InvoiceStatus, idempotencyKey = key }),
+            Details = JsonSerializer.Serialize(new { paymentId = payment.Id, amount, currency = invoice.Currency, invoiceStatus = invoice.InvoiceStatus, idempotencyKey = key, reference = boundedRef }),
             OccurredAt = now
         });
         db.NotificationOutbox.Add(new NotificationOutbox

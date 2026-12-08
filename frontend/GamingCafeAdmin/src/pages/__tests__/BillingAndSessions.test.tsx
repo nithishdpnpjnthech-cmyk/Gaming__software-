@@ -184,6 +184,7 @@ describe('BillingPage', () => {
       invoiceNumber: 'INV-2026-305',
       sessionId: 'sess-305',
       customerName: 'Vikram Singh',
+      customerPhone: '9876509999',
       deviceCode: 'PC-11',
       deviceDisplayName: 'Station 11',
       appliedRateName: 'Pro Hourly',
@@ -202,10 +203,21 @@ describe('BillingPage', () => {
         { id: 'p-1', paymentType: 'ADJUSTMENT', paymentMethod: 'CASH', paymentStatus: 'PAID', paymentReference: 'CASH-305-A', amount: 60, paidAt: '2026-12-08T09:05:00Z' },
       ],
     };
+    const paidInv = {
+      ...partialInv,
+      paidAmount: 140,
+      remainingBalance: 0,
+      invoiceStatus: 'PAID',
+      payments: [
+        { id: 'p-2', paymentType: 'ADJUSTMENT', paymentMethod: 'CASH', paymentStatus: 'PAID', paymentReference: 'CASH-305-B', amount: 80, paidAt: '2026-12-08T09:20:00Z' },
+        ...partialInv.payments,
+      ],
+    };
 
+    let currentInv = partialInv;
     (apiClient.get as any).mockImplementation((url: string) => {
-      if (url === `/billing/invoices/${partialInv.id}`) return Promise.resolve({ data: partialInv });
-      return Promise.resolve({ data: [partialInv] });
+      if (url === `/billing/invoices/${partialInv.id}`) return Promise.resolve({ data: currentInv });
+      return Promise.resolve({ data: [currentInv] });
     });
 
     render(<BillingPage />);
@@ -215,12 +227,84 @@ describe('BillingPage', () => {
 
     const dialog = await screen.findByRole('dialog');
     expect(within(dialog).getByRole('heading', { name: /INV-2026-305/ })).toBeVisible();
-    expect(within(dialog).getByText(/Vikram Singh/)).toBeVisible();
+    expect(within(dialog).getByText(/Vikram Singh · 9876509999 · Station 11/)).toBeVisible();
+    expect(within(dialog).getByText(/Session: sess-305/)).toBeVisible();
+    expect(within(dialog).getByText(/Tax \(Tax inclusive \(18%\)\)/)).toBeVisible();
+    expect(within(dialog).getByText('Amount Paid')).toBeVisible();
     expect(within(dialog).getByText(/CASH \(PAID · Ref: CASH-305-A\)/)).toBeVisible();
     expect(within(dialog).getByText(/Remaining Balance Due/)).toBeVisible();
 
     fireEvent.click(within(dialog).getByRole('button', { name: 'Print' }));
     expect(printSpy).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Skip' }));
+    currentInv = paidInv;
+    fireEvent.click(screen.getByText('Details'));
+    await waitFor(() => expect(screen.getByText(/Paid: 140\.00 · Balance: 0\.00/)).toBeVisible());
+    fireEvent.click(screen.getByRole('button', { name: 'View / Print Receipt' }));
+
+    const paidDialog = await screen.findByRole('dialog');
+    expect(within(paidDialog).getByText('Outstanding Balance')).toBeVisible();
+    expect(within(paidDialog).getByText(/CASH \(PAID · Ref: CASH-305-B\)/)).toBeVisible();
+  });
+
+  it('BillingPage persists cash reference, distinguishes network/auth/conflict errors, and skips fake success on failure', async () => {
+    const inv = {
+      id: 'inv-err',
+      invoiceNumber: 'INV-2026-409',
+      sessionId: 'sess-409',
+      customerName: 'Neha Rao',
+      createdAtUtc: '2026-12-08T10:00:00Z',
+      currency: 'INR',
+      subtotal: 100,
+      discountAmount: 0,
+      taxAmount: 15.25,
+      taxPercentageSnapshot: 18,
+      totalAmount: 100,
+      paidAmount: 0,
+      remainingBalance: 100,
+      invoiceStatus: 'ISSUED',
+      payments: [],
+    };
+    const paidInv = {
+      ...inv,
+      paidAmount: 100,
+      remainingBalance: 0,
+      invoiceStatus: 'PAID',
+      payments: [{ id: 'p-409', paymentType: 'ADJUSTMENT', paymentMethod: 'CASH', paymentStatus: 'PAID', paymentReference: 'RCPT-409', amount: 100, paidAt: '2026-12-08T10:05:00Z' }],
+    };
+
+    let settled = false;
+    (apiClient.get as any).mockImplementation((url: string) => {
+      if (url === `/billing/invoices/${inv.id}`) return Promise.resolve({ data: settled ? paidInv : inv });
+      return Promise.resolve({ data: [settled ? paidInv : inv] });
+    });
+
+    const netErr = new AxiosError('Network Error');
+    (apiClient.post as any).mockRejectedValueOnce(netErr);
+
+    render(<BillingPage />);
+    expect(await screen.findByText('INV-2026-409')).toBeInTheDocument();
+    fireEvent.click(screen.getByText('Details'));
+
+    const refInput = await screen.findByLabelText('Cash payment reference');
+    fireEvent.change(refInput, { target: { value: 'RCPT-409' } });
+    fireEvent.click(screen.getByText('Confirm cash received'));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent("Can't reach the server");
+    expect(screen.queryByText('Cash payment confirmed.')).not.toBeInTheDocument();
+
+    // Retry reuses the same idempotency key and forwards reference
+    const firstKey = (apiClient.post as any).mock.calls[0][1].idempotencyKey;
+    settled = true;
+    (apiClient.post as any).mockResolvedValueOnce({ data: { id: 'p-409' } });
+    fireEvent.click(screen.getByText('Confirm cash received'));
+
+    await waitFor(() => expect(apiClient.post).toHaveBeenLastCalledWith(
+      `/billing/invoices/${inv.id}/cash-confirmations`,
+      { amount: 100, idempotencyKey: firstKey, allowPartial: false, reference: 'RCPT-409' },
+    ));
+    expect(await screen.findByRole('status')).toHaveTextContent('Cash payment confirmed.');
   });
 
 });

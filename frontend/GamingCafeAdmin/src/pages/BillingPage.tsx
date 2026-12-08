@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { apiClient } from '../services/api';
+import { readApiError } from '../services/api-error';
 import { useAuth } from '../contexts/AuthContext';
 import { getSignalRConnection, paymentEvents } from '../services/signalr';
 import { ReceiptDialog } from '../../shared-ui/src/ReceiptDialog';
@@ -43,6 +44,7 @@ export const BillingPage: React.FC = () => {
     toUtc?: string;
   }>({});
   const [cashAmountInput, setCashAmountInput] = useState('');
+  const [cashReference, setCashReference] = useState('');
   const [failureReason, setFailureReason] = useState('');
   const [offerCode, setOfferCode] = useState('');
   const [refundReason, setRefundReason] = useState('');
@@ -60,7 +62,7 @@ export const BillingPage: React.FC = () => {
       });
       setInvoices(response.data);
     }
-    catch { setError('Could not load invoices. Please retry.'); }
+    catch (err) { setError(readApiError(err).message || 'Could not load invoices. Please retry.'); }
     finally { setLoading(false); }
   };
   useEffect(() => { void load(); }, [offset, appliedFilters]);
@@ -80,8 +82,8 @@ export const BillingPage: React.FC = () => {
         paymentMethod: paymentMethodFilter || undefined,
       });
       setPayments(rows);
-    } catch {
-      setError('Could not load payment history. Please retry.');
+    } catch (err) {
+      setError(readApiError(err).message || 'Could not load payment history. Please retry.');
     } finally {
       setPaymentsLoading(false);
     }
@@ -115,7 +117,7 @@ export const BillingPage: React.FC = () => {
       const rem = Math.round(resolveInvoiceRemainingBalance(response.data) * 100) / 100;
       setCashAmountInput(rem.toFixed(2));
     }
-    catch { setError('Could not load invoice details.'); }
+    catch (err) { setError(readApiError(err).message || 'Could not load invoice details.'); }
   };
 
   const paid = selected ? resolveInvoicePaidAmount(selected) : 0;
@@ -130,8 +132,9 @@ export const BillingPage: React.FC = () => {
       setOfferCode('');
       setFeedback('Offer code applied.');
       await open(selected.id); await load();
-    } catch (err: any) {
-      setError(err.response?.data?.message || 'Could not apply offer code.');
+      if (view === 'payments') await loadPayments();
+    } catch (err) {
+      setError(readApiError(err).message || 'Could not apply offer code.');
     } finally {
       inFlight.current = false;
       setSaving(false);
@@ -152,17 +155,20 @@ export const BillingPage: React.FC = () => {
     setSaving(true); setError(''); setFeedback('');
     const keyName = `pay:${selected.id}:${amountToPay}`;
     const key = keys.current[keyName] ??= crypto.randomUUID();
+    const cleanRef = cashReference.trim() || undefined;
     try {
       await apiClient.post(`/billing/invoices/${selected.id}/cash-confirmations`, {
         amount: amountToPay,
         idempotencyKey: key,
-        allowPartial: isPartial
+        allowPartial: isPartial,
+        reference: cleanRef,
       });
       delete keys.current[keyName];
+      setCashReference('');
       setFeedback('Cash payment confirmed.');
       await open(selected.id); await load();
       if (view === 'payments') await loadPayments();
-    } catch (err: any) { setError(err.response?.data?.message || 'Cash confirmation failed. Retry uses the same payment key.'); }
+    } catch (err) { setError(`${readApiError(err).message} Retry uses the same payment key.`); }
     finally { inFlight.current = false; setSaving(false); }
   };
 
@@ -183,8 +189,8 @@ export const BillingPage: React.FC = () => {
       setFeedback('Payment failure recorded.');
       await open(selected.id);
       if (view === 'payments') await loadPayments();
-    } catch (err: any) {
-      setError(err.response?.data?.message || 'Could not record payment failure.');
+    } catch (err) {
+      setError(readApiError(err).message || 'Could not record payment failure.');
     } finally {
       inFlight.current = false;
       setSaving(false);
@@ -211,7 +217,7 @@ export const BillingPage: React.FC = () => {
       setFeedback('Cash refund recorded.');
       await open(selected.id); await load();
       if (view === 'payments') await loadPayments();
-    } catch (err: any) { setError(err.response?.data?.message || 'Cash refund confirmation failed. Retry uses the same key.'); }
+    } catch (err) { setError(`${readApiError(err).message} Retry uses the same key.`); }
     finally { inFlight.current = false; setSaving(false); }
   };
 
@@ -227,8 +233,9 @@ export const BillingPage: React.FC = () => {
       setVoidReason('');
       setFeedback('Invoice voided.');
       await open(selected.id); await load();
-    } catch (err: any) {
-      setError(err.response?.data?.message || 'Could not void invoice.');
+      if (view === 'payments') await loadPayments();
+    } catch (err) {
+      setError(readApiError(err).message || 'Could not void invoice.');
     } finally {
       inFlight.current = false;
       setSaving(false);
@@ -428,10 +435,20 @@ export const BillingPage: React.FC = () => {
                 className="w-28 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-sm text-white"
               />
             </label>
+            <input
+              type="text"
+              aria-label="Cash payment reference"
+              value={cashReference}
+              onChange={(e) => setCashReference(e.target.value)}
+              placeholder="Receipt / note ref (optional)"
+              className="w-44 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-sm text-white"
+            />
             <button disabled={saving || balance <= 0} onClick={() => void confirmCash()} className="px-4 py-2 bg-emerald-700 rounded-lg disabled:opacity-50">{saving ? 'Recording…' : 'Confirm cash received'}</button>
             <button disabled={saving || balance <= 0} onClick={() => void recordFailure()} className="px-4 py-2 bg-rose-800 rounded-lg disabled:opacity-50">Record payment failure</button>
           </div>
-          <p className="text-xs text-slate-400">{PREPAID_WALLET_STATUS.label}: {PREPAID_WALLET_STATUS.detail}</p>
+          <p className="text-xs text-slate-400">
+            {PREPAID_WALLET_STATUS.label}: {PREPAID_WALLET_STATUS.detail} UPI, Card & Split settlement are also disabled until backend settlement endpoints are implemented.
+          </p>
         </div>
       )}
       {canRefund && ['PAID', 'PARTIALLY_PAID'].includes(selected.invoiceStatus) && selected.payments?.every(p => p.paymentMethod === 'CASH') && (

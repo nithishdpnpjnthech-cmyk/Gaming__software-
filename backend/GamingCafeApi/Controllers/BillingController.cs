@@ -84,7 +84,7 @@ public sealed class BillingController(BillingService billing) : ControllerBase
     public async Task<IActionResult> ConfirmCash(Guid id, CashConfirmation request, CancellationToken ct)
     {
         if (!Guid.TryParse(User.FindFirstValue(ClaimTypes.NameIdentifier), out var staffId) || staffId == Guid.Empty) return Forbid();
-        try { var payment = await billing.ConfirmCashAsync(id, request.Amount, request.IdempotencyKey, staffId, ct, request.AllowPartial); return Ok(new { payment.Id, payment.InvoiceId, payment.Amount, payment.Currency, payment.PaymentStatus, payment.PaidAt }); }
+        try { var payment = await billing.ConfirmCashAsync(id, request.Amount, request.IdempotencyKey, staffId, ct, request.AllowPartial, request.Reference); return Ok(new { payment.Id, payment.InvoiceId, payment.Amount, payment.Currency, payment.PaymentStatus, payment.PaymentReference, payment.PaidAt }); }
         catch (ArgumentException ex) { return BadRequest(new { message = ex.Message }); }
         catch (KeyNotFoundException) { return NotFound(); }
         catch (InvalidOperationException ex) { return Conflict(new { message = ex.Message }); }

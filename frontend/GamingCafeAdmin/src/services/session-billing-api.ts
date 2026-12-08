@@ -132,6 +132,7 @@ export function toInvoiceReceipt(invoice: InvoiceDetail): Receipt {
   const settledPayments = (invoice.payments ?? []).filter(
     p => p.paymentStatus === 'PAID' || p.paymentStatus === 'REFUNDED',
   );
+  const paidAmount = resolveInvoicePaidAmount(invoice);
   const remaining = resolveInvoiceRemainingBalance(invoice);
   const planLabel = [
     invoice.appliedRateName ?? invoice.packageName ?? invoice.pricingType ?? 'Gaming session',
@@ -143,21 +144,24 @@ export function toInvoiceReceipt(invoice: InvoiceDetail): Receipt {
       ? `${p.paymentMethod} (${p.paymentStatus} · Ref: ${p.paymentReference})`
       : `${p.paymentMethod} (${p.paymentStatus})`,
     amount: p.amount,
+    paidAt: p.paidAt ? Date.parse(p.paidAt) : undefined,
   }));
-
-  if (remaining > 0) {
-    paymentLines.push({ method: 'Remaining Balance Due', amount: remaining });
-  }
 
   return {
     id: invoice.invoiceNumber,
     name: invoice.customerName ?? 'Guest',
+    phone: invoice.customerPhone ?? undefined,
+    sessionId: invoice.sessionId,
     station: invoice.deviceDisplayName ?? invoice.deviceCode ?? undefined,
     lines: [{ label: planLabel, amount: Number(invoice.subtotal) }],
     subtotal: Number(invoice.subtotal),
     discount: Number(invoice.discountAmount),
     tax: Number(invoice.taxAmount),
+    taxPolicy: invoice.taxPercentageSnapshot != null ? `Tax inclusive (${invoice.taxPercentageSnapshot}%)` : undefined,
     total: Number(invoice.totalAmount),
+    paidAmount,
+    remainingBalance: remaining,
+    invoiceStatus: invoice.invoiceStatus,
     payments: paymentLines,
     time: settledPayments[0]?.paidAt ? Date.parse(settledPayments[0].paidAt) : Date.parse(invoice.createdAtUtc),
   };
@@ -252,7 +256,7 @@ export async function getInvoice(invoiceId: string, signal?: AbortSignal): Promi
 
 export async function confirmCashPayment(
   invoiceId: string,
-  payload: { amount?: number; allowPartial?: boolean; idempotencyKey: string; notes?: string },
+  payload: { amount?: number; allowPartial?: boolean; idempotencyKey: string; reference?: string; notes?: string },
 ): Promise<InvoiceDetail> {
   const { data } = await apiClient.post<InvoiceDetail>(`/billing/invoices/${invoiceId}/cash-confirmations`, payload);
   return data;

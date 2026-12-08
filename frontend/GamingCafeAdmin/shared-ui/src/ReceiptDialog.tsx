@@ -6,12 +6,18 @@ import "./receipt.css";
 export interface Receipt {
   id: string;
   name: string;
+  phone?: string;
+  sessionId?: string;
   lines: { label: string; amount: number }[];
   subtotal: number;
   tax: number;
+  taxPolicy?: string;
   discount: number;
   total: number;
-  payments: { method: string; amount: number }[];
+  paidAmount?: number;
+  remainingBalance?: number;
+  invoiceStatus?: string;
+  payments: { method: string; amount: number; paidAt?: number }[];
   time: number;
   station?: string;
 }
@@ -19,18 +25,23 @@ function download(receipt: Receipt, business: string) {
   const asText = (n: number) => "INR " + n.toFixed(2);
   const lines = [
     business,
-    receipt.id,
+    receipt.id + (receipt.invoiceStatus ? " [" + receipt.invoiceStatus + "]" : ""),
     new Date(receipt.time).toLocaleString("en-IN"),
-    "Player: " + receipt.name,
+    "Player: " + receipt.name + (receipt.phone ? " (" + receipt.phone + ")" : ""),
     ...(receipt.station ? ["Station: " + receipt.station] : []),
+    ...(receipt.sessionId ? ["Session: " + receipt.sessionId] : []),
     "",
     ...receipt.lines.map((line) => line.label + "   " + asText(line.amount)),
     "",
     "Subtotal: " + asText(receipt.subtotal),
     "Discount: " + asText(receipt.discount),
-    "Tax: " + asText(receipt.tax),
+    "Tax" + (receipt.taxPolicy ? " (" + receipt.taxPolicy + ")" : "") + ": " + asText(receipt.tax),
     "Total: " + asText(receipt.total),
-    ...receipt.payments.map((p) => p.method + ": " + asText(p.amount)),
+    ...(typeof receipt.paidAmount === "number" ? ["Amount Paid: " + asText(receipt.paidAmount)] : []),
+    ...(typeof receipt.remainingBalance === "number"
+      ? [(receipt.remainingBalance > 0 ? "Remaining Balance Due: " : "Outstanding Balance: ") + asText(receipt.remainingBalance)]
+      : []),
+    ...receipt.payments.map((p) => (p.amount < 0 ? "Refund - " : "") + p.method + ": " + asText(Math.abs(p.amount))),
   ];
   const escape = (value: string) =>
     value
@@ -116,12 +127,15 @@ export function ReceiptDialog({
         <BrandLogo showText />
         <h2>{business}</h2>
         <p>
-          {receipt.id} · {new Date(receipt.time).toLocaleString("en-IN")}
+          {receipt.id}
+          {receipt.invoiceStatus ? ` · ${receipt.invoiceStatus}` : ""} · {new Date(receipt.time).toLocaleString("en-IN")}
         </p>
         <p>
           {receipt.name}
+          {receipt.phone ? " · " + receipt.phone : ""}
           {receipt.station ? " · " + receipt.station : ""}
         </p>
+        {receipt.sessionId && <p>Session: {receipt.sessionId}</p>}
         {receipt.lines.map((line, i) => (
           <div className="row spread" key={i}>
             <span>{line.label}</span>
@@ -131,19 +145,32 @@ export function ReceiptDialog({
         {[
           ["Subtotal", receipt.subtotal],
           ["Discount", receipt.discount],
-          ["Tax", receipt.tax],
+          [receipt.taxPolicy ? `Tax (${receipt.taxPolicy})` : "Tax", receipt.tax],
           ["Total", receipt.total],
         ].map(([label, amount]) => (
-          <div className="row spread" key={label}>
+          <div className="row spread" key={String(label)}>
             <strong>{label}</strong>
             <span>{money(Number(amount))}</span>
           </div>
         ))}
+        {typeof receipt.paidAmount === "number" && (
+          <div className="row spread">
+            <strong>Amount Paid</strong>
+            <span>{money(receipt.paidAmount)}</span>
+          </div>
+        )}
+        {typeof receipt.remainingBalance === "number" && (
+          <div className="row spread">
+            <strong>{receipt.remainingBalance > 0 ? "Remaining Balance Due" : "Outstanding Balance"}</strong>
+            <span>{money(receipt.remainingBalance)}</span>
+          </div>
+        )}
         {receipt.payments.map((payment, i) => (
           <div className="row spread" key={i}>
             <span>
               {payment.amount < 0 ? "Refund · " : ""}
               {payment.method}
+              {payment.paidAt ? ` · ${new Date(payment.paidAt).toLocaleString("en-IN")}` : ""}
             </span>
             <span>{money(Math.abs(payment.amount))}</span>
           </div>

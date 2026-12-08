@@ -872,6 +872,9 @@ export const SessionsPage: React.FC = () => {
                     <option value="POSTPAID">Postpaid Invoice (ISSUED)</option>
                     <option value="CASH_NOW">Collect Cash After Start</option>
                     <option value="WALLET" disabled>{PREPAID_WALLET_STATUS.label}</option>
+                    <option value="UPI" disabled>UPI (Unavailable)</option>
+                    <option value="CARD" disabled>Card (Unavailable)</option>
+                    <option value="SPLIT" disabled>Split Payment (Unavailable)</option>
                   </select>
                 </div>
               </div>
@@ -1130,7 +1133,8 @@ export const SessionsPage: React.FC = () => {
                               amount: parsed,
                               allowPartial: parsed < remainingBalance,
                               idempotencyKey,
-                              notes: cashNotes || undefined,
+                              reference: cashNotes.trim() || undefined,
+                              notes: cashNotes.trim() || undefined,
                             });
                             delete cashAttemptKeys.current[keyName];
                             const refreshed = typeof (res as InvoiceDetail | undefined)?.invoiceNumber === 'string'
