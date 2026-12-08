@@ -343,6 +343,101 @@ public sealed class SessionManagerHttpTests(WebApplicationFactory<Program> facto
         Assert.Equal("PAID", afterFinal.GetProperty("invoiceStatus").GetString());
         Assert.Equal(180m, afterFinal.GetProperty("paidAmount").GetDecimal());
         Assert.Equal(0m, afterFinal.GetProperty("remainingBalance").GetDecimal());
+
+        // Payment history endpoint returns persisted records with filters & actor metadata
+        var payments = await client.GetFromJsonAsync<System.Text.Json.JsonElement[]>($"/api/billing/invoices/payments?sessionId={started.Id}&status=PAID");
+        Assert.NotNull(payments);
+        Assert.Equal(2, payments!.Length);
+        Assert.Contains(payments, p => p.GetProperty("amount").GetDecimal() == 80m && p.GetProperty("invoiceNumber").GetString() != null);
+        Assert.Contains(payments, p => p.GetProperty("amount").GetDecimal() == 100m);
+    }
+
+    [Fact]
+    public async Task BillingWorkflow_ConcurrentPayments_RbacVoidAndRefund_AndCashDrawerReconciliationOverHttp()
+    {
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+        var admin = await IntegrationTestUser.CreateAsync(db);
+        var staff = await IntegrationTestUser.CreateAsync(db);
+        await new SystemSettingsRepository(db).SetSettingValueAsync("billing.tax_percent", "18");
+
+        var customer = new Customer { Id = Guid.NewGuid(), CustomerCode = $"C-{Guid.NewGuid():N}"[..10], Name = "Concurrency Player", IsActive = true };
+        var device = new Device { Id = Guid.NewGuid(), DeviceCode = $"CONC-{Guid.NewGuid():N}"[..10], DisplayName = "Conc Rig", RegistrationStatus = RegistrationStatuses.Approved };
+        db.Customers.Add(customer);
+        db.Devices.Add(device);
+        await db.SaveChangesAsync();
+
+        var tokens = scope.ServiceProvider.GetRequiredService<IJwtTokenService>();
+        using var adminClient = factory.CreateClient();
+        adminClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", tokens.GenerateUserToken(admin, ["ADMIN"], []));
+        using var staffClient = factory.CreateClient();
+        staffClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", tokens.GenerateUserToken(staff, ["STAFF"], []));
+
+        // Ensure open shift exists (Ok(null) returns 204 NoContent when no shift is open)
+        using var currentShiftRes = await adminClient.GetAsync("/api/cash-drawer/current");
+        currentShiftRes.EnsureSuccessStatusCode();
+        var shiftBody = (await currentShiftRes.Content.ReadAsStringAsync()).Trim();
+        if (currentShiftRes.StatusCode == HttpStatusCode.NoContent || string.IsNullOrEmpty(shiftBody) || shiftBody == "null")
+        {
+            using var openRes = await adminClient.PostAsJsonAsync("/api/cash-drawer/shifts/open", new { openingBalance = 500m, notes = "HTTP reconciliation test" });
+            openRes.EnsureSuccessStatusCode();
+        }
+
+        // Start session 1 -> void unpaid invoice (STAFF forbidden -> ADMIN allowed)
+        using var s1Res = await adminClient.PostAsJsonAsync("/api/sessions/start", new StartSessionRequestDto { DeviceId = device.Id, CustomerId = customer.Id, CustomerName = customer.Name, DurationMinutes = 30 });
+        s1Res.EnsureSuccessStatusCode();
+        var s1 = Assert.IsType<GamingSessionDto>(await s1Res.Content.ReadFromJsonAsync<GamingSessionDto>());
+        var inv1List = await adminClient.GetFromJsonAsync<System.Text.Json.JsonElement[]>($"/api/billing/invoices?sessionId={s1.Id}");
+        var inv1Id = inv1List![0].GetProperty("id").GetGuid();
+
+        using var staffVoid = await staffClient.PostAsJsonAsync($"/api/billing/invoices/{inv1Id}/void", new { reason = "Unauthorized" });
+        Assert.Equal(HttpStatusCode.Forbidden, staffVoid.StatusCode);
+
+        using var adminVoid = await adminClient.PostAsJsonAsync($"/api/billing/invoices/{inv1Id}/void", new { reason = "Created on wrong station" });
+        adminVoid.EnsureSuccessStatusCode();
+        var voidedJson = await adminVoid.Content.ReadFromJsonAsync<System.Text.Json.JsonElement>();
+        Assert.Equal("CANCELLED", voidedJson.GetProperty("invoiceStatus").GetString());
+
+        using var dupVoid = await adminClient.PostAsJsonAsync($"/api/billing/invoices/{inv1Id}/void", new { reason = "Duplicate" });
+        Assert.Equal(HttpStatusCode.Conflict, dupVoid.StatusCode);
+
+        // End session 1 & start session 2 for concurrent cash confirmation + refund checks
+        await PostSessionAsync(adminClient, $"/api/sessions/{s1.Id}/end");
+        using var s2Res = await adminClient.PostAsJsonAsync("/api/sessions/start", new StartSessionRequestDto { DeviceId = device.Id, CustomerId = customer.Id, CustomerName = customer.Name, DurationMinutes = 60 });
+        s2Res.EnsureSuccessStatusCode();
+        var s2 = Assert.IsType<GamingSessionDto>(await s2Res.Content.ReadFromJsonAsync<GamingSessionDto>());
+        var inv2List = await adminClient.GetFromJsonAsync<System.Text.Json.JsonElement[]>($"/api/billing/invoices?sessionId={s2.Id}");
+        var inv2Id = inv2List![0].GetProperty("id").GetGuid();
+        var inv2Total = inv2List[0].GetProperty("totalAmount").GetDecimal();
+
+        // Concurrent full payments with DIFFERENT keys: exactly one must win and invoice balance stays >= 0
+        using var c1 = factory.CreateClient();
+        using var c2 = factory.CreateClient();
+        c1.DefaultRequestHeaders.Authorization = adminClient.DefaultRequestHeaders.Authorization;
+        c2.DefaultRequestHeaders.Authorization = adminClient.DefaultRequestHeaders.Authorization;
+        var results = await Task.WhenAll(
+            c1.PostAsJsonAsync($"/api/billing/invoices/{inv2Id}/cash-confirmations", new { amount = inv2Total, idempotencyKey = Guid.NewGuid().ToString("N"), allowPartial = false }),
+            c2.PostAsJsonAsync($"/api/billing/invoices/{inv2Id}/cash-confirmations", new { amount = inv2Total, idempotencyKey = Guid.NewGuid().ToString("N"), allowPartial = false }));
+        Assert.Equal(1, results.Count(r => r.IsSuccessStatusCode));
+        Assert.Equal(1, results.Count(r => r.StatusCode == HttpStatusCode.Conflict));
+
+        var paidDetail = await adminClient.GetFromJsonAsync<System.Text.Json.JsonElement>($"/api/billing/invoices/{inv2Id}");
+        Assert.Equal(inv2Total, paidDetail.GetProperty("paidAmount").GetDecimal());
+        Assert.Equal(0m, paidDetail.GetProperty("remainingBalance").GetDecimal());
+
+        // STAFF cannot refund -> ADMIN refunds with reason -> duplicate refund blocked
+        using var staffRefund = await staffClient.PostAsJsonAsync($"/api/billing/invoices/{inv2Id}/cash-refunds", new { amount = inv2Total, idempotencyKey = Guid.NewGuid().ToString("N"), reason = "No access" });
+        Assert.Equal(HttpStatusCode.Forbidden, staffRefund.StatusCode);
+
+        using var adminRefund = await adminClient.PostAsJsonAsync($"/api/billing/invoices/{inv2Id}/cash-refunds", new { amount = inv2Total, idempotencyKey = Guid.NewGuid().ToString("N"), reason = "Customer left early" });
+        adminRefund.EnsureSuccessStatusCode();
+
+        using var dupRefund = await adminClient.PostAsJsonAsync($"/api/billing/invoices/{inv2Id}/cash-refunds", new { amount = inv2Total, idempotencyKey = Guid.NewGuid().ToString("N"), reason = "Dup" });
+        Assert.Equal(HttpStatusCode.Conflict, dupRefund.StatusCode);
+
+        var recon = await adminClient.GetFromJsonAsync<System.Text.Json.JsonElement>("/api/cash-drawer/reconciliation");
+        Assert.True(recon.GetProperty("totalCashReceived").GetDecimal() >= inv2Total);
+        Assert.True(recon.GetProperty("totalCashRefunded").GetDecimal() >= inv2Total);
     }
 
     private static async Task<GamingSessionDto> PostSessionAsync(HttpClient client, string path)

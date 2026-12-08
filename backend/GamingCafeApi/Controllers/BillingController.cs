@@ -10,13 +10,66 @@ namespace GamingCafe.Api.Controllers;
 [Authorize(Roles = "SUPER_ADMIN,ADMIN,STAFF")]
 public sealed class BillingController(BillingService billing) : ControllerBase
 {
-    public record CashConfirmation(decimal Amount, string IdempotencyKey, bool AllowPartial = false);
+    public record CashConfirmation(decimal Amount, string IdempotencyKey, bool AllowPartial = false, string? Reason = null, string? Reference = null);
     public record PaymentFailureRequest(decimal Amount, string IdempotencyKey, string Reason);
+    public record VoidInvoiceRequest(string Reason);
 
     [HttpGet]
-    public async Task<IActionResult> List([FromQuery] int offset = 0, [FromQuery] int limit = 50, [FromQuery] Guid? sessionId = null, CancellationToken ct = default)
+    public async Task<IActionResult> List(
+        [FromQuery] int offset = 0,
+        [FromQuery] int limit = 50,
+        [FromQuery] Guid? sessionId = null,
+        [FromQuery] string? status = null,
+        [FromQuery] Guid? customerId = null,
+        [FromQuery] string? search = null,
+        [FromQuery] DateTime? fromUtc = null,
+        [FromQuery] DateTime? toUtc = null,
+        CancellationToken ct = default)
     {
-        try { return Ok((await billing.ListInvoicesAsync(offset, limit, ct, sessionId)).Select(ToResponse)); }
+        try { return Ok((await billing.ListInvoicesAsync(offset, limit, ct, sessionId, status, customerId, search, fromUtc, toUtc)).Select(ToResponse)); }
+        catch (ArgumentException ex) { return BadRequest(new { message = ex.Message }); }
+    }
+
+    [HttpGet("payments")]
+    public async Task<IActionResult> ListPayments(
+        [FromQuery] int offset = 0,
+        [FromQuery] int limit = 50,
+        [FromQuery] Guid? invoiceId = null,
+        [FromQuery] Guid? sessionId = null,
+        [FromQuery] Guid? customerId = null,
+        [FromQuery] string? status = null,
+        [FromQuery] string? paymentMethod = null,
+        [FromQuery] string? search = null,
+        [FromQuery] DateTime? fromUtc = null,
+        [FromQuery] DateTime? toUtc = null,
+        CancellationToken ct = default)
+    {
+        try
+        {
+            var payments = await billing.ListPaymentsAsync(offset, limit, ct, invoiceId, sessionId, customerId, status, paymentMethod, search, fromUtc, toUtc);
+            return Ok(payments.Select(p => new
+            {
+                p.Id,
+                p.InvoiceId,
+                InvoiceNumber = p.Invoice?.InvoiceNumber,
+                p.SessionId,
+                CustomerId = p.Session?.CustomerId,
+                CustomerName = p.Session?.CustomerName,
+                CustomerPhone = p.Session?.CustomerPhone,
+                DeviceCode = p.Session?.Device?.DeviceCode,
+                DeviceDisplayName = p.Session?.Device?.DisplayName,
+                p.PaymentType,
+                p.PaymentMethod,
+                p.PaymentReference,
+                p.Amount,
+                p.Currency,
+                p.PaymentStatus,
+                p.RecordedByUserId,
+                RecordedByUsername = p.RecordedByUser?.Username,
+                p.PaidAt,
+                p.CreatedAt
+            }));
+        }
         catch (ArgumentException ex) { return BadRequest(new { message = ex.Message }); }
     }
 
@@ -41,7 +94,7 @@ public sealed class BillingController(BillingService billing) : ControllerBase
     public async Task<IActionResult> RecordFailure(Guid id, PaymentFailureRequest request, CancellationToken ct)
     {
         if (!Guid.TryParse(User.FindFirstValue(ClaimTypes.NameIdentifier), out var staffId) || staffId == Guid.Empty) return Forbid();
-        try { var payment = await billing.RecordPaymentFailureAsync(id, request.Amount, request.IdempotencyKey, request.Reason, staffId, ct); return Ok(new { payment.Id, payment.InvoiceId, payment.Amount, payment.Currency, payment.PaymentStatus, payment.PaidAt }); }
+        try { var payment = await billing.RecordPaymentFailureAsync(id, request.Amount, request.IdempotencyKey, request.Reason, staffId, ct); return Ok(new { payment.Id, payment.InvoiceId, payment.Amount, payment.Currency, payment.PaymentStatus, payment.PaymentReference, payment.PaidAt }); }
         catch (ArgumentException ex) { return BadRequest(new { message = ex.Message }); }
         catch (KeyNotFoundException) { return NotFound(); }
         catch (InvalidOperationException ex) { return Conflict(new { message = ex.Message }); }
@@ -52,7 +105,18 @@ public sealed class BillingController(BillingService billing) : ControllerBase
     public async Task<IActionResult> ConfirmCashRefund(Guid id, CashConfirmation request, CancellationToken ct)
     {
         if (!Guid.TryParse(User.FindFirstValue(ClaimTypes.NameIdentifier), out var adminId) || adminId == Guid.Empty) return Forbid();
-        try { var refund = await billing.ConfirmCashRefundAsync(id, request.Amount, request.IdempotencyKey, adminId, ct); return Ok(new { refund.Id, refund.InvoiceId, refund.Amount, refund.Currency, refund.PaymentStatus, refund.PaidAt }); }
+        try { var refund = await billing.ConfirmCashRefundAsync(id, request.Amount, request.IdempotencyKey, adminId, ct, request.Reason, request.Reference); return Ok(new { refund.Id, refund.InvoiceId, refund.Amount, refund.Currency, refund.PaymentStatus, refund.PaymentReference, refund.PaidAt }); }
+        catch (ArgumentException ex) { return BadRequest(new { message = ex.Message }); }
+        catch (KeyNotFoundException) { return NotFound(); }
+        catch (InvalidOperationException ex) { return Conflict(new { message = ex.Message }); }
+    }
+
+    [Authorize(Roles = "SUPER_ADMIN,ADMIN")]
+    [HttpPost("{id:guid}/void")]
+    public async Task<IActionResult> VoidInvoice(Guid id, VoidInvoiceRequest request, CancellationToken ct)
+    {
+        if (!Guid.TryParse(User.FindFirstValue(ClaimTypes.NameIdentifier), out var adminId) || adminId == Guid.Empty) return Forbid();
+        try { var invoice = await billing.VoidInvoiceAsync(id, request.Reason, adminId, ct); return Ok(ToResponse(invoice)); }
         catch (ArgumentException ex) { return BadRequest(new { message = ex.Message }); }
         catch (KeyNotFoundException) { return NotFound(); }
         catch (InvalidOperationException ex) { return Conflict(new { message = ex.Message }); }
@@ -89,7 +153,21 @@ public sealed class BillingController(BillingService billing) : ControllerBase
             AllocatedDurationMinutes = invoice.Session?.AllocatedDurationMinutes,
             SessionStatus = invoice.Session?.SessionStatus,
             SessionPaymentStatus = invoice.Session?.PaymentStatus,
-            Payments = invoice.Payments.Select(p => new { p.Id, p.Amount, p.PaymentMethod, p.PaymentStatus, p.PaymentReference, p.PaidAt })
+            Payments = invoice.Payments
+                .OrderByDescending(p => p.PaidAt)
+                .Select(p => new
+                {
+                    p.Id,
+                    p.PaymentType,
+                    p.Amount,
+                    p.PaymentMethod,
+                    p.PaymentStatus,
+                    p.PaymentReference,
+                    p.RecordedByUserId,
+                    RecordedByUsername = p.RecordedByUser?.Username,
+                    p.PaidAt,
+                    p.CreatedAt
+                })
         };
     }
 }

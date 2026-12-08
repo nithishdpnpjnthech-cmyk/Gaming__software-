@@ -36,8 +36,14 @@ vi.mock('../../services/signalr', () => ({
 describe('BillingPage', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    roles = ['ADMIN'];
     vi.spyOn(window, 'confirm').mockReturnValue(true);
     vi.spyOn(window, 'prompt').mockReturnValue('Customer short on cash');
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
   });
 
   it('BillingPage reloads invoices when a payment event arrives', async () => {
@@ -93,6 +99,82 @@ describe('BillingPage', () => {
         expect.objectContaining({ amount: 100, reason: 'Customer short on cash' })
       );
     });
+  });
+
+  it('BillingPage filters invoices, loads payment history tab, and restricts void/refund to ADMIN/SUPER_ADMIN', async () => {
+    const issuedInv = {
+      id: 'inv-issued',
+      invoiceNumber: 'INV-2026-200',
+      sessionId: 'sess-200',
+      customerName: 'Kiran Nair',
+      deviceCode: 'PC-09',
+      createdAtUtc: '2026-12-08T08:00:00Z',
+      currency: 'INR',
+      subtotal: 120,
+      discountAmount: 0,
+      taxAmount: 18.31,
+      taxPercentageSnapshot: 18,
+      totalAmount: 120,
+      paidAmount: 0,
+      remainingBalance: 120,
+      invoiceStatus: 'ISSUED',
+      payments: [],
+    };
+    const paymentRow = {
+      id: 'pay-200',
+      invoiceId: issuedInv.id,
+      invoiceNumber: 'INV-2026-200',
+      sessionId: 'sess-200',
+      customerName: 'Kiran Nair',
+      deviceCode: 'PC-09',
+      paymentType: 'ADJUSTMENT',
+      paymentMethod: 'CASH',
+      paymentReference: 'RCPT-200',
+      amount: 120,
+      currency: 'INR',
+      paymentStatus: 'PAID',
+      recordedByUsername: 'admin',
+      paidAt: '2026-12-08T08:05:00Z',
+      createdAt: '2026-12-08T08:05:00Z',
+    };
+
+    (apiClient.get as any).mockImplementation((url: string) => {
+      if (url === '/billing/invoices/payments') return Promise.resolve({ data: [paymentRow] });
+      if (url === `/billing/invoices/${issuedInv.id}`) return Promise.resolve({ data: issuedInv });
+      return Promise.resolve({ data: [issuedInv] });
+    });
+    (apiClient.post as any).mockResolvedValue({ data: { ...issuedInv, invoiceStatus: 'CANCELLED' } });
+
+    roles = ['STAFF'];
+    const { unmount } = render(<BillingPage />);
+    expect(await screen.findByText('INV-2026-200')).toBeInTheDocument();
+    fireEvent.click(screen.getByText('Details'));
+    await waitFor(() => expect(screen.getByText(/Total: INR 120.00/)).toBeInTheDocument());
+    expect(screen.queryByRole('button', { name: 'Void invoice' })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Payment history' }));
+    expect(await screen.findByText('RCPT-200')).toBeInTheDocument();
+    expect(apiClient.get).toHaveBeenCalledWith('/billing/invoices/payments', expect.any(Object));
+    unmount();
+
+    roles = ['ADMIN'];
+    render(<BillingPage />);
+    expect(await screen.findByText('INV-2026-200')).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('Invoice status'), { target: { value: 'ISSUED' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Apply filters' }));
+    await waitFor(() => expect(apiClient.get).toHaveBeenCalledWith(
+      '/billing/invoices',
+      expect.objectContaining({ params: expect.objectContaining({ status: 'ISSUED' }) }),
+    ));
+
+    fireEvent.click(screen.getByText('Details'));
+    const voidInput = await screen.findByLabelText('Void reason');
+    fireEvent.change(voidInput, { target: { value: 'Duplicate booking' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Void invoice' }));
+    await waitFor(() => expect(apiClient.post).toHaveBeenCalledWith(
+      `/billing/invoices/${issuedInv.id}/void`,
+      { reason: 'Duplicate booking' },
+    ));
   });
 
 });
@@ -1055,7 +1137,7 @@ describe('Session Manager', () => {
 
     await waitFor(() => expect(apiClient.post).toHaveBeenCalledWith(
       `/billing/invoices/${issuedInvoice.id}/apply-offer`,
-      { offerCode: 'GAMER20' },
+      { code: 'GAMER20' },
     ));
     expect(await screen.findByText('Offer applied to invoice.')).toBeVisible();
 

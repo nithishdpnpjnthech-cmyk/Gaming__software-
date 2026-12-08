@@ -129,9 +129,44 @@ export interface TournamentDto {
   participants: TournamentParticipantDto[];
 }
 
+export interface CashDrawerShiftReconciliationDto {
+  shiftId: string;
+  status: string;
+  openedAtUtc: string;
+  closedAtUtc: string | null;
+  openedByUsername?: string | null;
+  closedByUsername?: string | null;
+  openingBalance: number;
+  cashReceived: number;
+  cashRefunded: number;
+  additions: number;
+  withdrawals: number;
+  expectedClosingCash: number;
+  actualClosingCash: number | null;
+  discrepancy: number | null;
+}
+
+export interface CashDrawerReconciliationDto {
+  dateUtc: string;
+  activeShift: CashDrawerShiftReconciliationDto | null;
+  shiftsCount: number;
+  openShiftsCount: number;
+  closedShiftsCount: number;
+  totalOpeningCash: number;
+  totalCashReceived: number;
+  totalCashRefunded: number;
+  totalAdditions: number;
+  totalWithdrawals: number;
+  expectedNetCash: number;
+  totalActualClosingCash: number;
+  totalDiscrepancy: number;
+}
+
 export const cashDrawerApi = {
   current: () => apiClient.get<CashDrawerShiftDto | null>("/cash-drawer/current").then(r => r.data),
   shifts: () => apiClient.get<CashDrawerShiftDto[]>("/cash-drawer/shifts").then(r => r.data),
+  reconciliation: (shiftId?: string, dateUtc?: string) =>
+    apiClient.get<CashDrawerReconciliationDto>("/cash-drawer/reconciliation", { params: { shiftId, dateUtc } }).then(r => r.data),
   open: (openingBalance: number, notes?: string) => apiClient.post<CashDrawerShiftDto>("/cash-drawer/shifts/open", { openingBalance, notes }).then(r => r.data),
   move: (id: string, movementType: "ADDITION" | "WITHDRAWAL", amount: number, reason: string) =>
     apiClient.post(`/cash-drawer/shifts/${id}/movements`, { movementType, amount, reason }).then(r => r.data),

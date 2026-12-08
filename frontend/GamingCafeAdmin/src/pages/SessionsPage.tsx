@@ -1,4 +1,4 @@
-﻿import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useLocation } from 'react-router-dom';
 import { useIsFetching, useMutation, useMutationState, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useAuth } from '../contexts/AuthContext';
@@ -16,6 +16,7 @@ import {
   confirmCashPayment,
   createIdempotencyKey,
   fetchSessionPriceQuote,
+  getInvoice,
   listInvoices,
   listSessionRates,
   PREPAID_WALLET_STATUS,
@@ -143,6 +144,7 @@ export const SessionsPage: React.FC = () => {
   const [offerCodeInput, setOfferCodeInput] = useState('');
   const [invoiceBusy, setInvoiceBusy] = useState(false);
   const [invoiceFeedback, setInvoiceFeedback] = useState('');
+  const cashAttemptKeys = useRef<Record<string, string>>({});
 
   // Extend Session Modal State
   const [isExtendModalOpen, setIsExtendModalOpen] = useState(false);
@@ -435,9 +437,9 @@ export const SessionsPage: React.FC = () => {
             {extensionRequests.map(req => (
               <div key={req.id} className="flex justify-between items-center bg-slate-900/90 border border-amber-900/40 p-3 rounded-lg text-sm">
                 <div>
-                  <span className="font-bold text-white">{req.deviceCode}</span> â€“ {req.customerName} requests
+                  <span className="font-bold text-white">{req.deviceCode}</span> – {req.customerName} requests
                   <span className="font-bold text-amber-400 ml-1">+{req.requestedDurationMinutes} mins</span>
-                  (â‚¹{req.calculatedAmount})
+                  (₹{req.calculatedAmount})
                 </div>
                 {canStartOrReview && <div className="flex gap-2">
                   <button
@@ -466,8 +468,8 @@ export const SessionsPage: React.FC = () => {
           <div>
             <span className="font-bold text-emerald-300">Session started:</span>{' '}
             <span className="text-white">{lastStartedSession.customerName}</span> on{' '}
-            <span className="font-mono text-slate-300">{lastStartedSession.deviceCode}</span> â€”{' '}
-            <span className="text-emerald-200">Total â‚¹{Number(lastStartedSession.totalAmount ?? 0).toFixed(2)} ({lastStartedSession.paymentStatus})</span>
+            <span className="font-mono text-slate-300">{lastStartedSession.deviceCode}</span> —{' '}
+            <span className="text-emerald-200">Total ₹{Number(lastStartedSession.totalAmount ?? 0).toFixed(2)} ({lastStartedSession.paymentStatus})</span>
           </div>
           {canStartOrReview && (
             <button
@@ -569,7 +571,7 @@ export const SessionsPage: React.FC = () => {
                           ? <SessionTimer ends={deadline} paused={paused} /> : 'Time unavailable'}
                       </div>
                       <div className="text-xs text-slate-400 mt-1">
-                        Allocated: {session.allocatedDurationMinutes}m | Total: â‚¹{session.totalAmount}
+                        Allocated: {session.allocatedDurationMinutes}m | Total: ₹{session.totalAmount}
                       <div>Payment status: {session.paymentStatus.replace(/_/g, ' ')}</div>
                       </div>
                     </div>
@@ -669,7 +671,7 @@ export const SessionsPage: React.FC = () => {
               </p>}
               {customer && (
                 <div className="flex justify-between gap-3">
-                  <span>Customer profile Â· {customer.name}</span>
+                  <span>Customer profile · {customer.name}</span>
                   <button type="button" className="underline" onClick={() => setCustomer(null)}>Use a guest</button>
                 </div>
               )}
@@ -755,7 +757,7 @@ export const SessionsPage: React.FC = () => {
                     >
                       <option value="">Choose Package...</option>
                       {packages.map(p => (
-                        <option key={p.id} value={p.id}>{p.name} ({p.durationMinutes}m - â‚¹{p.price})</option>
+                        <option key={p.id} value={p.id}>{p.name} ({p.durationMinutes}m - ₹{p.price})</option>
                       ))}
                     </select>
                   </div>
@@ -787,7 +789,7 @@ export const SessionsPage: React.FC = () => {
                       >
                         {rates.map(rate => (
                           <option key={rate.id} value={rate.id}>
-                            {rate.name} â€” â‚¹{rate.hourlyRate}/hr{rate.isDefault ? ' (Default)' : ''}
+                            {rate.name} — ₹{rate.hourlyRate}/hr{rate.isDefault ? ' (Default)' : ''}
                           </option>
                         ))}
                       </select>
@@ -814,7 +816,7 @@ export const SessionsPage: React.FC = () => {
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-bold text-slate-300 mb-1">Discount (â‚¹)</label>
+                  <label className="block text-xs font-bold text-slate-300 mb-1">Discount (₹)</label>
                   <input
                     type="number"
                     min="0"
@@ -844,7 +846,7 @@ export const SessionsPage: React.FC = () => {
                   <span className="text-sm font-semibold text-slate-400">Total Payable Amount:</span>
                   <span className="text-emerald-400 font-bold text-base" role="status">{quote === null
                     ? quoteError ? 'Price unavailable' : 'Awaiting quote'
-                    : `â‚¹${quote.totalAmount.toFixed(2)}`}</span>
+                    : `₹${quote.totalAmount.toFixed(2)}`}</span>
                 </div>
                 {quoteError && (
                   <div className="flex justify-between items-center text-red-400">
@@ -855,9 +857,9 @@ export const SessionsPage: React.FC = () => {
                 {quote && (
                   <div className="grid grid-cols-2 gap-x-4 gap-y-0.5 text-slate-300 pt-1 border-t border-slate-800/80">
                     {quote.appliedRateName && <><span>Plan / Rate</span><span className="text-right">{quote.appliedRateName}</span></>}
-                    {typeof quote.baseAmount === 'number' && <><span>Subtotal</span><span className="text-right">â‚¹{quote.baseAmount.toFixed(2)}</span></>}
-                    {typeof quote.discountAmount === 'number' && quote.discountAmount > 0 && <><span>Discount</span><span className="text-right">-â‚¹{quote.discountAmount.toFixed(2)}</span></>}
-                    {typeof quote.taxAmount === 'number' && <><span>Tax{typeof (quote.gstPercentage ?? quote.taxPercentage) === 'number' ? ` (${quote.gstPercentage ?? quote.taxPercentage}%)` : ''}</span><span className="text-right">â‚¹{quote.taxAmount.toFixed(2)}</span></>}
+                    {typeof quote.baseAmount === 'number' && <><span>Subtotal</span><span className="text-right">₹{quote.baseAmount.toFixed(2)}</span></>}
+                    {typeof quote.discountAmount === 'number' && quote.discountAmount > 0 && <><span>Discount</span><span className="text-right">-₹{quote.discountAmount.toFixed(2)}</span></>}
+                    {typeof quote.taxAmount === 'number' && <><span>Tax{typeof (quote.gstPercentage ?? quote.taxPercentage) === 'number' ? ` (${quote.gstPercentage ?? quote.taxPercentage}%)` : ''}</span><span className="text-right">₹{quote.taxAmount.toFixed(2)}</span></>}
                     {quote.taxPolicy && <><span>Tax policy</span><span className="text-right">{quote.taxPolicy}</span></>}
                     {quote.quoteReference && <><span>Quote ref</span><span className="text-right font-mono truncate">{quote.quoteReference.slice(0, 12)}</span></>}
                     {quoteValidation.secondsRemaining !== null && (
@@ -935,7 +937,7 @@ export const SessionsPage: React.FC = () => {
                 </select>
                 <p className="text-xs text-slate-400 mt-2">
                   {extendQuoteError ? 'Price unavailable. Check the configured rate.' :
-                    extendQuote === null ? 'Calculating priceâ€¦' : `Estimated charge: â‚¹${extendQuote.toFixed(2)}. Approval creates an unpaid invoice; the charge is recalculated on confirmation.`}
+                    extendQuote === null ? 'Calculating price…' : `Estimated charge: ₹${extendQuote.toFixed(2)}. Approval creates an unpaid invoice; the charge is recalculated on confirmation.`}
                 </p>
               </div>
 
@@ -973,7 +975,7 @@ export const SessionsPage: React.FC = () => {
                   <Receipt className="w-5 h-5 text-emerald-400" /> Session Invoice & Settlement
                 </h2>
                 <p className="text-xs text-slate-400 mt-0.5">
-                  {invoiceTarget.customerName} â€” {invoiceTarget.deviceDisplayName || invoiceTarget.deviceCode}
+                  {invoiceTarget.customerName} — {invoiceTarget.deviceDisplayName || invoiceTarget.deviceCode}
                 </p>
               </div>
               <button
@@ -1027,9 +1029,12 @@ export const SessionsPage: React.FC = () => {
                               setInvoiceError('');
                               setInvoiceFeedback('');
                               try {
-                                const updated = await applyOfferToInvoice(sessionInvoice.id, offerCodeInput.trim());
-                                setSessionInvoice(updated);
-                                setCashAmountInput(String(resolveInvoiceRemainingBalance(updated)));
+                                const res = await applyOfferToInvoice(sessionInvoice.id, offerCodeInput.trim());
+                                const refreshed = typeof (res as InvoiceDetail | undefined)?.invoiceNumber === 'string'
+                                  ? res
+                                  : await getInvoice(sessionInvoice.id).catch(() => null) ?? (await listInvoices({ sessionId: invoiceTarget.id }))[0] ?? sessionInvoice;
+                                setSessionInvoice(refreshed);
+                                setCashAmountInput(String(resolveInvoiceRemainingBalance(refreshed)));
                                 setOfferCodeInput('');
                                 setInvoiceFeedback('Offer applied to invoice.');
                                 void cache.invalidateQueries({ queryKey: activeKey });
@@ -1078,15 +1083,21 @@ export const SessionsPage: React.FC = () => {
                           setInvoiceBusy(true);
                           setInvoiceError('');
                           setInvoiceFeedback('');
+                          const keyName = `${sessionInvoice.id}:${parsed}`;
+                          const idempotencyKey = cashAttemptKeys.current[keyName] ??= createIdempotencyKey();
                           try {
-                            const updated = await confirmCashPayment(sessionInvoice.id, {
+                            const res = await confirmCashPayment(sessionInvoice.id, {
                               amount: parsed,
                               allowPartial: parsed < remainingBalance,
-                              idempotencyKey: createIdempotencyKey(),
+                              idempotencyKey,
                               notes: cashNotes || undefined,
                             });
-                            setSessionInvoice(updated);
-                            const nextBalance = resolveInvoiceRemainingBalance(updated);
+                            delete cashAttemptKeys.current[keyName];
+                            const refreshed = typeof (res as InvoiceDetail | undefined)?.invoiceNumber === 'string'
+                              ? res
+                              : await getInvoice(sessionInvoice.id).catch(() => null) ?? (await listInvoices({ sessionId: invoiceTarget.id }))[0] ?? sessionInvoice;
+                            setSessionInvoice(refreshed);
+                            const nextBalance = resolveInvoiceRemainingBalance(refreshed);
                             setCashAmountInput(nextBalance > 0 ? String(nextBalance) : '');
                             setCashNotes('');
                             setInvoiceFeedback('Cash payment recorded.');
@@ -1094,7 +1105,7 @@ export const SessionsPage: React.FC = () => {
                             void cache.invalidateQueries({ queryKey: sessionHistoryKey });
                             void cache.invalidateQueries({ queryKey: ['billing', 'invoices'] });
                           } catch (err) {
-                            setInvoiceError(readApiError(err).message || 'Cash confirmation failed.');
+                            setInvoiceError(readApiError(err).message || 'Cash confirmation failed. Retry uses the same idempotency key.');
                           } finally {
                             setInvoiceBusy(false);
                           }

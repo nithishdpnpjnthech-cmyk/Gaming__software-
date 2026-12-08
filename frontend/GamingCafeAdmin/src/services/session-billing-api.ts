@@ -3,6 +3,7 @@ import type {
   CustomerSummary,
   GamingSession,
   InvoiceDetail,
+  PaymentHistoryRecord,
   PriceQuote,
   SessionPackage,
   SessionRate,
@@ -143,10 +144,38 @@ export async function startGamingSession(payload: StartSessionRequest): Promise<
 }
 
 export async function listInvoices(
-  params?: { status?: string; sessionId?: string },
+  params?: {
+    offset?: number;
+    limit?: number;
+    status?: string;
+    sessionId?: string;
+    customerId?: string;
+    search?: string;
+    fromUtc?: string;
+    toUtc?: string;
+  },
   signal?: AbortSignal,
 ): Promise<InvoiceDetail[]> {
   const { data } = await apiClient.get<InvoiceDetail[]>('/billing/invoices', { params, signal });
+  return Array.isArray(data) ? data : [];
+}
+
+export async function listPaymentHistory(
+  params?: {
+    offset?: number;
+    limit?: number;
+    invoiceId?: string;
+    sessionId?: string;
+    customerId?: string;
+    status?: string;
+    paymentMethod?: string;
+    search?: string;
+    fromUtc?: string;
+    toUtc?: string;
+  },
+  signal?: AbortSignal,
+): Promise<PaymentHistoryRecord[]> {
+  const { data } = await apiClient.get<PaymentHistoryRecord[]>('/billing/invoices/payments', { params, signal });
   return Array.isArray(data) ? data : [];
 }
 
@@ -165,7 +194,7 @@ export async function confirmCashPayment(
 
 export async function recordPaymentFailure(
   invoiceId: string,
-  payload: { reason: string; amount?: number; notes?: string },
+  payload: { reason: string; amount?: number; idempotencyKey?: string; notes?: string },
 ): Promise<InvoiceDetail> {
   const { data } = await apiClient.post<InvoiceDetail>(`/billing/invoices/${invoiceId}/payment-failures`, payload);
   return data;
@@ -173,16 +202,24 @@ export async function recordPaymentFailure(
 
 export async function confirmCashRefund(
   invoiceId: string,
-  payload: { amount: number; idempotencyKey: string; reason: string },
+  payload: { amount: number; idempotencyKey: string; reason?: string; reference?: string },
 ): Promise<InvoiceDetail> {
   const { data } = await apiClient.post<InvoiceDetail>(`/billing/invoices/${invoiceId}/cash-refunds`, payload);
   return data;
 }
 
+export async function voidInvoice(
+  invoiceId: string,
+  reason: string,
+): Promise<InvoiceDetail> {
+  const { data } = await apiClient.post<InvoiceDetail>(`/billing/invoices/${invoiceId}/void`, { reason });
+  return data;
+}
+
 export async function applyOfferToInvoice(
   invoiceId: string,
-  offerCode: string,
+  code: string,
 ): Promise<InvoiceDetail> {
-  const { data } = await apiClient.post<InvoiceDetail>(`/billing/invoices/${invoiceId}/apply-offer`, { offerCode });
+  const { data } = await apiClient.post<InvoiceDetail>(`/billing/invoices/${invoiceId}/apply-offer`, { code });
   return data;
 }

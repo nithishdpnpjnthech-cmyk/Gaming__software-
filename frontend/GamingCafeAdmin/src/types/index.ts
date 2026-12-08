@@ -221,10 +221,37 @@ export interface StartSessionRequest {
 
 export interface InvoicePayment {
   id: string;
+  paymentType?: string;
   amount: number;
   paymentMethod: string;
   paymentStatus: string;
+  paymentReference?: string | null;
+  recordedByUserId?: string | null;
+  recordedByUsername?: string | null;
   paidAt: string;
+  createdAt?: string;
+}
+
+export interface PaymentHistoryRecord {
+  id: string;
+  invoiceId: string;
+  invoiceNumber?: string | null;
+  sessionId: string;
+  customerId?: string | null;
+  customerName?: string | null;
+  customerPhone?: string | null;
+  deviceCode?: string | null;
+  deviceDisplayName?: string | null;
+  paymentType: string;
+  paymentMethod: string;
+  paymentReference?: string | null;
+  amount: number;
+  currency: string;
+  paymentStatus: string;
+  recordedByUserId?: string | null;
+  recordedByUsername?: string | null;
+  paidAt: string;
+  createdAt: string;
 }
 
 export interface InvoiceDetail {

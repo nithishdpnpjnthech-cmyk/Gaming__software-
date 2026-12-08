@@ -44,6 +44,44 @@ public class BusinessModulesTests
     }
 
     [Fact]
+    public async Task CashDrawer_ReconciliationSummary_CombinesSessionCashPaymentsRefundsAndMovements()
+    {
+        await using var db = CreateDb();
+        var user = new User { Id = Guid.NewGuid(), Username = "shift-mgr", Email = "m@test.local", PasswordHash = "x" };
+        var session = new GamingSession { Id = Guid.NewGuid(), DeviceId = Guid.NewGuid(), SessionStatus = "ACTIVE", CustomerName = "P1" };
+        var invoice = new SessionInvoice { Id = Guid.NewGuid(), SessionId = session.Id, InvoiceNumber = "INV-CD-1", TotalAmount = 200m, InvoiceStatus = "ISSUED" };
+        db.Users.Add(user);
+        db.GamingSessions.Add(session);
+        db.SessionInvoices.Add(invoice);
+        await db.SaveChangesAsync();
+
+        var drawer = new CashDrawerService(db);
+        var shift = await drawer.OpenShiftAsync(500m, "Day shift", user.Id);
+        await drawer.RecordMovementAsync(shift.Id, "ADDITION", 100m, "Extra change", user.Id);
+        await drawer.RecordMovementAsync(shift.Id, "WITHDRAWAL", 50m, "Petty cash", user.Id);
+
+        var billing = new BillingService(db);
+        await billing.ConfirmCashAsync(invoice.Id, 200m, "cd-pay-1", user.Id, default);
+        await billing.ConfirmCashRefundAsync(invoice.Id, 200m, "cd-ref-1", user.Id, default, reason: "Test refund");
+        var inv2 = new SessionInvoice { Id = Guid.NewGuid(), SessionId = session.Id, InvoiceNumber = "INV-CD-2", TotalAmount = 120m, InvoiceStatus = "ISSUED" };
+        db.SessionInvoices.Add(inv2);
+        await db.SaveChangesAsync();
+        await billing.ConfirmCashAsync(inv2.Id, 120m, "cd-pay-2", user.Id, default);
+
+        var summary = await drawer.GetReconciliationSummaryAsync(shift.Id);
+        summary.ActiveShift.Should().NotBeNull();
+        summary.ActiveShift!.OpeningBalance.Should().Be(500m);
+        summary.ActiveShift.CashReceived.Should().Be(320m);
+        summary.ActiveShift.CashRefunded.Should().Be(200m);
+        summary.ActiveShift.Additions.Should().Be(100m);
+        summary.ActiveShift.Withdrawals.Should().Be(50m);
+        summary.ActiveShift.ExpectedClosingCash.Should().Be(670m);
+        summary.TotalCashReceived.Should().Be(320m);
+        summary.TotalCashRefunded.Should().Be(200m);
+        summary.ExpectedNetCash.Should().Be(670m);
+    }
+
+    [Fact]
     public async Task Expenses_And_Offers_EnforceValidationAndPreventNegativeTotals()
     {
         await using var db = CreateDb();

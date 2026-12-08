@@ -219,6 +219,98 @@ public class BillingServiceTests
             .Should().ThrowAsync<InvalidOperationException>();
     }
 
+    [Fact]
+    public async Task PaymentHistory_And_InvoiceFilters_FilterByCustomerSessionStatusSearchAndDate()
+    {
+        var options = new DbContextOptionsBuilder<GamingCafeDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options;
+        await using var db = new GamingCafeDbContext(options);
+
+        var cust1 = new Customer { Id = Guid.NewGuid(), CustomerCode = "C-1", Name = "Alice Gamer" };
+        var cust2 = new Customer { Id = Guid.NewGuid(), CustomerCode = "C-2", Name = "Bob Guest" };
+        var dev = new Device { Id = Guid.NewGuid(), DeviceCode = "PC-HIST", DisplayName = "History Rig", RegistrationStatus = "APPROVED" };
+        var staff = new User { Id = Guid.NewGuid(), Username = "cashier-1", PasswordHash = "x" };
+        var s1 = new GamingSession { Id = Guid.NewGuid(), DeviceId = dev.Id, CustomerId = cust1.Id, CustomerName = cust1.Name, SessionStatus = "ACTIVE" };
+        var s2 = new GamingSession { Id = Guid.NewGuid(), DeviceId = dev.Id, CustomerId = cust2.Id, CustomerName = cust2.Name, SessionStatus = "ACTIVE" };
+        var inv1 = new SessionInvoice { Id = Guid.NewGuid(), SessionId = s1.Id, InvoiceNumber = "INV-HIST-1", TotalAmount = 100m, InvoiceStatus = "ISSUED", CreatedAtUtc = DateTime.UtcNow.AddHours(-2) };
+        var inv2 = new SessionInvoice { Id = Guid.NewGuid(), SessionId = s2.Id, InvoiceNumber = "INV-HIST-2", TotalAmount = 50m, InvoiceStatus = "ISSUED", CreatedAtUtc = DateTime.UtcNow.AddDays(-2) };
+        db.Customers.AddRange(cust1, cust2);
+        db.Devices.Add(dev);
+        db.Users.Add(staff);
+        db.GamingSessions.AddRange(s1, s2);
+        db.SessionInvoices.AddRange(inv1, inv2);
+        await db.SaveChangesAsync();
+
+        var service = new BillingService(db);
+        await service.ConfirmCashAsync(inv1.Id, 40m, "h-pay-1", staff.Id, default, allowPartial: true);
+        await service.ConfirmCashAsync(inv2.Id, 50m, "h-pay-2", staff.Id, default);
+
+        var cust1Invoices = await service.ListInvoicesAsync(0, 50, default, customerId: cust1.Id, status: "PARTIALLY_PAID");
+        cust1Invoices.Should().ContainSingle(i => i.Id == inv1.Id);
+
+        var recentPayments = await service.ListPaymentsAsync(0, 50, default, search: "alice", status: "PAID", fromUtc: DateTime.UtcNow.AddHours(-1));
+        recentPayments.Should().ContainSingle(p => p.InvoiceId == inv1.Id && p.Amount == 40m);
+        recentPayments[0].RecordedByUser!.Username.Should().Be("cashier-1");
+    }
+
+    [Fact]
+    public async Task InvalidAmounts_And_MismatchedIdempotencyKeys_AreRejected()
+    {
+        var options = new DbContextOptionsBuilder<GamingCafeDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options;
+        await using var db = new GamingCafeDbContext(options);
+        var session = new GamingSession { Id = Guid.NewGuid(), DeviceId = Guid.NewGuid(), SessionStatus = "ACTIVE" };
+        var inv = new SessionInvoice { Id = Guid.NewGuid(), SessionId = session.Id, InvoiceNumber = "INV-VAL-1", TotalAmount = 50m, InvoiceStatus = "ISSUED" };
+        db.GamingSessions.Add(session);
+        db.SessionInvoices.Add(inv);
+        await db.SaveChangesAsync();
+
+        var service = new BillingService(db);
+        var staff = Guid.NewGuid();
+
+        await FluentActions.Invoking(() => service.ConfirmCashAsync(inv.Id, 0m, "k0", staff, default)).Should().ThrowAsync<ArgumentException>();
+        await FluentActions.Invoking(() => service.ConfirmCashAsync(inv.Id, -10m, "kneg", staff, default)).Should().ThrowAsync<ArgumentException>();
+        await FluentActions.Invoking(() => service.ConfirmCashAsync(inv.Id, 10.123m, "kdec", staff, default)).Should().ThrowAsync<ArgumentException>();
+        await FluentActions.Invoking(() => service.ConfirmCashAsync(inv.Id, 51m, "kover", staff, default, allowPartial: true)).Should().ThrowAsync<InvalidOperationException>();
+
+        await service.ConfirmCashAsync(inv.Id, 20m, "reuse-key", staff, default, allowPartial: true);
+        await FluentActions.Invoking(() => service.ConfirmCashAsync(inv.Id, 30m, "reuse-key", staff, default, allowPartial: true))
+            .Should().ThrowAsync<InvalidOperationException>().WithMessage("*idempotency key*");
+    }
+
+    [Fact]
+    public async Task VoidInvoice_And_RefundWithReason_PreserveHistoryAndEnforceGuards()
+    {
+        var options = new DbContextOptionsBuilder<GamingCafeDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options;
+        await using var db = new GamingCafeDbContext(options);
+        var session = new GamingSession { Id = Guid.NewGuid(), DeviceId = Guid.NewGuid(), SessionStatus = "ACTIVE", PaymentStatus = "PENDING" };
+        var unpaidInv = new SessionInvoice { Id = Guid.NewGuid(), SessionId = session.Id, InvoiceNumber = "INV-VOID-1", TotalAmount = 75m, InvoiceStatus = "ISSUED" };
+        var paidInv = new SessionInvoice { Id = Guid.NewGuid(), SessionId = session.Id, InvoiceNumber = "INV-REF-1", TotalAmount = 60m, InvoiceStatus = "ISSUED" };
+        db.GamingSessions.Add(session);
+        db.SessionInvoices.AddRange(unpaidInv, paidInv);
+        await db.SaveChangesAsync();
+
+        var service = new BillingService(db);
+        var admin = Guid.NewGuid();
+        await service.RecordPaymentFailureAsync(unpaidInv.Id, 75m, "fail-before-void", "Short on cash", admin, default);
+
+        var voided = await service.VoidInvoiceAsync(unpaidInv.Id, "Session entered on wrong PC", admin, default);
+        voided.InvoiceStatus.Should().Be("CANCELLED");
+        voided.Payments.Should().ContainSingle(p => p.PaymentStatus == "FAILED");
+        (await db.AuditLogs.AnyAsync(a => a.Action == "INVOICE_VOIDED" && a.TargetId == unpaidInv.Id)).Should().BeTrue();
+
+        await FluentActions.Invoking(() => service.VoidInvoiceAsync(unpaidInv.Id, "Double void", admin, default))
+            .Should().ThrowAsync<InvalidOperationException>();
+        await FluentActions.Invoking(() => service.ConfirmCashAsync(unpaidInv.Id, 75m, "pay-voided", admin, default))
+            .Should().ThrowAsync<InvalidOperationException>();
+
+        await service.ConfirmCashAsync(paidInv.Id, 60m, "pay-for-ref", admin, default);
+        await FluentActions.Invoking(() => service.VoidInvoiceAsync(paidInv.Id, "Cannot void paid", admin, default))
+            .Should().ThrowAsync<InvalidOperationException>();
+
+        var refund = await service.ConfirmCashRefundAsync(paidInv.Id, 60m, "ref-reason-key", admin, default, reason: "Hardware crash", reference: "REF-RCPT-9");
+        refund.PaymentReference.Should().Be("REF-RCPT-9");
+        (await db.AuditLogs.OrderByDescending(a => a.OccurredAt).FirstAsync(a => a.Action == "CASH_REFUND_CONFIRMED")).Details.Should().Contain("Hardware crash");
+    }
+
     private sealed class StubHubContext : IHubContext<AgentHub>
     {
         public bool ShouldThrow { get; set; }
