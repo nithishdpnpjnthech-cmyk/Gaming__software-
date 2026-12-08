@@ -1,0 +1,6 @@
+    invoice_number     | subtotal | discount_amount | total_amount | tax_rate | tax_amount | invoice_status 
+-----------------------+----------+-----------------+--------------+----------+------------+----------------
+ INV-20261208-57AE5B82 |    60.00 |            0.00 |        60.00 |    18.00 |       9.15 | ISSUED
+ INV-20261208-9BA1FD81 |    30.00 |            0.00 |        30.00 |    18.00 |       4.58 | ISSUED
+(2 rows)
+

@@ -13,8 +13,6 @@ import {
   Power,
   ShieldBan,
   Activity,
-  CheckCircle,
-  XCircle,
   Eye,
   X
 } from 'lucide-react';

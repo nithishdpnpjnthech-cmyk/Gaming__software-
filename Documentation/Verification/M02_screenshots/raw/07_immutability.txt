@@ -1,0 +1,40 @@
+db=> UPDATE session_final_invoice_lines SET description = 'changed' WHERE id = '57dd7e12-472e-4e01-86f2-03f9cce3b50c';
+ERROR:  GCM02: Finalized invoice records are immutable: UPDATE on session_final_invoice_lines is not allowed
+
+db=> UPDATE session_final_invoice_lines SET quantity = 2 WHERE id = '57dd7e12-472e-4e01-86f2-03f9cce3b50c';
+ERROR:  GCM02: Finalized invoice records are immutable: UPDATE on session_final_invoice_lines is not allowed
+
+db=> UPDATE session_final_invoice_lines SET unit_price = 1 WHERE id = '57dd7e12-472e-4e01-86f2-03f9cce3b50c';
+ERROR:  GCM02: Finalized invoice records are immutable: UPDATE on session_final_invoice_lines is not allowed
+
+db=> UPDATE session_final_invoice_lines SET line_total = 1 WHERE id = '57dd7e12-472e-4e01-86f2-03f9cce3b50c';
+ERROR:  GCM02: Finalized invoice records are immutable: UPDATE on session_final_invoice_lines is not allowed
+
+db=> DELETE FROM session_final_invoice_lines WHERE id = '57dd7e12-472e-4e01-86f2-03f9cce3b50c';
+ERROR:  GCM02: Finalized invoice records are immutable: DELETE on session_final_invoice_lines is not allowed
+
+db=> TRUNCATE session_final_invoice_lines;
+ERROR:  GCM02: Finalized invoice records are immutable: TRUNCATE on session_final_invoice_lines is not allowed
+
+db=> UPDATE session_final_invoices SET total_amount = 0 WHERE session_id = '57ae5b82-a6c9-4d24-98c7-472b4da14a0a';
+ERROR:  GCM02: Finalized invoice records are immutable: UPDATE on session_final_invoices is not allowed
+
+db=> UPDATE session_invoices SET total_amount = 1 WHERE id = '0b5d16f6-946b-4e57-a403-b11fed32a6d6';
+ERROR:  GCM02: Invoice INV-20261208-57AE5B82 is part of a finalized invoice; its amounts and tax snapshot cannot change
+
+db=> UPDATE session_invoices SET tax_percentage_snapshot = 0 WHERE id = '0b5d16f6-946b-4e57-a403-b11fed32a6d6';
+ERROR:  GCM02: Invoice INV-20261208-57AE5B82 is part of a finalized invoice; its amounts and tax snapshot cannot change
+
+After all attempts - values unchanged:
+ line_number |                     description                     | quantity | unit_price | line_total | tax_amount 
+-------------+-----------------------------------------------------+----------+------------+------------+------------
+           1 | Gaming session - Standard Gaming, 60 min at 60.00/h |     1.00 |      60.00 |      60.00 |       9.15
+           2 | Session extension 1                                 |     1.00 |      30.00 |      30.00 |       4.58
+(2 rows)
+
+    invoice_number     | total_amount | tax_percentage_snapshot 
+-----------------------+--------------+-------------------------
+ INV-20261208-57AE5B82 |        60.00 |                   18.00
+ INV-20261208-9BA1FD81 |        30.00 |                   18.00
+(2 rows)
+

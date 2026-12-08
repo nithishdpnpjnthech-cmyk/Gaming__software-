@@ -107,6 +107,25 @@ public class AgentWorkerService : BackgroundService
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        try
+        {
+            await RunAgentAsync(stoppingToken);
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex)
+        {
+            // The host stops after a worker failure. Exit non-zero so Windows service recovery restarts the agent;
+            // otherwise the process ends with code 0 and the Service Control Manager treats it as a clean stop.
+            _logger.LogCritical(ex, "Client Agent worker failed and the service will stop for recovery.");
+            Environment.ExitCode = 1;
+            throw;
+        }
+    }
+
+    private async Task RunAgentAsync(CancellationToken stoppingToken)
+    {
         _logger.LogInformation("Gaming Cafe Client Agent Service starting (v{Version})...", AgentVersion);
 
         await _configStore.LoadAsync();
@@ -428,13 +447,21 @@ public class AgentWorkerService : BackgroundService
         // Register handlers for server-dispatched commands
         async Task HandleCommandAsync(DeviceCommandDto cmd, Func<Task<CommandAckDto>> execute)
         {
+            _logger.LogInformation("Received server command: {CommandType} (ID: {CommandId})", cmd.CommandType, cmd.CommandId);
+            if (cmd.CommandId == Guid.Empty || cmd.DeviceId != _configStore.Config.BackendDeviceId)
+            {
+                _logger.LogWarning("Rejecting invalid, expired or misdirected command {CommandId}.", cmd.CommandId);
+                return;
+            }
+            CommandAckDto ack;
             try
             {
                 ack = await _commandJournal.ExecuteOnceAsync(cmd, execute);
             }
             catch (Exception ex)
             {
-                _logger.LogDebug(ex, "SignalR acknowledgement failed for {CommandId}", acknowledgement.CommandId);
+                _logger.LogError(ex, "Command journal failed; command {CommandId} will not be executed or acknowledged.", cmd.CommandId);
+                return;
             }
             ack.ObservationEpoch ??= connection.ConnectionId;
             await DeliverAckAsync(connection, ack);

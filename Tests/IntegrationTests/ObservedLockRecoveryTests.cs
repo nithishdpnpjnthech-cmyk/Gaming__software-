@@ -76,6 +76,7 @@ public sealed class ObservedLockRecoveryTests : IAsyncLifetime
         db.AddRange(_admin, _device);
         await db.SaveChangesAsync();
         await scope.ServiceProvider.GetRequiredService<ISystemSettingsRepository>().SetSettingValueAsync("billing.tax_percent", "18");
+        await scope.ServiceProvider.GetRequiredService<ISystemSettingsRepository>().SetSettingValueAsync("billing.tax_method", "\"INCLUSIVE\"");
     }
 
     [Fact]

@@ -1,0 +1,9 @@
+The given project `GamingCafe.Api` has no vulnerable packages given the current sources.
+The given project `GamingCafe.AgentSetup` has no vulnerable packages given the current sources.
+The given project `GamingCafe.ClientAgent` has no vulnerable packages given the current sources.
+The given project `GamingCafe.Shared` has no vulnerable packages given the current sources.
+The given project `GamingCafe.LockScreen` has no vulnerable packages given the current sources.
+The given project `GamingCafe.Api.Tests` has no vulnerable packages given the current sources.
+The given project `GamingCafe.Agent.Tests` has no vulnerable packages given the current sources.
+The given project `GamingCafe.IntegrationTests` has no vulnerable packages given the current sources.
+The given project `GamingCafe.SecurityTests` has no vulnerable packages given the current sources.

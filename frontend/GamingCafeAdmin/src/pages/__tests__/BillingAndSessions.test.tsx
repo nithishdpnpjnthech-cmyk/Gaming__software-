@@ -654,7 +654,8 @@ describe('Session Manager', () => {
   it('disables expired time changes in legacy Sessions while leaving End available', async () => {
     localStorage.setItem('gcms_token', 'test-token');
     useShellAuth.getState().signIn('admin', 'Manager');
-    responses['/sessions/active'] = [{ ...activeSession, endTimeUtc: new Date(Date.now() - 1000).toISOString() }];
+    // An expired session from the server has no time left; the admin counts down from remainingSeconds.
+    responses['/sessions/active'] = [{ ...activeSession, remainingSeconds: 0, endTimeUtc: new Date(Date.now() - 1000).toISOString() }];
     renderSessions({ app: true, path: '/sessions' });
     expect(await screen.findByRole('button', { name: 'Pause' })).toBeDisabled();
     for (const button of screen.getAllByRole('button', { name: 'Extend' })) expect(button).toBeDisabled();

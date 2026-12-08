@@ -42,10 +42,16 @@ public sealed class AdminSessionSnapshotTests
             FROM pg_database WHERE datname = current_database()
             """, provisioning))
         {
-            identity.Parameters.AddWithValue("database", expected!);
-            identity.Parameters.AddWithValue("username", settings.Username!);
-            identity.Parameters.AddWithValue("port", settings.Port);
-            Assert.Equal(true, await identity.ExecuteScalarAsync(setupToken));
+            var db = seed.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+            var expected = Environment.GetEnvironmentVariable("GAMINGCAFE_TEST_TARGET_DATABASE");
+            var settings = new NpgsqlConnectionStringBuilder(DatabaseTargetGuard.ValidateIsolatedTestConnection(
+                Environment.GetEnvironmentVariable("ConnectionStrings__DefaultConnection"), expected, hasExpectedDatabaseEnvVar: true));
+            await DatabaseTargetGuard.AssertConnectedDatabaseAsync(db, expected!, settings.Host, settings.Port, settings.Username, ct);
+            db.Users.Add(admin);
+            db.Devices.AddRange(devices);
+            await db.SaveChangesAsync(ct);
+            await seed.ServiceProvider.GetRequiredService<ISystemSettingsRepository>().SetSettingValueAsync("billing.tax_percent", "18", ct: ct);
+            await seed.ServiceProvider.GetRequiredService<ISystemSettingsRepository>().SetSettingValueAsync("billing.tax_method", "\"INCLUSIVE\"", ct: ct);
         }
 
         await using (var create = new NpgsqlCommand($"CREATE DATABASE {databaseName} TEMPLATE template0", provisioning)

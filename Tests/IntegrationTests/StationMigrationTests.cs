@@ -269,7 +269,7 @@ public sealed class StationMigrationTests : IAsyncLifetime
         await ApplyAsync("07_stations.sql");
         await ExecuteAsync(_db, $"""
             INSERT INTO users (id, username, password_hash) VALUES ('{Admin}', 'station-test-admin', 'unused');
-            INSERT INTO system_settings (setting_key, setting_value) VALUES ('billing.tax_percent', '18');
+            INSERT INTO system_settings (setting_key, setting_value) VALUES ('billing.tax_percent', '18'), ('billing.tax_method', '"INCLUSIVE"');
             """);
         using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(host =>
         {

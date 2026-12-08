@@ -972,6 +972,7 @@ public sealed class DeviceFlowHttpTests(WebApplicationFactory<Program> factory)
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
         await new GamingCafe.Api.Repositories.SystemSettingsRepository(db).SetSettingValueAsync("billing.tax_percent", "18");
+        await new GamingCafe.Api.Repositories.SystemSettingsRepository(db).SetSettingValueAsync("billing.tax_method", "\"INCLUSIVE\"");
 
         using var anonymous = factory.CreateClient();
         using var superAdmin = Client(UserToken(admin, "SUPER_ADMIN"));

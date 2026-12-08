@@ -311,6 +311,7 @@ public sealed class SessionOperationIdempotencyTests
         await db.SaveChangesAsync();
         var settings = scope.ServiceProvider.GetRequiredService<ISystemSettingsRepository>();
         await settings.SetSettingValueAsync("billing.tax_percent", "18");
+        await settings.SetSettingValueAsync("billing.tax_method", "\"INCLUSIVE\"");
         return (devices[0].Id, devices[1].Id);
     }
 

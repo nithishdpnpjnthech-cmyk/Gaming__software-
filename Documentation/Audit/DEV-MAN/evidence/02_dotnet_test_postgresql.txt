@@ -1,0 +1,29 @@
+  Determining projects to restore...
+  Restored C:\Company_Projects\Gaming__software-\client\GamingCafeAgentSetup\GamingCafe.AgentSetup.csproj (in 335 ms).
+  Restored C:\Company_Projects\Gaming__software-\client\GamingCafeLockScreen\GamingCafe.LockScreen.csproj (in 1,85 sec).
+  Restored C:\Company_Projects\Gaming__software-\Tests\IntegrationTests\GamingCafe.IntegrationTests.csproj (in 2,21 sec).
+  Restored C:\Company_Projects\Gaming__software-\Tests\ClientTests\GamingCafe.Agent.Tests.csproj (in 2,06 sec).
+  Restored C:\Company_Projects\Gaming__software-\client\GamingCafeClientAgent\GamingCafe.ClientAgent.csproj (in 2,21 sec).
+  Restored C:\Company_Projects\Gaming__software-\Tests\SecurityTests\GamingCafe.SecurityTests.csproj (in 2,27 sec).
+  Restored C:\Company_Projects\Gaming__software-\Tests\BackendTests\GamingCafe.Api.Tests.csproj (in 2,32 sec).
+  2 of 9 projects are up-to-date for restore.
+  GamingCafe.Shared -> C:\Company_Projects\Gaming__software-\client\GamingCafeClientShared\bin\Debug\net10.0\GamingCafe.Shared.dll
+  GamingCafe.Api -> C:\Company_Projects\Gaming__software-\backend\GamingCafeApi\bin\Debug\net10.0\GamingCafe.Api.dll
+  GamingCafe.LockScreen -> C:\Company_Projects\Gaming__software-\client\GamingCafeLockScreen\bin\Debug\net10.0-windows\GamingCafe.LockScreen.dll
+  GamingCafe.ClientAgent -> C:\Company_Projects\Gaming__software-\client\GamingCafeClientAgent\bin\Debug\net10.0-windows\GamingCafe.ClientAgent.dll
+  GamingCafe.SecurityTests -> C:\Company_Projects\Gaming__software-\Tests\SecurityTests\bin\Debug\net10.0-windows\GamingCafe.SecurityTests.dll
+Test run for C:\Company_Projects\Gaming__software-\Tests\SecurityTests\bin\Debug\net10.0-windows\GamingCafe.SecurityTests.dll (.NETCoreApp,Version=v10.0)
+  GamingCafe.Agent.Tests -> C:\Company_Projects\Gaming__software-\Tests\ClientTests\bin\Debug\net10.0-windows\GamingCafe.Agent.Tests.dll
+Test run for C:\Company_Projects\Gaming__software-\Tests\ClientTests\bin\Debug\net10.0-windows\GamingCafe.Agent.Tests.dll (.NETCoreApp,Version=v10.0)
+A total of 1 test files matched the specified pattern.
+  GamingCafe.Api.Tests -> C:\Company_Projects\Gaming__software-\Tests\BackendTests\bin\Debug\net10.0\GamingCafe.Api.Tests.dll
+  GamingCafe.IntegrationTests -> C:\Company_Projects\Gaming__software-\Tests\IntegrationTests\bin\Debug\net10.0-windows\GamingCafe.IntegrationTests.dll
+Test run for C:\Company_Projects\Gaming__software-\Tests\IntegrationTests\bin\Debug\net10.0-windows\GamingCafe.IntegrationTests.dll (.NETCoreApp,Version=v10.0)
+Test run for C:\Company_Projects\Gaming__software-\Tests\BackendTests\bin\Debug\net10.0\GamingCafe.Api.Tests.dll (.NETCoreApp,Version=v10.0)
+A total of 1 test files matched the specified pattern.
+A total of 1 test files matched the specified pattern.
+A total of 1 test files matched the specified pattern.
+Passed!  - Failed:     0, Passed:    11, Skipped:     0, Total:    11, Duration: 2 s - GamingCafe.Agent.Tests.dll (net10.0)
+Passed!  - Failed:     0, Passed:    12, Skipped:     0, Total:    12, Duration: 5 s - GamingCafe.SecurityTests.dll (net10.0)
+Passed!  - Failed:     0, Passed:    21, Skipped:     0, Total:    21, Duration: 4 s - GamingCafe.Api.Tests.dll (net10.0)
+Passed!  - Failed:     0, Passed:     7, Skipped:     0, Total:     7, Duration: 6 s - GamingCafe.IntegrationTests.dll (net10.0)

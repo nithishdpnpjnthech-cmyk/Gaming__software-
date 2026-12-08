@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { devices as deviceService } from '../services/devices';
 import { SecurityEvent } from '../types';
-import { ShieldAlert, RefreshCw } from 'lucide-react';
+import { RefreshCw } from 'lucide-react';
 import { ListPager, ListToolbar, useList } from '../components/ListControls';
 
 export const SecurityEventsPage: React.FC = () => {
