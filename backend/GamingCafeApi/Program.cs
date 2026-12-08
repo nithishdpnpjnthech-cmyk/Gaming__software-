@@ -156,6 +156,7 @@ builder.Services.AddScoped<PricingAdminService>();
 builder.Services.AddScoped<IGamingSessionService, GamingSessionService>();
 builder.Services.AddScoped<SessionPostCommitActions>();
 builder.Services.AddScoped<BillingService>();
+builder.Services.AddScoped<InvoiceFinalizationService>();
 builder.Services.AddScoped<CustomerService>();
 builder.Services.AddScoped<CashDrawerService>();
 builder.Services.AddScoped<ExpenseService>();

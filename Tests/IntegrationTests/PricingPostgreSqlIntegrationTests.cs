@@ -19,7 +19,12 @@ using Xunit;
 
 namespace GamingCafe.IntegrationTests;
 
+[CollectionDefinition("Global billing settings", DisableParallelization = true)]
+public sealed class GlobalBillingSettingsCollection { }
+
 /// <summary>Pricing snapshot and quote persistence on real PostgreSQL. Tax values are test fixtures, rolled back.</summary>
+/// <remarks>These tests remove or change the shared billing.* settings, so they run alone, after the parallel tests.</remarks>
+[Collection("Global billing settings")]
 public class PricingPostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Program>>
 {
     private readonly WebApplicationFactory<Program> _factory;

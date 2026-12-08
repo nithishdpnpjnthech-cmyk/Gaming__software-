@@ -291,6 +291,8 @@ public sealed class OfferService(GamingCafeDbContext db)
             ?? throw new KeyNotFoundException("Invoice not found.");
         if (invoice.InvoiceStatus != "ISSUED" || invoice.Payments.Any(p => p.PaymentStatus == "PAID"))
             throw new InvalidOperationException("Offers can only be applied to unpaid ISSUED invoices.");
+        if (await db.SessionFinalInvoiceLines.AnyAsync(l => l.SourceInvoiceId == invoiceId, ct))
+            throw new InvalidOperationException("Offers cannot be applied to an invoice that is part of a finalized session invoice.");
         if (await db.OfferApplications.AnyAsync(a => a.InvoiceId == invoiceId, ct))
             throw new InvalidOperationException("An offer has already been applied to this invoice.");
 
