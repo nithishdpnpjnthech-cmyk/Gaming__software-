@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Data.Common;
 using System.Net;
 using System.Net.Http.Json;
 using GamingCafe.Api.Authentication;
@@ -15,6 +16,7 @@ using Microsoft.AspNetCore.SignalR;
 using Microsoft.AspNetCore.Http.Connections;
 using Microsoft.AspNetCore.SignalR.Client;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
@@ -29,6 +31,7 @@ public sealed class SessionCompletionLockTests : IAsyncLifetime
     private readonly Mock<IHubContext<AgentHub>> _hub = new();
     private readonly ConcurrentQueue<SessionCompletionLockDto> _deliveries = new();
     private readonly List<string> _connections = [];
+    private readonly Mock<DbTransactionInterceptor> _claimInterceptor = new() { CallBase = true };
     private WebApplicationFactory<Program> _factory = null!;
     private User _admin = null!;
     private Device _device = null!;
@@ -55,6 +58,7 @@ public sealed class SessionCompletionLockTests : IAsyncLifetime
             {
                 services.RemoveAll<IHostedService>();
                 services.AddSingleton(_hub.Object);
+                services.ConfigureDbContext<GamingCafeDbContext>(options => options.AddInterceptors(_claimInterceptor.Object));
             });
         });
         using var scope = _factory.Services.CreateScope();
@@ -176,6 +180,139 @@ public sealed class SessionCompletionLockTests : IAsyncLifetime
             .Select(n => n.PayloadJson).ToListAsync();
         Assert.Single(observations, payload => payload.Contains(_device.Id.ToString(), StringComparison.Ordinal));
         Assert.Equal(1, await verificationDb.Set<SessionInvoiceFinalization>().CountAsync(f => f.SessionId == session.Id));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task KnownUnsentClaimDoesNotConsumeTransportAttempt(bool replaceGeneration)
+    {
+        var session = await StartAsync();
+        await UseSessions(s => s.EndSessionAsync(session.Id, _admin.Id));
+        var original = await ReadCommandAsync(session.Id);
+        var generation = await ConnectAsync();
+        var tracker = _factory.Services.GetRequiredService<DeviceConnectionTracker>();
+        var remainingChanges = 0;
+
+        _claimInterceptor
+            .Setup(i => i.TransactionCommittedAsync(It.IsAny<DbTransaction>(), It.IsAny<TransactionEndEventData>(),
+                It.IsAny<CancellationToken>()))
+            .Returns<DbTransaction, TransactionEndEventData, CancellationToken>(async (_, data, _) =>
+            {
+                if (remainingChanges == 0 || data.Context?.ChangeTracker.Entries<DeviceCommand>()
+                        .Any(e => e.Entity.Id == original.Id && e.Entity.CommandStatus == "DISPATCHED") != true)
+                    return;
+
+                remainingChanges--;
+                Assert.True(tracker.Remove(generation, out _));
+                if (replaceGeneration)
+                    generation = await ConnectAsync();
+            });
+
+        for (var skip = 0; skip < 6; skip++)
+        {
+            await MakeDueAsync(original.Id);
+            remainingChanges = 1;
+            var beforeDispatch = DateTime.UtcNow;
+            await NewDispatcher().DispatchDueAsync(default);
+
+            Assert.Equal(0, remainingChanges);
+            Assert.Empty(_deliveries);
+            var skipped = await ReadCommandAsync(session.Id);
+            Assert.Equal(0, skipped.CompletionDispatchAttempts);
+            Assert.Equal("PENDING", skipped.CommandStatus);
+            Assert.Null(skipped.DispatchedAt);
+            Assert.Contains("skipped", skipped.ErrorMessage);
+            Assert.Equal(original.ExpiresAt, skipped.ExpiresAt);
+            Assert.True(skipped.CompletionNextAttemptUtc > beforeDispatch);
+            if (!replaceGeneration)
+                Assert.True(tracker.Add(generation, _device.Id));
+        }
+
+        await MakeDueAsync(original.Id);
+        await Task.WhenAll(NewDispatcher().DispatchDueAsync(default), NewDispatcher().DispatchDueAsync(default));
+        Assert.Equal(original.Id, Assert.Single(_deliveries).CommandId);
+        Assert.Equal(1, (await ReadCommandAsync(session.Id)).CompletionDispatchAttempts);
+    }
+
+    [Theory]
+    [InlineData("acknowledgement")]
+    [InlineData("newer-attempt")]
+    [InlineData("supersession")]
+    [InlineData("maintenance")]
+    public async Task KnownUnsentClaimPreservesConcurrentChanges(string change)
+    {
+        var session = await StartAsync();
+        await UseSessions(s => s.EndSessionAsync(session.Id, _admin.Id));
+        var original = await ReadCommandAsync(session.Id);
+        var generation = await ConnectAsync();
+        var changeApplied = false;
+
+        _claimInterceptor
+            .Setup(i => i.TransactionCommittedAsync(It.IsAny<DbTransaction>(), It.IsAny<TransactionEndEventData>(),
+                It.IsAny<CancellationToken>()))
+            .Returns<DbTransaction, TransactionEndEventData, CancellationToken>(async (_, data, ct) =>
+            {
+                if (changeApplied || data.Context?.ChangeTracker.Entries<DeviceCommand>()
+                        .Any(e => e.Entity.Id == original.Id && e.Entity.CommandStatus == "DISPATCHED") != true)
+                    return;
+
+                changeApplied = true;
+                using var scope = _factory.Services.CreateScope();
+                switch (change)
+                {
+                    case "acknowledgement":
+                        var service = scope.ServiceProvider.GetRequiredService<IDeviceCommandService>();
+                        Assert.True(await service.AcknowledgeCommandAsync(new CommandAckDto
+                        {
+                            CommandId = original.Id, DeviceId = _device.Id, Status = "SUCCEEDED",
+                            ObservedKioskState = "LOCKED", ObservationEpoch = generation, ObservedAtUtc = DateTime.UtcNow
+                        }, ct));
+                        break;
+                    case "newer-attempt":
+                        await MakeDueAsync(original.Id);
+                        await NewDispatcher().DispatchDueAsync(ct);
+                        break;
+                    case "supersession":
+                        var newer = await StartAsync();
+                        Assert.NotEqual(session.Id, newer.Id);
+                        break;
+                    case "maintenance":
+                        var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+                        await db.Devices.Where(d => d.Id == _device.Id)
+                            .ExecuteUpdateAsync(set => set.SetProperty(d => d.IsMaintenance, true), ct);
+                        break;
+                }
+            });
+
+        await NewDispatcher().DispatchDueAsync(default);
+
+        Assert.True(changeApplied);
+        var current = await ReadCommandAsync(session.Id);
+        if (change == "newer-attempt")
+        {
+            Assert.Equal(original.Id, Assert.Single(_deliveries).CommandId);
+            Assert.Equal("DISPATCHED", current.CommandStatus);
+            Assert.Equal(2, current.CompletionDispatchAttempts);
+            return;
+        }
+
+        Assert.Empty(_deliveries);
+        if (change == "acknowledgement")
+        {
+            Assert.Equal("SUCCEEDED", current.CommandStatus);
+            Assert.Equal(1, current.CompletionDispatchAttempts);
+            Assert.Equal("LOCKED", await ReadObservedAsync());
+            return;
+        }
+
+        if (change == "maintenance")
+            Assert.Equal(0, current.CompletionDispatchAttempts);
+        await MakeDueAsync(original.Id);
+        await NewDispatcher().DispatchDueAsync(default);
+        var settled = await ReadCommandAsync(session.Id);
+        Assert.Equal(change == "maintenance" ? "REJECTED" : "CANCELLED", settled.CommandStatus);
+        Assert.Empty(_deliveries);
     }
 
     [Fact]

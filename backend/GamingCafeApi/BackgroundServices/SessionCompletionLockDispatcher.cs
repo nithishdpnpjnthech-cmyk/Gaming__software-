@@ -47,6 +47,9 @@ internal sealed class SessionCompletionLockDispatcher(
         string? connectionId;
         DeviceCommand command;
         long sessionRevision;
+        string? claimVersion = null;
+        string priorStatus = "PENDING";
+        DateTime? priorDispatchedAt = null;
         await using (var transaction = await db.Database.BeginTransactionAsync(ct))
         {
             var now = DateTime.UtcNow;
@@ -75,6 +78,8 @@ internal sealed class SessionCompletionLockDispatcher(
                 return; // Leave it due for a server that owns the Agent connection.
             if (connectionId is not null)
             {
+                priorStatus = command.CommandStatus;
+                priorDispatchedAt = command.DispatchedAt;
                 // Persist the attempt and the next retry before touching the transport.
                 // An acknowledgement can arrive as soon as the Agent has the message.
                 command.CompletionDispatchAttempts++;
@@ -82,25 +87,36 @@ internal sealed class SessionCompletionLockDispatcher(
                 command.CommandStatus = "DISPATCHED";
                 command.DispatchedAt = now;
                 command.ErrorMessage = "Awaiting Agent acknowledgement; physical lock state is unconfirmed.";
-                AddLog(db, command, "DISPATCHED", $"Starting delivery attempt {command.CompletionDispatchAttempts}.", now);
+                AddLog(db, command, "DISPATCHED", $"Claimed delivery attempt {command.CompletionDispatchAttempts}.", now);
             }
 
             await db.SaveChangesAsync(ct);
+            if (connectionId is not null)
+            {
+                claimVersion = await db.Database.SqlQuery<string>($"""
+                    SELECT xmin::text AS "Value" FROM device_commands WHERE id = {command.Id}
+                    """).SingleAsync(ct);
+            }
             await transaction.CommitAsync(ct);
         }
 
-        if (connectionId is null) return;
+        if (connectionId is null || claimVersion is null) return;
         try
         {
             var device = await db.Devices.AsNoTracking().Include(d => d.Status).SingleAsync(d => d.Id == command.DeviceId, ct);
             var now = DateTime.UtcNow;
+            var currentSessionRevision = await SessionCompletionLockContext.ReadCurrentSessionRevisionAsync(db, command, ct);
             if (command.ExpiresAt <= now || device.RegistrationStatus != "APPROVED" ||
                 DeviceState.IsInMaintenance(device, now) || device.Status?.ObservationEpoch != connectionId ||
-                await SessionCompletionLockContext.ReadCurrentSessionRevisionAsync(db, command, ct) != sessionRevision ||
+                currentSessionRevision != sessionRevision ||
                 !await db.DeviceCommands.AnyAsync(c => c.Id == command.Id && c.CommandStatus == "DISPATCHED" &&
                     c.CompletionDispatchAttempts == command.CompletionDispatchAttempts, ct) ||
                 !IsReady(readiness, command.DeviceId, connectionId))
+            {
+                if (currentSessionRevision == sessionRevision)
+                    await ReleaseUnsentClaimAsync(db, command, claimVersion, priorStatus, priorDispatchedAt, ct);
                 return;
+            }
 
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(TimeSpan.FromSeconds(4));
@@ -123,6 +139,29 @@ internal sealed class SessionCompletionLockDispatcher(
                 // A concurrent acknowledgement or newer attempt owns the outcome.
             }
         }
+    }
+
+    private static Task<int> ReleaseUnsentClaimAsync(GamingCafeDbContext db, DeviceCommand command,
+        string claimVersion, string priorStatus, DateTime? priorDispatchedAt, CancellationToken ct)
+    {
+        // The tuple version identifies the exact committed claim. Keep its retry
+        // schedule and deadline, and leave newer writes and superseded intents alone.
+        return db.Database.ExecuteSqlInterpolatedAsync($"""
+            UPDATE device_commands AS c
+            SET completion_dispatch_attempts = c.completion_dispatch_attempts - 1,
+                command_status = {priorStatus}, dispatched_at = {priorDispatchedAt},
+                error_message = 'Delivery skipped before transport invocation; retry is scheduled.'
+            WHERE c.id = {command.Id} AND c.xmin::text = {claimVersion}
+              AND c.command_status = 'DISPATCHED' AND c.completed_at IS NULL
+              AND c.completion_dispatch_attempts = {command.CompletionDispatchAttempts}
+              AND c.completion_dispatch_attempts > 0
+              AND c.completion_session_id = {command.CompletionSessionId}
+              AND c.completion_device_revision = {command.CompletionDeviceRevision}
+              AND EXISTS (
+                  SELECT 1 FROM device_session_revisions r
+                  WHERE r.device_id = c.device_id AND r.revision = c.completion_device_revision
+              )
+            """, ct);
     }
 
     private static bool IsReady(DeviceConnectionTracker readiness, Guid deviceId, string connectionId) =>
