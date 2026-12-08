@@ -1,0 +1,35 @@
+             MigrationId             
+-------------------------------------
+ 20261208120000_SessionFinalInvoices
+(1 row)
+
+           unique_constraint            
+----------------------------------------
+ uq_session_final_invoice_lines_number
+ uq_session_final_invoice_lines_source
+ uq_session_final_invoices_finalization
+ uq_session_final_invoices_number
+ uq_session_final_invoices_session
+(5 rows)
+
+         table_name          |                trigger_name                 
+-----------------------------+---------------------------------------------
+ session_invoices            | trg_session_invoices_finalized_snapshot
+ session_final_invoices      | trg_session_final_invoices_consistent
+ session_final_invoices      | trg_session_final_invoices_immutable
+ session_final_invoices      | trg_session_final_invoices_no_truncate
+ session_final_invoice_lines | trg_session_final_invoice_lines_consistent
+ session_final_invoice_lines | trg_session_final_invoice_lines_immutable
+ session_final_invoice_lines | trg_session_final_invoice_lines_no_truncate
+(7 rows)
+
+ final_invoices | distinct_sessions | duplicates 
+----------------+-------------------+------------
+              3 |                 3 |          0
+(1 row)
+
+ header_line_mismatches 
+------------------------
+                      0
+(1 row)
+
