@@ -187,5 +187,53 @@ public class CustomerStaffRoleTests
             .Cast<AuthorizeAttribute>()
             .Should().ContainSingle(a => a.Roles == "SUPER_ADMIN,ADMIN");
     }
+
+    [Fact]
+    public async Task CustomerService_AndUsersController_SupportFormatValidation_ServerPagination_Filtering_AndSorting()
+    {
+        using var db = CreateDb();
+        var svc = new CustomerService(db);
+
+        await FluentActions.Invoking(() => svc.SaveAsync(null, new SaveCustomerRequest("Bad Phone", "12", null), Guid.NewGuid(), CancellationToken.None))
+            .Should().ThrowAsync<ArgumentException>();
+        await FluentActions.Invoking(() => svc.SaveAsync(null, new SaveCustomerRequest("Bad Email", null, "not-an-email"), Guid.NewGuid(), CancellationToken.None))
+            .Should().ThrowAsync<ArgumentException>();
+
+        var actor = Guid.NewGuid();
+        var c1 = await svc.SaveAsync(null, new SaveCustomerRequest("Alpha Player", "+91 9000000001", "alpha@cafe.test", true), actor, CancellationToken.None);
+        var c2 = await svc.SaveAsync(null, new SaveCustomerRequest("Bravo Player", "+91 9000000002", "bravo@cafe.test", true), actor, CancellationToken.None);
+        var c3 = await svc.SaveAsync(null, new SaveCustomerRequest("Charlie Player", "+91 9000000003", "charlie@cafe.test", false), actor, CancellationToken.None);
+        var c4 = await svc.SaveAsync(null, new SaveCustomerRequest("Delta Player", "+91 9000000004", "delta@cafe.test", true), actor, CancellationToken.None);
+
+        var (page1, total1) = await svc.SearchPagedAsync("Player", 0, 2, CancellationToken.None, isActive: true, sortBy: "name", sortDir: "desc");
+        var (page2, total2) = await svc.SearchPagedAsync("Player", 2, 2, CancellationToken.None, isActive: true, sortBy: "name", sortDir: "desc");
+        total1.Should().Be(3);
+        total2.Should().Be(3);
+        page1.Select(c => c.Id).Should().Equal(c4!.Id, c2!.Id);
+        page2.Select(c => c.Id).Should().Equal(c1!.Id);
+
+        var (inactiveOnly, inactiveTotal) = await svc.SearchPagedAsync(null, 0, 10, CancellationToken.None, isActive: false);
+        inactiveTotal.Should().Be(1);
+        inactiveOnly.Should().ContainSingle(c => c.Id == c3!.Id);
+
+        var staffRole = await db.Roles.SingleAsync(r => r.Code == "STAFF");
+        var ownerId = Guid.NewGuid();
+        var u1 = new User { Id = Guid.NewGuid(), Username = "cashier_b", Email = "b@cafe.test", PasswordHash = "hash", IsActive = true, CreatedAt = DateTime.UtcNow.AddMinutes(-2) };
+        var u2 = new User { Id = Guid.NewGuid(), Username = "cashier_a", Email = "a@cafe.test", PasswordHash = "hash", IsActive = true, CreatedAt = DateTime.UtcNow.AddMinutes(-1) };
+        var u3 = new User { Id = Guid.NewGuid(), Username = "cashier_off", Email = "off@cafe.test", PasswordHash = "hash", IsActive = false, CreatedAt = DateTime.UtcNow };
+        u1.UserRoles.Add(new UserRole { UserId = u1.Id, RoleId = staffRole.Id });
+        u2.UserRoles.Add(new UserRole { UserId = u2.Id, RoleId = staffRole.Id });
+        u3.UserRoles.Add(new UserRole { UserId = u3.Id, RoleId = staffRole.Id });
+        db.Users.AddRange(u1, u2, u3);
+        await db.SaveChangesAsync();
+
+        var ownerCtrl = CreateUsersController(db, ownerId, "SUPER_ADMIN");
+        var pagedRes = await ownerCtrl.GetAll(role: "STAFF", isActive: true, offset: 0, limit: 1, sortBy: "username", sortDir: "asc");
+        var okPaged = pagedRes.Should().BeOfType<OkObjectResult>().Subject;
+        ownerCtrl.Response.Headers["X-Total-Count"].ToString().Should().Be("2");
+        var firstPageJson = System.Text.Json.JsonDocument.Parse(System.Text.Json.JsonSerializer.Serialize(okPaged.Value!)).RootElement;
+        firstPageJson.GetArrayLength().Should().Be(1);
+        firstPageJson[0].GetProperty("Username").GetString().Should().Be("cashier_a");
+    }
 }
 

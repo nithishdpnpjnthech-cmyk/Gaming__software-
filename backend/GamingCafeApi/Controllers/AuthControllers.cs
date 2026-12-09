@@ -124,7 +124,9 @@ public class UsersController : ControllerBase
         .ToList();
 
     private static bool IsValidEmail(string? email) =>
-        string.IsNullOrWhiteSpace(email) || new EmailAddressAttribute().IsValid(email.Trim());
+        string.IsNullOrWhiteSpace(email) || (
+            email.Trim().Length <= 100 &&
+            System.Text.RegularExpressions.Regex.IsMatch(email.Trim(), @"^[^\s@]+@[^\s@]+\.[^\s@]+$"));
 
     [HttpGet]
     public async Task<IActionResult> GetAll(
@@ -132,7 +134,9 @@ public class UsersController : ControllerBase
         [FromQuery] string? role = null,
         [FromQuery] bool? isActive = null,
         [FromQuery] int offset = 0,
-        [FromQuery] int limit = 100)
+        [FromQuery] int limit = 100,
+        [FromQuery] string? sortBy = null,
+        [FromQuery] string? sortDir = null)
     {
         if (offset < 0 || limit < 1 || limit > 100)
             return BadRequest(new { message = "Invalid pagination bounds." });
@@ -158,9 +162,27 @@ public class UsersController : ControllerBase
         if (isActive.HasValue)
             query = query.Where(u => u.IsActive == isActive.Value);
 
-        var users = await query
-            .OrderBy(u => u.Username)
-            .ThenBy(u => u.Id)
+        var totalCount = await query.CountAsync();
+        Response?.Headers["X-Total-Count"] = totalCount.ToString();
+
+        var descending = string.Equals(sortDir?.Trim(), "desc", StringComparison.OrdinalIgnoreCase);
+        var ordered = (sortBy?.Trim().ToLowerInvariant()) switch
+        {
+            "email" => descending
+                ? query.OrderByDescending(u => u.Email ?? "").ThenBy(u => u.Id)
+                : query.OrderBy(u => u.Email ?? "").ThenBy(u => u.Id),
+            "created" or "createdat" => descending
+                ? query.OrderByDescending(u => u.CreatedAt).ThenBy(u => u.Id)
+                : query.OrderBy(u => u.CreatedAt).ThenBy(u => u.Id),
+            "status" or "isactive" => descending
+                ? query.OrderByDescending(u => u.IsActive).ThenBy(u => u.Username).ThenBy(u => u.Id)
+                : query.OrderBy(u => u.IsActive).ThenBy(u => u.Username).ThenBy(u => u.Id),
+            _ => descending
+                ? query.OrderByDescending(u => u.Username).ThenBy(u => u.Id)
+                : query.OrderBy(u => u.Username).ThenBy(u => u.Id),
+        };
+
+        var users = await ordered
             .Skip(offset)
             .Take(limit)
             .Select(u => new

@@ -393,5 +393,66 @@ describe('UsersPage and RolesPage staff/RBAC integration', () => {
     expect(await screen.findByText('K04 Backend & UI Capability Matrix')).toBeTruthy();
     expect(await screen.findByText('Inventory Reports')).toBeTruthy();
   });
+
+  it('supports CustomerPage status filtering, sorting, total-count server pagination, and paged UsersPage filtering', async () => {
+    authState.user = { id: 'owner-1', username: 'owner', roles: ['SUPER_ADMIN'] };
+    const page1 = Array.from({ length: 10 }, (_, idx) => ({
+      id: `c-${idx + 1}`,
+      customerCode: `CUST-${200 + idx}`,
+      name: `Gamer ${idx + 1}`,
+      phone: `988880000${idx}`,
+      email: `g${idx + 1}@gcms.test`,
+      isActive: true,
+    }));
+
+    (apiClient.get as any).mockImplementation((url: string, config?: any) => {
+      if (url === '/customers') {
+        return Promise.resolve({
+          data: page1,
+          headers: { 'x-total-count': '15' },
+        });
+      }
+      if (url === '/users') {
+        return Promise.resolve({
+          data: [
+            { id: 'u-1', username: 'cashier1', email: 'c1@cafe.test', roles: ['STAFF'], isActive: true, createdAt: '2026-12-01T00:00:00Z' },
+          ],
+          headers: { 'x-total-count': '12' },
+        });
+      }
+      return Promise.resolve({ data: [], headers: {} });
+    });
+
+    const { unmount } = render(
+      <MemoryRouter>
+        <CustomerPage />
+      </MemoryRouter>
+    );
+
+    fireEvent.change(screen.getByLabelText('Customer page size'), { target: { value: '10' } });
+    expect(await screen.findByText('Page 1 of 2 · 15 total (10 shown)')).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText('Customer status filter'), { target: { value: 'INACTIVE' } });
+    fireEvent.change(screen.getByLabelText('Customer sort order'), { target: { value: 'name:desc' } });
+    await waitFor(() =>
+      expect(apiClient.get).toHaveBeenCalledWith('/customers', expect.objectContaining({
+        params: expect.objectContaining({ isActive: false, sortBy: 'name', sortDir: 'desc', offset: 0 }),
+      }))
+    );
+    unmount();
+
+    render(<UsersPage />);
+    expect(await screen.findByText('12 total records')).toBeTruthy();
+    expect(screen.getByText('Page 1 of 1 · 12 total (1 shown)')).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText('Filter by role'), { target: { value: 'STAFF' } });
+    fireEvent.change(screen.getByLabelText('Filter by status'), { target: { value: 'ACTIVE' } });
+    fireEvent.change(screen.getByLabelText('Sort staff'), { target: { value: 'created:desc' } });
+    await waitFor(() =>
+      expect(apiClient.get).toHaveBeenCalledWith('/users', expect.objectContaining({
+        params: expect.objectContaining({ role: 'STAFF', isActive: true, sortBy: 'created', sortDir: 'desc', offset: 0, limit: 25 }),
+      }))
+    );
+  });
 });
 

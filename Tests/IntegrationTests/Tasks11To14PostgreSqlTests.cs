@@ -329,5 +329,137 @@ public class Tasks11To14PostgreSqlTests : IClassFixture<WebApplicationFactory<Pr
             await db.SaveChangesAsync();
         }
     }
+
+    [Fact]
+    public async Task A04_CustomerAndUserServerPaginationFilteringSorting_AndHistory_PersistAndVerifyOverHttp()
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+        var jwt = scope.ServiceProvider.GetRequiredService<IJwtTokenService>();
+
+        var superRole = await db.Roles.FirstAsync(r => r.Code == "SUPER_ADMIN");
+        var adminRole = await db.Roles.FirstAsync(r => r.Code == "ADMIN");
+        var staffRole = await db.Roles.FirstAsync(r => r.Code == "STAFF");
+
+        var owner = await IntegrationTestUser.CreateAsync(db);
+        var manager = await IntegrationTestUser.CreateAsync(db);
+        var staffA = await IntegrationTestUser.CreateAsync(db);
+        var staffB = await IntegrationTestUser.CreateAsync(db);
+        db.UserRoles.AddRange(
+            new UserRole { UserId = owner.Id, RoleId = superRole.Id },
+            new UserRole { UserId = manager.Id, RoleId = adminRole.Id },
+            new UserRole { UserId = staffA.Id, RoleId = staffRole.Id },
+            new UserRole { UserId = staffB.Id, RoleId = staffRole.Id });
+
+        var device = new Device { Id = Guid.NewGuid(), DeviceCode = $"PCA04-{Guid.NewGuid():N}"[..12], DisplayName = "A04 Rig", RegistrationStatus = "APPROVED" };
+        db.Devices.Add(device);
+        await db.SaveChangesAsync();
+
+        var ownerClient = ClientFor(_factory, jwt, owner, "SUPER_ADMIN");
+        var managerClient = ClientFor(_factory, jwt, manager, "ADMIN");
+        var staffClient = ClientFor(_factory, jwt, staffA, "STAFF");
+
+        var tag = Guid.NewGuid().ToString("N")[..8];
+        // Validation check: bad phone/email -> 400
+        (await managerClient.PostAsJsonAsync("/api/customers", new { name = $"Bad-{tag}", phone = "12", isActive = true })).StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        (await managerClient.PostAsJsonAsync("/api/customers", new { name = $"Bad-{tag}", email = "invalid-email", isActive = true })).StatusCode.Should().Be(HttpStatusCode.BadRequest);
+
+        // Create 3 customers (2 active, 1 inactive) with same tag
+        var createdIds = new List<Guid>();
+        foreach (var (suffix, active) in new[] { ("Zulu", true), ("Alpha", true), ("Inactive", false) })
+        {
+            var resp = await managerClient.PostAsJsonAsync("/api/customers", new
+            {
+                name = $"A04-{tag}-{suffix}",
+                phone = $"+91 9{Random.Shared.Next(100000000, 999999999)}",
+                email = $"a04-{tag}-{suffix.ToLowerInvariant()}@gcms.test",
+                isActive = active
+            });
+            resp.StatusCode.Should().Be(HttpStatusCode.Created);
+            createdIds.Add((await resp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetGuid());
+        }
+
+        // Duplicate email -> 409 Conflict
+        (await managerClient.PostAsJsonAsync("/api/customers", new
+        {
+            name = $"A04-{tag}-Dup",
+            phone = $"+91 9{Random.Shared.Next(100000000, 999999999)}",
+            email = $"a04-{tag}-alpha@gcms.test",
+            isActive = true
+        })).StatusCode.Should().Be(HttpStatusCode.Conflict);
+
+        // Multi-page server pagination + filtering + descending sort (STAFF can read)
+        var page1Res = await staffClient.GetAsync($"/api/customers?search={Uri.EscapeDataString($"A04-{tag}")}&isActive=true&sortBy=name&sortDir=desc&offset=0&limit=1");
+        page1Res.StatusCode.Should().Be(HttpStatusCode.OK);
+        page1Res.Headers.GetValues("X-Total-Count").Single().Should().Be("2");
+        var page1Rows = await page1Res.Content.ReadFromJsonAsync<List<JsonElement>>();
+        page1Rows.Should().ContainSingle(c => c.GetProperty("name").GetString() == $"A04-{tag}-Zulu");
+
+        var page2Res = await staffClient.GetAsync($"/api/customers?search={Uri.EscapeDataString($"A04-{tag}")}&isActive=true&sortBy=name&sortDir=desc&offset=1&limit=1");
+        page2Res.StatusCode.Should().Be(HttpStatusCode.OK);
+        page2Res.Headers.GetValues("X-Total-Count").Single().Should().Be("2");
+        var page2Rows = await page2Res.Content.ReadFromJsonAsync<List<JsonElement>>();
+        page2Rows.Should().ContainSingle(c => c.GetProperty("name").GetString() == $"A04-{tag}-Alpha");
+
+        // Linked session, invoice, and payment history return persisted records & X-Total-Count
+        var alphaId = createdIds[1];
+        var sess = new GamingSession
+        {
+            Id = Guid.NewGuid(),
+            DeviceId = device.Id,
+            CustomerId = alphaId,
+            CustomerName = $"A04-{tag}-Alpha",
+            SessionStatus = "COMPLETED",
+            PricingType = "HOURLY",
+            AppliedRateName = "Standard",
+            AppliedHourlyRate = 120m,
+            AllocatedDurationMinutes = 60,
+            StartTimeUtc = DateTime.UtcNow.AddHours(-1),
+            EndTimeUtc = DateTime.UtcNow,
+            TotalAmount = 120m,
+            PaymentStatus = "PENDING"
+        };
+        var inv = new SessionInvoice
+        {
+            Id = Guid.NewGuid(),
+            SessionId = sess.Id,
+            InvoiceNumber = $"INV-A04-{tag}",
+            Subtotal = 120m,
+            TotalAmount = 120m,
+            Currency = "INR",
+            InvoiceStatus = "ISSUED"
+        };
+        db.GamingSessions.Add(sess);
+        db.SessionInvoices.Add(inv);
+        await db.SaveChangesAsync();
+
+        var cashRes = await staffClient.PostAsJsonAsync($"/api/billing/invoices/{inv.Id}/cash-confirmations", new
+        {
+            amount = 120m,
+            idempotencyKey = $"a04-pay-{tag}",
+            allowPartial = false,
+            reference = $"CASH-{tag}"
+        });
+        cashRes.StatusCode.Should().Be(HttpStatusCode.OK);
+
+        var custSessionsRes = await staffClient.GetAsync($"/api/customers/{alphaId}/sessions?offset=0&limit=10");
+        custSessionsRes.StatusCode.Should().Be(HttpStatusCode.OK);
+        custSessionsRes.Headers.GetValues("X-Total-Count").Single().Should().Be("1");
+        (await custSessionsRes.Content.ReadFromJsonAsync<List<JsonElement>>()).Should().ContainSingle(s => s.GetProperty("id").GetGuid() == sess.Id);
+
+        var custInvRes = await staffClient.GetAsync($"/api/billing/invoices?customerId={alphaId}&offset=0&limit=10");
+        custInvRes.StatusCode.Should().Be(HttpStatusCode.OK);
+        custInvRes.Headers.GetValues("X-Total-Count").Single().Should().Be("1");
+
+        var custPayRes = await staffClient.GetAsync($"/api/billing/invoices/payments?customerId={alphaId}&offset=0&limit=10");
+        custPayRes.StatusCode.Should().Be(HttpStatusCode.OK);
+        custPayRes.Headers.GetValues("X-Total-Count").Single().Should().Be("1");
+        (await custPayRes.Content.ReadFromJsonAsync<List<JsonElement>>()).Should().ContainSingle(p => p.GetProperty("paymentReference").GetString() == $"CASH-{tag}");
+
+        // Users server-side pagination, filtering, and X-Total-Count
+        var usersPageRes = await ownerClient.GetAsync("/api/users?role=STAFF&isActive=true&offset=0&limit=1&sortBy=username&sortDir=asc");
+        usersPageRes.StatusCode.Should().Be(HttpStatusCode.OK);
+        int.Parse(usersPageRes.Headers.GetValues("X-Total-Count").Single()).Should().BeGreaterThanOrEqualTo(2);
+    }
 }
 

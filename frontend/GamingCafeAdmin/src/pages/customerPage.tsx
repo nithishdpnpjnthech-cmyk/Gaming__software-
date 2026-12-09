@@ -20,11 +20,21 @@ const emptyForm = { name: '', phone: '', email: '', isActive: true };
 const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const phonePattern = /^[+\d\s()-]{7,20}$/;
 
+function readTotalCountHeader(headers: unknown): number | null {
+  const raw = (headers as Record<string, unknown> | undefined)?.['x-total-count'];
+  if (raw === undefined || raw === null || raw === '') return null;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+}
+
 export function CustomerPage() {
   const { user } = useAuth();
   const canEdit = user?.roles.some(role => role === 'ADMIN' || role === 'SUPER_ADMIN');
   const [customers, setCustomers] = useState<Customer[]>([]);
+  const [totalCustomers, setTotalCustomers] = useState<number | null>(null);
   const [query, setQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'ALL' | 'ACTIVE' | 'INACTIVE'>('ALL');
+  const [sortOption, setSortOption] = useState<'name:asc' | 'name:desc' | 'code:asc' | 'created:desc'>('name:asc');
   const [offset, setOffset] = useState(0);
   const [pageSize, setPageSize] = useState(25);
   const [revision, setRevision] = useState(0);
@@ -37,11 +47,16 @@ export function CustomerPage() {
   const [form, setForm] = useState(emptyForm);
   const [historyRevision, setHistoryRevision] = useState(0);
   const [history, setHistory] = useState<Session[] | null>(null);
+  const [sessionsTotal, setSessionsTotal] = useState<number | null>(null);
   const [historyError, setHistoryError] = useState(false);
   const [historyOffset, setHistoryOffset] = useState(0);
   const [customerInvoices, setCustomerInvoices] = useState<InvoiceDetail[] | null>(null);
+  const [invoicesTotal, setInvoicesTotal] = useState<number | null>(null);
+  const [invoiceOffset, setInvoiceOffset] = useState(0);
   const [invoicesError, setInvoicesError] = useState('');
   const [customerPayments, setCustomerPayments] = useState<PaymentHistoryRecord[] | null>(null);
+  const [paymentsTotal, setPaymentsTotal] = useState<number | null>(null);
+  const [paymentOffset, setPaymentOffset] = useState(0);
   const [paymentsError, setPaymentsError] = useState('');
   const [walletStatus, setWalletStatus] = useState<CustomerWalletStatus | null>(null);
   const [walletTransactions, setWalletTransactions] = useState<WalletTransactionItem[]>([]);
@@ -57,12 +72,22 @@ export function CustomerPage() {
     const request = new AbortController();
     setLoading(true);
     setError('');
-    apiClient.get<Customer[]>('/customers', { params: { search: query, offset, limit: pageSize }, signal: request.signal })
-      .then(result => setCustomers(result.data))
+    const [sortBy, sortDir] = sortOption.split(':');
+    const params: Record<string, string | number | boolean> = { search: query, offset, limit: pageSize };
+    if (statusFilter !== 'ALL') params.isActive = statusFilter === 'ACTIVE';
+    if (sortOption !== 'name:asc') {
+      params.sortBy = sortBy;
+      params.sortDir = sortDir;
+    }
+    apiClient.get<Customer[]>('/customers', { params, signal: request.signal })
+      .then(result => {
+        setCustomers(Array.isArray(result.data) ? result.data : []);
+        setTotalCustomers(readTotalCountHeader(result.headers));
+      })
       .catch(err => { if (!request.signal.aborted) setError(readApiError(err).message || 'Customers could not be loaded.'); })
       .finally(() => { if (!request.signal.aborted) setLoading(false); });
     return () => request.abort();
-  }, [query, offset, pageSize, revision]);
+  }, [query, statusFilter, sortOption, offset, pageSize, revision]);
 
   const customerId = selected?.id;
   useEffect(() => {
@@ -70,26 +95,49 @@ export function CustomerPage() {
     const request = new AbortController();
     setHistory(null);
     setHistoryError(false);
-    setCustomerInvoices(null);
-    setInvoicesError('');
-    setCustomerPayments(null);
-    setPaymentsError('');
-    setWalletStatus(null);
-    setWalletTransactions([]);
-    setWalletError('');
 
     apiClient.get<Session[]>(`/customers/${customerId}/sessions`, {
       params: { offset: historyOffset, limit: pageSize }, signal: request.signal,
-    }).then(result => setHistory(result.data))
-      .catch(() => { if (!request.signal.aborted) setHistoryError(true); });
+    }).then(result => {
+      setHistory(Array.isArray(result.data) ? result.data : []);
+      setSessionsTotal(readTotalCountHeader(result.headers));
+    }).catch(() => { if (!request.signal.aborted) setHistoryError(true); });
 
-    listInvoices({ customerId, offset: 0, limit: pageSize }, request.signal)
+    return () => request.abort();
+  }, [customerId, historyOffset, pageSize, historyRevision]);
+
+  useEffect(() => {
+    if (!customerId) return;
+    const request = new AbortController();
+    setCustomerInvoices(null);
+    setInvoicesError('');
+
+    listInvoices({ customerId, offset: invoiceOffset, limit: pageSize }, request.signal, setInvoicesTotal)
       .then(rows => setCustomerInvoices(rows))
       .catch(err => { if (!request.signal.aborted) setInvoicesError(readApiError(err).message || 'Invoices could not be loaded.'); });
 
-    listPaymentHistory({ customerId, offset: 0, limit: pageSize }, request.signal)
+    return () => request.abort();
+  }, [customerId, invoiceOffset, pageSize, historyRevision]);
+
+  useEffect(() => {
+    if (!customerId) return;
+    const request = new AbortController();
+    setCustomerPayments(null);
+    setPaymentsError('');
+
+    listPaymentHistory({ customerId, offset: paymentOffset, limit: pageSize }, request.signal, setPaymentsTotal)
       .then(rows => setCustomerPayments(rows))
       .catch(err => { if (!request.signal.aborted) setPaymentsError(readApiError(err).message || 'Payment history could not be loaded.'); });
+
+    return () => request.abort();
+  }, [customerId, paymentOffset, pageSize, historyRevision]);
+
+  useEffect(() => {
+    if (!customerId) return;
+    const request = new AbortController();
+    setWalletStatus(null);
+    setWalletTransactions([]);
+    setWalletError('');
 
     getCustomerWallet(customerId, request.signal)
       .then(wallet => { if (wallet) setWalletStatus(wallet); })
@@ -100,7 +148,7 @@ export function CustomerPage() {
       .catch(() => { /* Wait for wallet check / keep ledger clean when unprovisioned */ });
 
     return () => request.abort();
-  }, [customerId, historyOffset, pageSize, historyRevision]);
+  }, [customerId, historyRevision]);
 
   async function handleProvisionWallet() {
     if (!selected || !canEdit || walletBusy) return;
@@ -156,6 +204,11 @@ export function CustomerPage() {
   function select(customer: Customer | null) {
     setSelected(customer);
     setHistoryOffset(0);
+    setInvoiceOffset(0);
+    setPaymentOffset(0);
+    setSessionsTotal(null);
+    setInvoicesTotal(null);
+    setPaymentsTotal(null);
     setForm(customer ? { name: customer.name, phone: customer.phone ?? '', email: customer.email ?? '', isActive: customer.isActive } : emptyForm);
     setFormError('');
     setFeedback('');
@@ -199,6 +252,25 @@ export function CustomerPage() {
   }
 
   const pageNumber = Math.floor(offset / pageSize) + 1;
+  const totalPages = totalCustomers !== null ? Math.max(1, Math.ceil(totalCustomers / pageSize)) : null;
+  const hasNextCustomers = totalCustomers !== null
+    ? offset + customers.length < totalCustomers
+    : customers.length >= pageSize;
+  const sessionPage = Math.floor(historyOffset / pageSize) + 1;
+  const sessionTotalPages = sessionsTotal !== null ? Math.max(1, Math.ceil(sessionsTotal / pageSize)) : null;
+  const hasNextSessions = sessionsTotal !== null
+    ? historyOffset + (history?.length ?? 0) < sessionsTotal
+    : (history?.length ?? 0) >= pageSize;
+  const invoicePage = Math.floor(invoiceOffset / pageSize) + 1;
+  const invoiceTotalPages = invoicesTotal !== null ? Math.max(1, Math.ceil(invoicesTotal / pageSize)) : null;
+  const hasNextInvoices = invoicesTotal !== null
+    ? invoiceOffset + (customerInvoices?.length ?? 0) < invoicesTotal
+    : (customerInvoices?.length ?? 0) >= pageSize;
+  const paymentPage = Math.floor(paymentOffset / pageSize) + 1;
+  const paymentTotalPages = paymentsTotal !== null ? Math.max(1, Math.ceil(paymentsTotal / pageSize)) : null;
+  const hasNextPayments = paymentsTotal !== null
+    ? paymentOffset + (customerPayments?.length ?? 0) < paymentsTotal
+    : (customerPayments?.length ?? 0) >= pageSize;
   const input = 'w-full rounded border border-slate-700 bg-slate-950 px-3 py-2';
   return (
     <div className="space-y-5">
@@ -206,9 +278,36 @@ export function CustomerPage() {
       <div className="grid gap-5 lg:grid-cols-2">
         <section className="space-y-3 rounded-xl border border-slate-800 bg-slate-900 p-4">
           <div className="flex flex-wrap gap-3 items-end">
-            <label className="block flex-1 space-y-1">
+            <label className="block flex-1 min-w-[180px] space-y-1">
               <span>Search by name, code, phone or email</span>
               <input className={input} maxLength={100} value={query} onChange={event => { setQuery(event.target.value); setOffset(0); }} />
+            </label>
+            <label className="block space-y-1">
+              <span>Status</span>
+              <select
+                aria-label="Customer status filter"
+                className="rounded border border-slate-700 bg-slate-950 px-2.5 py-2 text-sm"
+                value={statusFilter}
+                onChange={event => { setStatusFilter(event.target.value as 'ALL' | 'ACTIVE' | 'INACTIVE'); setOffset(0); }}
+              >
+                <option value="ALL">All</option>
+                <option value="ACTIVE">Active</option>
+                <option value="INACTIVE">Inactive</option>
+              </select>
+            </label>
+            <label className="block space-y-1">
+              <span>Sort</span>
+              <select
+                aria-label="Customer sort order"
+                className="rounded border border-slate-700 bg-slate-950 px-2.5 py-2 text-sm"
+                value={sortOption}
+                onChange={event => { setSortOption(event.target.value as 'name:asc' | 'name:desc' | 'code:asc' | 'created:desc'); setOffset(0); }}
+              >
+                <option value="name:asc">Name (A-Z)</option>
+                <option value="name:desc">Name (Z-A)</option>
+                <option value="code:asc">Code (A-Z)</option>
+                <option value="created:desc">Newest first</option>
+              </select>
             </label>
             <label className="block space-y-1">
               <span>Page size</span>
@@ -216,7 +315,7 @@ export function CustomerPage() {
                 aria-label="Customer page size"
                 className="rounded border border-slate-700 bg-slate-950 px-2.5 py-2 text-sm"
                 value={pageSize}
-                onChange={event => { setPageSize(Number(event.target.value)); setOffset(0); setHistoryOffset(0); }}
+                onChange={event => { setPageSize(Number(event.target.value)); setOffset(0); setHistoryOffset(0); setInvoiceOffset(0); setPaymentOffset(0); }}
               >
                 <option value={10}>10</option>
                 <option value={25}>25</option>
@@ -245,10 +344,14 @@ export function CustomerPage() {
               ))}
             </ul>
           )}
-          <div className="flex items-center gap-4 text-sm">
+          <div className="flex flex-wrap items-center justify-between gap-3 text-sm">
             <button type="button" disabled={loading || offset === 0} onClick={() => setOffset(Math.max(0, offset - pageSize))}>Previous</button>
-            <span className="text-slate-400">Page {pageNumber} ({customers.length} shown)</span>
-            <button type="button" disabled={loading || customers.length < pageSize} onClick={() => setOffset(offset + pageSize)}>Next</button>
+            <span className="text-slate-400">
+              {totalCustomers !== null && totalPages !== null
+                ? `Page ${pageNumber} of ${totalPages} · ${totalCustomers} total (${customers.length} shown)`
+                : `Page ${pageNumber} (${customers.length} shown)`}
+            </span>
+            <button type="button" disabled={loading || !hasNextCustomers} onClick={() => setOffset(offset + pageSize)}>Next</button>
           </div>
         </section>
         <section className="space-y-4 rounded-xl border border-slate-800 bg-slate-900 p-4">
@@ -287,9 +390,14 @@ export function CustomerPage() {
                 <ul className="space-y-1 text-sm">
                   {history?.map(session => <li key={session.id}>{session.startedAt ? new Date(session.startedAt).toLocaleString() : 'Unstarted'} · {session.status} · ₹{session.totalAmount.toFixed(2)}</li>)}
                 </ul>
-                <div className="flex gap-4 text-sm">
+                <div className="flex flex-wrap items-center gap-4 text-sm">
                   <button type="button" disabled={historyOffset === 0} onClick={() => setHistoryOffset(Math.max(0, historyOffset - pageSize))}>Previous sessions</button>
-                  <button type="button" disabled={!history || history.length < pageSize} onClick={() => setHistoryOffset(historyOffset + pageSize)}>Next sessions</button>
+                  <span className="text-slate-400">
+                    {sessionsTotal !== null && sessionTotalPages !== null
+                      ? `Page ${sessionPage} of ${sessionTotalPages} · ${sessionsTotal} total`
+                      : `Page ${sessionPage}`}
+                  </span>
+                  <button type="button" disabled={!hasNextSessions} onClick={() => setHistoryOffset(historyOffset + pageSize)}>Next sessions</button>
                 </div>
               </div>
 
@@ -306,6 +414,15 @@ export function CustomerPage() {
                     </li>
                   ))}
                 </ul>
+                <div className="flex flex-wrap items-center gap-4 text-sm">
+                  <button type="button" disabled={invoiceOffset === 0} onClick={() => setInvoiceOffset(Math.max(0, invoiceOffset - pageSize))}>Previous invoices</button>
+                  <span className="text-slate-400">
+                    {invoicesTotal !== null && invoiceTotalPages !== null
+                      ? `Page ${invoicePage} of ${invoiceTotalPages} · ${invoicesTotal} total`
+                      : `Page ${invoicePage}`}
+                  </span>
+                  <button type="button" disabled={!hasNextInvoices} onClick={() => setInvoiceOffset(invoiceOffset + pageSize)}>Next invoices</button>
+                </div>
               </div>
 
               <div className="space-y-2 border-t border-slate-800 pt-3">
@@ -321,6 +438,15 @@ export function CustomerPage() {
                     </li>
                   ))}
                 </ul>
+                <div className="flex flex-wrap items-center gap-4 text-sm">
+                  <button type="button" disabled={paymentOffset === 0} onClick={() => setPaymentOffset(Math.max(0, paymentOffset - pageSize))}>Previous payments</button>
+                  <span className="text-slate-400">
+                    {paymentsTotal !== null && paymentTotalPages !== null
+                      ? `Page ${paymentPage} of ${paymentTotalPages} · ${paymentsTotal} total`
+                      : `Page ${paymentPage}`}
+                  </span>
+                  <button type="button" disabled={!hasNextPayments} onClick={() => setPaymentOffset(paymentOffset + pageSize)}>Next payments</button>
+                </div>
               </div>
 
               <div className="space-y-3 border-t border-slate-800 pt-3">

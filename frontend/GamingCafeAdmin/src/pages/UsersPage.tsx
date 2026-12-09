@@ -3,8 +3,7 @@ import { apiClient } from '../services/api';
 import { readApiError } from '../services/api-error';
 import { useAuth } from '../contexts/AuthContext';
 import { User } from '../types';
-import { UserPlus, Shield, Pencil } from 'lucide-react';
-import { ListPager, ListToolbar, useList } from '../components/ListControls';
+import { ChevronLeft, ChevronRight, Search, UserPlus, Shield, Pencil } from 'lucide-react';
 
 const roleLabels: Record<string, string> = {
   SUPER_ADMIN: 'SUPER_ADMIN (Owner)',
@@ -14,22 +13,29 @@ const roleLabels: Record<string, string> = {
 
 const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
+function readTotalCountHeader(headers: unknown): number | null {
+  const raw = (headers as Record<string, unknown> | undefined)?.['x-total-count'];
+  if (raw === undefined || raw === null || raw === '') return null;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+}
+
 export const UsersPage: React.FC = () => {
   const { user: currentUser } = useAuth();
   const isSuperAdmin = currentUser?.roles?.includes('SUPER_ADMIN') ?? false;
   const canManageUsers = isSuperAdmin || (currentUser?.roles?.includes('ADMIN') ?? false);
   const [users, setUsers] = useState<User[]>([]);
+  const [totalUsers, setTotalUsers] = useState<number | null>(null);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [roleFilter, setRoleFilter] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'ALL' | 'ACTIVE' | 'INACTIVE'>('ALL');
+  const [sortOption, setSortOption] = useState<'username:asc' | 'username:desc' | 'created:desc' | 'email:asc'>('username:asc');
+  const [offset, setOffset] = useState(0);
+  const [pageSize, setPageSize] = useState(25);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [loadError, setLoadError] = useState('');
   const [feedback, setFeedback] = useState('');
-  const list = useList(users, {
-    text: u => [u.username, u.email, ...(u.roles ?? [])],
-    filters: [
-      { label: 'Role', get: u => u.roles?.join(', ') || 'STAFF' },
-      { label: 'Status', get: u => (u.isActive ? 'ACTIVE' : 'DEACTIVATED') },
-    ],
-  });
   const [showAddModal, setShowAddModal] = useState(false);
   const [newUsername, setNewUsername] = useState('');
   const [newEmail, setNewEmail] = useState('');
@@ -42,22 +48,41 @@ export const UsersPage: React.FC = () => {
   const [editActive, setEditActive] = useState(true);
   const [editError, setEditError] = useState('');
 
-  const fetchUsers = async () => {
+  const fetchUsers = async (signal?: AbortSignal) => {
     setLoading(true);
     setLoadError('');
     try {
-      const res = await apiClient.get<User[]>('/users');
-      setUsers(res.data);
+      const [sortBy, sortDir] = sortOption.split(':');
+      const params: Record<string, string | number | boolean> = {
+        offset,
+        limit: pageSize,
+      };
+      if (searchQuery.trim()) params.search = searchQuery.trim();
+      if (roleFilter) params.role = roleFilter;
+      if (statusFilter !== 'ALL') params.isActive = statusFilter === 'ACTIVE';
+      if (sortOption !== 'username:asc') {
+        params.sortBy = sortBy;
+        params.sortDir = sortDir;
+      }
+      const res = await apiClient.get<User[]>('/users', { params, signal });
+      setUsers(Array.isArray(res.data) ? res.data : []);
+      setTotalUsers(readTotalCountHeader(res.headers));
     } catch (err) {
-      setLoadError(readApiError(err).message || 'Could not load staff users.');
+      if (!signal?.aborted) {
+        setLoadError(readApiError(err).message || 'Could not load staff users.');
+      }
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) {
+        setLoading(false);
+      }
     }
   };
 
   useEffect(() => {
-    void fetchUsers();
-  }, []);
+    const controller = new AbortController();
+    void fetchUsers(controller.signal);
+    return () => controller.abort();
+  }, [searchQuery, roleFilter, statusFilter, sortOption, offset, pageSize]);
 
   const canModifyTarget = (target: User) =>
     isSuperAdmin || !target.roles?.some(r => r === 'SUPER_ADMIN' || r === 'ADMIN');
@@ -180,7 +205,77 @@ export const UsersPage: React.FC = () => {
       {loadError && <p role="alert" className="p-3 bg-rose-500/10 border border-rose-500/30 text-rose-400 text-xs rounded-lg">{loadError}</p>}
       {feedback && <p role="status" className="p-3 bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-xs rounded-lg">{feedback}</p>}
 
-      <ListToolbar list={list} placeholder="Search username, email or role" />
+      <div className="flex flex-wrap items-center gap-3 text-xs">
+        <label className="relative flex-1 min-w-[200px]">
+          <span className="sr-only">Search staff</span>
+          <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" aria-hidden="true" />
+          <input
+            aria-label="Search staff"
+            type="search"
+            value={searchQuery}
+            onChange={(e) => { setSearchQuery(e.target.value); setOffset(0); }}
+            placeholder="Search username or email"
+            className="w-full pl-9 pr-3 py-2 rounded-lg bg-slate-900 border border-slate-800 text-xs text-white placeholder:text-slate-500"
+          />
+        </label>
+        <label className="flex items-center gap-2 text-slate-400">
+          Role
+          <select
+            aria-label="Filter by role"
+            value={roleFilter}
+            onChange={(e) => { setRoleFilter(e.target.value); setOffset(0); }}
+            className="px-2.5 py-2 rounded-lg bg-slate-900 border border-slate-800 text-xs text-white"
+          >
+            <option value="">All</option>
+            <option value="SUPER_ADMIN">Owner</option>
+            <option value="ADMIN">Manager</option>
+            <option value="STAFF">Cashier</option>
+          </select>
+        </label>
+        <label className="flex items-center gap-2 text-slate-400">
+          Status
+          <select
+            aria-label="Filter by status"
+            value={statusFilter}
+            onChange={(e) => { setStatusFilter(e.target.value as 'ALL' | 'ACTIVE' | 'INACTIVE'); setOffset(0); }}
+            className="px-2.5 py-2 rounded-lg bg-slate-900 border border-slate-800 text-xs text-white"
+          >
+            <option value="ALL">All</option>
+            <option value="ACTIVE">ACTIVE</option>
+            <option value="INACTIVE">DEACTIVATED</option>
+          </select>
+        </label>
+        <label className="flex items-center gap-2 text-slate-400">
+          Sort
+          <select
+            aria-label="Sort staff"
+            value={sortOption}
+            onChange={(e) => { setSortOption(e.target.value as 'username:asc' | 'username:desc' | 'created:desc' | 'email:asc'); setOffset(0); }}
+            className="px-2.5 py-2 rounded-lg bg-slate-900 border border-slate-800 text-xs text-white"
+          >
+            <option value="username:asc">Username (A-Z)</option>
+            <option value="username:desc">Username (Z-A)</option>
+            <option value="email:asc">Email (A-Z)</option>
+            <option value="created:desc">Newest first</option>
+          </select>
+        </label>
+        <label className="flex items-center gap-2 text-slate-400">
+          Page size
+          <select
+            aria-label="Staff page size"
+            value={pageSize}
+            onChange={(e) => { setPageSize(Number(e.target.value)); setOffset(0); }}
+            className="px-2.5 py-2 rounded-lg bg-slate-900 border border-slate-800 text-xs text-white"
+          >
+            <option value={10}>10</option>
+            <option value={25}>25</option>
+            <option value={50}>50</option>
+          </select>
+        </label>
+        <span className="text-slate-500" role="status">
+          {totalUsers !== null ? `${totalUsers} total records` : `${users.length} records`}
+        </span>
+      </div>
 
       {loading ? <p role="status" className="text-xs text-slate-400">Loading staff accounts…</p> : (
         <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden">
@@ -196,14 +291,14 @@ export const UsersPage: React.FC = () => {
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/60 text-slate-300">
-              {list.rows.length === 0 && (
+              {users.length === 0 && (
                 <tr>
                   <td colSpan={6} className="py-12 text-center text-slate-500">
-                    {users.length ? 'No users match your search or filters.' : 'No users yet.'}
+                    {searchQuery || roleFilter || statusFilter !== 'ALL' ? 'No users match your search or filters.' : 'No users yet.'}
                   </td>
                 </tr>
               )}
-              {list.rows.map((u) => {
+              {users.map((u) => {
                 const editable = canManageUsers && canModifyTarget(u);
                 return (
                   <tr key={u.id} className="hover:bg-slate-800/30">
@@ -252,7 +347,29 @@ export const UsersPage: React.FC = () => {
           </table>
         </div>
       )}
-      <ListPager list={list} />
+      <nav className="flex items-center justify-between text-xs text-slate-400" aria-label="Staff pagination">
+        <button
+          type="button"
+          onClick={() => setOffset(Math.max(0, offset - pageSize))}
+          disabled={loading || offset === 0}
+          className="flex items-center gap-1 px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-800 disabled:opacity-40"
+        >
+          <ChevronLeft className="w-3.5 h-3.5" aria-hidden="true" /> Previous
+        </button>
+        <span>
+          {totalUsers !== null
+            ? `Page ${Math.floor(offset / pageSize) + 1} of ${Math.max(1, Math.ceil(totalUsers / pageSize))} · ${totalUsers} total (${users.length} shown)`
+            : `Page ${Math.floor(offset / pageSize) + 1} (${users.length} shown)`}
+        </span>
+        <button
+          type="button"
+          onClick={() => setOffset(offset + pageSize)}
+          disabled={loading || (totalUsers !== null ? offset + users.length >= totalUsers : users.length < pageSize)}
+          className="flex items-center gap-1 px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-800 disabled:opacity-40"
+        >
+          Next <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
+        </button>
+      </nav>
 
       {/* Add User Modal */}
       {showAddModal && (

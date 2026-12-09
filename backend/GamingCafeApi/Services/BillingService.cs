@@ -13,7 +13,7 @@ public sealed class BillingService(GamingCafeDbContext db)
     public static decimal CollectedTotal(SessionInvoice invoice) =>
         invoice.Payments.Where(p => p.PaymentStatus is "PAID" or "REFUNDED" && !IsLegacyDiscount(p)).Sum(p => p.Amount);
 
-    public async Task<List<SessionInvoice>> ListInvoicesAsync(
+    public async Task<(List<SessionInvoice> Items, int TotalCount)> ListInvoicesPagedAsync(
         int offset,
         int limit,
         CancellationToken ct,
@@ -61,9 +61,23 @@ public sealed class BillingService(GamingCafeDbContext db)
         if (toUtc.HasValue)
             query = query.Where(x => x.CreatedAtUtc <= EnsureUtc(toUtc.Value));
 
-        return await query.OrderByDescending(x => x.CreatedAtUtc).ThenByDescending(x => x.Id)
+        var totalCount = await query.CountAsync(ct);
+        var items = await query.OrderByDescending(x => x.CreatedAtUtc).ThenByDescending(x => x.Id)
             .Skip(offset).Take(limit).ToListAsync(ct);
+        return (items, totalCount);
     }
+
+    public async Task<List<SessionInvoice>> ListInvoicesAsync(
+        int offset,
+        int limit,
+        CancellationToken ct,
+        Guid? sessionId = null,
+        string? status = null,
+        Guid? customerId = null,
+        string? search = null,
+        DateTime? fromUtc = null,
+        DateTime? toUtc = null)
+        => (await ListInvoicesPagedAsync(offset, limit, ct, sessionId, status, customerId, search, fromUtc, toUtc)).Items;
 
     public Task<SessionInvoice?> GetInvoiceAsync(Guid id, CancellationToken ct) =>
         db.SessionInvoices.AsNoTracking()
@@ -73,7 +87,7 @@ public sealed class BillingService(GamingCafeDbContext db)
                 .ThenInclude(s => s!.Device)
             .FirstOrDefaultAsync(x => x.Id == id, ct);
 
-    public async Task<List<SessionPayment>> ListPaymentsAsync(
+    public async Task<(List<SessionPayment> Items, int TotalCount)> ListPaymentsPagedAsync(
         int offset,
         int limit,
         CancellationToken ct,
@@ -125,9 +139,25 @@ public sealed class BillingService(GamingCafeDbContext db)
         if (toUtc.HasValue)
             query = query.Where(p => p.PaidAt <= EnsureUtc(toUtc.Value));
 
-        return await query.OrderByDescending(p => p.PaidAt).ThenByDescending(p => p.Id)
+        var totalCount = await query.CountAsync(ct);
+        var items = await query.OrderByDescending(p => p.PaidAt).ThenByDescending(p => p.Id)
             .Skip(offset).Take(limit).ToListAsync(ct);
+        return (items, totalCount);
     }
+
+    public async Task<List<SessionPayment>> ListPaymentsAsync(
+        int offset,
+        int limit,
+        CancellationToken ct,
+        Guid? invoiceId = null,
+        Guid? sessionId = null,
+        Guid? customerId = null,
+        string? status = null,
+        string? paymentMethod = null,
+        string? search = null,
+        DateTime? fromUtc = null,
+        DateTime? toUtc = null)
+        => (await ListPaymentsPagedAsync(offset, limit, ct, invoiceId, sessionId, customerId, status, paymentMethod, search, fromUtc, toUtc)).Items;
 
     /// <summary>Returns the payment already recorded under <paramref name="key"/> when it is the same operation (idempotent replay).</summary>
     private async Task<SessionPayment?> FindReplayAsync(string key, Func<SessionPayment, bool> sameOperation, CancellationToken ct)
