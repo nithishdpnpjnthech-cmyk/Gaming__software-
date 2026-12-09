@@ -463,5 +463,127 @@ public class Tasks11To14PostgreSqlTests : IClassFixture<WebApplicationFactory<Pr
         usersPageRes.StatusCode.Should().Be(HttpStatusCode.OK);
         int.Parse(usersPageRes.Headers.GetValues("X-Total-Count").Single()).Should().BeGreaterThanOrEqualTo(2);
     }
+
+    [Fact]
+    public async Task Tasks21To25_DualSessionSync_RbacDeniedActions_Rates_And_PrivilegedRoleGuards()
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+        var jwt = scope.ServiceProvider.GetRequiredService<IJwtTokenService>();
+
+        var superRole = await db.Roles.FirstAsync(r => r.Code == "SUPER_ADMIN");
+        var adminRole = await db.Roles.FirstAsync(r => r.Code == "ADMIN");
+        var staffRole = await db.Roles.FirstAsync(r => r.Code == "STAFF");
+
+        var owner = await IntegrationTestUser.CreateAsync(db);
+        var manager = await IntegrationTestUser.CreateAsync(db);
+        var cashier = await IntegrationTestUser.CreateAsync(db);
+        db.UserRoles.AddRange(
+            new UserRole { UserId = owner.Id, RoleId = superRole.Id },
+            new UserRole { UserId = manager.Id, RoleId = adminRole.Id },
+            new UserRole { UserId = cashier.Id, RoleId = staffRole.Id });
+
+        var pendingDevice = new Device
+        {
+            Id = Guid.NewGuid(),
+            DeviceCode = $"P25-{Guid.NewGuid():N}"[..12],
+            DisplayName = "Pending Test Rig",
+            RegistrationStatus = "PENDING",
+            EnrollmentRevision = 1
+        };
+        var protectedRate = new SessionRate
+        {
+            Id = Guid.NewGuid(),
+            Name = $"ProtectedRate-{Guid.NewGuid():N}"[..20],
+            HourlyRate = 180m,
+            IsActive = true,
+            IsDefault = false
+        };
+        db.Devices.Add(pendingDevice);
+        db.SessionRates.Add(protectedRate);
+        await db.SaveChangesAsync();
+
+        var unauthClient = _factory.CreateClient();
+        var ownerClient = ClientFor(_factory, jwt, owner, "SUPER_ADMIN");
+        var managerClient = ClientFor(_factory, jwt, manager, "ADMIN");
+        var staffClient = ClientFor(_factory, jwt, cashier, "STAFF");
+
+        // Task 21 & 22: Independent sessions synchronize creates & updates with zero stale state
+        var syncTag = Guid.NewGuid().ToString("N")[..8];
+        var createCust = await managerClient.PostAsJsonAsync("/api/customers", new
+        {
+            name = $"SyncPlayer-{syncTag}",
+            phone = $"+91 9{Random.Shared.Next(100000000, 999999999)}",
+            email = $"sync-{syncTag}@gcms.test",
+            isActive = true
+        });
+        createCust.StatusCode.Should().Be(HttpStatusCode.Created);
+        var custId = (await createCust.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetGuid();
+
+        var seenByStaff = await staffClient.GetFromJsonAsync<List<JsonElement>>($"/api/customers?search={Uri.EscapeDataString($"SyncPlayer-{syncTag}")}");
+        seenByStaff.Should().ContainSingle(c => c.GetProperty("id").GetGuid() == custId);
+
+        (await ownerClient.PutAsJsonAsync($"/api/customers/{custId}", new
+        {
+            name = $"SyncPlayerEdited-{syncTag}",
+            phone = $"+91 8{Random.Shared.Next(100000000, 999999999)}",
+            email = $"sync-{syncTag}@gcms.test",
+            isActive = true
+        })).StatusCode.Should().Be(HttpStatusCode.OK);
+
+        var refreshedByStaff = await staffClient.GetFromJsonAsync<List<JsonElement>>($"/api/customers?search={Uri.EscapeDataString($"SyncPlayerEdited-{syncTag}")}");
+        refreshedByStaff.Should().ContainSingle(c => c.GetProperty("id").GetGuid() == custId);
+
+        // Snapshot DB counts/values prior to denied calls
+        db.ChangeTracker.Clear();
+        var customerCountBefore = await db.Customers.CountAsync();
+        var userCountBefore = await db.Users.CountAsync();
+        var rateCountBefore = await db.SessionRates.CountAsync();
+        var userRolesCountBefore = await db.UserRoles.CountAsync();
+
+        // Task 23: Unauthenticated -> 401; STAFF -> 403 across privileged endpoints
+        (await unauthClient.GetAsync("/api/customers")).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        (await unauthClient.GetAsync("/api/users")).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        (await unauthClient.GetAsync("/api/pricing/rates")).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        (await unauthClient.GetAsync("/api/settings")).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        (await unauthClient.GetAsync("/api/devices/approvals/pending")).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+
+        (await staffClient.PostAsJsonAsync("/api/customers", new { name = "Blocked", isActive = true })).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        (await staffClient.PutAsJsonAsync($"/api/customers/{custId}", new { name = "Blocked", isActive = true })).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        (await staffClient.PutAsJsonAsync("/api/settings/billing.tax_percent", "5")).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        (await staffClient.PutAsJsonAsync("/api/settings/heartbeat_timeout_seconds", "25")).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        (await staffClient.PostAsync($"/api/devices/approvals/{pendingDevice.Id}/approve", null)).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        (await staffClient.PostAsync($"/api/devices/approvals/{pendingDevice.Id}/reject", null)).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        (await staffClient.PostAsJsonAsync("/api/sessions/quotes", new { pricingType = "HOURLY", durationMinutes = 60 })).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+
+        // Task 24: Restricted users cannot create, update, or deactivate pricing rates/packages
+        (await staffClient.PostAsJsonAsync("/api/pricing/rates", new { name = "RogueRate", hourlyRate = 1m, isActive = true, isDefault = false })).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        (await staffClient.PutAsJsonAsync($"/api/pricing/rates/{protectedRate.Id}", new { name = protectedRate.Name, hourlyRate = 1m, isActive = false, isDefault = false })).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        (await staffClient.PostAsJsonAsync("/api/pricing/packages", new { name = "RoguePkg", durationMinutes = 60, price = 1m, isActive = true })).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+
+        // Task 25: Restricted users cannot create privileged accounts, self-promote, or demote SUPER_ADMIN
+        (await staffClient.PutAsJsonAsync($"/api/users/{cashier.Id}/roles", new { roles = new[] { "SUPER_ADMIN" } })).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        (await staffClient.PutAsJsonAsync($"/api/users/{cashier.Id}/roles", new { roles = new[] { "ADMIN" } })).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        (await managerClient.PostAsJsonAsync("/api/users", new { username = $"rogueadm-{syncTag}", email = $"ra-{syncTag}@t.com", password = "Password123!", roles = new[] { "SUPER_ADMIN" } })).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        (await managerClient.PutAsJsonAsync($"/api/users/{manager.Id}/roles", new { roles = new[] { "SUPER_ADMIN" } })).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        (await managerClient.PutAsJsonAsync($"/api/users/{owner.Id}/roles", new { roles = new[] { "STAFF" } })).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        (await managerClient.PutAsJsonAsync($"/api/users/{cashier.Id}/roles", new { roles = new[] { "ADMIN" } })).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        (await ownerClient.PutAsJsonAsync($"/api/users/{owner.Id}/roles", new { roles = new[] { "ADMIN" } })).StatusCode.Should().Be(HttpStatusCode.Conflict);
+        (await ownerClient.PutAsJsonAsync($"/api/users/{owner.Id}/status", false)).StatusCode.Should().Be(HttpStatusCode.Conflict);
+
+        // Assert zero unauthorized database mutations occurred
+        db.ChangeTracker.Clear();
+        (await db.Customers.CountAsync()).Should().Be(customerCountBefore);
+        (await db.Users.CountAsync()).Should().Be(userCountBefore);
+        (await db.SessionRates.CountAsync()).Should().Be(rateCountBefore);
+        (await db.UserRoles.CountAsync()).Should().Be(userRolesCountBefore);
+        var rateAfter = await db.SessionRates.AsNoTracking().SingleAsync(r => r.Id == protectedRate.Id);
+        rateAfter.HourlyRate.Should().Be(180m);
+        rateAfter.IsActive.Should().BeTrue();
+        var pendingAfter = await db.Devices.AsNoTracking().SingleAsync(d => d.Id == pendingDevice.Id);
+        pendingAfter.RegistrationStatus.Should().Be("PENDING");
+        var cashierRolesAfter = await db.UserRoles.AsNoTracking().Where(ur => ur.UserId == cashier.Id).Select(ur => ur.RoleId).ToListAsync();
+        cashierRolesAfter.Should().Equal(staffRole.Id);
+    }
 }
 

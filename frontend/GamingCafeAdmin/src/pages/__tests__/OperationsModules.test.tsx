@@ -396,5 +396,23 @@ describe('Tasks 8-12 Settings Pricing, Policies, Audit, Notifications, Reports',
     expect(await screen.findByText(/peak rate, peak start hour, and peak end hour together/i)).toBeTruthy();
     expect(apiClient.post).not.toHaveBeenCalled();
   });
+
+  it('SettingsPage hides Pricing Rates & Packages and Save buttons from STAFF (Cashier)', async () => {
+    authState.user = { id: 'cashier-1', username: 'cashier1', roles: ['STAFF'] };
+    (apiClient.get as any).mockResolvedValue({
+      data: {
+        cafe_name: '"Arena One"',
+        'billing.tax_percent': '18',
+        'billing.tax_method': '"INCLUSIVE"',
+      },
+    });
+
+    render(<SettingsPage />);
+    expect(await screen.findByText('Current Tax Configuration (Read-Only)')).toBeTruthy();
+    expect(screen.queryByText('Save Settings')).toBeNull();
+    expect(screen.queryByText('Save tax settings')).toBeNull();
+    expect(screen.queryByText('Pricing Rates & Packages')).toBeNull();
+    expect(screen.queryByText('Create Rate')).toBeNull();
+  });
 });
 

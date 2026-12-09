@@ -454,5 +454,40 @@ describe('UsersPage and RolesPage staff/RBAC integration', () => {
       }))
     );
   });
+
+  it('hides customer create/edit and disables staff management actions for STAFF (Cashier)', async () => {
+    authState.user = { id: 'staff-1', username: 'cashier1', roles: ['STAFF'] };
+    (apiClient.get as any).mockImplementation((url: string) => {
+      if (url === '/customers') {
+        return Promise.resolve({
+          data: [{ id: 'c-1', customerCode: 'CUST-1', name: 'Read Only Player', phone: '9999999999', email: 'ro@test.com', isActive: true }],
+          headers: { 'x-total-count': '1' },
+        });
+      }
+      if (url === '/users') {
+        return Promise.resolve({
+          data: [{ id: 'u-1', username: 'owner', email: 'owner@cafe.test', roles: ['SUPER_ADMIN'], isActive: true, createdAt: '2026-12-01T00:00:00Z' }],
+          headers: { 'x-total-count': '1' },
+        });
+      }
+      return Promise.resolve({ data: [], headers: {} });
+    });
+
+    const { unmount } = render(
+      <MemoryRouter>
+        <CustomerPage />
+      </MemoryRouter>
+    );
+    expect(await screen.findByText('Read Only Player')).toBeTruthy();
+    expect(screen.queryByText('Register customer')).toBeNull();
+    expect(screen.queryByText('Save customer')).toBeNull();
+    unmount();
+
+    render(<UsersPage />);
+    expect(await screen.findByText('owner')).toBeTruthy();
+    expect(screen.queryByText('Add Staff / Admin')).toBeNull();
+    expect((screen.getByRole('button', { name: /Edit/i }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: /Deactivate/i }) as HTMLButtonElement).disabled).toBe(true);
+  });
 });
 
