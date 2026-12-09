@@ -60,6 +60,8 @@ export function ArenaViews({
           <div className="row">
             <button
               className="secondary"
+              data-station-opener={s.id}
+              aria-label={"Details for " + stationLabel(s)}
               aria-pressed={selected.includes(s.id)}
               onClick={(e) => onPick(s.id, e)}
             >
@@ -68,6 +70,7 @@ export function ArenaViews({
             {s.session && s.status === "In Use" && (
               <button
                 className="primary"
+                aria-label={"End session at " + stationLabel(s)}
                 onClick={() => {
                   if (s.session) onStop(s.session.id);
                 }}
@@ -119,6 +122,8 @@ export function ArenaViews({
           <div className="row">
             <button
               className="secondary"
+              data-station-opener={item.id}
+              aria-label={"Details for " + stationLabel(item)}
               aria-pressed={selected.includes(item.id)}
               onClick={(e) => onPick(item.id, e)}
             >
@@ -137,7 +142,7 @@ export function ArenaViews({
               </button>
             )}
             {["Available", "In Use"].includes(item.status) && (
-              <button className="primary" onClick={() => onOpen(item.id)}>
+              <button className="primary" aria-label={(item.status === "Available" ? "Set up session at " : "Manage session at ") + stationLabel(item)} onClick={() => onOpen(item.id)}>
                 {item.status === "Available"
                   ? "Set up session"
                   : "Manage session"}

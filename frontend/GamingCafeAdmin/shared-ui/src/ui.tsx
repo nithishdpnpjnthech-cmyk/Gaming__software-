@@ -380,7 +380,9 @@ export function AppShell({
           </div>
         </header>
         <motion.main
-          key={location.key}
+          // Re-create the page only when the section changes (/floor → /users),
+          // not for a sub-path like /floor/<station>, which would drop keyboard focus.
+          key={"/" + (location.pathname.split("/")[1] ?? "")}
           id="main"
           tabIndex={-1}
           initial={{ opacity: 0 }}
