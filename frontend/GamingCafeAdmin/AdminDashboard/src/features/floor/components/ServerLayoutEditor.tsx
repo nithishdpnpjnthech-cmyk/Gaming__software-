@@ -10,7 +10,7 @@ export function ServerLayoutEditor({ selectedId, onSelect, close }: {
   const list = useQuery({ queryKey: ["server-layouts"], queryFn: layoutsApi.list });
   const detail = useQuery({ queryKey: ["server-layout", selectedId], queryFn: () => layoutsApi.get(selectedId), enabled: !!selectedId });
   const available = useQuery({ queryKey: ["server-layout-available", selectedId], queryFn: () => layoutsApi.available(selectedId), enabled: !!selectedId });
-  const [layoutName, setLayoutName] = useState("Gaming Arena");
+  const [layoutName, setLayoutName] = useState("");
   const [stationId, setStationId] = useState("");
   const [form, setForm] = useState(empty);
   const [deviceId, setDeviceId] = useState("");

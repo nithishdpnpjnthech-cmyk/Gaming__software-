@@ -6,10 +6,13 @@ import { useAuth } from '../contexts/AuthContext';
 
 export const SettingsPage: React.FC = () => {
   const { user } = useAuth();
-  const [heartbeatInterval, setHeartbeatInterval] = useState('5');
-  const [heartbeatTimeout, setHeartbeatTimeout] = useState('15');
-  const [cafeName, setCafeName] = useState('Elite Gaming Lounge');
+  // Every value comes from the server; nothing is pre-filled with sample data.
+  const [heartbeatInterval, setHeartbeatInterval] = useState('');
+  const [heartbeatTimeout, setHeartbeatTimeout] = useState('');
+  const [cafeName, setCafeName] = useState('');
+  const [loaded, setLoaded] = useState(false);
   const [message, setMessage] = useState('');
+  const [saveFailed, setSaveFailed] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [loadError, setLoadError] = useState('');
   const [taxPercent, setTaxPercent] = useState('');
@@ -18,34 +21,39 @@ export const SettingsPage: React.FC = () => {
   const [quoteValidity, setQuoteValidity] = useState('');
   const [taxMessage, setTaxMessage] = useState('');
 
-  useEffect(() => {
-    const fetchSettings = async () => {
-      try {
-        const res = await apiClient.get<Record<string, string>>('/settings');
-        if (res.data['billing.tax_percent'] !== undefined) setTaxPercent(res.data['billing.tax_percent']);
-        if (res.data['billing.tax_method'] !== undefined) setTaxMethod(res.data['billing.tax_method'].replace(/"/g, ''));
-        if (res.data['billing.quote_validity_minutes'] !== undefined) setQuoteValidity(res.data['billing.quote_validity_minutes']);
-        if (res.data['billing.tax_zero_rate_approved'] !== undefined) setZeroTaxApproved(res.data['billing.tax_zero_rate_approved'] === 'true');
-        if (res.data['heartbeat_interval_seconds']) {
-          setHeartbeatInterval(res.data['heartbeat_interval_seconds'].replace(/"/g, ''));
-        }
-        if (res.data['heartbeat_timeout_seconds']) {
-          setHeartbeatTimeout(res.data['heartbeat_timeout_seconds'].replace(/"/g, ''));
-        }
-        if (res.data['cafe_name']) {
-          setCafeName(res.data['cafe_name'].replace(/"/g, ''));
-        }
-      } catch (err) {
-        setLoadError(`Saved settings could not be loaded, so the values below may not match the server. ${readApiError(err).message.replace(/\.$/, "")}.`);
+  const fetchSettings = async () => {
+    setLoadError('');
+    try {
+      const res = await apiClient.get<Record<string, string>>('/settings');
+      if (res.data['billing.tax_percent'] !== undefined) setTaxPercent(res.data['billing.tax_percent']);
+      if (res.data['billing.tax_method'] !== undefined) setTaxMethod(res.data['billing.tax_method'].replace(/"/g, ''));
+      if (res.data['billing.quote_validity_minutes'] !== undefined) setQuoteValidity(res.data['billing.quote_validity_minutes']);
+      if (res.data['billing.tax_zero_rate_approved'] !== undefined) setZeroTaxApproved(res.data['billing.tax_zero_rate_approved'] === 'true');
+      if (res.data['heartbeat_interval_seconds']) {
+        setHeartbeatInterval(res.data['heartbeat_interval_seconds'].replace(/"/g, ''));
       }
-    };
-    fetchSettings();
+      if (res.data['heartbeat_timeout_seconds']) {
+        setHeartbeatTimeout(res.data['heartbeat_timeout_seconds'].replace(/"/g, ''));
+      }
+      if (res.data['cafe_name']) {
+        setCafeName(res.data['cafe_name'].replace(/"/g, ''));
+      }
+      setLoaded(true);
+    } catch (err) {
+      setLoadError(`Saved settings could not be loaded, so saving is turned off. ${readApiError(err).message.replace(/\.$/, "")}.`);
+    }
+  };
+
+  useEffect(() => {
+    void fetchSettings();
   }, []);
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!loaded) return;
     setIsSaving(true);
     setMessage('');
+    setSaveFailed(false);
 
     try {
       await apiClient.put('/settings/heartbeat_interval_seconds', JSON.stringify(String(heartbeatInterval)));
@@ -54,6 +62,7 @@ export const SettingsPage: React.FC = () => {
 
       setMessage('System settings saved successfully!');
     } catch (err: any) {
+      setSaveFailed(true);
       setMessage(`Save failed: ${err.response?.data?.message || err.message}`);
     } finally {
       setIsSaving(false);
@@ -62,6 +71,7 @@ export const SettingsPage: React.FC = () => {
 
   const saveTax = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!loaded) return;
     const rate = Number(taxPercent);
     if (taxPercent.trim() === '' || !Number.isFinite(rate) || rate < 0 || rate > 100) {
       setTaxMessage('Enter a percentage between 0 and 100.'); return;
@@ -92,9 +102,11 @@ export const SettingsPage: React.FC = () => {
     <div className="max-w-2xl space-y-6">
       {loadError && (
         <div role="alert" className="rounded-xl border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm text-red-200">
-          {loadError}
+          {loadError}{' '}
+          <button type="button" className="underline font-semibold" onClick={() => void fetchSettings()}>Retry</button>
         </div>
       )}
+      {!loaded && !loadError && <p role="status" className="text-sm text-slate-400">Loading saved settings…</p>}
       <div>
         <h1 className="text-2xl font-bold text-white tracking-tight">System &amp; LAN Network Settings</h1>
         <p className="text-sm text-slate-400 mt-1">
@@ -103,7 +115,9 @@ export const SettingsPage: React.FC = () => {
       </div>
 
       {message && (
-        <div className="p-3.5 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-xs">
+        <div role={saveFailed ? 'alert' : 'status'} className={saveFailed
+          ? 'p-3.5 rounded-lg bg-red-500/10 border border-red-500/30 text-red-300 text-xs'
+          : 'p-3.5 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-xs'}>
           {message}
         </div>
       )}
@@ -116,9 +130,12 @@ export const SettingsPage: React.FC = () => {
 
         <div className="space-y-4 text-xs">
           <div>
-            <label className="block text-slate-400 font-semibold uppercase mb-1">Gaming Cafe Name</label>
+            <label className="block text-slate-400 font-semibold uppercase mb-1" htmlFor="cafe-name">Gaming Cafe Name</label>
             <input
+              id="cafe-name"
               type="text"
+              required
+              placeholder={loaded ? 'Not set' : ''}
               value={cafeName}
               onChange={(e) => setCafeName(e.target.value)}
               className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white"
@@ -126,11 +143,14 @@ export const SettingsPage: React.FC = () => {
           </div>
 
           <div>
-            <label className="block text-slate-400 font-semibold uppercase mb-1">
+            <label className="block text-slate-400 font-semibold uppercase mb-1" htmlFor="heartbeat-interval">
               Heartbeat Interval (Seconds)
             </label>
             <input
+              id="heartbeat-interval"
               type="number"
+              required
+              placeholder={loaded ? 'Not set' : ''}
               min="1"
               max="60"
               value={heartbeatInterval}
@@ -138,16 +158,19 @@ export const SettingsPage: React.FC = () => {
               className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white"
             />
             <span className="text-[11px] text-slate-500 mt-1 block">
-              Default is 5 seconds. How frequently active client agents push telemetry over SignalR.
+              How frequently active client agents push telemetry over SignalR.
             </span>
           </div>
 
           <div>
-            <label className="block text-slate-400 font-semibold uppercase mb-1">
+            <label className="block text-slate-400 font-semibold uppercase mb-1" htmlFor="heartbeat-timeout">
               Offline Detection Timeout (Seconds)
             </label>
             <input
+              id="heartbeat-timeout"
               type="number"
+              required
+              placeholder={loaded ? 'Not set' : ''}
               min="5"
               max="300"
               value={heartbeatTimeout}
@@ -163,8 +186,8 @@ export const SettingsPage: React.FC = () => {
         <div className="pt-3 border-t border-slate-800 flex justify-end">
           <button
             type="submit"
-            disabled={isSaving}
-            className="px-5 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-xs transition-colors flex items-center gap-2 shadow-lg shadow-emerald-950/40"
+            disabled={isSaving || !loaded}
+            className="disabled:opacity-50 disabled:cursor-not-allowed px-5 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-xs transition-colors flex items-center gap-2 shadow-lg shadow-emerald-950/40"
           >
             <Save className="w-4 h-4" />
             {isSaving ? 'Saving Changes...' : 'Save Settings'}
@@ -188,7 +211,7 @@ export const SettingsPage: React.FC = () => {
         <label className="block text-sm font-semibold" htmlFor="quote-validity">Quote validity (minutes)</label>
         <p className="text-xs text-slate-400">How long a price quote stays valid before a session must start. Needed only for binding quotes; leave empty if not decided.</p>
         <input id="quote-validity" type="number" min="1" max="1440" step="1" value={quoteValidity} onChange={e => setQuoteValidity(e.target.value)} className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white" />
-        <button type="submit" className="px-4 py-2 bg-emerald-600 rounded-lg">Save tax settings</button>
+        <button type="submit" disabled={!loaded} className="px-4 py-2 bg-emerald-600 rounded-lg disabled:opacity-50 disabled:cursor-not-allowed">Save tax settings</button>
         {taxMessage && <p role="status" className="text-sm text-slate-300">{taxMessage}</p>}
       </form>}
     </div>
