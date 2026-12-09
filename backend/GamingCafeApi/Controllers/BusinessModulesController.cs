@@ -32,6 +32,10 @@ public class BusinessModulesController(
     public async Task<IActionResult> ListShifts([FromQuery] int limit = 50, CancellationToken ct = default) =>
         Ok(await cashDrawer.ListShiftsAsync(limit, ct));
 
+    [HttpGet("cash-drawer/reconciliation")]
+    public async Task<IActionResult> GetReconciliation([FromQuery] Guid? shiftId = null, [FromQuery] DateTime? dateUtc = null, CancellationToken ct = default) =>
+        Ok(await cashDrawer.GetReconciliationSummaryAsync(shiftId, dateUtc, ct));
+
     [HttpPost("cash-drawer/shifts/open")]
     public async Task<IActionResult> OpenShift([FromBody] OpenShiftRequest req, CancellationToken ct)
     {

@@ -266,11 +266,12 @@ public class SessionsController : ControllerBase
         [FromQuery] string pricingType,
         [FromQuery] int durationMinutes,
         [FromQuery] Guid? packageId = null,
-        [FromQuery] decimal discount = 0)
+        [FromQuery] decimal discount = 0,
+        [FromQuery] Guid? rateId = null)
     {
         try
         {
-            var price = await _sessionService.CalculatePriceAsync(pricingType, durationMinutes, packageId, discount);
+            var price = await _sessionService.CalculatePriceAsync(pricingType, durationMinutes, packageId, discount, HttpContext?.RequestAborted ?? default, rateId);
             return Ok(price);
         }
         catch (PricingConfigurationException ex) { return Conflict(ex.ToResponse()); }

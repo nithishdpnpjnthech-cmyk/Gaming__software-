@@ -1,3 +1,4 @@
+using System.Data;
 using System.Text.Json;
 using GamingCafe.Api.Data;
 using GamingCafe.Api.Models;
@@ -106,6 +107,10 @@ public sealed class CashDrawerService(GamingCafeDbContext db)
             throw new InvalidOperationException("Cash drawer shift is already closed.");
 
         var now = DateTime.UtcNow;
+        await using var tx = db.Database.IsNpgsql()
+            ? await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, ct)
+            : null;
+
         var cashPaymentsDuringShift = await db.SessionPayments
             .Where(p => p.PaymentMethod == "CASH" && p.PaymentStatus == "PAID" && p.PaidAt >= shift.OpenedAtUtc && p.PaidAt <= now)
             .SumAsync(p => (decimal?)p.Amount, ct) ?? 0m;
@@ -132,12 +137,143 @@ public sealed class CashDrawerService(GamingCafeDbContext db)
             Action = "CASH_SHIFT_CLOSED",
             TargetType = "CashDrawerShift",
             TargetId = shift.Id,
-            Details = JsonSerializer.Serialize(new { shift.ExpectedClosingCash, shift.ActualClosingCash, shift.Discrepancy }),
+            Details = JsonSerializer.Serialize(new { shift.ExpectedClosingCash, shift.ActualClosingCash, shift.Discrepancy, cashPaymentsDuringShift, refundsDuringShift }),
             OccurredAt = now
         });
-        await db.SaveChangesAsync(ct);
+        try
+        {
+            await db.SaveChangesAsync(ct);
+            if (tx != null) await tx.CommitAsync(ct);
+        }
+        catch (DbUpdateException ex)
+        {
+            if (tx != null) await tx.RollbackAsync(ct);
+            throw new InvalidOperationException("Cash drawer shift changed concurrently; refresh and verify closing status.", ex);
+        }
         return shift;
     }
+
+    public async Task<CashDrawerReconciliationDto> GetReconciliationSummaryAsync(Guid? shiftId = null, DateTime? dateUtc = null, CancellationToken ct = default)
+    {
+        var now = DateTime.UtcNow;
+        var targetDate = (dateUtc ?? now).ToUniversalTime().Date;
+        var dayStart = DateTime.SpecifyKind(targetDate, DateTimeKind.Utc);
+        var dayEnd = dayStart.AddDays(1);
+
+        var shift = shiftId.HasValue
+            ? await db.CashDrawerShifts.AsNoTracking()
+                .Include(s => s.OpenedByUser)
+                .Include(s => s.ClosedByUser)
+                .Include(s => s.Movements)
+                .FirstOrDefaultAsync(s => s.Id == shiftId.Value, ct)
+            : await db.CashDrawerShifts.AsNoTracking()
+                .Include(s => s.OpenedByUser)
+                .Include(s => s.ClosedByUser)
+                .Include(s => s.Movements)
+                .FirstOrDefaultAsync(s => s.Status == "OPEN", ct);
+
+        CashDrawerShiftReconciliationDto? activeSummary = null;
+        if (shift != null)
+        {
+            var windowEnd = shift.ClosedAtUtc ?? now;
+            var cashReceived = await db.SessionPayments.AsNoTracking()
+                .Where(p => p.PaymentMethod == "CASH" && p.PaymentStatus == "PAID" && p.PaidAt >= shift.OpenedAtUtc && p.PaidAt <= windowEnd)
+                .SumAsync(p => (decimal?)p.Amount, ct) ?? 0m;
+            var netRefunds = await db.SessionPayments.AsNoTracking()
+                .Where(p => p.PaymentMethod == "CASH" && p.PaymentStatus == "REFUNDED" && p.PaidAt >= shift.OpenedAtUtc && p.PaidAt <= windowEnd)
+                .SumAsync(p => (decimal?)p.Amount, ct) ?? 0m;
+            var cashRefunded = Math.Abs(netRefunds);
+            var additions = shift.Movements.Where(m => m.MovementType is "ADDITION" or "PAYMENT").Sum(m => m.Amount);
+            var withdrawals = shift.Movements.Where(m => m.MovementType == "WITHDRAWAL").Sum(m => m.Amount);
+            var expectedClosing = decimal.Round(shift.OpeningBalance + cashReceived - cashRefunded + additions - withdrawals, 2);
+
+            activeSummary = new CashDrawerShiftReconciliationDto
+            {
+                ShiftId = shift.Id,
+                Status = shift.Status,
+                OpenedAtUtc = shift.OpenedAtUtc,
+                ClosedAtUtc = shift.ClosedAtUtc,
+                OpenedByUsername = shift.OpenedByUser?.Username,
+                ClosedByUsername = shift.ClosedByUser?.Username,
+                OpeningBalance = shift.OpeningBalance,
+                CashReceived = decimal.Round(cashReceived, 2),
+                CashRefunded = decimal.Round(cashRefunded, 2),
+                Additions = decimal.Round(additions, 2),
+                Withdrawals = decimal.Round(withdrawals, 2),
+                ExpectedClosingCash = expectedClosing,
+                ActualClosingCash = shift.ActualClosingCash,
+                Discrepancy = shift.Discrepancy
+            };
+        }
+
+        var dayShifts = await db.CashDrawerShifts.AsNoTracking()
+            .Include(s => s.Movements)
+            .Where(s => s.OpenedAtUtc >= dayStart && s.OpenedAtUtc < dayEnd)
+            .ToListAsync(ct);
+
+        var dayCashReceived = await db.SessionPayments.AsNoTracking()
+            .Where(p => p.PaymentMethod == "CASH" && p.PaymentStatus == "PAID" && p.PaidAt >= dayStart && p.PaidAt < dayEnd)
+            .SumAsync(p => (decimal?)p.Amount, ct) ?? 0m;
+        var dayCashRefunded = Math.Abs(await db.SessionPayments.AsNoTracking()
+            .Where(p => p.PaymentMethod == "CASH" && p.PaymentStatus == "REFUNDED" && p.PaidAt >= dayStart && p.PaidAt < dayEnd)
+            .SumAsync(p => (decimal?)p.Amount, ct) ?? 0m);
+
+        var dayAdditions = dayShifts.SelectMany(s => s.Movements).Where(m => m.MovementType is "ADDITION" or "PAYMENT").Sum(m => m.Amount);
+        var dayWithdrawals = dayShifts.SelectMany(s => s.Movements).Where(m => m.MovementType == "WITHDRAWAL").Sum(m => m.Amount);
+        var dayOpening = dayShifts.Sum(s => s.OpeningBalance);
+
+        return new CashDrawerReconciliationDto
+        {
+            DateUtc = dayStart,
+            ActiveShift = activeSummary,
+            ShiftsCount = dayShifts.Count,
+            OpenShiftsCount = dayShifts.Count(s => s.Status == "OPEN"),
+            ClosedShiftsCount = dayShifts.Count(s => s.Status == "CLOSED"),
+            TotalOpeningCash = decimal.Round(dayOpening, 2),
+            TotalCashReceived = decimal.Round(dayCashReceived, 2),
+            TotalCashRefunded = decimal.Round(dayCashRefunded, 2),
+            TotalAdditions = decimal.Round(dayAdditions, 2),
+            TotalWithdrawals = decimal.Round(dayWithdrawals, 2),
+            ExpectedNetCash = decimal.Round(dayOpening + dayCashReceived - dayCashRefunded + dayAdditions - dayWithdrawals, 2),
+            TotalActualClosingCash = decimal.Round(dayShifts.Where(s => s.ActualClosingCash.HasValue).Sum(s => s.ActualClosingCash!.Value), 2),
+            TotalDiscrepancy = decimal.Round(dayShifts.Where(s => s.Discrepancy.HasValue).Sum(s => s.Discrepancy!.Value), 2)
+        };
+    }
+}
+
+public sealed class CashDrawerShiftReconciliationDto
+{
+    public Guid ShiftId { get; set; }
+    public string Status { get; set; } = string.Empty;
+    public DateTime OpenedAtUtc { get; set; }
+    public DateTime? ClosedAtUtc { get; set; }
+    public string? OpenedByUsername { get; set; }
+    public string? ClosedByUsername { get; set; }
+    public decimal OpeningBalance { get; set; }
+    public decimal CashReceived { get; set; }
+    public decimal CashRefunded { get; set; }
+    public decimal Additions { get; set; }
+    public decimal Withdrawals { get; set; }
+    public decimal ExpectedClosingCash { get; set; }
+    public decimal? ActualClosingCash { get; set; }
+    public decimal? Discrepancy { get; set; }
+}
+
+public sealed class CashDrawerReconciliationDto
+{
+    public DateTime DateUtc { get; set; }
+    public CashDrawerShiftReconciliationDto? ActiveShift { get; set; }
+    public int ShiftsCount { get; set; }
+    public int OpenShiftsCount { get; set; }
+    public int ClosedShiftsCount { get; set; }
+    public decimal TotalOpeningCash { get; set; }
+    public decimal TotalCashReceived { get; set; }
+    public decimal TotalCashRefunded { get; set; }
+    public decimal TotalAdditions { get; set; }
+    public decimal TotalWithdrawals { get; set; }
+    public decimal ExpectedNetCash { get; set; }
+    public decimal TotalActualClosingCash { get; set; }
+    public decimal TotalDiscrepancy { get; set; }
 }
 
 public sealed class ExpenseService(GamingCafeDbContext db)

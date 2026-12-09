@@ -1355,7 +1355,8 @@ public class PricingEngine : IPricingEngine
         Guid? packageId = null,
         decimal discountAmount = 0,
         DateTime? calculationTimeUtc = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        Guid? rateId = null)
     {
         if (string.IsNullOrWhiteSpace(pricingType))
             throw new ArgumentException("A pricing type (HOURLY or PACKAGE) is required.", nameof(pricingType));
@@ -1560,6 +1561,7 @@ public class GamingSessionService : IGamingSessionService
     private ITaxConfigurationProvider _taxConfig => _taxConfigProvider
         ?? throw new InvalidOperationException("Binding quotes are not available: no tax configuration provider is registered.");
     private readonly SessionPostCommitActions _postCommit;
+    private readonly IConfiguration? _configuration;
 
     public GamingSessionService(
         ISessionRepository sessionRepo,
@@ -1569,7 +1571,7 @@ public class GamingSessionService : IGamingSessionService
         IDeviceCommandService cmdService,
         IHubContext<AgentHub>? hubContext = null,
         ILogger<GamingSessionService>? logger = null,
-        ITaxConfigurationProvider? taxConfig = null,
+         ITaxConfigurationProvider? taxConfig = null,
         SessionPostCommitActions? postCommit = null)
     {
         _taxConfigProvider = taxConfig;
@@ -1580,6 +1582,7 @@ public class GamingSessionService : IGamingSessionService
         _hubContext = hubContext;
         _logger = logger;
         _postCommit = postCommit ?? new SessionPostCommitActions();
+        _configuration = configuration;
     }
 
     public async Task<GamingSessionDto> StartSessionAsync(StartSessionRequestDto request, Guid adminUserId, CancellationToken ct = default)
@@ -2246,8 +2249,8 @@ public class GamingSessionService : IGamingSessionService
         }).ToList();
     }
 
-    public async Task<PriceCalculationResultDto> CalculatePriceAsync(string pricingType, int durationMinutes, Guid? packageId = null, decimal discount = 0, CancellationToken ct = default)
-        => await _pricingEngine.CalculateSessionPriceAsync(pricingType, durationMinutes, packageId, discount, DateTime.UtcNow, ct);
+    public async Task<PriceCalculationResultDto> CalculatePriceAsync(string pricingType, int durationMinutes, Guid? packageId = null, decimal discount = 0, CancellationToken ct = default, Guid? rateId = null)
+        => await _pricingEngine.CalculateSessionPriceAsync(pricingType, durationMinutes, packageId, discount, DateTime.UtcNow, ct, rateId);
 
     public async Task<SessionExtensionRequestDto> RequestExtensionAsync(Guid sessionId, int additionalMinutes, CancellationToken ct = default)
     {
@@ -2445,6 +2448,7 @@ public class GamingSessionService : IGamingSessionService
         {
             Id = r.Id,
             Name = r.Name,
+            Description = r.Description,
             HourlyRate = r.HourlyRate,
             WeekendRate = r.WeekendRate,
             PeakRate = r.PeakRate,

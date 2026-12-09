@@ -1,5 +1,6 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Design;
+using Microsoft.Extensions.Configuration;
 
 namespace GamingCafe.Api.Data;
 
@@ -17,6 +18,12 @@ public sealed class GamingCafeDbContextFactory : IDesignTimeDbContextFactory<Gam
             "true",
             StringComparison.OrdinalIgnoreCase);
 
+        // Preserve fail-closed behavior whenever explicit isolation or target-database env vars are set.
+        if (string.IsNullOrWhiteSpace(connection) && !hasExpectedEnv && !isolatedOnly)
+        {
+            connection = ResolveDefaultConfigurationConnection();
+        }
+
         var validated = DatabaseTargetGuard.ResolveMigrationsConnection(
             connection,
             expectedDb,
@@ -27,5 +34,27 @@ public sealed class GamingCafeDbContextFactory : IDesignTimeDbContextFactory<Gam
             .UseNpgsql(validated)
             .Options;
         return new GamingCafeDbContext(options);
+    }
+
+    private static string? ResolveDefaultConfigurationConnection()
+    {
+        var basePath = Directory.GetCurrentDirectory();
+        if (!File.Exists(Path.Combine(basePath, "appsettings.json")))
+        {
+            var apiSubdir = Path.Combine(basePath, "backend", "GamingCafeApi");
+            if (File.Exists(Path.Combine(apiSubdir, "appsettings.json")))
+                basePath = apiSubdir;
+        }
+
+        var environment = Environment.GetEnvironmentVariable("ASPNETCORE_ENVIRONMENT") ?? "Development";
+        var config = new ConfigurationBuilder()
+            .SetBasePath(basePath)
+            .AddJsonFile("appsettings.json", optional: true)
+            .AddJsonFile($"appsettings.{environment}.json", optional: true)
+            .AddUserSecrets<GamingCafeDbContextFactory>(optional: true)
+            .AddEnvironmentVariables()
+            .Build();
+
+        return config.GetConnectionString("DefaultConnection");
     }
 }

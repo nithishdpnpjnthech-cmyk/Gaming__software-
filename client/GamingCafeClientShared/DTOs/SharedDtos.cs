@@ -168,11 +168,13 @@ public class StartSessionRequestDto
     public string CustomerName { get; set; } = string.Empty;
     public string? CustomerPhone { get; set; }
     public string PricingType { get; set; } = "HOURLY"; // HOURLY, PACKAGE, CUSTOM
+    public Guid? RateId { get; set; }
     public Guid? PackageId { get; set; }
     public int DurationMinutes { get; set; }
     public decimal DiscountAmount { get; set; }
     public Guid? QuoteId { get; set; }
     public string PaymentMethod { get; set; } = "CASH"; // CASH, UPI, CARD, WALLET
+    public string? QuoteReference { get; set; }
     public string? Notes { get; set; }
 }
 
@@ -268,6 +270,7 @@ public class SessionRateDto
 {
     public Guid Id { get; set; }
     public string Name { get; set; } = string.Empty;
+    public string? Description { get; set; }
     public decimal HourlyRate { get; set; }
     public decimal? WeekendRate { get; set; }
     public decimal? PeakRate { get; set; }
@@ -283,6 +286,7 @@ public class PriceCalculationResultDto
 {
     public decimal BaseAmount { get; set; }
     public decimal DiscountAmount { get; set; }
+    public decimal AdditionalCharges { get; set; }
     public decimal TaxAmount { get; set; }
     public decimal TotalAmount { get; set; }
     public string Currency { get; set; } = "INR";
@@ -290,6 +294,7 @@ public class PriceCalculationResultDto
     public int DurationMinutes { get; set; }
     public Guid? RateId { get; set; }
     public string AppliedRateName { get; set; } = string.Empty;
+    public string? RateDescription { get; set; }
     public decimal AppliedHourlyRate { get; set; }
     public Guid? PackageId { get; set; }
     public string? PackageName { get; set; }
