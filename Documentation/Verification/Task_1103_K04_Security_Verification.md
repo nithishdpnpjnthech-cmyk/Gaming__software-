@@ -643,3 +643,245 @@ The previous column uses Phase 2 status. Historical evidence below comes from th
 
 **Status:** TASK 1103 — K04 PHASE 3 PARTIALLY COMPLETED — REMAINING OWNER OR ENVIRONMENT BLOCKERS.
 
+
+
+#### Follow-up integrity and cleanup
+
+The closing working-file comparison over the 589 paths found one changed file, this report. The pre-append report bytes were verified as an exact SHA-256-matching prefix. During verification, repository HEAD advanced to d4ed513e7448d885d82b3049d06a7018c7dacd8c and the index changed to reflect the five existing source/test edits and two previously untracked reports. The verification commands did not stage, commit or restore these concurrent Git changes. The build and test results apply to the opening working-file snapshot.
+
+
+---
+
+## Phase 3 — Final local security verification addendum (9 December 2026)
+
+**Status:** **TASK 1103 — K04 PHASE 3 PARTIALLY COMPLETED — REMAINING OWNER OR ENVIRONMENT BLOCKERS.**
+
+### 1. Executive summary & repository baseline
+
+This addendum records the independently executed runtime verification on branch `Dev-kar` at `04fc5dda77acef3567668f9a1ad0267a76029349`. Prior Phase 1, Phase 2, and 8 December Phase 3 text (`110,918` bytes, UTF-8 without BOM, SHA-256 `65EF2784CDF03B9895AFBB169AFC0DB7267ADBCFDC1E0C45C63F766972F545D4`) are preserved intact as the exact opening byte prefix of this file, including the opening 5-line unstaged block. Zero production source, test, migration, Agent, WPF, DTO, or frontend files were modified. An external opening SHA-256 manifest recorded `589` files (`353` protected paths).
+
+### 2. Authorized isolated environment
+
+| Cluster / Target | Address & Port | PostgreSQL & Role | Verification Guard |
+|---|---|---|---|
+| Disposable functional cluster | `127.0.0.1:58756` | PostgreSQL `17.11`, owner `gcms_p3_owner`, restricted app role `gcms_p3_app` (`NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION`) | `DatabaseTargetGuard`, `GAMINGCAFE_ISOLATED_TARGET_ONLY=true`, 14 EF migrations applied to `gcms_p3_template`, cloned to `gcms_p3_runtime`, `gcms_p3_fresh_admin`, `gcms_p3_int`; SQL verified `current_database()` & `current_user` before every run. |
+| Disposable TLS cluster | `127.0.0.1:50921` | PostgreSQL `17.11`, owner `gcms_tls_owner`, `ssl=on`, temporary root CA + `127.0.0.1` IP-SAN cert (temp workspace only) | `Npgsql` `SslMode=VerifyFull;RootCertificate` + `GAMINGCAFE_ISOLATED_TARGET_ONLY=true` migrated `gcms_p3_tls_db` (14 migrations) over TLSv1.3. |
+
+No access to `gaming_cafe_db`, shared databases, OS trust stores, firewall rules, or physical devices occurred.
+
+### 3. Human JWT lifecycle & administrative role-grant verification (Priorities A1–A3)
+
+- **Bootstrap (`FirstAdminProvisioner` on `gcms_p3_fresh_admin`):** Unauthorized local-operator flag rejected (`UnauthorizedAccessException`), short password (`<12`) rejected (`ArgumentException`), repeated provision rejected (`InvalidOperationException`), BCrypt hash verified and differed from plaintext.
+- **A1 — Existing JWT after user deactivation (`K04-013` FAIL, `K04-055` FAIL):**
+  - Synthetic `STAFF` user created (`201`), logged in (`200`), `GET /api/auth/me` (`200`), SignalR connected to `/hubs/agent` (`AdminDashboard` group).
+  - `PUT /api/users/{id}/status` (`false`) returned `200` and persisted `users.is_active = false`; fresh login returned `401`.
+  - **Confirmed defect (`K04-F01`):** Replaying the previously issued `STAFF` JWT returned **HTTP `200`** on `GET /api/auth/me` and **HTTP `200`** on `POST /api/arena/messages`, persisting a row into `player_messages` (`0 -> 1`). The existing SignalR connection stayed open and received **`2` `"HeartbeatReceived"` broadcasts**, and a fresh SignalR connection using the deactivated JWT also succeeded (`true`). Cause: `Program.cs` `OnTokenValidated` validates device enrollment/credentials only and returns immediately for human tokens without rechecking `users.is_active`, token version, or role state.
+- **A2 — Existing JWT after role downgrade (`K04-010` BLOCKED, `K04-011` FAIL):**
+  - `PUT /api/users/{id}/roles` returned **`404`** — `AuthControllers.cs` exposes no role-update endpoint.
+  - Controlled disposable-DB-only downgrade (`user_roles` `ADMIN -> STAFF`) verified: original `ADMIN` JWT continued returning **`200`** on `GET /api/users`, **`201`** on `POST /api/users` (creating a new user after DB downgrade), and retained SignalR `AdminDashboard` access (existing & fresh reconnect). Fresh login returned `roles: ["STAFF"]` and properly received **`403`** on `GET /api/users` and `POST /api/users`.
+- **A3 — Administrative role-grant ceiling & hierarchy (`K04-009` FAIL, `K04-F02` CONFIRMED):**
+  - Authenticated synthetic `ADMIN` (`p3_admin_a3`) called `POST /api/users` requesting `Roles: ["SUPER_ADMIN"]`: returned **`201 Created`** and persisted `["SUPER_ADMIN"]` in `user_roles`. Creating peer `ADMIN` returned `201`.
+  - Calling `PUT /api/users/{superTargetId}/status` (`false`) returned **`200`** and deactivated an active `SUPER_ADMIN` (`is_active = false` in DB). Self-deactivation also returned **`200`**.
+  - Confirmed `users.branch_id` column does not exist (`UsersTableHasBranchIdColumn: false`) in current EF schema.
+
+### 4. Device enrollment revision & lifecycle verification (Priority B)
+
+- Inspected `JwtTokenService.GenerateDeviceToken`: claims are `aud`, `device_code`, `device_id`, `exp`, `iat`, `iss`, `nbf`, `role`, `sub`, `thumbprint`, `token_type` (no `enrollment_revision` claim).
+- After committing `enrollment_revision` `1 -> 2` while credential stayed `ACTIVE`: original rev-1 JWT still returned **`200`** on `GET /api/auth/me` and `POST /api/devices/commands/ack`, **`Accepted=true`** on SignalR `SendHeartbeat(seq=2)`, and **`true`** on fresh SignalR reconnect (**`K04-F06` reproduced**).
+- Credential rotation (`REVOKED` old thumbprint, `ACTIVE` second thumbprint): old JWT immediately returned **`401`** on `/api/auth/me` and was rejected on SignalR `SendHeartbeat` (`OldHubBlockedAfterRotation: true`).
+- Device revocation (`/api/devices/approvals/{id}/revoke` -> `200`): immediately closed active SignalR connection (`HubClosedAfterRevoke: true`), rejected subsequent `/api/auth/me` (`401`), and rejected challenge (`401`).
+- Rejected device (`POST /api/devices/approvals/{id}/reject`) returned **`401`** on both `/api/auth/device/challenge` and `/api/auth/device/login` (**`K04-022` -> `PASS`**).
+- Cross-device ack returned **`403`**; concurrent challenge replay (`Task.WhenAll`) produced `[200, 401]`.
+- **Minimum proposed correction (`K04-F06`):** Emit `enrollment_revision` claim in `JwtTokenService.GenerateDeviceToken`; verify active `device.EnrollmentRevision == claimRevision` inside `DeviceEnrollment.IsCurrentAsync`, `Program.cs` `OnTokenValidated`, `DeviceControllers.cs`, and `AgentHub.cs`; abort stale hubs on enrollment bump; coordinate fail-closed legacy-agent rollout with K01/R01/Auth/Project Head before implementation.
+
+### 5. User administration audit verification (Priority C)
+
+- Across authorized `UsersController.Create` (`201`), `UpdateStatus` (`200`), duplicate `Create` (`409`), denied `STAFF` `Create` (`403`), and denied `STAFF` `UpdateStatus` (`403`): `audit_logs` remained unchanged at `5 -> 5` (`0` rows matching target ID, username, or `"user"` action) and `security_events` recorded `0` user-create/deactivation rows (**`K04-F07` reproduced**, **`K04-050` FAIL**). Spoofed `X-Actor-Id` headers and JSON `actorId` properties left `0` spoofed rows.
+- **Minimum proposed correction (`K04-F07`):** Within `UsersController.Create` and `UpdateStatus` (`Controllers/AuthControllers.cs`), derive actor strictly from authenticated `NameIdentifier`/`sub` claims, commit sanitized `AuditLog` entries (`USER_CREATED`, `USER_STATUS_CHANGED`, target user ID, outcome, UTC timestamp) inside the same database transaction (no passwords/tokens/raw payloads), and define denied-write security event policy with Authentication/Audit owners.
+- **Proposed regression tests (6):** (1) successful user create emits actor/target `AuditLog`; (2) successful status change emits actor/target `AuditLog`; (3) `STAFF` denied `403` write persists no user and records denial if policy requires; (4) simulated audit write failure rolls back user persistence; (5) spoofed `X-Actor-Id`/body cannot forge `audit_logs.user_id`; (6) raw passwords and JWTs are excluded from `audit_logs.details` and `security_events.details`.
+
+### 6. Sensitive logging canary verification (Priority D)
+
+- Executed **12 unique synthetic canaries** across **12 sensitive categories** (`JwtSecretKey`, `DbAppPassword`, `DbOwnerPassword`, `BootstrapPassword`, `StaffPassword`, `AuthFailPassword`, `StaffJwt`, `HeaderTokenCanary`, `QueryCanary`, `SignalRAccessTokenQuery`, `DeviceProofSignature`, `ExceptionMessageCanary`), scanning exact, URL-encoded, and JSON-escaped representations across **7 sink views**:
+  - Live Console text, Rolling Serilog file (`logs/server-*.log`), Persisted `audit_logs` + `security_events`, Bootstrap Serilog raw sink, Middleware HTTP 500 body, and Middleware raw `LogEvent.Properties` + rendered message: **0 matches across all 12 categories**.
+  - Middleware raw `LogEvent.Exception`: **1 match (`ExceptionMessageCanary`)**, confirming **`K04-038` FAIL / `K04-F05`**: `ExceptionHandlingMiddleware.cs` passes raw `ex` to `_logger.LogError(ex, ...)`, exposing sensitive exception messages to sinks that serialize `Exception`.
+- **Remaining logging gaps (`K04-039` NOT RUN):** Interactive elevated Windows CLI `--provision-first-admin` exception/prompt logging and unexercised non-auth controller exception paths.
+
+### 7. Production TLS diagnosis & OpenAPI / Scalar / Frontend checks (Priorities E, F, G)
+
+- **Production TLS (`K04-053` PASS, `K04-054` PASS):**
+  - Diagnosis of prior `0x8009030E` (`SEC_E_NO_CREDENTIALS`): When executed outside the restricted Windows sandbox token under an interactive user profile (`BypassSandbox: true`) using application-scoped `SslMode=VerifyFull;RootCertificate=<ca.crt>` (without modifying machine trust stores or weakening `VerifyFull`), `Npgsql 10.0.0` negotiated PostgreSQL 17.11 **TLSv1.3 (`TLS_AES_256_GCM_SHA384`)**, applied all 14 EF migrations, and rejected both hostname mismatch (`Host=localhost`) and untrusted CAs (`RemoteCertificateValidationCallback`).
+  - Launched `GamingCafe.Api.dll` under `ASPNETCORE_ENVIRONMENT=Production` with Kestrel HTTPS: `GET /api/health` (`200`), `GET /api/health/ready` (`200`), `GET /openapi/v1.json` (`404`, no SPA HTML), `GET /scalar/v1` (`404`, no SPA HTML), `GET /dashboard` (`200` SPA fallback HTML), exact CORS allowed vs lookalike rejected, plaintext HTTP on HTTPS port rejected (`HttpRequestException`), `POST /api/auth/login` (`200`), and real SignalR **`wss://`** connected over TLS.
+  - **Operational prerequisite:** Hosting identity must retain Windows user Schannel/DPAPI credential access (the sandboxed runner token blocked both Schannel `VerifyFull` and PKCS#12 test imports).
+- **Development OpenAPI, Scalar & Rate Limit (`K04-052` PASS, `K04-045` PASS):**
+  - Live Development HTTP check confirmed `/openapi/v1.json` (`200`, `102` path keys, Bearer scheme on `/api/users` and `/api/devices/commands/ack`, omitted on `/api/auth/login`, `0` embedded secret leaks), `/scalar/v1` (`200`, title `"Gaming Cafe Management API"`), `/scalar/scalar.js` (`200`), and `AuthPolicy` (`30 x 400`, `3 x 429` with `HasRetryAfter=False`).
+- **Browser Automation Limitation & Frontend Sensitive Logging (`K04-056` BLOCKED):**
+  - Antigravity `browser` subagent could not attach to Chromium (`DevToolsActivePort ENOENT` — Chrome remote debugging not running).
+  - Read-only code inspection + Vite proxy verification (`200` on `/` and `/api/health`) + live Node `axios 1.7.9` request against the isolated backend confirmed **`AXIOS_ERR_CONTAINS_AUTH=true`**: Axios attaches `err.config.headers.Authorization = "Bearer <token>"` to rejected error objects passed to `console.error(err)` at `src/pages/UsersPage.tsx:28,62`, `SettingsPage.tsx:33`, `RolesPage.tsx:22`, `SecurityEventsPage.tsx:26`, `SecurityPoliciesPage.tsx:27`, and `src/contexts/AuthContext.tsx:57`. Notably, `frontend/GamingCafeAdmin/index.html` mounts `/AdminDashboard/src/main.tsx` (which uses `readApiError` and has `0` `console.error` calls), leaving `src/pages/*` as legacy/unmounted pages sharing `apiClient`.
+
+### 8. Refresh/logout policy decision package (Priority H)
+
+- `AuthController` provides `POST /api/auth/login`, `POST /api/auth/device/challenge`, `POST /api/auth/device/login`, and `GET /api/auth/me` only (human token lifetime default `480` min; device `60` min; `30s` skew).
+- `Database/Scripts/16_auth_refresh_and_branch_scope.sql` (embedded resource) defines `staff_refresh_tokens`, `users.token_version`, and `users.branch_id`, **none of which exist in the active 14 EF Core migrations**.
+- **Project Head & Auth/RBAC decisions requested (`K04-014..016` BLOCKED):** Approved human JWT lifetime, immediate deactivation/role-downgrade enforcement (`users.token_version` or per-request DB check), SignalR human revocation trigger, refresh-token rotation & reuse-detection policy, server-side logout revocation, and rollout path for `16_auth_refresh_and_branch_scope.sql`.
+
+### 9. Fresh builds & regression matrix (Priority I)
+
+| Verification | Current 9 Dec 2026 Result | Notes & Blocker Ownership |
+|---|---|---|
+| Backend API Debug & Release builds | **Passed** (`0` warnings, `0` errors) | Built cleanly with `--no-restore` (`src-copy` also restored & built cleanly). |
+| Full Solution Debug (`GamingCafe.slnx`) | **Failed** (4 `CS0103` errors) | Same R01-owned `client/GamingCafeClientAgent/Agent/AgentWorkerService.cs` lines `433,17`, `437,88`, `439,13`, `440,47`. |
+| `Tests/BackendTests/GamingCafe.Api.Tests.csproj` | **124 passed, 2 failed, 0 skipped** (126) | Pre-existing K03 `ACKNOWLEDGED` receipt failures in `JwtAndAuthTests` line 382 and `SessionPricingAndLifecycleTests` line 729. |
+| `Tests/SecurityTests/GamingCafe.SecurityTests.csproj` | **16 passed, 0 failed, 0 skipped** (16) | All 3 previously failing Windows PKCS#12 tests (`TlsCertificateValidationTests`) passed when executed outside sandbox. |
+| Isolated `Tests/IntegrationTests` (`src-copy`, 4 Agent-dependent files excluded) | **62 passed, 1 failed, 0 skipped** (63) | Run against `gcms_p3_int` + `gcms_branch_stage1_test_p3` (`Persist Security Info=true`). Sole failure: pre-existing `StationMigrationTests.LegacyAndStationStart_UseSameRoute_AndAdminCanReviewAndAssign` line 307 (`Expected: OK, Actual: InternalServerError`). 87 Agent-dependent cases remain compile-blocked. |
+
+### 10. Updated 60-scenario summary & correction approval matrix
+
+- **Unique K04 totals (60 scenarios):** **46 PASS**, **7 FAIL** (`K04-009`, `011`, `013`, `038`, `050`, `055`, `060`), **5 BLOCKED** (`K04-010`, `014..016`, `056`), **2 NOT RUN** (`K04-039`, `051`), **0 NOT APPLICABLE**.
+- **Scenario status transitions vs prior 8 Dec Phase 3 follow-up:**
+  - `K04-009`: `BLOCKED -> FAIL` (`ADMIN` created and deactivated `SUPER_ADMIN` at runtime).
+  - `K04-010`: `NOT RUN -> BLOCKED` (no role-change endpoint exists in `AuthControllers.cs`).
+  - `K04-011`: `NOT RUN -> FAIL` (downgraded `ADMIN` JWT kept `200`/`201` read/write access & hub access).
+  - `K04-013`: `NOT RUN -> FAIL` (deactivated `STAFF` JWT kept `200` read/write + `player_messages` write + SignalR).
+  - `K04-022`: `NOT RUN -> PASS` (rejected device returned `401` on challenge and login).
+  - `K04-053`: `BLOCKED -> PASS` (Production `/openapi/v1.json` & `/scalar/v1` returned `404`, `/dashboard` `200`).
+  - `K04-054`: `BLOCKED -> PASS` (`Npgsql` `VerifyFull` TLSv1.3 + Kestrel Production HTTPS + real SignalR `wss://` succeeded outside sandbox).
+  - `K04-055`: `NOT RUN -> FAIL` (live device hub closed on revoke, while live human hub stayed connected after deactivation/downgrade).
+
+| Finding ID | Type & Severity | Observed vs Expected | Affected Files & Owners | Minimum Correction & Approvals |
+|---|---|---|---|---|
+| **K04-F01** (`011`, `013`, `055`) | **Confirmed Defect — High** | Deactivated/downgraded human JWT retains HTTP read/write & open/new SignalR `AdminDashboard` hub (`200`/`201`, `player_messages` persisted). Expected: immediate or policy-bounded rejection across HTTP + SignalR. | `Program.cs` (`OnTokenValidated`), `JwtTokenService.cs`, `AgentHub.cs`, `AuthControllers.cs`; **Auth/RBAC + R01/K01** | Check `users.is_active` and `token_version`/role state in `OnTokenValidated` + hub invocation/abort on revocation; **Auth/RBAC & Project Head approval**. |
+| **K04-F02** (`009`, `010`) | **Confirmed Defect — High** | `ADMIN` creates `SUPER_ADMIN` (`201`) and deactivates `SUPER_ADMIN` (`200`), and can self-deactivate (`200`); `users.branch_id` absent. Expected: grant ceiling & target hierarchy enforced. | `Controllers/AuthControllers.cs` (`UsersController.Create`, `UpdateStatus`); **Auth/RBAC** | Enforce caller role ceiling (`ADMIN` cannot assign/modify `SUPER_ADMIN`) & approved branch/self-lockout rules; **Auth/RBAC & Project Head approval**. |
+| **K04-F06** (`B`) | **Confirmed Gap — Medium/High** | `EnrollmentRevision` bump (`1 -> 2`) keeps active rev-1 Device JWT usable (`200` HTTP/ack, active & reconnect SignalR). Credential revocation/rotation work immediately. | `JwtTokenService.cs`, `DeviceEnrollment.cs`, `Program.cs`, `AgentHub.cs`, `DeviceControllers.cs`, `Repositories.cs`; **K01/R01/Auth** | Bind `enrollment_revision` claim + DB check + hub close + legacy agent rollout plan; **K01, R01, Auth & Project Head approval**. |
+| **K04-F07** (`050`) | **Confirmed Defect — Medium** | `UsersController.Create` (`201`) and `UpdateStatus` (`200`) emit `0` `audit_logs` or `security_events` for actor/target. | `Controllers/AuthControllers.cs`, `Repositories.cs` (`ILogRepository`); **Auth/Audit/DB** | Transactional `AuditLog` persistence derived from authenticated claims + UTC timestamp, sanitized details; **Auth, Audit/DB & Project Head approval**. |
+| **K04-F05** (`038`) | **Confirmed Gap — Medium** | `ExceptionHandlingMiddleware` logs raw `ex` object, capturing sensitive exception message in `LogEvent.Exception`. | `Middleware/ExceptionHandlingMiddleware.cs`, `Program.cs`; **Backend Logging/Security** | Sanitize exception logging/destructuring to safe category + correlation ID; **Backend Security & Project Head approval**. |
+| **K04-F04** (`056`) | **Candidate / Axios Proven — Medium** | Chrome DevTools blocked (`ENOENT`), but Node `axios 1.7.9` proved rejected `err.config.headers.Authorization` contains bearer token where legacy `src/pages/*` & `AuthContext.tsx:57` call `console.error(err)`. | `frontend/GamingCafeAdmin/src/pages/{Users,Settings,Roles,SecurityEvents,SecurityPolicies}Page.tsx`, `src/contexts/AuthContext.tsx`; **Frontend** | Replace raw `console.error(err)` with `readApiError(err)` or retire legacy unmounted pages; verify in Chromium DevTools; **Frontend owner & Project Head approval**. |
+| **K04-H01** (`014..016`, `051`) | **Policy Blocker — High** | `16_auth_refresh_and_branch_scope.sql` is embedded but un-migrated; no refresh/logout endpoints exist. | `AuthControllers.cs`, `JwtTokenService.cs`, `Database/Scripts/16_*.sql`, `AuthContext.tsx`; **Auth/DB** | Project Head decision on refresh rotation, logout revocation, `token_version`, and `branch_id` schema rollout. |
+
+### 11. Jira acceptance criteria & proposed Phase 4
+
+| Jira Acceptance Criterion | Runtime Evidence | Result | Remaining Blocker & Owner |
+|---|---|---|---|
+| Record permission & identity checks in an authorized test environment | Executed A1–A3 human JWT/hierarchy, B device revision/rotation/revocation/rejection, C user audit, E Production `VerifyFull` TLS + WSS, F OpenAPI/Scalar, I (`16/16` Security, `62/63` Integration, `124/126` Unit). | **Partial** | Requires remediation approvals (`F01`, `F02`, `F06`, `F07`, `H01`), R01 Agent build repair (`CS0103`), and `StationMigrationTests` fixture repair. |
+| Confirm sensitive values are excluded from collected logs | 12 synthetic canaries across 7 sinks: 0 hits in Console, Rolling File, DB Audit/Security, Bootstrap, Raw Properties, HTTP 500; 1 raw `Exception` hit (`K04-F05`); Axios `Authorization` confirmed on raw error objects (`K04-F04`). | **Partial** | Backend `ExceptionHandlingMiddleware` approval (`F05`), interactive CLI check (`K04-039`), and Chromium browser console verification (`K04-056`) once Chrome debug is enabled. |
+
+**Proposed Phase 4 (Implementation — requires explicit approval before coding):**
+1. Fix `AgentWorkerService.cs` (`R01`) and `StationMigrationTests` (`M01/M03/DB`).
+2. Approve and implement `K04-F01` (human `is_active` / `token_version` revalidation & SignalR close), `K04-F02` (`ADMIN` grant ceiling & `SUPER_ADMIN` protection), `K04-F07` (transactional user-admin `AuditLog`), `K04-F06` (device `enrollment_revision` binding), and `K04-F05` / `K04-F04` log sanitization.
+3. Re-run full unit, security, integration, TLS, and Chromium browser console regression suites.
+
+**Suggested Jira comment:**
+> K04 Phase 3 final local verification completed against isolated PostgreSQL 17.11 (plain + TLSv1.3 `VerifyFull`) on `Dev-kar` (`04fc5dd`): confirmed `SecurityTests` `16/16` pass and Production `VerifyFull` HTTPS/WSS + `/openapi`/`/scalar` `404` suppression when executed outside the sandbox; reproduced actionable security defects in human stale-JWT/SignalR revocation (`K04-F01`), `ADMIN`-to-`SUPER_ADMIN` escalation/deactivation (`K04-F02`), device enrollment-revision JWT binding (`K04-F06`), missing user-admin audit rows (`K04-F07`), raw exception message logging (`K04-F05`), and Axios `Authorization` header presence in legacy `console.error` objects (`K04-F04`). Scenario tally: `46 PASS, 7 FAIL, 5 BLOCKED, 2 NOT RUN`. Requesting Project Head and module-owner approval before implementing Phase 4 corrections.
+
+
+---
+
+## Phase 4A Stage 2 — K04-F05 sensitive exception logging correction
+
+### Approval and opening baseline
+
+The requester explicitly confirmed Backend Security and Project Head approval for Jira 1103, with the three files, allowlisted diagnostic fields, HTTP behavior, and test-first verification described below. The module owner is Backend Logging/Security and the Jira assignee is `karthik.vpjntech`.
+
+The opening branch was `Dev-kar` at `04fc5dda77acef3567668f9a1ad0267a76029349`. The index was empty. The only opening worktree change was this report’s existing 129-line unstaged Phase 3 addendum. There were no Git-visible untracked paths. Both opening Git diff checks returned 0. The opening SHA-256 manifest covered 589 files, including 587 protected paths. The report’s opening SHA-256 was `0405CFCB283F8F53D64B8C9B2173BB5C70C52E0E2B91EA1D424122F7A5339262`, with 131,670 bytes, UTF-8 without BOM, and LF line endings. An exact backup of those bytes was kept in the disposable verification copy until prefix verification.
+
+| Approved file | Action |
+|---|---|
+| `backend/GamingCafeApi/Middleware/ExceptionHandlingMiddleware.cs` | Modified the exception diagnostic event. |
+| `Tests/BackendTests/ExceptionHandlingMiddlewareLoggingTests.cs` | Created one database-independent xUnit file covering 12 executable cases. |
+| `Documentation/Verification/Task_1103_K04_Security_Verification.md` | Appended this evidence. |
+
+### Root cause and correction
+
+The original `LogError(ex, …)` overload sent the original object to Serilog, which retained it in `LogEvent.Exception`. The focused regression was added and run against the original middleware. The capture confirmed reference identity and the expected synthetic message match. The console and rolling-file sinks rendered the exception despite the generic message template.
+
+The middleware now emits one Error event with operation `HttpRequest`, category `UnhandledException`, exact exception type from the six approved types or `Other`, a canonical recognized HTTP method or `Other`, status 500, and the existing server-generated correlation GUID. UTC is available from the Serilog event timestamp. The exception object, exception text and stack traces are excluded. The event also excludes route metadata, raw request paths, headers, query strings, bodies, and inbound trace IDs. The HTTP 500 response still contains `status`, the existing generic `message`, and `correlationId`. The behavioral cases verified successful responses, JWT challenges and authorization denials. The original catch and response-writing behavior also applies to cancellation and response-started cases.
+
+### Focused security evidence
+
+The before run exited 1 (3 passed, 9 failed, 0 skipped out of 12, VSTest 7.55 s). The failing cases reached the original logger and demonstrated a retained exception. The after run exited 0 (12 passed, 0 failed, 0 skipped, VSTest 5.07 s). One xUnit analyzer warning in the before build was corrected by using the predicate overload of `Assert.Single`.
+
+The single-failure test covered 17 unique synthetic canaries representing 17 categories. It inspected three sinks (Serilog event capture, console, rolling file) and six views including the HTTP response. The scanner compared exact, URI-encoded, form-encoded and JSON-escaped forms. Raw exception inspection covered nested messages, a data entry and the custom property. Counts below are occurrences across the inspected views, so the same marker can count in multiple views. A separate concurrent test used eight additional unique message canaries. After correction all eight requests produced distinct correlation GUIDs with one matching Error event each, no cross-request matches, and no raw exception objects.
+
+| Verification | Before | After |
+|---|---|---|
+| Raw `LogEvent.Exception` | Original object retained. 11 occurrences. | Null. 0 occurrences. |
+| Structured properties | 0 occurrences. | 0 occurrences. |
+| Rendered message | 0 occurrences. | 0 occurrences. |
+| Original console output | 9 occurrences. | 0 occurrences. |
+| Original rolling-file output | 9 occurrences. | 0 occurrences. |
+| HTTP 500 response | 0 occurrences. Generic response. | 0 occurrences. Contract and correlation matched. |
+| Safe diagnostic fields | Correlation GUID present. | Allowlisted properties and event timestamp verified. |
+| Total unauthorized occurrences in single-failure capture | 29 | 0 |
+
+Canary IDs: `Message`, `Inner`, `Nested`, `Data`, `CustomProperty`, `AccessToken`, `RefreshToken`, `Authorization`, `Password`, `DatabaseCredential`, `DeviceCredential`, `EnrollmentSecret`, `Query`, `Path`, `Body`, `Method`, `Trace`. The before raw exception matched `Message`, `Inner`, `Nested`, `Data`, `CustomProperty`, `AccessToken`, `RefreshToken`, `Password`, `DatabaseCredential`, `DeviceCredential`, and `EnrollmentSecret`, once each. Console and file each matched the same set except `Data` and `CustomProperty`.
+
+| K04-F05 IDs | Automated evidence in `ExceptionHandlingMiddlewareLoggingTests` |
+|---|---|
+| T01, T02, T03 | `SensitiveInputsAreExcludedFromRawEventsAndOriginalOutputs` covers the message, inner and nested exceptions, data entry and custom property. |
+| T04, T05, T06, T07, T08 | Same test covers JWT, password, database credential, device credential and query inputs, plus refresh token, authorization header, enrollment secret, path, body, method and trace. |
+| T09, T10, T11, T12, T13, T14 | Same test inspects the raw exception, raw properties, rendered message, console, rolling file and HTTP response. |
+| T15, T16, T17 | `ErrorEventAndResponseUseAllowlistedDiagnostics` checks event and response correlation, safe diagnostics and the existing 500 contract. |
+| T18, T19 | `OrdinaryResponsesPassThroughWithoutAnErrorEvent` checks 200, JWT 401 challenge and JWT 403 forbid. Live Development host checks also returned 401, 403 and 200 for anonymous, STAFF and ADMIN. |
+| T20 | `ConcurrentFailuresEmitOneIsolatedEventPerResponse` checks eight concurrent failures. |
+
+### Build and regression results
+
+Builds and tests ran in the disposable source copy. NuGet audit was disabled for the build-only restore invocations, which used the existing package cache. The commands below use the project paths from `GamingCafe.slnx`. Timings are either runner-reported test duration or elapsed time for the stated command.
+
+| Verification | Command or evidence | Result |
+|---|---|---|
+| Focused before and after | `dotnet test Tests/BackendTests/GamingCafe.Api.Tests.csproj --filter FullyQualifiedName~ExceptionHandlingMiddlewareLoggingTests` with detailed console logger. The after run used `--no-restore`. | Before 3 passed / 9 failed, exit 1, 7.55 s. After 12 passed / 0 failed, exit 0, 5.07 s. |
+| Backend Debug | `dotnet build backend/GamingCafeApi/GamingCafe.Api.csproj -c Debug --no-restore` | Exit 0, 0 warnings, 0 errors, 13.81 s. |
+| Backend Release | Same API build with `-c Release --no-restore`. | Exit 0, 0 warnings, 0 errors, 8.72 s. |
+| Backend unit and existing auth tests | `dotnet test Tests/BackendTests/GamingCafe.Api.Tests.csproj --no-build --no-restore`, TRX capture. | 138 discovered/executed, 136 passed, 2 failed, 0 skipped, exit 1, 13 s. Includes 12 new passed cases. The existing inventory remained 124 passed and 2 failed. |
+| Security | `dotnet test Tests/SecurityTests/GamingCafe.SecurityTests.csproj --no-build --no-restore`, TRX capture, Windows runner with loopback excluded from proxy routing. | 16 discovered/executed, 16 passed, 0 failed/skipped, exit 0, 17 s. The sandbox run reproduced 3 PKCS#12 import fixture failures. An initial Windows rerun timed out on the localhost HTTPS case. That targeted case and the final full Windows run passed after scoping proxy exclusions to loopback. |
+| PostgreSQL integration | `dotnet test Tests/IntegrationTests/GamingCafe.IntegrationTests.csproj -p:CustomAfterMicrosoftCommonTargets=<temporary overlay>`, TRX capture. Targeted retry with `--no-build --no-restore --filter FullyQualifiedName~RestrictedRole_SessionOrderingRequiresOnlyExplicitTablePrivileges`. | Initial 63 discovered/executed, 61 passed, 2 failed, 0 skipped, exit 1, 2m41s. The one role-provisioning case passed on retry, exit 0, 8 s. Final unique outcomes 62 passed, 1 failed, 0 skipped. 87 additional Agent-dependent cases were compile-blocked. |
+| Development OpenAPI, Scalar and auth smoke | Live Kestrel, .NET HttpClient using direct loopback routing, separate migrated fixture. | Exit 0, 33.37 s. OpenAPI JSON, Scalar UI and script returned 200. Protected users and device acknowledgement declared Bearer security, and anonymous login omitted it. Users GET returned 401 / 403 / 200 for anonymous / STAFF / ADMIN. The initial smoke passed documentation checks and timed out during the protected-route checks. |
+| Production OpenAPI and Scalar smoke | Live Kestrel over HTTPS and PostgreSQL `VerifyFull` under the Windows runner. OpenSSL used the temporary CA and verified the loopback IP SAN. | Exit 0, 8.82 s. HTTPS readiness 200 and both `/openapi/v1.json` and `/scalar/v1` returned 404. The initial Schannel curl client did not reach a successful readiness response. |
+| Full solution Debug | `dotnet build GamingCafe.slnx -c Debug --artifacts-path <temporary output>` | Exit 1, 0 warnings, four pre-existing Agent CS0103 errors, 1m33.65s. |
+
+Historical failures reproduced:
+
+- `JwtAndAuthTests.AcknowledgeCommand_EnforcesWakeScheduledAndDistinctFailureRejectedUnsupportedRules`, line 382, and `SessionPricingAndLifecycleTests.RemoteCommandsAndAcknowledgements_DoNotAlterActiveOrPausedSessionTimers`, line 729. Both expected `ACKNOWLEDGED` calls to succeed and observed false. Owner: K03.
+- `StationMigrationTests.LegacyAndStationStart_UseSameRoute_AndAdminCanReviewAndAssign`, line 307, expected 200 and observed 500. Owners: station integration and database.
+- `AgentWorkerService.cs` CS0103 at 433:17 (`ack`), 437:88 (`acknowledgement`), 439:13 (`ack`), and 440:47 (`ack`). Owner: R01.
+- The first PostgreSQL run produced SQLSTATE 42501 in `PackagedMigrationTests.RestrictedRole_SessionOrderingRequiresOnlyExplicitTablePrivileges` because the fixture creates a PostgreSQL role. The targeted rerun used the verified disposable cluster owner for that role-provisioning fixture only and passed. No new unresolved test failures remained.
+
+The final unique outcomes for the three Phase 3 comparison suites were 214 passed and 3 failed across 217 cases, including 12 new passing focused cases. Against the existing inventory, the outcomes match Phase 3 at 202 passed and 3 failed. The 87 compile-blocked cases are outside executed totals.
+
+The separate Production smoke cluster used PostgreSQL 17.11 at `127.0.0.1:49318`, an isolated temporary data directory, database `gcms_f05_tls` and non-superuser role `gcms_f05_tls_fixture`. SQL verified the database, address, port, role, version and TLS 1.3. `dotnet ef database update --project backend/GamingCafeApi/GamingCafe.Api.csproj --no-build` ran with isolated-only and expected-database guards and application-scoped `VerifyFull` trust. All 14 existing migrations were confirmed. The HTTPS smoke used explicit CA and IP SAN validation without trust-store modifications.
+
+The PostgreSQL 17.11 Development cluster was isolated to `127.0.0.1:61353` with SCRAM, a verified temporary data directory and distinct `gcms_f05_integration`, `gcms_branch_stage1_test_f05` and `gcms_f05_smoke` databases. The fixture role `gcms_f05_fixture` was neither superuser nor role administrator, and held database creation permission for per-test fixtures. The cluster administrator was used only for provisioning. Server address, port, database, role and version were checked before use. The isolated-only migration guard was active and all 14 existing migrations ran in the integration and smoke databases. Host connection strings and the branch fixture connection were pinned to this cluster. No primary or shared databases were accessed.
+
+The independently buildable integration run used a disposable MSBuild targets overlay to remove the Agent project reference and its four compile-blocked test files only. The overlay reused the same SignalR Client 10.0.15 dependency already supplied by the Agent reference. The original project and fixtures were preserved. The 87 compile-blocked cases are 63 in `DeviceFlowHttpTests.cs`, 2 in `IntegrationWorkflowTests.cs`, 6 in `ObservedLockRecoveryTests.cs`, and 16 in `PostgreSqlIntegrationTests.cs`.
+
+### K04 scenario reconciliation and Jira acceptance
+
+K04-038 moved from FAIL to PASS based on the direct reproduction and verified zero-occurrence result. Implementation approvals were confirmed and manual commit review is pending. The original inventory stays at 60. K04-060 remains failed because the broader regression gate still has unresolved failures.
+
+| Status | Phase 3 | Phase 4A | Phase 4A scenario IDs |
+|---|---:|---:|---|
+| PASS | 46 | 47 | K04-001–008, 012, 017–038, 040–049, 052–054, 057–059 |
+| FAIL | 7 | 6 | K04-009, 011, 013, 050, 055, 060 |
+| BLOCKED | 5 | 5 | K04-010, 014–016, 056 |
+| NOT RUN | 2 | 2 | K04-039, 051 |
+| NOT APPLICABLE | 0 | 0 | None |
+| Total | 60 | 60 | K04-001–060 |
+
+| Jira criterion | Result and remaining work | Responsible owner and approval |
+|---|---|---|
+| Record permission and identity checks in an authorized test environment | Partial. Development protected-route status checks passed. Human JWT and SignalR revocation, grant hierarchy, enrollment revision binding, user administration audit, refresh and logout policy, and the broader regression gate remain open. | Auth/RBAC, K01/R01, Audit/DB, K03 and station integration owners. Project Head and responsible owner approvals are needed for future changes. |
+| Confirm sensitive values are excluded from collected logs | Partial. K04-F05 passed for the middleware event and captured sinks. Legacy Axios error handling, Chromium verification, interactive bootstrap CLI failure output, and other unexercised log producers remain open. | Backend Logging/Security and frontend owner. Backend Security and Project Head approved this correction. Separate owners and the Project Head review any subsequent changes. |
+
+Unresolved findings: K04-F01 human JWT and SignalR revocation, K04-F02 administrative hierarchy, K04-F04 frontend Axios diagnostics, K04-F06 device enrollment revision binding, K04-F07 user administration audit persistence, and K04-H01 refresh/logout policy.
+
+### Integrity, cleanup and manual review
+
+The final worktree comparison was scoped to the three approved files, with 587 protected paths checked against the opening SHA-256 manifest. The branch and HEAD stayed fixed and the index stayed empty. The existing report bytes were checked as an exact prefix against the external backup. Both disposable clusters were stopped and their loopback ports stopped responding before verification cleanup. The temporary source copy, databases, synthetic credentials, certificates, captured logs and test outputs were removed after prefix verification. No customer data or physical devices were involved.
+
+Suggested manual commit message: `fix(security): exclude sensitive exceptions from middleware logs`.
+
+Suggested Jira comment: K04 Phase 4A verified K04-F05 on Dev-kar. The original middleware leaked 29 synthetic occurrences across the raw exception and two rendered sinks. The correction emitted one allowlisted Error event per failed request, and all focused tests passed with zero canary occurrences and the existing response contract preserved. K04-038 passed and the 60-scenario matrix is 47 passed, 6 failed, 5 blocked and 2 not run. The broader gate and sensitive-logging acceptance remain open. Please review the three scoped files for manual commit.
+
+Manual review pending: Backend Logging/Security and Project Head review of this evidence and the three-file diff. No Git staging, commit, push, or Jira update occurred.
+
