@@ -1,5 +1,57 @@
 # Task 7 observed lock acknowledgement and recovery
 
+## K02 backend continuation, 8 December 2026
+
+**Ticket disposition.** Jira parent 1075 and K02 subtask 1095 remain open for review. This increment hardens the supported completion-lock path while preserving commercial session completion. The report records local verification and no Jira state change.
+
+### Opening repository and recovery evidence
+
+The branch was `Dev-kar` at `8c4155ab3e9ea9dc626838021c0d623d3a79ccb2`, with zero commits ahead of or behind the locally recorded `origin/Dev-kar`. There were no modified tracked files, nonignored untracked files, or staged files. Both Git diff checks passed. The opening log was `8c4155a d68a40d 1d879ab 2cd6846 20afe98 bd5e88e 498f295 6fc2b73 bc5cd90 3832e1e`.
+
+The committed implementation already had durable completion intent creation and retry, observed-state ordering, completion-specific command history, and a transactional kiosk outbox. The checkpoint's runtime report, inventory, cumulative patches and historical test comparison were reviewed. All 21 experimental source hashes matched its cumulative SHA-256 record. The scoped SQL claim incorporates the checkpoint's device predicate. The experimental migration, shared transaction changes, strict evidence reader, binding and fencing were excluded from this increment. The opening read-only manifest covers 585 tracked worktree files by raw SHA-256. Its filename is `gcms-task7-preservation-ebfbbf53-2eef-4fc1-b53b-a3ecf9e1a80b.txt` under the local temporary directory.
+
+### Approved scope and exact change inventory
+
+Only the K02 completion-specific methods, a helper used by both completion paths, K02 tests and this report were selected for edits. Shared device enrollment, authentication, hub connection management, snapshot contracts, schema, commercial finalization, ordinary command deadlines, and Admin presentation require their respective owners for changes. Agent, WPF, client contracts, frontend and Agent tests are protected. Other unrelated functionality was excluded.
+
+| File | K02 change |
+|---|---|
+| `backend/GamingCafeApi/BackgroundServices/SessionCompletionLockDispatcher.cs` | `DispatchAsync` checks terminal session correlation, device revision, occupancy, registration, maintenance and matching persisted and locally ready generation. After the attempt commits, it rechecks eligibility, revision and attempt state before sending. Failed transport sends can save retry diagnostics after the claim transaction is disposed. |
+| `backend/GamingCafeApi/Services/SessionCompletionLockContext.cs` | `ReadCurrentSessionRevisionAsync` reads terminal session, device watermark and live occupancy in one PostgreSQL statement. |
+| `backend/GamingCafeApi/Services/Services.cs` | `AcknowledgeCommandRelationalAsync` scopes the row claim to device and command. The completion path compares supplied session revision against the database, checks first-success expiry, eligibility, generation and timestamp, and prevents a failure acknowledgement from setting observed LOCKED. `ValidateCorrelation` checks supplied structured identifiers, revisions, observation timestamp and source shape alongside existing positive-state validation. |
+| `Tests/BackendTests/ObservedLockAckTests.cs` | Adds negative structured command, session and revision cases to the existing validation test. |
+| `Tests/IntegrationTests/SessionCompletionLockTests.cs` | Adds a ready-publication barrier to the dispatch fixture and a PostgreSQL test for retired epoch, stale revision, missing timestamp, transactional rollback, concurrent duplicate acceptance, conflicting terminal result and invoice finalization count. |
+| `Documentation/Verification/Task_07_Observed_Lock_Acknowledgement_Recovery_Verification.md` | Records this increment. Earlier sections below describe historical runs. |
+
+Command outcome, observed-state mutation, command history and kiosk outbox commit in the existing transaction. If a caller owns the transaction, command notification is queued in that transaction. Otherwise the existing direct command notification runs after commit. Accepted terminal replays do not repeat writes. The current compatibility path still permits omitted optional structured fields and status-based terminal replay. Success timestamp ordering uses the existing device observation rules. An HTTP epoch comparison supplies consistency with the persisted epoch, while authenticated attempt binding remains pending. Task 5 command uniqueness, restart storage and retry budget remain in use.
+
+### Current builds, isolation and preservation
+
+Backend API Debug and Release builds passed. The baseline and candidate Debug solution builds and the candidate Release solution build failed with four matching CS0103 errors in the protected `AgentWorkerService.cs` at lines 433, 437, 439 and 440. The errors reference `ack` and `acknowledgement`. This blocks the original full integration project and Agent suite. The PostgreSQL runs below used matched temporary test builds that excluded the Agent project reference and four Agent-dependent test files (`DeviceFlowHttpTests.cs`, `IntegrationWorkflowTests.cs`, `ObservedLockRecoveryTests.cs` and `PostgreSqlIntegrationTests.cs`). Repository project and Agent source files were preserved.
+
+The backend suite recorded 124 passed and 2 failed on both source views. The same failure identities were `AcknowledgeCommand_EnforcesWakeScheduledAndDistinctFailureRejectedUnsupportedRules` and `RemoteCommandsAndAcknowledgements_DoNotAlterActiveOrPausedSessionTimers`. The security suite recorded 13 passed and 3 failed on both views. The same three TLS certificate tests failed at the Windows PKCS#12 import. These are baseline matches.
+
+On separate fresh databases, completion lock passed 13 tests, Task 1079 deadline outcomes passed 3, session operation idempotency passed 6, and the Admin reconnect and active-session snapshot passed its single lifecycle case. The first combined focused run had 21 passes and one concurrent start test failing on a duplicate `system_settings_pkey` during setup. The fresh idempotency run passed all six, including that test. Observed lock outcomes in these tests are simulated backend evidence.
+
+The matched PostgreSQL regression subset finished with 55 passed and 1 failed on the baseline and 56 passed and 1 failed on the candidate. Neither run skipped tests within the subset. The single matching failure was `StationMigrationTests.LegacyAndStationStart_UseSameRoute_AndAdminCanReviewAndAssign`. The extra candidate pass is the new completion-lock test. The earlier broad attempt used scratch database names that did not satisfy the fixture's prefix check and ran test collections in parallel. Its counts were excluded from the final comparison. The rerun used fresh targets, correctly prefixed scratch databases and serial test collections in both temporary builds. No new failure identity was observed in the matched suites. Agent-dependent integration scenarios and physical verification remain blocked or unexecuted.
+
+PostgreSQL 17.11 ran from a fresh, disposable cluster at `127.0.0.1:52501` as `gcms_k02_owner`. Before migrations and test execution, SQL verified the actual database name, address, port, role and cluster data directory. The migration guard used an explicit expected database and isolated-only mode. Test runs used explicit connection strings and expected database names, with separately verified loopback scratch databases for schema tests. Existing migrations were applied to the disposable template only. Test targets were provisioned from that template or as empty scratch databases. No primary, shared, staging or production connection was used.
+
+Final SHA-256 comparison of the 585 opening tracked paths found changes only in the five pre-existing files listed above. The sixth file is the new K02 helper. All 195 Agent, WPF, client DTO, frontend and Agent test paths matched. Git HEAD and the empty index were preserved. Working-tree and staged diff checks passed. No physical devices or Agent services were operated.
+
+### Cross-module dependencies and acceptance
+
+| Owner | Contract, limitation and required change | Required acceptance and effect on Task 7 |
+|---|---|---|
+| R01, R02 and K01 | `CommandAckDto`, Agent journal, HTTP ACK, `AgentHub` and device status need authenticated attempt and credential binding across both transports, and an approved rollout for mandatory positive evidence. Current checks cannot prove the HTTP caller owns the execution context or refresh structured evidence after journal replay. | Exercise both transports with mismatched attempt, stale evidence, revoked credentials, lost response and reconnect. Blocks strict evidence and result binding. |
+| K01, R01 and database owner | `AgentConnections`, `DeviceConnectionTracker` and device status need durable ready generation publication, replacement and retirement across hosts, with enrollment revision and an agreed transaction lock order. Dispatch currently uses the persisted epoch and local tracker. PostgreSQL checks can still race subsequent start or transfer, and process-local readiness can change after the send check. | Pause initialization, race replacement, revocation and disconnect across hosts, and contend against activation on independent database contexts. Blocks authoritative readiness and fully serialized activation. |
+| R02, R01 and database owner | The Agent IPC and WPF mutation boundary need a durable monotonic execution fence and a backend reservation protocol. A delivered lock may execute after a newer session becomes active. | Hold an old lock before WPF mutation, activate a newer fence, then release the old work. Repeat across restart and partition. Blocks strict physical stale-lock prevention. |
+| M02 | Task 6 invoice finalization remains in place. Pending activation, entitlement delivery and transfer failure policy require M02 approval before reservation work. | Verify failure and retry leave timers, source entitlement, invoices and payments consistent. Blocks reservation rollout. |
+| J03, M01/M03/K03 | Ordered session snapshot and integration contracts need cross-module acceptance for replacement, recovery and transfer. The protected Agent build also needs owner repair before full regression. | Verify authoritative empty snapshots and reconnect behavior across both transports and run the complete matched regression. Blocks full acceptance. |
+| A02 and Project Head | Approve presentation and release criteria for a future versioned pending activation state. Current Admin contracts remain in use. | Verify desired, observed, pending and terminal states in Admin, then complete separately authorized two-PC acceptance. Blocks rollout and physical sign-off. |
+
+Next activity is owner review of the protected Agent build regression and the readiness, evidence and execution-binding contracts, followed by a fresh full regression and separately authorized physical verification. Task 8 remains unopened.
+
 ## Production implementation gate review
 
 The production brief accepts the architecture as a technical direction subject to owner approval. The repository records reviewed still leave R02, R01, K01, M02, A02, database, integration and Project Head decisions pending. The local Task 6 and Task 1079 commits establish source baselines. They supply no new approval evidence for the strict protocol or billing semantics.

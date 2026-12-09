@@ -43,6 +43,7 @@
       <PrivateAssets>all</PrivateAssets>
     </PackageReference>
     <PackageReference Include="Microsoft.EntityFrameworkCore.InMemory" Version="10.0.0" />
+    <PackageReference Include="Scalar.AspNetCore" Version="3.4.3" />
     <!-- EF design tooling brings PKCS 9.0.0 transitively; use its patched 9.0 servicing release. -->
     <PackageReference Include="System.Security.Cryptography.Pkcs" Version="9.0.21" PrivateAssets="all" />
     <PackageReference Include="BCrypt.Net-Next" Version="4.0.3" />
