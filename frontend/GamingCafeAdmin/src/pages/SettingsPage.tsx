@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { readApiError } from '../services/api-error';
 import { apiClient } from '../services/api';
 import { Settings, Save } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
@@ -10,6 +11,7 @@ export const SettingsPage: React.FC = () => {
   const [cafeName, setCafeName] = useState('Elite Gaming Lounge');
   const [message, setMessage] = useState('');
   const [isSaving, setIsSaving] = useState(false);
+  const [loadError, setLoadError] = useState('');
   const [taxPercent, setTaxPercent] = useState('');
   const [taxMethod, setTaxMethod] = useState('');
   const [zeroTaxApproved, setZeroTaxApproved] = useState(false);
@@ -34,7 +36,7 @@ export const SettingsPage: React.FC = () => {
           setCafeName(res.data['cafe_name'].replace(/"/g, ''));
         }
       } catch (err) {
-        console.error(err);
+        setLoadError(`Saved settings could not be loaded, so the values below may not match the server. ${readApiError(err).message.replace(/\.$/, "")}.`);
       }
     };
     fetchSettings();
@@ -88,6 +90,11 @@ export const SettingsPage: React.FC = () => {
 
   return (
     <div className="max-w-2xl space-y-6">
+      {loadError && (
+        <div role="alert" className="rounded-xl border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm text-red-200">
+          {loadError}
+        </div>
+      )}
       <div>
         <h1 className="text-2xl font-bold text-white tracking-tight">System &amp; LAN Network Settings</h1>
         <p className="text-sm text-slate-400 mt-1">

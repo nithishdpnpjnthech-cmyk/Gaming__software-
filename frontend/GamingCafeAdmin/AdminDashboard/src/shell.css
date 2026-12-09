@@ -7,7 +7,14 @@
 }
 .sidebar nav {
   min-height: 0;
-  overflow: auto;
+  /* Scroll the menu vertically only; long labels are shortened instead of scrolling sideways. */
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+.sidebar nav a span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .nav-group + .nav-group {
   margin-top: 0.85rem;
@@ -156,10 +163,19 @@
     border: 0;
   }
 }
-@media (max-width: 610px) {
-  .shell-breadcrumb,
+/* Icon-only Search and Quick start (both keep their aria-label) before the bar runs out of room,
+   so the profile button never wraps onto a second row. */
+@media (max-width: 760px) {
   .topbar .search-trigger span,
   .quick-start span {
+    display: none;
+  }
+  .topbar .search-trigger {
+    min-width: 0;
+  }
+}
+@media (max-width: 610px) {
+  .shell-breadcrumb {
     display: none;
   }
 }

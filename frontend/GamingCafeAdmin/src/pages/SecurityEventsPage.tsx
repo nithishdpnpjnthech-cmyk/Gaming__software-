@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { readApiError } from '../services/api-error';
 import { devices as deviceService } from '../services/devices';
 import { SecurityEvent } from '../types';
 import { RefreshCw } from 'lucide-react';
@@ -7,6 +8,7 @@ import { ListPager, ListToolbar, useList } from '../components/ListControls';
 export const SecurityEventsPage: React.FC = () => {
   const [events, setEvents] = useState<SecurityEvent[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
   const list = useList(events, {
     text: evt => [evt.deviceCode || 'SERVER', evt.eventType, evt.outcome ?? 'NOT APPLICABLE', evt.details ?? ''],
     filters: [
@@ -21,9 +23,10 @@ export const SecurityEventsPage: React.FC = () => {
     setIsLoading(true);
     try {
       const res = await deviceService.securityEvents(100);
+      setLoadError('');
       setEvents(res);
     } catch (err) {
-      console.error(err);
+      setLoadError(`Security events could not be loaded. ${readApiError(err).message.replace(/\.$/, "")}.`);
     } finally {
       setIsLoading(false);
     }
@@ -35,6 +38,11 @@ export const SecurityEventsPage: React.FC = () => {
 
   return (
     <div className="space-y-6">
+      {loadError && (
+        <div role="alert" className="rounded-xl border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm text-red-200">
+          {loadError}
+        </div>
+      )}
       <div className="flex items-center justify-between">
         <div>
           <h1 className="text-2xl font-bold text-white tracking-tight">Security &amp; Authentication Events</h1>
@@ -53,7 +61,7 @@ export const SecurityEventsPage: React.FC = () => {
 
       <ListToolbar list={list} placeholder="Search device code, event type or details" />
 
-      <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden shadow-sm">
+      <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-x-auto shadow-sm">
         <table className="w-full text-left text-xs">
           <thead className="bg-slate-950/50 text-slate-400 border-b border-slate-800 uppercase font-semibold">
             <tr>

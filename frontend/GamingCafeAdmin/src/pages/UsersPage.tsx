@@ -1,4 +1,6 @@
 import React, { useEffect, useState } from 'react';
+import { ModalFrame } from '../components/ModalFrame';
+import { readApiError } from '../services/api-error';
 import { apiClient } from '../services/api';
 import { User } from '../types';
 import { UserPlus, Shield } from 'lucide-react';
@@ -6,6 +8,7 @@ import { ListPager, ListToolbar, useList } from '../components/ListControls';
 
 export const UsersPage: React.FC = () => {
   const [users, setUsers] = useState<User[]>([]);
+  const [loadError, setLoadError] = useState('');
   const list = useList(users, {
     text: u => [u.username, u.email, ...(u.roles ?? [])],
     filters: [
@@ -23,9 +26,10 @@ export const UsersPage: React.FC = () => {
   const fetchUsers = async () => {
     try {
       const res = await apiClient.get<User[]>('/users');
+      setLoadError('');
       setUsers(res.data);
     } catch (err) {
-      console.error(err);
+      setLoadError(`Users could not be loaded. ${readApiError(err).message.replace(/\.$/, "")}.`);
     }
   };
 
@@ -59,12 +63,17 @@ export const UsersPage: React.FC = () => {
       await apiClient.put(`/users/${id}/status`, !currentActive);
       fetchUsers();
     } catch (err) {
-      console.error(err);
+      setLoadError(`The user's status was not changed. ${readApiError(err).message.replace(/\.$/, "")}.`);
     }
   };
 
   return (
     <div className="space-y-6">
+      {loadError && (
+        <div role="alert" className="rounded-xl border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm text-red-200">
+          {loadError}
+        </div>
+      )}
       <div className="flex items-center justify-between">
         <div>
           <h1 className="text-2xl font-bold text-white tracking-tight">Staff &amp; Admin User Management</h1>
@@ -83,7 +92,7 @@ export const UsersPage: React.FC = () => {
 
       <ListToolbar list={list} placeholder="Search username, email or role" />
 
-      <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden">
+      <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-x-auto">
         <table className="w-full text-left text-xs">
           <thead className="bg-slate-950/50 text-slate-400 border-b border-slate-800 uppercase font-semibold">
             <tr>
@@ -142,14 +151,13 @@ export const UsersPage: React.FC = () => {
 
       {/* Add User Modal */}
       {showAddModal && (
-        <div className="fixed inset-0 bg-slate-950/80 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-md w-full p-6 space-y-4 shadow-2xl">
-            <h3 className="text-base font-bold text-white">Create New Admin User</h3>
-            {error && <div className="p-3 bg-rose-500/10 text-rose-400 text-xs rounded">{error}</div>}
+        <ModalFrame titleId="add-user-title" onClose={() => setShowAddModal(false)} className="bg-slate-900 border border-slate-800 rounded-2xl max-w-md w-full p-6 space-y-4 shadow-2xl">
+            <h3 className="text-base font-bold text-white" id="add-user-title">Create New Admin User</h3>
+            {error && <div role="alert" className="p-3 bg-rose-500/10 text-rose-400 text-xs rounded">{error}</div>}
             <form onSubmit={handleCreateUser} className="space-y-4 text-xs">
               <div>
-                <label className="block text-slate-400 mb-1">Username</label>
-                <input
+                <label className="block text-slate-400 mb-1" htmlFor="add-user-title-field-1">Username</label>
+                <input id="add-user-title-field-1"
                   type="text"
                   required
                   value={newUsername}
@@ -158,8 +166,8 @@ export const UsersPage: React.FC = () => {
                 />
               </div>
               <div>
-                <label className="block text-slate-400 mb-1">Email</label>
-                <input
+                <label className="block text-slate-400 mb-1" htmlFor="add-user-title-field-2">Email</label>
+                <input id="add-user-title-field-2"
                   type="email"
                   value={newEmail}
                   onChange={(e) => setNewEmail(e.target.value)}
@@ -167,8 +175,8 @@ export const UsersPage: React.FC = () => {
                 />
               </div>
               <div>
-                <label className="block text-slate-400 mb-1">Password</label>
-                <input
+                <label className="block text-slate-400 mb-1" htmlFor="add-user-title-field-3">Password</label>
+                <input id="add-user-title-field-3"
                   type="password"
                   required
                   value={newPassword}
@@ -177,8 +185,8 @@ export const UsersPage: React.FC = () => {
                 />
               </div>
               <div>
-                <label className="block text-slate-400 mb-1">Role</label>
-                <select
+                <label className="block text-slate-400 mb-1" htmlFor="add-user-title-field-4">Role</label>
+                <select id="add-user-title-field-4"
                   value={newRole}
                   onChange={(e) => setNewRole(e.target.value)}
                   className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded text-white"
@@ -201,8 +209,7 @@ export const UsersPage: React.FC = () => {
                 </button>
               </div>
             </form>
-          </div>
-        </div>
+        </ModalFrame>
       )}
     </div>
   );

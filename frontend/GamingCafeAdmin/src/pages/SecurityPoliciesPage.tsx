@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { readApiError } from '../services/api-error';
 import { devices as deviceService } from '../services/devices';
 import { apiClient } from '../services/api';
 import { commands as commandService } from '../services/commands';
@@ -12,11 +13,13 @@ export const SecurityPoliciesPage: React.FC = () => {
   const [devices, setDevices] = useState<Device[]>([]);
   const [securityEvents, setSecurityEvents] = useState<SecurityEvent[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
+  const [loadError, setLoadError] = useState('');
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
 
   const fetchSecurityData = async () => {
     try {
       setLoading(true);
+      setLoadError('');
       const [devRes, secRes] = await Promise.all([
         deviceService.list(),
         deviceService.securityEvents(50)
@@ -24,7 +27,7 @@ export const SecurityPoliciesPage: React.FC = () => {
       setDevices(devRes.filter(d => d.registrationStatus === 'APPROVED'));
       setSecurityEvents(secRes);
     } catch (err) {
-      console.error('Failed to load security data:', err);
+      setLoadError(`Security data could not be loaded. ${readApiError(err).message.replace(/\.$/, "")}.`);
     } finally {
       setLoading(false);
     }
@@ -59,6 +62,11 @@ export const SecurityPoliciesPage: React.FC = () => {
 
   return (
     <div className="space-y-6">
+      {loadError && (
+        <div role="alert" className="rounded-xl border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm text-red-200">
+          {loadError}
+        </div>
+      )}
       {/* Header */}
       <div className="flex justify-between items-center bg-slate-900 border border-slate-800 p-6 rounded-2xl shadow-xl">
         <div>

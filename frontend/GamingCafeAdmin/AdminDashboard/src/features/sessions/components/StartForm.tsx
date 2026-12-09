@@ -90,7 +90,7 @@ export function StartForm({
             .filter((m) => !m.banned)
             .map((m) => (
               <option key={m.id} value={m.id}>
-                {m.name} · {m.id}
+                {m.phone ? `${m.name} · ${m.phone}` : m.name}
               </option>
             ))}
         </select>

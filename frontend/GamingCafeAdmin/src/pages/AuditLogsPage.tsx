@@ -55,7 +55,7 @@ export const AuditLogsPage: React.FC = () => {
 
       <ListToolbar list={list} placeholder="Search administrator, action, target or details" />
 
-      <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden shadow-sm">
+      <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-x-auto shadow-sm">
         <table className="w-full text-left text-xs">
           <thead className="bg-slate-950/50 text-slate-400 border-b border-slate-800 uppercase font-semibold">
             <tr>

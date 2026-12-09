@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { readApiError } from '../services/api-error';
 import { apiClient } from '../services/api';
 import { Shield, Check } from 'lucide-react';
 
@@ -12,14 +13,16 @@ interface Role {
 
 export const RolesPage: React.FC = () => {
   const [roles, setRoles] = useState<Role[]>([]);
+  const [loadError, setLoadError] = useState('');
 
   useEffect(() => {
     const fetchRoles = async () => {
       try {
         const res = await apiClient.get<Role[]>('/roles');
+        setLoadError('');
         setRoles(res.data);
       } catch (err) {
-        console.error(err);
+        setLoadError(`Roles could not be loaded. ${readApiError(err).message.replace(/\.$/, "")}.`);
       }
     };
     fetchRoles();
@@ -27,6 +30,11 @@ export const RolesPage: React.FC = () => {
 
   return (
     <div className="space-y-6">
+      {loadError && (
+        <div role="alert" className="rounded-xl border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm text-red-200">
+          {loadError}
+        </div>
+      )}
       <div>
         <h1 className="text-2xl font-bold text-white tracking-tight">Roles &amp; Capability Permissions</h1>
         <p className="text-sm text-slate-400 mt-1">
