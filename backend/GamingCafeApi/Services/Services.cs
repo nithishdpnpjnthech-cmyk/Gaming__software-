@@ -1300,7 +1300,8 @@ public interface IPricingEngine
         Guid? packageId = null,
         decimal discountAmount = 0,
         DateTime? calculationTimeUtc = null,
-        CancellationToken ct = default);
+        CancellationToken ct = default,
+        Guid? rateId = null);
 
     /// <summary>Prices an extension from the session's immutable snapshot, never from current settings.</summary>
     Task<PriceCalculationResultDto> CalculateExtensionPriceAsync(
@@ -1395,8 +1396,13 @@ public class PricingEngine : IPricingEngine
         if (!pricingType.Equals("HOURLY", StringComparison.OrdinalIgnoreCase))
             throw new ArgumentException("Pricing type must be HOURLY or PACKAGE.", nameof(pricingType));
 
-        var rate = await _sessionRepo.GetDefaultRateAsync(ct)
-            ?? throw new PricingConfigurationException("session_rates", "No active default hourly rate is configured. An administrator must mark one active rate as the default.");
+        var rate = rateId.HasValue
+            ? await _sessionRepo.GetRateByIdAsync(rateId.Value, ct)
+            : await _sessionRepo.GetDefaultRateAsync(ct);
+        if (rateId.HasValue && (rate == null || !rate.IsActive))
+            throw new InvalidOperationException("The selected pricing rate is unavailable.");
+        if (rate == null)
+            throw new PricingConfigurationException("session_rates", "No active default hourly rate is configured. An administrator must mark one active rate as the default.");
         var (hourlyRate, rateType) = SelectHourlyRate(rate, calcTime);
 
         decimal baseAmount = PricingCalculator.HourlyBase(durationMinutes, hourlyRate);
@@ -1412,6 +1418,7 @@ public class PricingEngine : IPricingEngine
         hourly.DurationMinutes = durationMinutes;
         hourly.RateId = rate.Id;
         hourly.AppliedRateName = rate.Name;
+        hourly.RateDescription = rate.Description;
         hourly.AppliedHourlyRate = hourlyRate;
         hourly.MinimumCharge = rate.MinimumCharge;
         hourly.MinimumChargeApplied = minimumApplied;
@@ -1537,7 +1544,7 @@ public interface IGamingSessionService
     Task<List<SessionPackageDto>> GetPackagesAsync(CancellationToken ct = default);
     Task<List<SessionRateDto>> GetRatesAsync(CancellationToken ct = default);
     Task<List<SessionEventDto>> GetSessionEventsAsync(Guid sessionId, CancellationToken ct = default);
-    Task<PriceCalculationResultDto> CalculatePriceAsync(string pricingType, int durationMinutes, Guid? packageId = null, decimal discount = 0, CancellationToken ct = default);
+    Task<PriceCalculationResultDto> CalculatePriceAsync(string pricingType, int durationMinutes, Guid? packageId = null, decimal discount = 0, CancellationToken ct = default, Guid? rateId = null);
     Task<PriceCalculationResultDto> CreateQuoteAsync(CreateQuoteRequestDto request, Guid adminUserId, CancellationToken ct = default);
     Task<PriceCalculationResultDto?> GetQuoteAsync(Guid quoteId, CancellationToken ct = default);
 
@@ -1571,8 +1578,9 @@ public class GamingSessionService : IGamingSessionService
         IDeviceCommandService cmdService,
         IHubContext<AgentHub>? hubContext = null,
         ILogger<GamingSessionService>? logger = null,
-         ITaxConfigurationProvider? taxConfig = null,
-        SessionPostCommitActions? postCommit = null)
+        ITaxConfigurationProvider? taxConfig = null,
+        SessionPostCommitActions? postCommit = null,
+        IConfiguration? configuration = null)
     {
         _taxConfigProvider = taxConfig;
         _sessionRepo = sessionRepo;
@@ -1630,6 +1638,7 @@ public class GamingSessionService : IGamingSessionService
                 throw new InvalidOperationException("This quote has expired. Create a new quote.");
             bool matches = string.Equals(quote.PricingType, request.PricingType, StringComparison.OrdinalIgnoreCase)
                 && quote.PackageId == request.PackageId
+                && (!request.RateId.HasValue || quote.RateId == request.RateId)
                 && quote.DiscountAmount == request.DiscountAmount
                 && quote.CustomerId == request.CustomerId
                 && (quote.PricingType == "PACKAGE" || quote.DurationMinutes == request.DurationMinutes);
@@ -1640,7 +1649,7 @@ public class GamingSessionService : IGamingSessionService
         else
         {
             pricing = await _pricingEngine.CalculateSessionPriceAsync(
-                request.PricingType, request.DurationMinutes, request.PackageId, request.DiscountAmount, nowUtc, ct);
+                request.PricingType, request.DurationMinutes, request.PackageId, request.DiscountAmount, nowUtc, ct, request.RateId);
         }
         var customerType = request.CustomerId.HasValue ? CustomerTypes.Registered : CustomerTypes.Guest;
 
@@ -2455,7 +2464,6 @@ public class GamingSessionService : IGamingSessionService
             PeakStartHour = r.PeakStartHour,
             PeakEndHour = r.PeakEndHour,
             IsActive = r.IsActive,
-            Description = r.Description,
             IsDefault = r.IsDefault,
             MinimumCharge = r.MinimumCharge
         }).ToList();
@@ -2472,7 +2480,7 @@ public class GamingSessionService : IGamingSessionService
         var validity = await _taxConfig.GetRequiredQuoteValidityMinutesAsync(ct);
         var now = DateTime.UtcNow;
         var pricing = await _pricingEngine.CalculateSessionPriceAsync(
-            request.PricingType, request.DurationMinutes, request.PackageId, request.DiscountAmount, now, ct);
+            request.PricingType, request.DurationMinutes, request.PackageId, request.DiscountAmount, now, ct, request.RateId);
         var quote = new PricingQuote
         {
             Id = Guid.NewGuid(),

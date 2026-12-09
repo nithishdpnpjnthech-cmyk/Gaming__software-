@@ -233,16 +233,21 @@ public sealed class SessionManagerHttpTests(WebApplicationFactory<Program> facto
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
         var admin = await IntegrationTestUser.CreateAsync(db);
-        await new SystemSettingsRepository(db).SetSettingValueAsync("billing.tax_percent", "18");
+        var settingsRepo = new SystemSettingsRepository(db);
+        await settingsRepo.SetSettingValueAsync("billing.tax_percent", "18");
+        await settingsRepo.SetSettingValueAsync("billing.tax_method", "\"INCLUSIVE\"");
+        await settingsRepo.SetSettingValueAsync("billing.quote_validity_minutes", "15");
 
         var customer = new Customer
         {
             Id = Guid.NewGuid(),
             CustomerCode = $"GC-{Guid.NewGuid():N}"[..12],
             Name = "E2E Quote Player",
-            Phone = "9876501234",
+            Phone = $"98{Random.Shared.Next(10000000, 99999999)}",
             IsActive = true
         };
+        foreach (var existingDefault in await db.SessionRates.Where(r => r.IsDefault).ToListAsync())
+            existingDefault.IsDefault = false;
         var vipRate = new SessionRate
         {
             Id = Guid.NewGuid(),
@@ -250,7 +255,7 @@ public sealed class SessionManagerHttpTests(WebApplicationFactory<Program> facto
             Description = "E2E HTTP test tier",
             HourlyRate = 200m,
             IsActive = true,
-            IsDefault = false
+            IsDefault = true
         };
         var device = new Device
         {
@@ -271,14 +276,25 @@ public sealed class SessionManagerHttpTests(WebApplicationFactory<Program> facto
         var rates = await client.GetFromJsonAsync<SessionRateDto[]>("/api/sessions/rates");
         Assert.Contains(rates!, r => r.Id == vipRate.Id && r.HourlyRate == 200m);
 
-        var quote = await client.GetFromJsonAsync<PriceCalculationResultDto>(
+        var preview = await client.GetFromJsonAsync<PriceCalculationResultDto>(
             $"/api/sessions/calculate-price?pricingType=HOURLY&durationMinutes=60&rateId={vipRate.Id}&discount=20");
-        Assert.NotNull(quote);
-        Assert.Equal(180m, quote!.TotalAmount);
-        Assert.False(string.IsNullOrWhiteSpace(quote.QuoteReference));
-        Assert.True(quote.QuoteExpiresAtUtc > quote.QuotedAtUtc);
+        Assert.NotNull(preview);
+        Assert.Equal(180m, preview!.TotalAmount);
 
-        // Tampered or blank quote must fail cleanly with 400 and leave no session
+        using var quoteRes = await client.PostAsJsonAsync("/api/sessions/quotes", new CreateQuoteRequestDto
+        {
+            CustomerId = customer.Id,
+            PricingType = "HOURLY",
+            DurationMinutes = 60,
+            DiscountAmount = 20m
+        });
+        quoteRes.EnsureSuccessStatusCode();
+        var quote = await quoteRes.Content.ReadFromJsonAsync<PriceCalculationResultDto>();
+        Assert.NotNull(quote);
+        Assert.NotNull(quote!.QuoteId);
+        Assert.True(quote.QuoteExpiresAtUtc > quote.CalculatedAtUtc);
+
+        // Unknown quote ID must fail cleanly with 404 NotFound and leave no session
         using var badStart = await client.PostAsJsonAsync("/api/sessions/start", new StartSessionRequestDto
         {
             DeviceId = device.Id,
@@ -288,11 +304,11 @@ public sealed class SessionManagerHttpTests(WebApplicationFactory<Program> facto
             RateId = vipRate.Id,
             DurationMinutes = 60,
             DiscountAmount = 20m,
-            QuoteReference = quote.QuoteReference + "invalid"
+            QuoteId = Guid.NewGuid()
         });
-        Assert.Equal(HttpStatusCode.BadRequest, badStart.StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, badStart.StatusCode);
 
-        // Mismatched duration against signed quote must fail cleanly with 409 Conflict
+        // Mismatched duration against persisted quote must fail cleanly with 400 BadRequest
         using var mismatchStart = await client.PostAsJsonAsync("/api/sessions/start", new StartSessionRequestDto
         {
             DeviceId = device.Id,
@@ -302,9 +318,9 @@ public sealed class SessionManagerHttpTests(WebApplicationFactory<Program> facto
             RateId = vipRate.Id,
             DurationMinutes = 120,
             DiscountAmount = 20m,
-            QuoteReference = quote.QuoteReference
+            QuoteId = quote.QuoteId
         });
-        Assert.Equal(HttpStatusCode.Conflict, mismatchStart.StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, mismatchStart.StatusCode);
 
         // Valid quote succeeds and persists invoice
         using var startRes = await client.PostAsJsonAsync("/api/sessions/start", new StartSessionRequestDto
@@ -317,7 +333,7 @@ public sealed class SessionManagerHttpTests(WebApplicationFactory<Program> facto
             RateId = vipRate.Id,
             DurationMinutes = 60,
             DiscountAmount = 20m,
-            QuoteReference = quote.QuoteReference
+            QuoteId = quote.QuoteId
         });
         startRes.EnsureSuccessStatusCode();
         var started = Assert.IsType<GamingSessionDto>(await startRes.Content.ReadFromJsonAsync<GamingSessionDto>());

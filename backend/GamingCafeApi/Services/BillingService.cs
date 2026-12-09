@@ -13,7 +13,16 @@ public sealed class BillingService(GamingCafeDbContext db)
     public static decimal CollectedTotal(SessionInvoice invoice) =>
         invoice.Payments.Where(p => p.PaymentStatus is "PAID" or "REFUNDED" && !IsLegacyDiscount(p)).Sum(p => p.Amount);
 
-    public async Task<List<SessionInvoice>> ListInvoicesAsync(int offset, int limit, CancellationToken ct)
+    public async Task<(List<SessionInvoice> Items, int TotalCount)> ListInvoicesPagedAsync(
+        int offset,
+        int limit,
+        CancellationToken ct,
+        Guid? sessionId = null,
+        string? status = null,
+        Guid? customerId = null,
+        string? search = null,
+        DateTime? fromUtc = null,
+        DateTime? toUtc = null)
     {
         if (offset < 0 || limit < 1 || limit > 100) throw new ArgumentException("Invalid pagination.");
         var query = db.SessionInvoices.AsNoTracking()
@@ -52,9 +61,23 @@ public sealed class BillingService(GamingCafeDbContext db)
         if (toUtc.HasValue)
             query = query.Where(x => x.CreatedAtUtc <= EnsureUtc(toUtc.Value));
 
-        return await query.OrderByDescending(x => x.CreatedAtUtc).ThenByDescending(x => x.Id)
+        var totalCount = await query.CountAsync(ct);
+        var items = await query.OrderByDescending(x => x.CreatedAtUtc).ThenByDescending(x => x.Id)
             .Skip(offset).Take(limit).ToListAsync(ct);
+        return (items, totalCount);
     }
+
+    public async Task<List<SessionInvoice>> ListInvoicesAsync(
+        int offset,
+        int limit,
+        CancellationToken ct,
+        Guid? sessionId = null,
+        string? status = null,
+        Guid? customerId = null,
+        string? search = null,
+        DateTime? fromUtc = null,
+        DateTime? toUtc = null)
+        => (await ListInvoicesPagedAsync(offset, limit, ct, sessionId, status, customerId, search, fromUtc, toUtc)).Items;
 
     public Task<SessionInvoice?> GetInvoiceAsync(Guid id, CancellationToken ct) =>
         db.SessionInvoices.AsNoTracking()
@@ -64,7 +87,7 @@ public sealed class BillingService(GamingCafeDbContext db)
                 .ThenInclude(s => s!.Device)
             .FirstOrDefaultAsync(x => x.Id == id, ct);
 
-    public async Task<List<SessionPayment>> ListPaymentsAsync(
+    public async Task<(List<SessionPayment> Items, int TotalCount)> ListPaymentsPagedAsync(
         int offset,
         int limit,
         CancellationToken ct,
@@ -116,9 +139,25 @@ public sealed class BillingService(GamingCafeDbContext db)
         if (toUtc.HasValue)
             query = query.Where(p => p.PaidAt <= EnsureUtc(toUtc.Value));
 
-        return await query.OrderByDescending(p => p.PaidAt).ThenByDescending(p => p.Id)
+        var totalCount = await query.CountAsync(ct);
+        var items = await query.OrderByDescending(p => p.PaidAt).ThenByDescending(p => p.Id)
             .Skip(offset).Take(limit).ToListAsync(ct);
+        return (items, totalCount);
     }
+
+    public async Task<List<SessionPayment>> ListPaymentsAsync(
+        int offset,
+        int limit,
+        CancellationToken ct,
+        Guid? invoiceId = null,
+        Guid? sessionId = null,
+        Guid? customerId = null,
+        string? status = null,
+        string? paymentMethod = null,
+        string? search = null,
+        DateTime? fromUtc = null,
+        DateTime? toUtc = null)
+        => (await ListPaymentsPagedAsync(offset, limit, ct, invoiceId, sessionId, customerId, status, paymentMethod, search, fromUtc, toUtc)).Items;
 
     /// <summary>Returns the payment already recorded under <paramref name="key"/> when it is the same operation (idempotent replay).</summary>
     private async Task<SessionPayment?> FindReplayAsync(string key, Func<SessionPayment, bool> sameOperation, CancellationToken ct)
@@ -147,7 +186,7 @@ public sealed class BillingService(GamingCafeDbContext db)
         }
     }
 
-    public async Task<SessionPayment> ConfirmCashAsync(Guid invoiceId, decimal amount, string key, Guid staffId, CancellationToken ct, bool allowPartial = false)
+    public async Task<SessionPayment> ConfirmCashAsync(Guid invoiceId, decimal amount, string key, Guid staffId, CancellationToken ct, bool allowPartial = false, string? reference = null)
     {
         if (staffId == Guid.Empty || amount <= 0 || decimal.Round(amount, 2) != amount ||
             string.IsNullOrWhiteSpace(key) || key.Length > 128)
@@ -155,11 +194,16 @@ public sealed class BillingService(GamingCafeDbContext db)
 
         return await RecordOnceAsync(key,
             p => p.InvoiceId == invoiceId && p.Amount == amount && p.PaymentMethod == "CASH" && p.PaymentStatus == "PAID",
-            () => RecordCashAsync(invoiceId, amount, key, staffId, allowPartial, ct), ct);
+            () => RecordCashAsync(invoiceId, amount, key, staffId, allowPartial, reference, ct), ct);
     }
 
-    private async Task<SessionPayment> RecordCashAsync(Guid invoiceId, decimal amount, string key, Guid staffId, bool allowPartial, CancellationToken ct)
+    private async Task<SessionPayment> RecordCashAsync(Guid invoiceId, decimal amount, string key, Guid staffId, bool allowPartial, string? reference, CancellationToken ct)
     {
+        await using var tx = db.Database.IsNpgsql() && db.Database.CurrentTransaction == null
+            ? await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, ct)
+            : null;
+        var cleanRef = string.IsNullOrWhiteSpace(reference) ? null : reference.Trim();
+        var boundedRef = cleanRef != null && cleanRef.Length > 100 ? cleanRef[..100] : cleanRef;
         var invoice = await db.SessionInvoices.Include(x => x.Payments).Include(x => x.Session)
             .FirstOrDefaultAsync(x => x.Id == invoiceId, ct) ?? throw new KeyNotFoundException("Invoice not found.");
         if (invoice.InvoiceStatus is not ("ISSUED" or "PARTIALLY_PAID") || invoice.Session == null || invoice.Session.SessionStatus == "CANCELLED")
@@ -317,11 +361,14 @@ public sealed class BillingService(GamingCafeDbContext db)
             throw new ArgumentException("An administrator, positive amount with at most two decimals and idempotency key are required.");
         return await RecordOnceAsync(key,
             p => p.InvoiceId == invoiceId && p.Amount == -amount && p.PaymentType == "REFUND" && p.PaymentMethod == "CASH" && p.PaymentStatus == "REFUNDED",
-            () => RecordCashRefundAsync(invoiceId, amount, key, adminId, ct), ct);
+            () => RecordCashRefundAsync(invoiceId, amount, key, adminId, reason, reference, ct), ct);
     }
 
-    private async Task<SessionPayment> RecordCashRefundAsync(Guid invoiceId, decimal amount, string key, Guid adminId, CancellationToken ct)
+    private async Task<SessionPayment> RecordCashRefundAsync(Guid invoiceId, decimal amount, string key, Guid adminId, string? reason, string? reference, CancellationToken ct)
     {
+        await using var tx = db.Database.IsNpgsql() && db.Database.CurrentTransaction == null
+            ? await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, ct)
+            : null;
         var invoice = await db.SessionInvoices.Include(x => x.Payments).Include(x => x.Session)
             .FirstOrDefaultAsync(x => x.Id == invoiceId, ct) ?? throw new KeyNotFoundException("Invoice not found.");
         if (invoice.InvoiceStatus is not ("PAID" or "PARTIALLY_PAID") || invoice.Session == null)
@@ -403,7 +450,7 @@ public sealed class BillingService(GamingCafeDbContext db)
         if (adminId == Guid.Empty || string.IsNullOrWhiteSpace(reason))
             throw new ArgumentException("An administrator and void reason are required.");
 
-        await using var tx = db.Database.IsNpgsql()
+        await using var tx = db.Database.IsNpgsql() && db.Database.CurrentTransaction == null
             ? await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, ct)
             : null;
 

@@ -2,11 +2,30 @@ import React, { useEffect, useState } from 'react';
 import { ModalFrame } from '../components/ModalFrame';
 import { readApiError, apiMessage } from '../services/api-error';
 import { apiClient } from '../services/api';
+import { readApiError } from '../services/api-error';
+import { useAuth } from '../contexts/AuthContext';
 import { User } from '../types';
-import { UserPlus, Shield } from 'lucide-react';
-import { ListPager, ListToolbar, useList } from '../components/ListControls';
+import { ChevronLeft, ChevronRight, Search, UserPlus, Shield, Pencil } from 'lucide-react';
+
+const roleLabels: Record<string, string> = {
+  SUPER_ADMIN: 'SUPER_ADMIN (Owner)',
+  ADMIN: 'ADMIN (Manager)',
+  STAFF: 'STAFF (Cashier)',
+};
+
+const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+function readTotalCountHeader(headers: unknown): number | null {
+  const raw = (headers as Record<string, unknown> | undefined)?.['x-total-count'];
+  if (raw === undefined || raw === null || raw === '') return null;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+}
 
 export const UsersPage: React.FC = () => {
+  const { user: currentUser } = useAuth();
+  const isSuperAdmin = currentUser?.roles?.includes('SUPER_ADMIN') ?? false;
+  const canManageUsers = isSuperAdmin || (currentUser?.roles?.includes('ADMIN') ?? false);
   const [users, setUsers] = useState<User[]>([]);
   const [loadError, setLoadError] = useState('');
   const list = useList(users, {
@@ -22,8 +41,15 @@ export const UsersPage: React.FC = () => {
   const [newPassword, setNewPassword] = useState('');
   const [newRole, setNewRole] = useState('STAFF');
   const [error, setError] = useState('');
+  const [editing, setEditing] = useState<User | null>(null);
+  const [editEmail, setEditEmail] = useState('');
+  const [editRole, setEditRole] = useState('STAFF');
+  const [editActive, setEditActive] = useState(true);
+  const [editError, setEditError] = useState('');
 
-  const fetchUsers = async () => {
+  const fetchUsers = async (signal?: AbortSignal) => {
+    setLoading(true);
+    setLoadError('');
     try {
       const res = await apiClient.get<User[]>('/users');
       setLoadError('');
@@ -34,17 +60,38 @@ export const UsersPage: React.FC = () => {
   };
 
   useEffect(() => {
-    fetchUsers();
-  }, []);
+    const controller = new AbortController();
+    void fetchUsers(controller.signal);
+    return () => controller.abort();
+  }, [searchQuery, roleFilter, statusFilter, sortOption, offset, pageSize]);
+
+  const canModifyTarget = (target: User) =>
+    isSuperAdmin || !target.roles?.some(r => r === 'SUPER_ADMIN' || r === 'ADMIN');
 
   const handleCreateUser = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
+    setFeedback('');
+    const username = newUsername.trim();
+    const email = newEmail.trim();
+    if (username.length < 3) {
+      setError('Username must be at least 3 characters.');
+      return;
+    }
+    if (email && !emailPattern.test(email)) {
+      setError('Enter a valid email address.');
+      return;
+    }
+    if (newPassword.length < 8) {
+      setError('Password must be at least 8 characters.');
+      return;
+    }
 
+    setSaving(true);
     try {
       await apiClient.post('/users', {
-        username: newUsername,
-        email: newEmail,
+        username,
+        email: email || null,
         password: newPassword,
         roles: [newRole],
       });
@@ -58,10 +105,37 @@ export const UsersPage: React.FC = () => {
     }
   };
 
-  const handleToggleActive = async (id: string, currentActive: boolean) => {
+  const openEdit = (target: User) => {
+    setEditing(target);
+    setEditEmail(target.email ?? '');
+    setEditRole(target.roles?.[0] || 'STAFF');
+    setEditActive(target.isActive);
+    setEditError('');
+    setFeedback('');
+  };
+
+  const handleUpdateUser = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editing) return;
+    setEditError('');
+    setFeedback('');
+    const email = editEmail.trim();
+    if (email && !emailPattern.test(email)) {
+      setEditError('Enter a valid email address.');
+      return;
+    }
+
+    setSaving(true);
     try {
-      await apiClient.put(`/users/${id}/status`, !currentActive);
-      fetchUsers();
+      await apiClient.put(`/users/${editing.id}`, {
+        email: email || '',
+        isActive: editActive,
+        roles: [editRole],
+      });
+      const updatedUsername = editing.username;
+      setEditing(null);
+      setFeedback(`Updated ${updatedUsername}.`);
+      await fetchUsers();
     } catch (err) {
       setLoadError(`The user's status was not changed. ${readApiError(err).message.replace(/\.$/, "")}.`);
     }
@@ -78,16 +152,94 @@ export const UsersPage: React.FC = () => {
         <div>
           <h1 className="text-2xl font-bold text-white tracking-tight">Staff &amp; Admin User Management</h1>
           <p className="text-sm text-slate-400 mt-1">
-            Manage administrative accounts, role assignments, and authentication permissions.
+            Manage staff and administrative accounts, role assignments (Owner / Manager / Cashier), and access status.
           </p>
         </div>
-        <button
-          onClick={() => setShowAddModal(true)}
-          className="flex items-center gap-2 px-4 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold shadow-lg shadow-emerald-950/40"
-        >
-          <UserPlus className="w-4 h-4" />
-          Add Administrator
-        </button>
+        {canManageUsers && (
+          <button
+            type="button"
+            onClick={() => { setError(''); setShowAddModal(true); }}
+            className="flex items-center gap-2 px-4 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold shadow-lg shadow-emerald-950/40"
+          >
+            <UserPlus className="w-4 h-4" />
+            Add Staff / Admin
+          </button>
+        )}
+      </div>
+
+      {loadError && <p role="alert" className="p-3 bg-rose-500/10 border border-rose-500/30 text-rose-400 text-xs rounded-lg">{loadError}</p>}
+      {feedback && <p role="status" className="p-3 bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-xs rounded-lg">{feedback}</p>}
+
+      <div className="flex flex-wrap items-center gap-3 text-xs">
+        <label className="relative flex-1 min-w-[200px]">
+          <span className="sr-only">Search staff</span>
+          <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" aria-hidden="true" />
+          <input
+            aria-label="Search staff"
+            type="search"
+            value={searchQuery}
+            onChange={(e) => { setSearchQuery(e.target.value); setOffset(0); }}
+            placeholder="Search username or email"
+            className="w-full pl-9 pr-3 py-2 rounded-lg bg-slate-900 border border-slate-800 text-xs text-white placeholder:text-slate-500"
+          />
+        </label>
+        <label className="flex items-center gap-2 text-slate-400">
+          Role
+          <select
+            aria-label="Filter by role"
+            value={roleFilter}
+            onChange={(e) => { setRoleFilter(e.target.value); setOffset(0); }}
+            className="px-2.5 py-2 rounded-lg bg-slate-900 border border-slate-800 text-xs text-white"
+          >
+            <option value="">All</option>
+            <option value="SUPER_ADMIN">Owner</option>
+            <option value="ADMIN">Manager</option>
+            <option value="STAFF">Cashier</option>
+          </select>
+        </label>
+        <label className="flex items-center gap-2 text-slate-400">
+          Status
+          <select
+            aria-label="Filter by status"
+            value={statusFilter}
+            onChange={(e) => { setStatusFilter(e.target.value as 'ALL' | 'ACTIVE' | 'INACTIVE'); setOffset(0); }}
+            className="px-2.5 py-2 rounded-lg bg-slate-900 border border-slate-800 text-xs text-white"
+          >
+            <option value="ALL">All</option>
+            <option value="ACTIVE">ACTIVE</option>
+            <option value="INACTIVE">DEACTIVATED</option>
+          </select>
+        </label>
+        <label className="flex items-center gap-2 text-slate-400">
+          Sort
+          <select
+            aria-label="Sort staff"
+            value={sortOption}
+            onChange={(e) => { setSortOption(e.target.value as 'username:asc' | 'username:desc' | 'created:desc' | 'email:asc'); setOffset(0); }}
+            className="px-2.5 py-2 rounded-lg bg-slate-900 border border-slate-800 text-xs text-white"
+          >
+            <option value="username:asc">Username (A-Z)</option>
+            <option value="username:desc">Username (Z-A)</option>
+            <option value="email:asc">Email (A-Z)</option>
+            <option value="created:desc">Newest first</option>
+          </select>
+        </label>
+        <label className="flex items-center gap-2 text-slate-400">
+          Page size
+          <select
+            aria-label="Staff page size"
+            value={pageSize}
+            onChange={(e) => { setPageSize(Number(e.target.value)); setOffset(0); }}
+            className="px-2.5 py-2 rounded-lg bg-slate-900 border border-slate-800 text-xs text-white"
+          >
+            <option value={10}>10</option>
+            <option value={25}>25</option>
+            <option value={50}>50</option>
+          </select>
+        </label>
+        <span className="text-slate-500" role="status">
+          {totalUsers !== null ? `${totalUsers} total records` : `${users.length} records`}
+        </span>
       </div>
 
       <ListToolbar list={list} placeholder="Search username, email or role" />
@@ -107,47 +259,94 @@ export const UsersPage: React.FC = () => {
           <tbody className="divide-y divide-slate-800/60 text-slate-300">
             {list.rows.length === 0 && (
               <tr>
-                <td colSpan={6} className="py-12 text-center text-slate-500">
-                  {users.length ? 'No users match your search or filters.' : 'No users yet.'}
-                </td>
+                <th className="px-5 py-3.5">Username</th>
+                <th className="px-5 py-3.5">Email</th>
+                <th className="px-5 py-3.5">Role</th>
+                <th className="px-5 py-3.5">Status</th>
+                <th className="px-5 py-3.5">Created At</th>
+                <th className="px-5 py-3.5 text-right">Actions</th>
               </tr>
-            )}
-            {list.rows.map((u) => (
-              <tr key={u.id} className="hover:bg-slate-800/30">
-                <td className="px-5 py-4 font-bold text-white flex items-center gap-2">
-                  <Shield className="w-4 h-4 text-emerald-400" />
-                  {u.username}
-                </td>
-                <td className="px-5 py-4 text-slate-400">{u.email || '—'}</td>
-                <td className="px-5 py-4">
-                  <span className="px-2 py-0.5 rounded text-[11px] font-mono font-bold bg-slate-800 text-emerald-400 border border-slate-700">
-                    {u.roles?.join(', ') || 'STAFF'}
-                  </span>
-                </td>
-                <td className="px-5 py-4">
-                  <span
-                    className={`px-2 py-0.5 rounded text-[11px] font-bold ${
-                      u.isActive ? 'bg-emerald-500/10 text-emerald-400' : 'bg-rose-500/10 text-rose-400'
-                    }`}
-                  >
-                    {u.isActive ? 'ACTIVE' : 'DEACTIVATED'}
-                  </span>
-                </td>
-                <td className="px-5 py-4 text-slate-500">{new Date(u.createdAt).toLocaleDateString()}</td>
-                <td className="px-5 py-4 text-right">
-                  <button
-                    onClick={() => handleToggleActive(u.id, u.isActive)}
-                    className="px-3 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold"
-                  >
-                    {u.isActive ? 'Deactivate' : 'Activate'}
-                  </button>
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-      <ListPager list={list} />
+            </thead>
+            <tbody className="divide-y divide-slate-800/60 text-slate-300">
+              {users.length === 0 && (
+                <tr>
+                  <td colSpan={6} className="py-12 text-center text-slate-500">
+                    {searchQuery || roleFilter || statusFilter !== 'ALL' ? 'No users match your search or filters.' : 'No users yet.'}
+                  </td>
+                </tr>
+              )}
+              {users.map((u) => {
+                const editable = canManageUsers && canModifyTarget(u);
+                return (
+                  <tr key={u.id} className="hover:bg-slate-800/30">
+                    <td className="px-5 py-4 font-bold text-white flex items-center gap-2">
+                      <Shield className="w-4 h-4 text-emerald-400" />
+                      {u.username}
+                    </td>
+                    <td className="px-5 py-4 text-slate-400">{u.email || '—'}</td>
+                    <td className="px-5 py-4">
+                      <span className="px-2 py-0.5 rounded text-[11px] font-mono font-bold bg-slate-800 text-emerald-400 border border-slate-700">
+                        {(u.roles?.length ? u.roles : ['STAFF']).map(r => roleLabels[r] ?? r).join(', ')}
+                      </span>
+                    </td>
+                    <td className="px-5 py-4">
+                      <span
+                        className={`px-2 py-0.5 rounded text-[11px] font-bold ${
+                          u.isActive ? 'bg-emerald-500/10 text-emerald-400' : 'bg-rose-500/10 text-rose-400'
+                        }`}
+                      >
+                        {u.isActive ? 'ACTIVE' : 'DEACTIVATED'}
+                      </span>
+                    </td>
+                    <td className="px-5 py-4 text-slate-500">{new Date(u.createdAt).toLocaleDateString()}</td>
+                    <td className="px-5 py-4 text-right space-x-2">
+                      <button
+                        type="button"
+                        disabled={!editable || saving}
+                        onClick={() => openEdit(u)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold disabled:opacity-40"
+                      >
+                        <Pencil className="w-3 h-3" /> Edit
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!editable || saving}
+                        onClick={() => void handleToggleActive(u)}
+                        className="px-3 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold disabled:opacity-40"
+                      >
+                        {u.isActive ? 'Deactivate' : 'Activate'}
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+      <nav className="flex items-center justify-between text-xs text-slate-400" aria-label="Staff pagination">
+        <button
+          type="button"
+          onClick={() => setOffset(Math.max(0, offset - pageSize))}
+          disabled={loading || offset === 0}
+          className="flex items-center gap-1 px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-800 disabled:opacity-40"
+        >
+          <ChevronLeft className="w-3.5 h-3.5" aria-hidden="true" /> Previous
+        </button>
+        <span>
+          {totalUsers !== null
+            ? `Page ${Math.floor(offset / pageSize) + 1} of ${Math.max(1, Math.ceil(totalUsers / pageSize))} · ${totalUsers} total (${users.length} shown)`
+            : `Page ${Math.floor(offset / pageSize) + 1} (${users.length} shown)`}
+        </span>
+        <button
+          type="button"
+          onClick={() => setOffset(offset + pageSize)}
+          disabled={loading || (totalUsers !== null ? offset + users.length >= totalUsers : users.length < pageSize)}
+          className="flex items-center gap-1 px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-800 disabled:opacity-40"
+        >
+          Next <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
+        </button>
+      </nav>
 
       {/* Add User Modal */}
       {showAddModal && (
@@ -191,21 +390,74 @@ export const UsersPage: React.FC = () => {
                   onChange={(e) => setNewRole(e.target.value)}
                   className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded text-white"
                 >
-                  <option value="SUPER_ADMIN">SUPER_ADMIN (Full System Access)</option>
-                  <option value="ADMIN">ADMIN (Operations &amp; Devices)</option>
-                  <option value="STAFF">STAFF (Read-only monitoring)</option>
+                  {isSuperAdmin && <option value="SUPER_ADMIN">SUPER_ADMIN (Owner)</option>}
+                  {isSuperAdmin && <option value="ADMIN">ADMIN (Manager)</option>}
+                  <option value="STAFF">STAFF (Cashier)</option>
                 </select>
               </div>
               <div className="flex justify-end gap-3 pt-2">
                 <button
                   type="button"
+                  disabled={saving}
                   onClick={() => setShowAddModal(false)}
                   className="px-4 py-2 rounded bg-slate-800 text-slate-300"
                 >
                   Cancel
                 </button>
-                <button type="submit" className="px-4 py-2 rounded bg-emerald-600 text-white font-semibold">
-                  Create Account
+                <button type="submit" disabled={saving} className="px-4 py-2 rounded bg-emerald-600 text-white font-semibold">
+                  {saving ? 'Creating…' : 'Create Account'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Edit User Modal */}
+      {editing && (
+        <div className="fixed inset-0 bg-slate-950/80 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-md w-full p-6 space-y-4 shadow-2xl">
+            <h3 className="text-base font-bold text-white">Edit Staff Account: {editing.username}</h3>
+            {editError && <div role="alert" className="p-3 bg-rose-500/10 text-rose-400 text-xs rounded">{editError}</div>}
+            <form onSubmit={handleUpdateUser} className="space-y-4 text-xs">
+              <div>
+                <label className="block text-slate-400 mb-1">Email</label>
+                <input
+                  aria-label="Edit email"
+                  type="email"
+                  value={editEmail}
+                  onChange={(e) => setEditEmail(e.target.value)}
+                  className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded text-white"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-400 mb-1">Assigned Role</label>
+                <select
+                  aria-label="Edit user role"
+                  value={editRole}
+                  onChange={(e) => setEditRole(e.target.value)}
+                  className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded text-white"
+                >
+                  {isSuperAdmin && <option value="SUPER_ADMIN">SUPER_ADMIN (Owner)</option>}
+                  {isSuperAdmin && <option value="ADMIN">ADMIN (Manager)</option>}
+                  <option value="STAFF">STAFF (Cashier)</option>
+                </select>
+              </div>
+              <label className="flex items-center gap-2 text-slate-300">
+                <input type="checkbox" checked={editActive} onChange={(e) => setEditActive(e.target.checked)} />
+                Account active
+              </label>
+              <div className="flex justify-end gap-3 pt-2">
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => setEditing(null)}
+                  className="px-4 py-2 rounded bg-slate-800 text-slate-300"
+                >
+                  Cancel
+                </button>
+                <button type="submit" disabled={saving} className="px-4 py-2 rounded bg-emerald-600 text-white font-semibold">
+                  {saving ? 'Saving…' : 'Save Changes'}
                 </button>
               </div>
             </form>

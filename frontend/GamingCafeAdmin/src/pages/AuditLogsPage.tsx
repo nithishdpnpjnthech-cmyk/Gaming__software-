@@ -1,13 +1,24 @@
 import React, { useEffect, useState } from 'react';
 import { devices as deviceService } from '../services/devices';
+import { readApiError } from '../services/api-error';
 import { AuditLog } from '../types';
 import { RefreshCw, User } from 'lucide-react';
 import { ListPager, ListToolbar, useList } from '../components/ListControls';
 
+const targetTypes = ['', 'Customer', 'User', 'SessionRate', 'SessionPackage', 'SystemSetting', 'SessionInvoice', 'Device', 'GamingSession'];
+
 export const AuditLogsPage: React.FC = () => {
   const [logs, setLogs] = useState<AuditLog[]>([]);
   const [isLoading, setIsLoading] = useState(true);
-  const [loadError, setLoadError] = useState(false);
+  const [errorMessage, setErrorMessage] = useState('');
+  const [offset, setOffset] = useState(0);
+  const [pageSize, setPageSize] = useState(50);
+  const [targetType, setTargetType] = useState('');
+  const [actionFilter, setActionFilter] = useState('');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [fromDate, setFromDate] = useState('');
+  const [toDate, setToDate] = useState('');
+
   const list = useList(logs, {
     text: log => [log.username, log.action, log.targetType, log.targetId, log.details],
     filters: [
@@ -18,8 +29,17 @@ export const AuditLogsPage: React.FC = () => {
 
   const fetchLogs = async () => {
     setIsLoading(true);
+    setErrorMessage('');
     try {
-      const res = await deviceService.auditLog(100);
+      const res = await deviceService.auditLog({
+        offset,
+        limit: pageSize,
+        targetType: targetType || undefined,
+        action: actionFilter.trim() || undefined,
+        search: searchQuery.trim() || undefined,
+        fromUtc: fromDate ? `${fromDate}T00:00:00Z` : undefined,
+        toUtc: toDate ? `${toDate}T23:59:59Z` : undefined,
+      });
       setLogs(res);
       setLoadError(false);
     } catch {
@@ -30,8 +50,10 @@ export const AuditLogsPage: React.FC = () => {
   };
 
   useEffect(() => {
-    fetchLogs();
-  }, []);
+    void fetchLogs();
+  }, [offset, pageSize, targetType, actionFilter, searchQuery, fromDate, toDate]);
+
+  const pageNumber = Math.floor(offset / pageSize) + 1;
 
   return (
     <div className="space-y-6">
@@ -39,11 +61,12 @@ export const AuditLogsPage: React.FC = () => {
         <div>
           <h1 className="text-2xl font-bold text-white tracking-tight">Administrative Audit Logs</h1>
           <p className="text-sm text-slate-400 mt-1">
-            Administrative events recorded by the server.
+            Server-recorded customer, staff, role, pricing, tax, policy, and device audit events.
           </p>
         </div>
         <button
-          onClick={fetchLogs}
+          type="button"
+          onClick={() => void fetchLogs()}
           className="flex items-center gap-2 px-3.5 py-2 rounded-lg bg-slate-900 border border-slate-800 hover:bg-slate-800 text-xs font-semibold text-slate-300"
         >
           <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
@@ -51,9 +74,82 @@ export const AuditLogsPage: React.FC = () => {
         </button>
       </div>
 
-      {loadError && <p role="alert">Unable to refresh audit logs. Previously loaded entries may be stale.</p>}
+      {errorMessage && (
+        <p role="alert" className="p-3 bg-rose-500/10 border border-rose-500/30 text-rose-400 text-xs rounded-lg">
+          Unable to refresh audit logs: {errorMessage}
+        </p>
+      )}
 
-      <ListToolbar list={list} placeholder="Search administrator, action, target or details" />
+      <div className="grid grid-cols-1 sm:grid-cols-3 lg:grid-cols-6 gap-3 bg-slate-900 border border-slate-800 rounded-xl p-4 text-xs">
+        <label className="block space-y-1">
+          <span className="text-slate-400">Server Search</span>
+          <input
+            aria-label="Audit server search"
+            value={searchQuery}
+            onChange={e => { setSearchQuery(e.target.value); setOffset(0); }}
+            placeholder="Actor, action or details"
+            className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white"
+          />
+        </label>
+        <label className="block space-y-1">
+          <span className="text-slate-400">Target Entity</span>
+          <select
+            aria-label="Audit target type"
+            value={targetType}
+            onChange={e => { setTargetType(e.target.value); setOffset(0); }}
+            className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white"
+          >
+            {targetTypes.map(t => (
+              <option key={t || 'ALL'} value={t}>{t || 'All Targets'}</option>
+            ))}
+          </select>
+        </label>
+        <label className="block space-y-1">
+          <span className="text-slate-400">Action Filter</span>
+          <input
+            aria-label="Audit action filter"
+            value={actionFilter}
+            onChange={e => { setActionFilter(e.target.value); setOffset(0); }}
+            placeholder="e.g. SESSION_RATE, USER_"
+            className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white"
+          />
+        </label>
+        <label className="block space-y-1">
+          <span className="text-slate-400">From Date</span>
+          <input
+            aria-label="Audit from date"
+            type="date"
+            value={fromDate}
+            onChange={e => { setFromDate(e.target.value); setOffset(0); }}
+            className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white"
+          />
+        </label>
+        <label className="block space-y-1">
+          <span className="text-slate-400">To Date</span>
+          <input
+            aria-label="Audit to date"
+            type="date"
+            value={toDate}
+            onChange={e => { setToDate(e.target.value); setOffset(0); }}
+            className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white"
+          />
+        </label>
+        <label className="block space-y-1">
+          <span className="text-slate-400">Page Size</span>
+          <select
+            aria-label="Audit page size"
+            value={pageSize}
+            onChange={e => { setPageSize(Number(e.target.value)); setOffset(0); }}
+            className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white"
+          >
+            <option value={25}>25</option>
+            <option value={50}>50</option>
+            <option value={100}>100</option>
+          </select>
+        </label>
+      </div>
+
+      <ListToolbar list={list} placeholder="Quick filter within current page" />
 
       <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-x-auto shadow-sm">
         <table className="w-full text-left text-xs">
@@ -79,7 +175,7 @@ export const AuditLogsPage: React.FC = () => {
                     {log.targetType} {log.targetId ? `(${log.targetId.substring(0, 8)})` : ''}
                   </td>
                   <td className="px-5 py-3.5 text-slate-400 max-w-md truncate">{log.details || '—'}</td>
-                  <td className="px-5 py-3.5 text-right text-slate-500">
+                  <td className="px-5 py-3.5 text-right text-slate-500" title={log.occurredAt}>
                     {new Date(log.occurredAt).toLocaleString()}
                   </td>
                 </tr>
@@ -87,14 +183,35 @@ export const AuditLogsPage: React.FC = () => {
             ) : (
               <tr>
                 <td colSpan={5} className="py-12 text-center text-slate-500 font-sans">
-                  {loadError ? 'Audit logs are unavailable.' : isLoading ? 'Loading audit logs…' : logs.length ? 'No audit logs match your search or filters.' : 'No audit logs recorded yet.'}
+                  {errorMessage ? 'Audit logs are unavailable.' : isLoading ? 'Loading audit logs…' : logs.length ? 'No audit logs match your search or filters.' : 'No audit logs recorded yet.'}
                 </td>
               </tr>
             )}
           </tbody>
         </table>
       </div>
-      <ListPager list={list} />
+      <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-slate-400">
+        <div className="flex items-center gap-3">
+          <button
+            type="button"
+            disabled={isLoading || offset === 0}
+            onClick={() => setOffset(Math.max(0, offset - pageSize))}
+            className="px-3 py-1.5 rounded bg-slate-900 border border-slate-800 disabled:opacity-40"
+          >
+            Previous Server Page
+          </button>
+          <span>Server Page {pageNumber} ({logs.length} fetched)</span>
+          <button
+            type="button"
+            disabled={isLoading || logs.length < pageSize}
+            onClick={() => setOffset(offset + pageSize)}
+            className="px-3 py-1.5 rounded bg-slate-900 border border-slate-800 disabled:opacity-40"
+          >
+            Next Server Page
+          </button>
+        </div>
+        <ListPager list={list} />
+      </div>
     </div>
   );
 };

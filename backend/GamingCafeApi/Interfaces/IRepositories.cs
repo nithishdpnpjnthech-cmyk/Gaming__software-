@@ -56,6 +56,7 @@ public interface ILogRepository
 {
     Task AddAuditLogAsync(AuditLog log, CancellationToken ct = default);
     Task<List<AuditLog>> GetAuditLogsAsync(int limit = 100, CancellationToken ct = default);
+    Task<List<AuditLog>> QueryAuditLogsAsync(int offset, int limit, string? action, string? targetType, string? search, DateTime? fromUtc, DateTime? toUtc, CancellationToken ct = default);
     Task AddSecurityEventAsync(SecurityEvent securityEvent, CancellationToken ct = default);
     Task<List<SecurityEvent>> GetSecurityEventsAsync(int limit = 100, CancellationToken ct = default);
     Task AddAgentLogsAsync(IEnumerable<AgentLog> logs, CancellationToken ct = default);

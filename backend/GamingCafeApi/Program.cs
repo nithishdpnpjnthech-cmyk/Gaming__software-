@@ -169,6 +169,8 @@ builder.Services.AddScoped<BookingService>();
 builder.Services.AddScoped<GameLibraryService>();
 builder.Services.AddScoped<TournamentService>();
 builder.Services.AddScoped<ArenaActionsService>();
+builder.Services.AddScoped<NotificationService>();
+builder.Services.AddScoped<CustomerWalletService>();
 
 // Hosted Services
 builder.Services.AddScoped<DatabaseSchemaCompatibility>();
@@ -302,6 +304,7 @@ builder.Services.AddCors(options =>
         policy.WithOrigins(allowedOrigins)
               .AllowAnyHeader()
               .AllowAnyMethod()
+              .WithExposedHeaders("X-Total-Count")
               .AllowCredentials();
     });
 });
