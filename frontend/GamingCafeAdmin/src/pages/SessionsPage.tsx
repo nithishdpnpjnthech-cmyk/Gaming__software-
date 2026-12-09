@@ -28,6 +28,11 @@ import {
   toInvoiceReceipt,
   validateServerQuote,
 } from '../services/session-billing-api';
+import {
+  debitWalletForInvoice,
+  getCustomerWallet,
+  type CustomerWalletStatus,
+} from '../services/wallet-api';
 import { CustomerSummary, Device, GamingSession, InvoiceDetail, PriceQuote, SessionPackage, SessionExtensionRequest } from '../types';
 import {
   Play, Pause, PlayCircle, Clock, PlusCircle, XCircle,
@@ -131,7 +136,8 @@ export const SessionsPage: React.FC = () => {
   const [selectedPackageId, setSelectedPackageId] = useState('');
   const [durationMinutes, setDurationMinutes] = useState(60);
   const [discountAmount, setDiscountAmount] = useState(0);
-  const [settlementMode, setSettlementMode] = useState<'POSTPAID' | 'CASH_NOW'>('POSTPAID');
+  const [settlementMode, setSettlementMode] = useState<'POSTPAID' | 'CASH_NOW' | 'WALLET_NOW'>('POSTPAID');
+  const [selectedCustomerWallet, setSelectedCustomerWallet] = useState<CustomerWalletStatus | null>(null);
   const [quote, setQuote] = useState<PriceQuote | null>(null);
   const [quoteLoading, setQuoteLoading] = useState(false);
   const [quoteError, setQuoteError] = useState('');
@@ -311,6 +317,16 @@ export const SessionsPage: React.FC = () => {
   };
 
   useEffect(() => {
+    setSelectedCustomerWallet(null);
+    if (!customer?.id || !isStartModalOpen) return;
+    const controller = new AbortController();
+    getCustomerWallet(customer.id, controller.signal)
+      .then(w => { if (w) setSelectedCustomerWallet(w); })
+      .catch(() => {});
+    return () => controller.abort();
+  }, [customer?.id, isStartModalOpen]);
+
+  useEffect(() => {
     setExtendQuote(null);
     setExtendQuoteError(false);
     if (!isExtendModalOpen) return;
@@ -386,7 +402,7 @@ export const SessionsPage: React.FC = () => {
       void cache.invalidateQueries({ queryKey: ['billing', 'invoices'] });
       if (started) {
         setLastStartedSession(started);
-        if (nextSettlement === 'CASH_NOW') {
+        if (nextSettlement === 'CASH_NOW' || nextSettlement === 'WALLET_NOW') {
           void openSessionInvoiceModal(started);
         }
       }
@@ -866,12 +882,14 @@ export const SessionsPage: React.FC = () => {
                   <label className="block text-xs font-bold text-slate-300 mb-1">Settlement Mode</label>
                   <select
                     value={settlementMode}
-                    onChange={e => setSettlementMode(e.target.value as 'POSTPAID' | 'CASH_NOW')}
+                    onChange={e => setSettlementMode(e.target.value as 'POSTPAID' | 'CASH_NOW' | 'WALLET_NOW')}
                     className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-white text-sm focus:outline-none focus:border-indigo-500"
                   >
                     <option value="POSTPAID">Postpaid Invoice (ISSUED)</option>
                     <option value="CASH_NOW">Collect Cash After Start</option>
-                    <option value="WALLET" disabled>{PREPAID_WALLET_STATUS.label}</option>
+                    <option value="WALLET_NOW" disabled={!customer?.id}>
+                      Prepaid Wallet{customer?.id ? (selectedCustomerWallet?.provisioned ? ` (INR ${selectedCustomerWallet.balance.toFixed(2)})` : ' (Customer wallet)') : ' (Select customer)'}
+                    </option>
                     <option value="UPI" disabled>UPI (Unavailable)</option>
                     <option value="CARD" disabled>Card (Unavailable)</option>
                     <option value="SPLIT" disabled>Split Payment (Unavailable)</option>
@@ -1158,6 +1176,51 @@ export const SessionsPage: React.FC = () => {
                       >
                         Confirm Cash Received
                       </button>
+                      {invoiceTarget.customerId && (
+                        <button
+                          type="button"
+                          disabled={invoiceBusy || remainingBalance <= 0}
+                          onClick={async () => {
+                            const parsed = Number(cashAmountInput);
+                            if (!Number.isFinite(parsed) || parsed <= 0 || parsed > remainingBalance) {
+                              setInvoiceError(`Enter an amount between 0.01 and ${remainingBalance.toFixed(2)}.`);
+                              return;
+                            }
+                            setInvoiceBusy(true);
+                            setInvoiceError('');
+                            setInvoiceFeedback('');
+                            const keyName = `wallet:${sessionInvoice.id}:${parsed}`;
+                            const idempotencyKey = cashAttemptKeys.current[keyName] ??= createIdempotencyKey();
+                            try {
+                              const walletRes = await debitWalletForInvoice(sessionInvoice.id, {
+                                amount: parsed,
+                                allowPartial: parsed < remainingBalance,
+                                idempotencyKey,
+                                reference: cashNotes.trim() || undefined,
+                              });
+                              delete cashAttemptKeys.current[keyName];
+                              const refreshed = await getInvoice(sessionInvoice.id).catch(() => null)
+                                ?? (await listInvoices({ sessionId: invoiceTarget.id }))[0]
+                                ?? sessionInvoice;
+                              setSessionInvoice(refreshed);
+                              const nextBalance = resolveInvoiceRemainingBalance(refreshed);
+                              setCashAmountInput(nextBalance > 0 ? String(nextBalance) : '');
+                              setCashNotes('');
+                              setInvoiceFeedback(`Prepaid wallet debit confirmed. Remaining wallet balance: ${walletRes.wallet.currency} ${walletRes.wallet.balance.toFixed(2)}.`);
+                              void cache.invalidateQueries({ queryKey: activeKey });
+                              void cache.invalidateQueries({ queryKey: sessionHistoryKey });
+                              void cache.invalidateQueries({ queryKey: ['billing', 'invoices'] });
+                            } catch (err) {
+                              setInvoiceError(readApiError(err).message || 'Wallet debit failed. Retry uses the same idempotency key.');
+                            } finally {
+                              setInvoiceBusy(false);
+                            }
+                          }}
+                          className="w-full py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl font-bold disabled:opacity-50"
+                        >
+                          Pay with Prepaid Wallet
+                        </button>
+                      )}
                     </div>
                   )}
 
@@ -1171,7 +1234,7 @@ export const SessionsPage: React.FC = () => {
                     </button>
                   )}
 
-                  <p className="text-slate-400">{PREPAID_WALLET_STATUS.label}: {PREPAID_WALLET_STATUS.detail}</p>
+                  <p className="text-slate-400">{PREPAID_WALLET_STATUS.label}: {invoiceTarget.customerId ? PREPAID_WALLET_STATUS.detail : 'Select a registered customer to settle via prepaid wallet.'}</p>
                 </div>
               );
             })()}

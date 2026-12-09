@@ -28,8 +28,14 @@ vi.mock('../../services/api', () => ({
 }));
 
 vi.mock('../../services/session-billing-api', () => ({
+  createIdempotencyKey: () => 'wallet-test-key-1',
   listInvoices: vi.fn(),
   listPaymentHistory: vi.fn(),
+  PREPAID_WALLET_STATUS: {
+    available: true,
+    label: 'Prepaid Wallet',
+    detail: 'Prepaid customer wallets are persisted in PostgreSQL with idempotent cash top-ups, invoice debits, and refunds.',
+  },
   resolveInvoicePaidAmount: (inv: any) => inv.paidAmount ?? 0,
   resolveInvoiceRemainingBalance: (inv: any) => inv.remainingBalance ?? Math.max(0, (inv.totalAmount ?? 0) - (inv.paidAmount ?? 0)),
 }));
@@ -256,6 +262,136 @@ describe('UsersPage and RolesPage staff/RBAC integration', () => {
     (apiClient.get as any).mockRejectedValueOnce({ response: { status: 403, data: { message: 'Forbidden' } } });
     render(<RolesPage />);
     expect(await screen.findByRole('alert')).toHaveTextContent("You don't have permission for this action");
+  });
+
+  it('supports CustomerPage wallet provision, cash top-up, and K04 permission matrix rendering on RolesPage', async () => {
+    const alice = {
+      id: 'cust-1',
+      customerCode: 'CUST-0001',
+      name: 'Alice Gamer',
+      phone: '+91 9876543210',
+      email: 'alice@example.com',
+      isActive: true,
+    };
+
+    (apiClient.get as any).mockImplementation((url: string) => {
+      if (url === '/customers') return Promise.resolve({ data: [alice] });
+      if (url === '/customers/cust-1/wallet') {
+        return Promise.resolve({
+          data: {
+            provisioned: true,
+            walletId: 'wal-1',
+            customerId: 'cust-1',
+            customerCode: 'CUST-0001',
+            customerName: 'Alice Gamer',
+            customerIsActive: true,
+            currency: 'INR',
+            balance: 250,
+            status: 'ACTIVE',
+          },
+        });
+      }
+      if (url === '/customers/cust-1/wallet/transactions') {
+        return Promise.resolve({
+          data: {
+            totalCount: 1,
+            offset: 0,
+            limit: 25,
+            items: [
+              {
+                id: 'wtx-1',
+                walletId: 'wal-1',
+                customerId: 'cust-1',
+                transactionType: 'TOP_UP',
+                amount: 250,
+                balanceBefore: 0,
+                balanceAfter: 250,
+                currency: 'INR',
+                paymentMethod: 'CASH',
+                referenceCode: 'RCPT-1',
+                reason: 'Initial deposit',
+                idempotencyKey: 'wallet-test-key-1',
+                createdAtUtc: '2026-12-09T07:00:00Z',
+              },
+            ],
+          },
+        });
+      }
+      return Promise.resolve({ data: [] });
+    });
+
+    (apiClient.post as any).mockResolvedValue({
+      data: {
+        wallet: {
+          provisioned: true,
+          walletId: 'wal-1',
+          customerId: 'cust-1',
+          customerCode: 'CUST-0001',
+          customerName: 'Alice Gamer',
+          customerIsActive: true,
+          currency: 'INR',
+          balance: 400,
+          status: 'ACTIVE',
+        },
+        transaction: {
+          id: 'wtx-2',
+          walletId: 'wal-1',
+          customerId: 'cust-1',
+          transactionType: 'TOP_UP',
+          amount: 150,
+          balanceBefore: 250,
+          balanceAfter: 400,
+          currency: 'INR',
+          paymentMethod: 'CASH',
+          idempotencyKey: 'wallet-test-key-1',
+          createdAtUtc: '2026-12-09T07:05:00Z',
+        },
+        idempotentReplay: false,
+      },
+    });
+
+    const { unmount } = render(
+      <MemoryRouter>
+        <CustomerPage />
+      </MemoryRouter>
+    );
+
+    fireEvent.click(await screen.findByText('Alice Gamer'));
+    expect(await screen.findByText(/INR 250.00/)).toBeTruthy();
+    expect(await screen.findByText(/Initial deposit/)).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText('Wallet top-up amount'), { target: { value: '150' } });
+    fireEvent.click(screen.getByText('Top up cash'));
+    await waitFor(() =>
+      expect(apiClient.post).toHaveBeenCalledWith('/customers/cust-1/wallet/top-ups', expect.objectContaining({
+        amount: 150,
+        idempotencyKey: 'wallet-test-key-1',
+      }))
+    );
+    unmount();
+
+    (apiClient.get as any).mockImplementation((url: string) => {
+      if (url === '/roles') return Promise.resolve({ data: [] });
+      if (url === '/roles/matrix') {
+        return Promise.resolve({
+          data: [
+            {
+              area: 'Inventory Reports',
+              operation: 'View stock & retail valuation',
+              backendEndpoint: 'GET /api/reports/inventory',
+              superAdminAllowed: true,
+              adminAllowed: true,
+              staffAllowed: false,
+              notes: 'STAFF receives 403.',
+            },
+          ],
+        });
+      }
+      return Promise.resolve({ data: [] });
+    });
+    render(<RolesPage />);
+    expect(await screen.findByText('K04 Backend & UI Capability Matrix')).toBeTruthy();
+    expect(await screen.findByText('Inventory Reports')).toBeTruthy();
   });
 });
 

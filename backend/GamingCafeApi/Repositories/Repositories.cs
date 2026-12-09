@@ -441,11 +441,76 @@ public class LogRepository : ILogRepository
     }
 
     public async Task<List<AuditLog>> GetAuditLogsAsync(int limit = 100, CancellationToken ct = default)
-        => await _db.AuditLogs
-            .Include(a => a.User)
+        => await QueryAuditLogsAsync(0, limit, null, null, null, null, null, ct);
+
+    public async Task<List<AuditLog>> QueryAuditLogsAsync(
+        int offset,
+        int limit,
+        string? action,
+        string? targetType,
+        string? search,
+        DateTime? fromUtc,
+        DateTime? toUtc,
+        CancellationToken ct = default)
+    {
+        var query = _db.AuditLogs.AsNoTracking().Include(a => a.User).AsQueryable();
+        if (!string.IsNullOrWhiteSpace(action))
+        {
+            var normalizedAction = action.Trim().ToLowerInvariant();
+            query = query.Where(a => a.Action.ToLower().Contains(normalizedAction));
+        }
+        if (!string.IsNullOrWhiteSpace(targetType))
+        {
+            var normalizedTarget = targetType.Trim().ToLowerInvariant();
+            query = query.Where(a => a.TargetType != null && a.TargetType.ToLower() == normalizedTarget);
+        }
+        if (!string.IsNullOrWhiteSpace(search) && !_db.Database.IsNpgsql())
+        {
+            var term = search.Trim().ToLowerInvariant();
+            query = query.Where(a =>
+                a.Action.ToLower().Contains(term) ||
+                (a.TargetType != null && a.TargetType.ToLower().Contains(term)) ||
+                (a.Details != null && a.Details.ToLower().Contains(term)) ||
+                (a.User != null && a.User.Username.ToLower().Contains(term)));
+        }
+        if (fromUtc.HasValue)
+        {
+            var f = fromUtc.Value.Kind == DateTimeKind.Utc ? fromUtc.Value : fromUtc.Value.ToUniversalTime();
+            query = query.Where(a => a.OccurredAt >= f);
+        }
+        if (toUtc.HasValue)
+        {
+            var t = toUtc.Value.Kind == DateTimeKind.Utc ? toUtc.Value : toUtc.Value.ToUniversalTime();
+            query = query.Where(a => a.OccurredAt <= t);
+        }
+
+        var ordered = query
             .OrderByDescending(a => a.OccurredAt)
+            .ThenByDescending(a => a.Id);
+
+        if (!string.IsNullOrWhiteSpace(search) && _db.Database.IsNpgsql())
+        {
+            // AuditLog.Details is jsonb on PostgreSQL, where lower(jsonb) is unsupported; filter in memory after indexed SQL filters.
+            var term = search.Trim();
+            var candidates = await ordered
+                .Take(Math.Max(2000, offset + limit))
+                .ToListAsync(ct);
+            return candidates
+                .Where(a =>
+                    a.Action.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                    (a.TargetType != null && a.TargetType.Contains(term, StringComparison.OrdinalIgnoreCase)) ||
+                    (a.Details != null && a.Details.Contains(term, StringComparison.OrdinalIgnoreCase)) ||
+                    (a.User != null && a.User.Username.Contains(term, StringComparison.OrdinalIgnoreCase)))
+                .Skip(offset)
+                .Take(limit)
+                .ToList();
+        }
+
+        return await ordered
+            .Skip(offset)
             .Take(limit)
             .ToListAsync(ct);
+    }
 
     public async Task AddSecurityEventAsync(SecurityEvent securityEvent, CancellationToken ct = default)
     {

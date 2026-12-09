@@ -19,9 +19,9 @@ export type QuoteValidationResult = {
 };
 
 export const PREPAID_WALLET_STATUS = {
-  available: false,
-  label: 'Prepaid Wallet (Unavailable)',
-  detail: 'Customer wallet balance and debit ledger (M01/M02) are not yet provisioned on the backend.',
+  available: true,
+  label: 'Prepaid Wallet',
+  detail: 'Prepaid customer wallets are persisted in PostgreSQL with idempotent cash top-ups, invoice debits, and refunds.',
 } as const;
 
 export function createIdempotencyKey(): string {

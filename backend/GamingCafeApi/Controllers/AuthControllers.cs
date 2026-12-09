@@ -415,6 +415,38 @@ public class RolesController : ControllerBase
 
         return Ok(roles);
     }
+
+    [HttpGet("matrix")]
+    public IActionResult GetPermissionMatrix() => Ok(PermissionMatrixCatalog.All);
+}
+
+public sealed record PermissionMatrixEntry(
+    string Area,
+    string Operation,
+    string BackendEndpoint,
+    bool SuperAdminAllowed,
+    bool AdminAllowed,
+    bool StaffAllowed,
+    string Notes);
+
+public static class PermissionMatrixCatalog
+{
+    public static readonly IReadOnlyList<PermissionMatrixEntry> All =
+    [
+        new("Customer Read & History", "List, search customers & view session/invoice history", "GET /api/customers, /api/customers/{id}/sessions", true, true, true, "All active roles can search customers and view history."),
+        new("Customer Create & Update", "Create & edit customer profiles (email, phone, active status)", "POST/PUT /api/customers", true, true, false, "Restricted to SUPER_ADMIN & ADMIN; duplicate phone/email rejected on server."),
+        new("Staff Management", "List, create, edit & toggle staff accounts", "GET/POST/PUT/PATCH /api/users", true, true, false, "ADMIN cannot modify or deactivate SUPER_ADMIN accounts."),
+        new("Role Assignment", "Assign roles (STAFF / ADMIN / SUPER_ADMIN)", "PUT /api/users/{id}/roles", true, true, false, "ADMIN cannot assign or escalate to SUPER_ADMIN; self-demotion and last-SUPER_ADMIN blocked."),
+        new("Tax Settings", "Update cafe GST % & inclusive/exclusive policy", "PUT /api/pricing/settings", true, true, false, "Read allowed for all roles; updates restricted to SUPER_ADMIN & ADMIN."),
+        new("Pricing Rates & Packages", "Create, edit, activate/deactivate rates & packages", "POST/PUT /api/pricing/*", true, true, false, "Read of active catalog allowed for all; catalog mutations require SUPER_ADMIN or ADMIN."),
+        new("Business Policies", "Manage security policies, offers & branch rules", "PUT /api/settings/policies, /api/offers", true, true, false, "Privileged business policy writes require ADMIN+; Offers management restricted to SUPER_ADMIN."),
+        new("Audit Logs", "View & filter persisted security/billing audit logs", "GET /api/devices/logs/audit", true, true, false, "Restricted to SUPER_ADMIN & ADMIN; STAFF receives 403."),
+        new("Notifications", "Read personal inbox & mark notifications read", "GET/POST /api/notifications/*", true, true, true, "Strictly user-scoped (RecipientUserId isolation); outbox diagnostics (/api/reports/notifications) require ADMIN+."),
+        new("Financial Reports", "View revenue, branches, invoice balances & export CSV", "GET /api/reports/summary,branches,export/sessions.csv", true, true, false, "Restricted to SUPER_ADMIN & ADMIN; STAFF receives 403."),
+        new("Inventory Reports", "View stock levels, movements, retail value & CSV", "GET /api/reports/inventory,export/inventory.csv", true, true, false, "Restricted to SUPER_ADMIN & ADMIN; retail valuation only (no unit cost column)."),
+        new("Wallet Operations", "View wallet/ledger & debit prepaid wallet for invoice", "GET /api/customers/{id}/wallet*, POST /wallet-debits", true, true, true, "Counter wallet lookup & invoice debit allowed for STAFF+; cash top-up & wallet refunds require SUPER_ADMIN or ADMIN."),
+        new("Refunds & Voids", "Process cash/wallet refunds & void unpaid invoices", "POST /api/billing/invoices/{id}/*refunds,void", true, true, false, "Requires SUPER_ADMIN or ADMIN and audit reason; STAFF receives 403.")
+    ];
 }
 
 [ApiController]

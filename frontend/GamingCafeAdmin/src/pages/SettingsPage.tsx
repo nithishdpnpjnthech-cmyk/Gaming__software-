@@ -1,8 +1,16 @@
 import React, { useEffect, useState } from 'react';
 import { apiClient } from '../services/api';
 import { readApiError } from '../services/api-error';
+import {
+  createPricingPackage,
+  createPricingRate,
+  listPricingPackages,
+  listPricingRates,
+  updatePricingPackage,
+  updatePricingRate,
+} from '../services/pricing-api';
 import { fetchSessionPriceQuote } from '../services/session-billing-api';
-import type { PriceQuote } from '../types';
+import type { PriceQuote, SessionPackage, SessionRate } from '../types';
 import { Settings, Save } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 
@@ -10,9 +18,13 @@ const unquote = (raw?: string) => (raw ?? '').replace(/^"+|"+$/g, '');
 
 export const SettingsPage: React.FC = () => {
   const { user } = useAuth();
+  const isSuperAdmin = user?.roles?.includes('SUPER_ADMIN') ?? false;
+  const canManagePricing = isSuperAdmin || (user?.roles?.includes('ADMIN') ?? false);
   const [heartbeatInterval, setHeartbeatInterval] = useState('5');
   const [heartbeatTimeout, setHeartbeatTimeout] = useState('15');
   const [cafeName, setCafeName] = useState('Elite Gaming Lounge');
+  const [maxPendingDevices, setMaxPendingDevices] = useState('');
+  const [tokenExpiryMinutes, setTokenExpiryMinutes] = useState('');
   const [message, setMessage] = useState('');
   const [loadError, setLoadError] = useState('');
   const [isSaving, setIsSaving] = useState(false);
@@ -24,6 +36,33 @@ export const SettingsPage: React.FC = () => {
   const [verifyQuote, setVerifyQuote] = useState<PriceQuote | null>(null);
   const [verifyQuoteError, setVerifyQuoteError] = useState('');
   const [verifyingQuote, setVerifyingQuote] = useState(false);
+  const [verifyQuoteRateId, setVerifyQuoteRateId] = useState('');
+
+  // Task 8: Pricing Rates & Packages state
+  const [rates, setRates] = useState<SessionRate[]>([]);
+  const [packages, setPackages] = useState<SessionPackage[]>([]);
+  const [pricingLoading, setPricingLoading] = useState(false);
+  const [pricingSaving, setPricingSaving] = useState(false);
+  const [pricingError, setPricingError] = useState('');
+  const [pricingMessage, setPricingMessage] = useState('');
+  const [editingRateId, setEditingRateId] = useState<string | null>(null);
+  const [rateName, setRateName] = useState('');
+  const [rateDesc, setRateDesc] = useState('');
+  const [rateHourly, setRateHourly] = useState('');
+  const [rateWeekend, setRateWeekend] = useState('');
+  const [ratePeak, setRatePeak] = useState('');
+  const [ratePeakStart, setRatePeakStart] = useState('');
+  const [ratePeakEnd, setRatePeakEnd] = useState('');
+  const [rateMinCharge, setRateMinCharge] = useState('');
+  const [rateActive, setRateActive] = useState(true);
+  const [rateDefault, setRateDefault] = useState(false);
+
+  const [editingPkgId, setEditingPkgId] = useState<string | null>(null);
+  const [pkgName, setPkgName] = useState('');
+  const [pkgDesc, setPkgDesc] = useState('');
+  const [pkgMinutes, setPkgMinutes] = useState('');
+  const [pkgPrice, setPkgPrice] = useState('');
+  const [pkgActive, setPkgActive] = useState(true);
 
   const loadSettings = async () => {
     setLoadError('');
@@ -42,14 +81,36 @@ export const SettingsPage: React.FC = () => {
       if (res.data['cafe_name']) {
         setCafeName(unquote(res.data['cafe_name']));
       }
+      if (res.data['max_pending_devices'] !== undefined) {
+        setMaxPendingDevices(unquote(res.data['max_pending_devices']));
+      }
+      if (res.data['token_expiry_minutes'] !== undefined) {
+        setTokenExpiryMinutes(unquote(res.data['token_expiry_minutes']));
+      }
     } catch (err) {
       setLoadError(readApiError(err).message || 'Could not load settings.');
     }
   };
 
+  const loadPricing = async () => {
+    if (!canManagePricing) return;
+    setPricingLoading(true);
+    setPricingError('');
+    try {
+      const [rateRows, pkgRows] = await Promise.all([listPricingRates(), listPricingPackages()]);
+      setRates(rateRows);
+      setPackages(pkgRows);
+    } catch (err) {
+      setPricingError(readApiError(err).message || 'Could not load pricing rates and packages.');
+    } finally {
+      setPricingLoading(false);
+    }
+  };
+
   useEffect(() => {
     void loadSettings();
-  }, []);
+    void loadPricing();
+  }, [canManagePricing]);
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -60,6 +121,12 @@ export const SettingsPage: React.FC = () => {
       await apiClient.put('/settings/heartbeat_interval_seconds', JSON.stringify(String(heartbeatInterval)));
       await apiClient.put('/settings/heartbeat_timeout_seconds', JSON.stringify(String(heartbeatTimeout)));
       await apiClient.put('/settings/cafe_name', JSON.stringify(JSON.stringify(cafeName)));
+      if (maxPendingDevices.trim() !== '') {
+        await apiClient.put('/settings/max_pending_devices', JSON.stringify(maxPendingDevices.trim()));
+      }
+      if (tokenExpiryMinutes.trim() !== '') {
+        await apiClient.put('/settings/token_expiry_minutes', JSON.stringify(tokenExpiryMinutes.trim()));
+      }
 
       setMessage('System settings saved successfully!');
       await loadSettings();
@@ -104,7 +171,11 @@ export const SettingsPage: React.FC = () => {
     setVerifyingQuote(true);
     setVerifyQuoteError('');
     try {
-      const q = await fetchSessionPriceQuote({ pricingType: 'HOURLY', durationMinutes: 60 });
+      const q = await fetchSessionPriceQuote({
+        pricingType: 'HOURLY',
+        durationMinutes: 60,
+        ...(verifyQuoteRateId ? { rateId: verifyQuoteRateId } : {}),
+      });
       setVerifyQuote(q);
     } catch (err) {
       setVerifyQuote(null);
@@ -114,12 +185,187 @@ export const SettingsPage: React.FC = () => {
     }
   };
 
+  const resetRateForm = () => {
+    setEditingRateId(null);
+    setRateName('');
+    setRateDesc('');
+    setRateHourly('');
+    setRateWeekend('');
+    setRatePeak('');
+    setRatePeakStart('');
+    setRatePeakEnd('');
+    setRateMinCharge('');
+    setRateActive(true);
+    setRateDefault(false);
+  };
+
+  const editRate = (r: SessionRate) => {
+    setEditingRateId(r.id);
+    setRateName(r.name);
+    setRateDesc(r.description ?? '');
+    setRateHourly(String(r.hourlyRate));
+    setRateWeekend(r.weekendRate != null ? String(r.weekendRate) : '');
+    setRatePeak(r.peakRate != null ? String(r.peakRate) : '');
+    setRatePeakStart(r.peakStartHour != null ? String(r.peakStartHour) : '');
+    setRatePeakEnd(r.peakEndHour != null ? String(r.peakEndHour) : '');
+    setRateMinCharge(r.minimumCharge != null ? String(r.minimumCharge) : '');
+    setRateActive(r.isActive);
+    setRateDefault(r.isDefault);
+    setPricingError('');
+    setPricingMessage('');
+  };
+
+  const saveRate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPricingError('');
+    setPricingMessage('');
+    const name = rateName.trim();
+    const hourlyRate = Number(rateHourly);
+    if (!name || name.length > 100) {
+      setPricingError('Rate name is required (at most 100 characters).');
+      return;
+    }
+    if (!Number.isFinite(hourlyRate) || hourlyRate <= 0) {
+      setPricingError('Hourly rate must be greater than zero.');
+      return;
+    }
+    if (rateDefault && !rateActive) {
+      setPricingError('The default rate must be active.');
+      return;
+    }
+    const payload = {
+      name,
+      description: rateDesc.trim() || null,
+      hourlyRate,
+      weekendRate: rateWeekend.trim() ? Number(rateWeekend) : null,
+      peakRate: ratePeak.trim() ? Number(ratePeak) : null,
+      peakStartHour: ratePeakStart.trim() ? Number(ratePeakStart) : null,
+      peakEndHour: ratePeakEnd.trim() ? Number(ratePeakEnd) : null,
+      minimumCharge: rateMinCharge.trim() ? Number(rateMinCharge) : null,
+      isActive: rateActive,
+      isDefault: rateDefault,
+    };
+
+    setPricingSaving(true);
+    try {
+      if (editingRateId) {
+        await updatePricingRate(editingRateId, payload);
+        setPricingMessage(`Rate "${name}" updated.`);
+      } else {
+        await createPricingRate(payload);
+        setPricingMessage(`Rate "${name}" created.`);
+      }
+      resetRateForm();
+      await loadPricing();
+    } catch (err) {
+      setPricingError(readApiError(err).message || 'Could not save pricing rate.');
+    } finally {
+      setPricingSaving(false);
+    }
+  };
+
+  const toggleRateActive = async (r: SessionRate) => {
+    setPricingError('');
+    setPricingMessage('');
+    setPricingSaving(true);
+    try {
+      await updatePricingRate(r.id, {
+        name: r.name,
+        description: r.description ?? null,
+        hourlyRate: r.hourlyRate,
+        weekendRate: r.weekendRate ?? null,
+        peakRate: r.peakRate ?? null,
+        peakStartHour: r.peakStartHour ?? null,
+        peakEndHour: r.peakEndHour ?? null,
+        minimumCharge: r.minimumCharge ?? null,
+        isActive: !r.isActive,
+        isDefault: r.isDefault,
+      });
+      setPricingMessage(`Rate "${r.name}" ${!r.isActive ? 'enabled' : 'disabled'}.`);
+      await loadPricing();
+    } catch (err) {
+      setPricingError(readApiError(err).message || 'Could not toggle rate status.');
+    } finally {
+      setPricingSaving(false);
+    }
+  };
+
+  const savePackage = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPricingError('');
+    setPricingMessage('');
+    const name = pkgName.trim();
+    const durationMinutes = Number(pkgMinutes);
+    const price = Number(pkgPrice);
+    if (!name || name.length > 100) {
+      setPricingError('Package name is required.');
+      return;
+    }
+    if (!Number.isInteger(durationMinutes) || durationMinutes < 1) {
+      setPricingError('Package duration must be a positive whole number of minutes.');
+      return;
+    }
+    if (!Number.isFinite(price) || price < 0) {
+      setPricingError('Package price must be zero or more.');
+      return;
+    }
+    setPricingSaving(true);
+    try {
+      const payload = {
+        name,
+        description: pkgDesc.trim() || null,
+        durationMinutes,
+        price,
+        isActive: pkgActive,
+      };
+      if (editingPkgId) {
+        await updatePricingPackage(editingPkgId, payload);
+        setPricingMessage(`Package "${name}" updated.`);
+      } else {
+        await createPricingPackage(payload);
+        setPricingMessage(`Package "${name}" created.`);
+      }
+      setEditingPkgId(null);
+      setPkgName('');
+      setPkgDesc('');
+      setPkgMinutes('');
+      setPkgPrice('');
+      setPkgActive(true);
+      await loadPricing();
+    } catch (err) {
+      setPricingError(readApiError(err).message || 'Could not save package.');
+    } finally {
+      setPricingSaving(false);
+    }
+  };
+
+  const togglePackageActive = async (p: SessionPackage) => {
+    setPricingError('');
+    setPricingMessage('');
+    setPricingSaving(true);
+    try {
+      await updatePricingPackage(p.id, {
+        name: p.name,
+        description: p.description ?? null,
+        durationMinutes: p.durationMinutes,
+        price: p.price,
+        isActive: !p.isActive,
+      });
+      setPricingMessage(`Package "${p.name}" ${!p.isActive ? 'enabled' : 'disabled'}.`);
+      await loadPricing();
+    } catch (err) {
+      setPricingError(readApiError(err).message || 'Could not toggle package status.');
+    } finally {
+      setPricingSaving(false);
+    }
+  };
+
   return (
-    <div className="max-w-2xl space-y-6">
+    <div className="max-w-4xl space-y-6">
       <div>
-        <h1 className="text-2xl font-bold text-white tracking-tight">System &amp; LAN Network Settings</h1>
+        <h1 className="text-2xl font-bold text-white tracking-tight">System, Pricing &amp; Business Policy Settings</h1>
         <p className="text-sm text-slate-400 mt-1">
-          Configure central LAN timing thresholds, cafe metadata, and security parameters.
+          Configure central LAN policies, billing tax rules, and active session pricing rates &amp; packages.
         </p>
       </div>
 
@@ -138,10 +384,10 @@ export const SettingsPage: React.FC = () => {
       <form onSubmit={handleSave} className="bg-slate-900 border border-slate-800 rounded-xl p-6 space-y-5">
         <div className="flex items-center gap-2 pb-4 border-b border-slate-800 font-bold text-base text-white">
           <Settings className="w-5 h-5 text-emerald-400" />
-          <span>General LAN Configuration</span>
+          <span>General LAN &amp; Security Policy Configuration</span>
         </div>
 
-        <div className="space-y-4 text-xs">
+        <fieldset disabled={!isSuperAdmin} className="space-y-4 text-xs">
           <div>
             <label className="block text-slate-400 font-semibold uppercase mb-1">Gaming Cafe Name</label>
             <input
@@ -152,53 +398,85 @@ export const SettingsPage: React.FC = () => {
             />
           </div>
 
-          <div>
-            <label className="block text-slate-400 font-semibold uppercase mb-1">
-              Heartbeat Interval (Seconds)
-            </label>
-            <input
-              type="number"
-              min="1"
-              max="60"
-              value={heartbeatInterval}
-              onChange={(e) => setHeartbeatInterval(e.target.value)}
-              className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white"
-            />
-            <span className="text-[11px] text-slate-500 mt-1 block">
-              Default is 5 seconds. How frequently active client agents push telemetry over SignalR.
-            </span>
-          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-slate-400 font-semibold uppercase mb-1">
+                Heartbeat Interval (Seconds)
+              </label>
+              <input
+                type="number"
+                min="1"
+                max="60"
+                value={heartbeatInterval}
+                onChange={(e) => setHeartbeatInterval(e.target.value)}
+                className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white"
+              />
+            </div>
 
-          <div>
-            <label className="block text-slate-400 font-semibold uppercase mb-1">
-              Offline Detection Timeout (Seconds)
-            </label>
-            <input
-              type="number"
-              min="5"
-              max="300"
-              value={heartbeatTimeout}
-              onChange={(e) => setHeartbeatTimeout(e.target.value)}
-              className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white"
-            />
-            <span className="text-[11px] text-slate-500 mt-1 block">
-              Threshold after which stations lacking heartbeats transition from ONLINE to OFFLINE.
-            </span>
-          </div>
-        </div>
+            <div>
+              <label className="block text-slate-400 font-semibold uppercase mb-1">
+                Offline Detection Timeout (Seconds)
+              </label>
+              <input
+                type="number"
+                min="5"
+                max="300"
+                value={heartbeatTimeout}
+                onChange={(e) => setHeartbeatTimeout(e.target.value)}
+                className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white"
+              />
+            </div>
 
-        <div className="pt-3 border-t border-slate-800 flex justify-end">
-          <button
-            type="submit"
-            disabled={isSaving}
-            className="px-5 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-xs transition-colors flex items-center gap-2 shadow-lg shadow-emerald-950/40"
-          >
-            <Save className="w-4 h-4" />
-            {isSaving ? 'Saving Changes...' : 'Save Settings'}
-          </button>
-        </div>
+            <div>
+              <label htmlFor="max-pending-devices" className="block text-slate-400 font-semibold uppercase mb-1">
+                Max Pending Device Approvals
+              </label>
+              <input
+                id="max-pending-devices"
+                type="number"
+                min="1"
+                max="1000"
+                placeholder="Persisted policy (optional)"
+                value={maxPendingDevices}
+                onChange={(e) => setMaxPendingDevices(e.target.value)}
+                className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="token-expiry-minutes" className="block text-slate-400 font-semibold uppercase mb-1">
+                Session Token Expiry Policy (Minutes)
+              </label>
+              <input
+                id="token-expiry-minutes"
+                type="number"
+                min="5"
+                max="1440"
+                placeholder="Persisted policy (optional)"
+                value={tokenExpiryMinutes}
+                onChange={(e) => setTokenExpiryMinutes(e.target.value)}
+                className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white"
+              />
+            </div>
+          </div>
+        </fieldset>
+
+        {isSuperAdmin ? (
+          <div className="pt-3 border-t border-slate-800 flex justify-end">
+            <button
+              type="submit"
+              disabled={isSaving}
+              className="px-5 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-xs transition-colors flex items-center gap-2 shadow-lg shadow-emerald-950/40"
+            >
+              <Save className="w-4 h-4" />
+              {isSaving ? 'Saving Changes...' : 'Save Settings'}
+            </button>
+          </div>
+        ) : (
+          <p className="text-xs text-slate-400">Only SUPER_ADMIN (Owner) can modify global LAN and security policy settings.</p>
+        )}
       </form>
-      {!user?.roles?.includes('SUPER_ADMIN') && (
+      {!isSuperAdmin && (
         <div className="bg-slate-900 border border-slate-800 rounded-xl p-6 space-y-2">
           <h2 className="text-sm font-semibold text-white">Current Tax Configuration (Read-Only)</h2>
           <p className="text-xs text-slate-400">Only SUPER_ADMIN (Owner) can update billing tax settings.</p>
@@ -219,7 +497,7 @@ export const SettingsPage: React.FC = () => {
         </div>
       )}
 
-      {user?.roles?.includes('SUPER_ADMIN') && <form onSubmit={saveTax} className="bg-slate-900 border border-slate-800 rounded-xl p-6 space-y-3">
+      {isSuperAdmin && <form onSubmit={saveTax} className="bg-slate-900 border border-slate-800 rounded-xl p-6 space-y-3">
         <label className="block text-sm font-semibold" htmlFor="tax-rate">Tax percentage</label>
         <p className="text-xs text-slate-400">The owner must confirm the applicable rule. Existing invoice amounts are not recalculated.</p>
         <input id="tax-rate" type="number" min="0" max="100" step="0.01" required value={taxPercent} onChange={e => setTaxPercent(e.target.value)} className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white" />
@@ -250,22 +528,176 @@ export const SettingsPage: React.FC = () => {
         {taxMessage && <p role="status" className="text-sm text-slate-300">{taxMessage}</p>}
       </form>}
 
+      {canManagePricing && (
+        <div className="bg-slate-900 border border-slate-800 rounded-xl p-6 space-y-5">
+          <div>
+            <h2 className="text-base font-bold text-white">Pricing Rates &amp; Packages</h2>
+            <p className="text-xs text-slate-400">Manage persisted hourly rates and session packages used by PricingEngine. Changes apply to new quotes only.</p>
+          </div>
+
+          {pricingError && <p role="alert" className="p-3 bg-rose-500/10 border border-rose-500/30 text-rose-400 text-xs rounded-lg">{pricingError}</p>}
+          {pricingMessage && <p role="status" className="p-3 bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-xs rounded-lg">{pricingMessage}</p>}
+          {pricingLoading && <p role="status" className="text-xs text-slate-400">Loading pricing catalog…</p>}
+
+          <form onSubmit={saveRate} className="space-y-3 border border-slate-800 rounded-lg p-4 bg-slate-950/60 text-xs">
+            <h3 className="font-semibold text-white">{editingRateId ? 'Edit Hourly Rate' : 'Create Hourly Rate'}</h3>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <label className="block space-y-1">
+                <span>Rate Name</span>
+                <input aria-label="Rate name" required value={rateName} onChange={e => setRateName(e.target.value)} className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded text-white" />
+              </label>
+              <label className="block space-y-1">
+                <span>Hourly Rate (INR)</span>
+                <input aria-label="Hourly rate" type="number" step="0.01" min="0.01" required value={rateHourly} onChange={e => setRateHourly(e.target.value)} className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded text-white" />
+              </label>
+              <label className="block space-y-1">
+                <span>Minimum Charge</span>
+                <input aria-label="Minimum charge" type="number" step="0.01" min="0" value={rateMinCharge} onChange={e => setRateMinCharge(e.target.value)} className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded text-white" />
+              </label>
+              <label className="block space-y-1">
+                <span>Weekend Rate</span>
+                <input aria-label="Weekend rate" type="number" step="0.01" min="0.01" value={rateWeekend} onChange={e => setRateWeekend(e.target.value)} className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded text-white" />
+              </label>
+              <label className="block space-y-1">
+                <span>Peak Rate</span>
+                <input aria-label="Peak rate" type="number" step="0.01" min="0.01" value={ratePeak} onChange={e => setRatePeak(e.target.value)} className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded text-white" />
+              </label>
+              <label className="block space-y-1">
+                <span>Description</span>
+                <input aria-label="Rate description" value={rateDesc} onChange={e => setRateDesc(e.target.value)} className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded text-white" />
+              </label>
+              <label className="block space-y-1">
+                <span>Peak Start Hour (0-23)</span>
+                <input aria-label="Peak start hour" type="number" min="0" max="23" value={ratePeakStart} onChange={e => setRatePeakStart(e.target.value)} className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded text-white" />
+              </label>
+              <label className="block space-y-1">
+                <span>Peak End Hour (0-23)</span>
+                <input aria-label="Peak end hour" type="number" min="0" max="23" value={ratePeakEnd} onChange={e => setRatePeakEnd(e.target.value)} className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded text-white" />
+              </label>
+              <div className="flex items-end gap-4 pb-2">
+                <label className="flex items-center gap-1.5"><input type="checkbox" checked={rateActive} onChange={e => setRateActive(e.target.checked)} />Active</label>
+                <label className="flex items-center gap-1.5"><input type="checkbox" checked={rateDefault} onChange={e => setRateDefault(e.target.checked)} />Default</label>
+              </div>
+            </div>
+            <div className="flex gap-2">
+              <button type="submit" disabled={pricingSaving} className="px-4 py-2 bg-emerald-600 rounded text-white font-semibold disabled:opacity-50">
+                {editingRateId ? 'Save Rate' : 'Create Rate'}
+              </button>
+              {editingRateId && (
+                <button type="button" onClick={resetRateForm} className="px-3 py-2 bg-slate-800 rounded text-slate-300">Cancel Edit</button>
+              )}
+            </div>
+          </form>
+
+          {rates.length > 0 && (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="text-slate-400 border-b border-slate-800 uppercase">
+                  <tr>
+                    <th className="py-2 pr-3">Rate</th>
+                    <th className="py-2 pr-3">Hourly</th>
+                    <th className="py-2 pr-3">Weekend / Peak</th>
+                    <th className="py-2 pr-3">Status</th>
+                    <th className="py-2 text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800">
+                  {rates.map(r => (
+                    <tr key={r.id}>
+                      <td className="py-2 pr-3 font-medium text-white">
+                        {r.name} {r.isDefault && <span className="ml-1 px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-[10px]">DEFAULT</span>}
+                      </td>
+                      <td className="py-2 pr-3">₹{r.hourlyRate.toFixed(2)}</td>
+                      <td className="py-2 pr-3 text-slate-400">
+                        {r.weekendRate != null ? `Wknd ₹${r.weekendRate}` : '—'} · {r.peakRate != null ? `Peak ₹${r.peakRate} (${r.peakStartHour}-${r.peakEndHour}h)` : 'No peak'}
+                      </td>
+                      <td className="py-2 pr-3">{r.isActive ? 'Active' : 'Disabled'}</td>
+                      <td className="py-2 text-right space-x-2">
+                        <button type="button" onClick={() => editRate(r)} className="px-2 py-1 rounded bg-slate-800 text-slate-200">Edit Rate</button>
+                        <button type="button" disabled={pricingSaving} onClick={() => void toggleRateActive(r)} className="px-2 py-1 rounded bg-slate-800 text-slate-200">
+                          {r.isActive ? 'Disable Rate' : 'Enable Rate'}
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          <form onSubmit={savePackage} className="space-y-3 border border-slate-800 rounded-lg p-4 bg-slate-950/60 text-xs">
+            <h3 className="font-semibold text-white">{editingPkgId ? 'Edit Session Package' : 'Create Session Package'}</h3>
+            <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+              <label className="block space-y-1">
+                <span>Package Name</span>
+                <input aria-label="Package name" required value={pkgName} onChange={e => setPkgName(e.target.value)} className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded text-white" />
+              </label>
+              <label className="block space-y-1">
+                <span>Duration (min)</span>
+                <input aria-label="Package duration" type="number" min="1" step="1" required value={pkgMinutes} onChange={e => setPkgMinutes(e.target.value)} className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded text-white" />
+              </label>
+              <label className="block space-y-1">
+                <span>Package Price</span>
+                <input aria-label="Package price" type="number" min="0" step="0.01" required value={pkgPrice} onChange={e => setPkgPrice(e.target.value)} className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded text-white" />
+              </label>
+              <label className="flex items-end gap-2 pb-2">
+                <input type="checkbox" checked={pkgActive} onChange={e => setPkgActive(e.target.checked)} />Active
+              </label>
+            </div>
+            <button type="submit" disabled={pricingSaving} className="px-4 py-2 bg-emerald-600 rounded text-white font-semibold disabled:opacity-50">
+              {editingPkgId ? 'Save Package' : 'Create Package'}
+            </button>
+          </form>
+
+          {packages.length > 0 && (
+            <ul className="divide-y divide-slate-800 text-xs">
+              {packages.map(p => (
+                <li key={p.id} className="py-2 flex items-center justify-between gap-3">
+                  <span className="text-white">{p.name} · {p.durationMinutes} min · ₹{p.price.toFixed(2)} ({p.isActive ? 'Active' : 'Disabled'})</span>
+                  <div className="space-x-2">
+                    <button type="button" onClick={() => { setEditingPkgId(p.id); setPkgName(p.name); setPkgDesc(p.description ?? ''); setPkgMinutes(String(p.durationMinutes)); setPkgPrice(String(p.price)); setPkgActive(p.isActive); }} className="px-2 py-1 rounded bg-slate-800 text-slate-200">Edit Package</button>
+                    <button type="button" disabled={pricingSaving} onClick={() => void togglePackageActive(p)} className="px-2 py-1 rounded bg-slate-800 text-slate-200">
+                      {p.isActive ? 'Disable Package' : 'Enable Package'}
+                    </button>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+
       <div className="bg-slate-900 border border-slate-800 rounded-xl p-6 space-y-3">
-        <div className="flex items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 className="text-sm font-semibold text-white">Tax Quote Verification (60 min Default Hourly Rate)</h2>
             <p className="text-xs text-slate-400">Requests a live server quote from PricingEngine using persisted tax settings.</p>
           </div>
-          {!user?.roles?.includes('SUPER_ADMIN') && (
-            <button
-              type="button"
-              onClick={runVerifyQuote}
-              disabled={verifyingQuote}
-              className="px-3.5 py-2 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-lg text-slate-200 text-xs font-medium disabled:opacity-50"
-            >
-              {verifyingQuote ? 'Verifying quote...' : 'Verify live quote'}
-            </button>
-          )}
+          <div className="flex items-center gap-2">
+            {rates.some(r => r.isActive) && (
+              <select
+                aria-label="Verification rate"
+                value={verifyQuoteRateId}
+                onChange={e => setVerifyQuoteRateId(e.target.value)}
+                className="px-2.5 py-2 bg-slate-950 border border-slate-700 rounded-lg text-xs text-white"
+              >
+                <option value="">Default active rate</option>
+                {rates.filter(r => r.isActive).map(r => (
+                  <option key={r.id} value={r.id}>{r.name}</option>
+                ))}
+              </select>
+            )}
+            {!isSuperAdmin && (
+              <button
+                type="button"
+                onClick={runVerifyQuote}
+                disabled={verifyingQuote}
+                className="px-3.5 py-2 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-lg text-slate-200 text-xs font-medium disabled:opacity-50"
+              >
+                {verifyingQuote ? 'Verifying quote...' : 'Verify live quote'}
+              </button>
+            )}
+          </div>
         </div>
         {verifyQuoteError && (
           <p role="alert" className="text-xs text-red-400 bg-red-500/10 border border-red-500/30 rounded-lg px-3 py-2">

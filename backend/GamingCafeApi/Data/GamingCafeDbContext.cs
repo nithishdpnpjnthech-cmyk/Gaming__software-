@@ -75,6 +75,10 @@ public class GamingCafeDbContext : DbContext
     public DbSet<SessionTransaction> SessionTransactions => Set<SessionTransaction>();
     public DbSet<SessionEvent> SessionEvents => Set<SessionEvent>();
     public DbSet<NotificationOutbox> NotificationOutbox => Set<NotificationOutbox>();
+    public DbSet<UserNotification> UserNotifications => Set<UserNotification>();
+    public DbSet<Branch> Branches => Set<Branch>();
+    public DbSet<CustomerWallet> CustomerWallets => Set<CustomerWallet>();
+    public DbSet<WalletTransaction> WalletTransactions => Set<WalletTransaction>();
     public DbSet<PricingQuote> PricingQuotes => Set<PricingQuote>();
     public DbSet<CashDrawerShift> CashDrawerShifts => Set<CashDrawerShift>();
     public DbSet<CashDrawerMovement> CashDrawerMovements => Set<CashDrawerMovement>();
@@ -338,6 +342,7 @@ public class GamingCafeDbContext : DbContext
             entity.ToTable("devices");
             entity.HasKey(e => e.Id);
             entity.Property(e => e.Id).HasColumnName("id");
+            entity.Property<Guid>("BranchId").HasColumnName("branch_id").HasDefaultValue(Branch.DefaultBranchId);
             entity.Property(e => e.DeviceCode).HasColumnName("device_code").HasMaxLength(50).IsRequired();
             entity.HasIndex(e => e.DeviceCode).IsUnique();
             entity.Property(e => e.DisplayName).HasColumnName("display_name").HasMaxLength(100).IsRequired();
@@ -634,6 +639,7 @@ public class GamingCafeDbContext : DbContext
             entity.ToTable("session_rates");
             entity.HasKey(e => e.Id);
             entity.Property(e => e.Id).HasColumnName("id");
+            entity.Property<Guid>("BranchId").HasColumnName("branch_id").HasDefaultValue(Branch.DefaultBranchId);
             entity.Property(e => e.Name).HasColumnName("name").HasMaxLength(100).IsRequired();
             entity.Property(e => e.Description).HasColumnName("description");
             entity.Property(e => e.HourlyRate).HasColumnName("hourly_rate").HasPrecision(10, 2);
@@ -662,6 +668,7 @@ public class GamingCafeDbContext : DbContext
             entity.Property(e => e.Name).HasColumnName("name").HasMaxLength(100).IsRequired();
             entity.Property(e => e.Description).HasColumnName("description");
             entity.Property(e => e.DurationMinutes).HasColumnName("duration_minutes");
+            entity.Property<Guid>("BranchId").HasColumnName("branch_id").HasDefaultValue(Branch.DefaultBranchId);
             entity.Property(e => e.Price).HasColumnName("price").HasPrecision(10, 2);
             entity.Property(e => e.IsActive).HasColumnName("is_active").HasDefaultValue(true);
             entity.Property(e => e.SortOrder).HasColumnName("sort_order").HasDefaultValue(0);
@@ -697,6 +704,7 @@ public class GamingCafeDbContext : DbContext
             entity.HasKey(e => e.Id);
             entity.Property(e => e.Id).HasColumnName("id");
             entity.Property(e => e.DeviceId).HasColumnName("device_id");
+            entity.Property<Guid>("BranchId").HasColumnName("branch_id").HasDefaultValue(Branch.DefaultBranchId);
             entity.Property(e => e.StationId).HasColumnName("station_id").ValueGeneratedOnAdd();
             entity.Property(e => e.CustomerId).HasColumnName("customer_id");
             entity.Property(e => e.CustomerName).HasColumnName("customer_name").HasMaxLength(100).IsRequired();
@@ -903,6 +911,7 @@ public class GamingCafeDbContext : DbContext
             entity.ToTable("customers");
             entity.HasKey(e => e.Id);
             entity.Property(e => e.Id).HasColumnName("id");
+            entity.Property<Guid>("BranchId").HasColumnName("branch_id").HasDefaultValue(Branch.DefaultBranchId);
             entity.Property(e => e.CustomerCode).HasColumnName("customer_code").HasMaxLength(50).IsRequired();
             entity.HasIndex(e => e.CustomerCode).IsUnique();
             entity.Property(e => e.Name).HasColumnName("name").HasMaxLength(100).IsRequired();
@@ -1063,6 +1072,136 @@ public class GamingCafeDbContext : DbContext
                 entity.Property(e => e.CreatedAtUtc).HasColumnType("timestamptz");
                 entity.Property(e => e.DeliveredAtUtc).HasColumnType("timestamptz");
             }
+        });
+
+        modelBuilder.Entity<Branch>(entity =>
+        {
+            entity.ToTable("branches");
+            entity.HasKey(e => e.Id);
+            entity.Property(e => e.Id).HasColumnName("id");
+            entity.Property(e => e.Code).HasColumnName("code").HasMaxLength(32).IsRequired();
+            entity.HasIndex(e => e.Code).IsUnique();
+            entity.Property(e => e.Name).HasColumnName("name").HasMaxLength(100).IsRequired();
+            entity.Property(e => e.TimeZone).HasColumnName("time_zone").HasMaxLength(64).IsRequired();
+            entity.Property(e => e.TaxPercent).HasColumnName("tax_percent").HasPrecision(5, 2);
+            entity.Property(e => e.TaxInclusive).HasColumnName("tax_inclusive");
+            entity.Property(e => e.IsActive).HasColumnName("is_active").HasDefaultValue(true);
+            entity.Property(e => e.CreatedAt).HasColumnName("created_at");
+            entity.Property(e => e.UpdatedAt).HasColumnName("updated_at");
+            if (isNpgsql)
+            {
+                entity.Property(e => e.CreatedAt).HasColumnType("timestamptz");
+                entity.Property(e => e.UpdatedAt).HasColumnType("timestamptz");
+            }
+        });
+
+        modelBuilder.Entity<UserNotification>(entity =>
+        {
+            entity.ToTable("user_notifications");
+            entity.HasKey(e => e.Id);
+            entity.Property(e => e.Id).HasColumnName("id");
+            entity.Property(e => e.RecipientUserId).HasColumnName("recipient_user_id");
+            entity.Property(e => e.SourceOutboxId).HasColumnName("source_outbox_id");
+            entity.Property(e => e.Title).HasColumnName("title").HasMaxLength(160).IsRequired();
+            entity.Property(e => e.Message).HasColumnName("message").IsRequired();
+            entity.Property(e => e.NotificationType).HasColumnName("notification_type").HasMaxLength(64).IsRequired();
+            entity.Property(e => e.EntityType).HasColumnName("entity_type").HasMaxLength(64);
+            entity.Property(e => e.EntityId).HasColumnName("entity_id");
+            entity.Property(e => e.MetadataJson).HasColumnName("metadata_json");
+            entity.Property(e => e.Status).HasColumnName("status").HasMaxLength(20).HasDefaultValue("UNREAD").IsRequired();
+            entity.Property(e => e.IsRead).HasColumnName("is_read").HasDefaultValue(false);
+            entity.Property(e => e.CreatedAtUtc).HasColumnName("created_at_utc");
+            entity.Property(e => e.ReadAtUtc).HasColumnName("read_at_utc");
+            if (isNpgsql)
+            {
+                entity.Property(e => e.CreatedAtUtc).HasColumnType("timestamptz");
+                entity.Property(e => e.ReadAtUtc).HasColumnType("timestamptz");
+            }
+
+            entity.HasOne(e => e.RecipientUser)
+                .WithMany()
+                .HasForeignKey(e => e.RecipientUserId)
+                .OnDelete(DeleteBehavior.Cascade);
+
+            entity.HasIndex(e => new { e.SourceOutboxId, e.RecipientUserId })
+                .IsUnique()
+                .HasDatabaseName("uq_user_notifications_outbox_recipient");
+            entity.HasIndex(e => new { e.RecipientUserId, e.IsRead, e.CreatedAtUtc })
+                .HasDatabaseName("idx_user_notifications_recipient_status_created");
+        });
+
+        modelBuilder.Entity<CustomerWallet>(entity =>
+        {
+            entity.ToTable("customer_wallets");
+            entity.HasKey(e => e.Id);
+            entity.Property(e => e.Id).HasColumnName("id");
+            entity.Property(e => e.CustomerId).HasColumnName("customer_id");
+            entity.HasIndex(e => e.CustomerId).IsUnique().HasDatabaseName("uq_customer_wallets_customer");
+            entity.Property(e => e.Currency).HasColumnName("currency").HasMaxLength(10).HasDefaultValue("INR").IsRequired();
+            entity.Property(e => e.Balance).HasColumnName("balance").HasPrecision(12, 2).HasDefaultValue(0.00m);
+            entity.Property(e => e.Status).HasColumnName("status").HasMaxLength(20).HasDefaultValue("ACTIVE").IsRequired();
+            entity.Property(e => e.CreatedAtUtc).HasColumnName("created_at_utc");
+            entity.Property(e => e.UpdatedAtUtc).HasColumnName("updated_at_utc");
+            entity.Property(e => e.RowVersion).HasColumnName("row_version").HasDefaultValue(1).IsConcurrencyToken();
+            if (isNpgsql)
+            {
+                entity.Property(e => e.CreatedAtUtc).HasColumnType("timestamptz");
+                entity.Property(e => e.UpdatedAtUtc).HasColumnType("timestamptz");
+            }
+
+            entity.HasOne(e => e.Customer)
+                .WithMany()
+                .HasForeignKey(e => e.CustomerId)
+                .OnDelete(DeleteBehavior.Restrict);
+        });
+
+        modelBuilder.Entity<WalletTransaction>(entity =>
+        {
+            entity.ToTable("wallet_transactions");
+            entity.HasKey(e => e.Id);
+            entity.Property(e => e.Id).HasColumnName("id");
+            entity.Property(e => e.WalletId).HasColumnName("wallet_id");
+            entity.Property(e => e.CustomerId).HasColumnName("customer_id");
+            entity.Property(e => e.TransactionType).HasColumnName("transaction_type").HasMaxLength(24).IsRequired();
+            entity.Property(e => e.Amount).HasColumnName("amount").HasPrecision(12, 2);
+            entity.Property(e => e.BalanceBefore).HasColumnName("balance_before").HasPrecision(12, 2);
+            entity.Property(e => e.BalanceAfter).HasColumnName("balance_after").HasPrecision(12, 2);
+            entity.Property(e => e.Currency).HasColumnName("currency").HasMaxLength(10).HasDefaultValue("INR").IsRequired();
+            entity.Property(e => e.PaymentMethod).HasColumnName("payment_method").HasMaxLength(20).HasDefaultValue("WALLET").IsRequired();
+            entity.Property(e => e.ReferenceCode).HasColumnName("reference_code").HasMaxLength(100);
+            entity.Property(e => e.Reason).HasColumnName("reason").HasMaxLength(300);
+            entity.Property(e => e.IdempotencyKey).HasColumnName("idempotency_key").HasMaxLength(120).IsRequired();
+            entity.Property(e => e.InvoiceId).HasColumnName("invoice_id");
+            entity.Property(e => e.SessionId).HasColumnName("session_id");
+            entity.Property(e => e.SessionPaymentId).HasColumnName("session_payment_id");
+            entity.Property(e => e.RelatedWalletTransactionId).HasColumnName("related_wallet_transaction_id");
+            entity.Property(e => e.RecordedByUserId).HasColumnName("recorded_by_user_id");
+            entity.Property(e => e.CreatedAtUtc).HasColumnName("created_at_utc");
+            if (isNpgsql)
+            {
+                entity.Property(e => e.CreatedAtUtc).HasColumnType("timestamptz");
+            }
+
+            entity.HasOne(e => e.Wallet)
+                .WithMany(w => w.Transactions)
+                .HasForeignKey(e => e.WalletId)
+                .OnDelete(DeleteBehavior.Restrict);
+
+            entity.HasOne(e => e.Customer)
+                .WithMany()
+                .HasForeignKey(e => e.CustomerId)
+                .OnDelete(DeleteBehavior.Restrict);
+
+            entity.HasOne(e => e.RecordedByUser)
+                .WithMany()
+                .HasForeignKey(e => e.RecordedByUserId)
+                .OnDelete(DeleteBehavior.SetNull);
+
+            entity.HasIndex(e => new { e.WalletId, e.IdempotencyKey })
+                .IsUnique()
+                .HasDatabaseName("uq_wallet_transactions_wallet_idempotency");
+            entity.HasIndex(e => new { e.WalletId, e.CreatedAtUtc })
+                .HasDatabaseName("idx_wallet_transactions_wallet_created");
         });
     }
 }

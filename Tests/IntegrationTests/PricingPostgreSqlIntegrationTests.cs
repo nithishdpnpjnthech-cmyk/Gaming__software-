@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Net;
 using System.Net.Http.Headers;
@@ -179,6 +180,84 @@ public class PricingPostgreSqlIntegrationTests : IClassFixture<WebApplicationFac
             db.ChangeTracker.Clear();
             db.SystemSettings.RemoveRange(await db.SystemSettings.Where(s => keys.Contains(s.SettingKey)).ToListAsync());
             db.SystemSettings.AddRange(saved);
+            await db.SaveChangesAsync();
+        }
+    }
+
+    [Fact]
+    public async Task Tasks8To14_PricingAdminPoliciesAuditReportsAndK04Rbac_PersistAndVerifyOverHttp()
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+        var jwt = scope.ServiceProvider.GetRequiredService<IJwtTokenService>();
+        var actor = await IntegrationTestUser.CreateAsync(db);
+        var client = _factory.CreateClient();
+
+        var keys = new[] { "max_pending_devices", BillingSettingKeys.TaxPercent, BillingSettingKeys.TaxMethod };
+        var savedSettings = await db.SystemSettings.AsNoTracking().Where(s => keys.Contains(s.SettingKey)).ToListAsync();
+        try
+        {
+            // STAFF blocked by K04 RBAC on Pricing, Audit, Reports Summary/CSV, and Settings PUT
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", jwt.GenerateUserToken(actor, ["STAFF"], []));
+            (await client.GetAsync("/api/pricing/rates")).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+            (await client.GetAsync("/api/devices/logs/audit")).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+            (await client.GetAsync("/api/reports/summary?range=week")).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+            (await client.GetAsync("/api/reports/export/sessions.csv")).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+            (await client.PutAsJsonAsync("/api/settings/max_pending_devices", "30")).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+
+            // ADMIN blocked on global settings PUT, permitted on Pricing, Audit, and Reports
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", jwt.GenerateUserToken(actor, ["ADMIN"], []));
+            (await client.PutAsJsonAsync("/api/settings/max_pending_devices", "30")).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+
+            var rateName = $"VIP-{Guid.NewGuid():N}"[..16];
+            var createRateResp = await client.PostAsJsonAsync("/api/pricing/rates", new SaveSessionRateRequest(
+                rateName, "Integration tier", 180m, 200m, null, null, null, 50m, true, false));
+            createRateResp.StatusCode.Should().Be(HttpStatusCode.OK);
+            var createdRate = (await createRateResp.Content.ReadFromJsonAsync<SessionRateDto>())!;
+            createdRate.HourlyRate.Should().Be(180m);
+
+            // SUPER_ADMIN updates persisted policy + tax rules, then live calculate-price uses selected rateId + persisted tax
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", jwt.GenerateUserToken(actor, ["SUPER_ADMIN"], []));
+            (await client.PutAsJsonAsync("/api/settings/max_pending_devices", "35")).StatusCode.Should().Be(HttpStatusCode.OK);
+            (await client.PutAsJsonAsync($"/api/settings/{BillingSettingKeys.TaxPercent}", "10")).StatusCode.Should().Be(HttpStatusCode.OK);
+            (await client.PutAsJsonAsync($"/api/settings/{BillingSettingKeys.TaxMethod}", "\"EXCLUSIVE\"")).StatusCode.Should().Be(HttpStatusCode.OK);
+
+            var quoteResp = await client.GetAsync($"/api/sessions/calculate-price?pricingType=HOURLY&durationMinutes=60&rateId={createdRate.Id}");
+            quoteResp.StatusCode.Should().Be(HttpStatusCode.OK);
+            var quote = await quoteResp.Content.ReadFromJsonAsync<PriceCalculationResultDto>();
+            quote!.RateId.Should().Be(createdRate.Id);
+            quote.AppliedRateName.Should().Be(rateName);
+            quote.TaxMethod.Should().Be("EXCLUSIVE");
+
+            // Disable rate -> PricingEngine rejects unavailable rate
+            var disableResp = await client.PutAsJsonAsync($"/api/pricing/rates/{createdRate.Id}", new SaveSessionRateRequest(
+                rateName, "Integration tier", 180m, 200m, null, null, null, 50m, false, false));
+            disableResp.StatusCode.Should().Be(HttpStatusCode.OK);
+            (await client.GetAsync($"/api/sessions/calculate-price?pricingType=HOURLY&durationMinutes=60&rateId={createdRate.Id}"))
+                .StatusCode.Should().Be(HttpStatusCode.Conflict);
+
+            // Audit log filtering returns persisted pricing & setting audit entries
+            var auditRows = await client.GetFromJsonAsync<List<JsonElement>>($"/api/devices/logs/audit?targetType=SessionRate&search={Uri.EscapeDataString(rateName)}&limit=20");
+            auditRows.Should().NotBeEmpty();
+
+            var settingAudit = await client.GetFromJsonAsync<List<JsonElement>>("/api/devices/logs/audit?targetType=SystemSetting&search=max_pending_devices&limit=20");
+            settingAudit.Should().NotBeEmpty();
+
+            // M04 reports summary, notifications, and CSV export
+            var summaryResp = await client.GetAsync("/api/reports/summary?range=week");
+            summaryResp.StatusCode.Should().Be(HttpStatusCode.OK);
+            var summary = await summaryResp.Content.ReadFromJsonAsync<JsonElement>();
+            summary.GetProperty("invoicedTotal").GetDecimal().Should().BeGreaterThanOrEqualTo(0m);
+            summary.GetProperty("activeStaffCount").GetInt32().Should().BeGreaterThanOrEqualTo(1);
+
+            (await client.GetAsync("/api/reports/notifications?limit=20")).StatusCode.Should().Be(HttpStatusCode.OK);
+            (await client.GetAsync("/api/reports/export/sessions.csv?days=7")).StatusCode.Should().Be(HttpStatusCode.OK);
+        }
+        finally
+        {
+            db.ChangeTracker.Clear();
+            db.SystemSettings.RemoveRange(await db.SystemSettings.Where(s => keys.Contains(s.SettingKey)).ToListAsync());
+            db.SystemSettings.AddRange(savedSettings);
             await db.SaveChangesAsync();
         }
     }

@@ -182,6 +182,7 @@ export interface SessionRate {
   peakRate?: number | null;
   peakStartHour?: number | null;
   peakEndHour?: number | null;
+  minimumCharge?: number | null;
   isActive: boolean;
   isDefault: boolean;
 }

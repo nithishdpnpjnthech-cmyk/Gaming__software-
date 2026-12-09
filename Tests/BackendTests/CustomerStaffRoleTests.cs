@@ -7,13 +7,16 @@ using System.Threading.Tasks;
 using FluentAssertions;
 using GamingCafe.Api.Controllers;
 using GamingCafe.Api.Data;
+using GamingCafe.Api.Interfaces;
 using GamingCafe.Api.Models;
 using GamingCafe.Api.Models.DTOs;
+using GamingCafe.Api.Repositories;
 using GamingCafe.Api.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 using Xunit;
 
 namespace GamingCafe.Api.Tests;
@@ -131,6 +134,58 @@ public class CustomerStaffRoleTests
         (badRole as BadRequestObjectResult).Should().NotBeNull();
 
         (await db.AuditLogs.CountAsync(a => a.Action == "USER_CREATED" || a.Action == "USER_UPDATED")).Should().BeGreaterThanOrEqualTo(2);
+    }
+
+    [Fact]
+    public async Task SystemSettings_DeviceLogs_And_Reports_EnforcePoliciesAuditAndK04Rbac()
+    {
+        using var db = CreateDb();
+        var actor = new User { Id = Guid.NewGuid(), Username = "owner", PasswordHash = "hash", IsActive = true };
+        db.Users.Add(actor);
+        db.AuditLogs.AddRange(
+            new AuditLog { UserId = actor.Id, Action = "SESSION_RATE_CREATED", TargetType = "SessionRate", Details = "{\"Name\":\"VIP\"}", OccurredAt = DateTime.UtcNow.AddMinutes(-2) },
+            new AuditLog { UserId = actor.Id, Action = "CUSTOMER_CREATED", TargetType = "Customer", Details = "{\"Name\":\"Alice\"}", OccurredAt = DateTime.UtcNow.AddMinutes(-1) });
+        await db.SaveChangesAsync();
+
+        var settingsRepo = new SystemSettingsRepository(db);
+        var taxConfig = new TaxConfigurationProvider(settingsRepo);
+        var logRepo = new LogRepository(db);
+        var services = new ServiceCollection().AddSingleton<ILogRepository>(logRepo).BuildServiceProvider();
+
+        var settingsCtrl = new SystemSettingsController(settingsRepo, taxConfig)
+        {
+            ControllerContext = new ControllerContext
+            {
+                HttpContext = new DefaultHttpContext
+                {
+                    RequestServices = services,
+                    User = new ClaimsPrincipal(new ClaimsIdentity([
+                        new Claim(ClaimTypes.NameIdentifier, actor.Id.ToString()),
+                        new Claim(ClaimTypes.Role, "SUPER_ADMIN")
+                    ], "Test"))
+                }
+            }
+        };
+
+        (await settingsCtrl.SetSetting("max_pending_devices", "0")).Should().BeOfType<BadRequestObjectResult>();
+        (await settingsCtrl.SetSetting("max_pending_devices", "40")).Should().BeOfType<OkObjectResult>();
+
+        var logsCtrl = new DeviceLogsController(logRepo);
+        (await logsCtrl.GetAuditLogs(limit: 500)).Should().BeOfType<BadRequestObjectResult>();
+        var filtered = await logsCtrl.GetAuditLogs(limit: 10, offset: 0, targetType: "SystemSetting", search: "max_pending_devices");
+        var ok = filtered.Should().BeOfType<OkObjectResult>().Subject;
+        var rows = System.Text.Json.JsonDocument.Parse(System.Text.Json.JsonSerializer.Serialize(ok.Value!)).RootElement;
+        rows.GetArrayLength().Should().Be(1);
+        rows[0].GetProperty("Action").GetString().Should().Be("SYSTEM_SETTING_UPDATED");
+
+        typeof(ReportsController).GetMethod(nameof(ReportsController.GetSummary))!
+            .GetCustomAttributes(typeof(AuthorizeAttribute), true)
+            .Cast<AuthorizeAttribute>()
+            .Should().ContainSingle(a => a.Roles == "SUPER_ADMIN,ADMIN");
+        typeof(ReportsController).GetMethod(nameof(ReportsController.ExportSessionsCsv))!
+            .GetCustomAttributes(typeof(AuthorizeAttribute), true)
+            .Cast<AuthorizeAttribute>()
+            .Should().ContainSingle(a => a.Roles == "SUPER_ADMIN,ADMIN");
     }
 }
 

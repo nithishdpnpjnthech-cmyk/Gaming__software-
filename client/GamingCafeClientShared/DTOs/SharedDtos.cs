@@ -182,6 +182,7 @@ public class CreateQuoteRequestDto
 {
     public string PricingType { get; set; } = string.Empty; // HOURLY, PACKAGE
     public int DurationMinutes { get; set; }
+    public Guid? RateId { get; set; }
     public Guid? PackageId { get; set; }
     public decimal DiscountAmount { get; set; }
     public Guid? CustomerId { get; set; }

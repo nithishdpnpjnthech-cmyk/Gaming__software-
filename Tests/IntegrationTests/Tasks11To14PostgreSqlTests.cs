@@ -1,0 +1,238 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Net;
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Text.Json;
+using System.Threading.Tasks;
+using FluentAssertions;
+using GamingCafe.Api.Authentication;
+using GamingCafe.Api.Data;
+using GamingCafe.Api.Models;
+using GamingCafe.Api.Repositories;
+using GamingCafe.Api.Services;
+using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Xunit;
+
+namespace GamingCafe.IntegrationTests;
+
+[Collection("Global billing settings")]
+public class Tasks11To14PostgreSqlTests : IClassFixture<WebApplicationFactory<Program>>
+{
+    private readonly WebApplicationFactory<Program> _factory;
+    public Tasks11To14PostgreSqlTests(WebApplicationFactory<Program> factory) => _factory = factory;
+
+    private static HttpClient ClientFor(WebApplicationFactory<Program> factory, IJwtTokenService jwt, User user, params string[] roles)
+    {
+        var client = factory.CreateClient();
+        var token = jwt.GenerateUserToken(user, roles, Array.Empty<string>());
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        return client;
+    }
+
+    [Fact]
+    public async Task Task11_PostgreSql_NotificationsPersistPerUser_WithStrictIsolation()
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+        var jwt = scope.ServiceProvider.GetRequiredService<IJwtTokenService>();
+        db.Database.IsNpgsql().Should().BeTrue();
+
+        var adminRole = await db.Roles.FirstAsync(r => r.Code == "ADMIN");
+        var userA = await IntegrationTestUser.CreateAsync(db);
+        var userB = await IntegrationTestUser.CreateAsync(db);
+        db.UserRoles.AddRange(
+            new UserRole { UserId = userA.Id, RoleId = adminRole.Id },
+            new UserRole { UserId = userB.Id, RoleId = adminRole.Id });
+
+        var outbox = new NotificationOutbox
+        {
+            Id = Guid.NewGuid(),
+            EventType = "PAYMENT_CONFIRMED",
+            TargetGroup = "AdminDashboard",
+            MethodName = "PaymentConfirmed",
+            PayloadJson = "{\"amount\":225.00}",
+            Status = "DELIVERED",
+            CreatedAtUtc = DateTime.UtcNow,
+            DeliveredAtUtc = DateTime.UtcNow
+        };
+        db.NotificationOutbox.Add(outbox);
+        await db.SaveChangesAsync();
+
+        var clientA = ClientFor(_factory, jwt, userA, "ADMIN");
+        var clientB = ClientFor(_factory, jwt, userB, "ADMIN");
+
+        var listA = await clientA.GetFromJsonAsync<JsonElement>("/api/notifications?status=UNREAD");
+        listA.GetProperty("unreadCount").GetInt32().Should().BeGreaterThanOrEqualTo(1);
+        var notifA = listA.GetProperty("items").EnumerateArray().First(i => i.GetProperty("sourceOutboxId").GetGuid() == outbox.Id);
+        var notifAId = notifA.GetProperty("id").GetGuid();
+
+        // User B cannot mark User A's notification read
+        var crossRead = await clientB.PostAsync($"/api/notifications/{notifAId}/read", null);
+        crossRead.StatusCode.Should().Be(HttpStatusCode.NotFound);
+
+        // User A marks own item read -> persists across fresh requests while User B retains their unread copy
+        var markA = await clientA.PostAsync($"/api/notifications/{notifAId}/read", null);
+        markA.StatusCode.Should().Be(HttpStatusCode.OK);
+        var markedBody = await markA.Content.ReadFromJsonAsync<JsonElement>();
+        markedBody.GetProperty("isRead").GetBoolean().Should().BeTrue();
+        markedBody.GetProperty("status").GetString().Should().Be("READ");
+
+        var listB = await clientB.GetFromJsonAsync<JsonElement>("/api/notifications?status=UNREAD");
+        listB.GetProperty("items").EnumerateArray().Any(i => i.GetProperty("sourceOutboxId").GetGuid() == outbox.Id).Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task Task12And13_PostgreSql_ReportsReconcileBranchesAndInventory_AndRbacMatrixEnforced()
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+        var jwt = scope.ServiceProvider.GetRequiredService<IJwtTokenService>();
+
+        var adminRole = await db.Roles.FirstAsync(r => r.Code == "ADMIN");
+        var staffRole = await db.Roles.FirstAsync(r => r.Code == "STAFF");
+        var adminUser = await IntegrationTestUser.CreateAsync(db);
+        var staffUser = await IntegrationTestUser.CreateAsync(db);
+        db.UserRoles.AddRange(
+            new UserRole { UserId = adminUser.Id, RoleId = adminRole.Id },
+            new UserRole { UserId = staffUser.Id, RoleId = staffRole.Id });
+
+        var cat = new PosCategory { Id = Guid.NewGuid(), Name = $"Cat-{Guid.NewGuid():N}"[..16], IsActive = true };
+        var prod = new PosProduct { Id = Guid.NewGuid(), CategoryId = cat.Id, Name = "Water Bottle", SellingPrice = 30m, StockQuantity = 10, IsAvailable = true };
+        db.PosCategories.Add(cat);
+        db.PosProducts.Add(prod);
+        db.PosStockMovements.Add(new PosStockMovement { Id = Guid.NewGuid(), ProductId = prod.Id, MovementType = "RESTOCK", QuantityDelta = 10, Reason = "PG integration seed", RecordedByUserId = adminUser.Id });
+        await db.SaveChangesAsync();
+
+        var unauth = _factory.CreateClient();
+        (await unauth.GetAsync("/api/notifications")).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        (await unauth.GetAsync("/api/reports/inventory")).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+
+        var staffClient = ClientFor(_factory, jwt, staffUser, "STAFF");
+        (await staffClient.GetAsync("/api/reports/summary")).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        (await staffClient.GetAsync("/api/reports/branches")).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        (await staffClient.GetAsync("/api/reports/inventory")).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        (await staffClient.GetAsync("/api/reports/notifications")).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        (await staffClient.GetAsync("/api/roles/matrix")).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        (await staffClient.GetAsync("/api/devices/logs/audit")).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        (await staffClient.PostAsJsonAsync($"/api/customers/{Guid.NewGuid()}/wallet/top-ups", new { amount = 100m, idempotencyKey = "k" })).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        (await staffClient.PostAsJsonAsync($"/api/billing/invoices/{Guid.NewGuid()}/wallet-refunds", new { amount = 10m, idempotencyKey = "k", reason = "test" })).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+
+        var adminClient = ClientFor(_factory, jwt, adminUser, "ADMIN");
+        var branches = await adminClient.GetFromJsonAsync<JsonElement>("/api/reports/branches");
+        branches.GetArrayLength().Should().BeGreaterThanOrEqualTo(1);
+
+        var invRes = await adminClient.GetFromJsonAsync<JsonElement>("/api/reports/inventory");
+        invRes.GetProperty("summary").GetProperty("costValuationAvailable").GetBoolean().Should().BeFalse();
+        invRes.GetProperty("summary").GetProperty("stockRetailValue").GetDecimal().Should().BeGreaterThanOrEqualTo(300m);
+        invRes.GetProperty("movements").EnumerateArray().Any(m => m.GetProperty("productName").GetString() == "Water Bottle").Should().BeTrue();
+
+        var invCsv = await adminClient.GetAsync("/api/reports/export/inventory.csv");
+        invCsv.StatusCode.Should().Be(HttpStatusCode.OK);
+        (await invCsv.Content.ReadAsStringAsync()).Should().Contain("Water Bottle");
+
+        var matrix = await adminClient.GetFromJsonAsync<JsonElement>("/api/roles/matrix");
+        matrix.GetArrayLength().Should().BeGreaterThanOrEqualTo(11);
+    }
+
+    [Fact]
+    public async Task Task14_PostgreSql_WalletTopUp_ConcurrentDebitSerializable_AndRefundLifecycle()
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+        var jwt = scope.ServiceProvider.GetRequiredService<IJwtTokenService>();
+
+        var adminRole = await db.Roles.FirstAsync(r => r.Code == "ADMIN");
+        var staffRole = await db.Roles.FirstAsync(r => r.Code == "STAFF");
+        var adminUser = await IntegrationTestUser.CreateAsync(db);
+        var staffUser = await IntegrationTestUser.CreateAsync(db);
+        db.UserRoles.AddRange(
+            new UserRole { UserId = adminUser.Id, RoleId = adminRole.Id },
+            new UserRole { UserId = staffUser.Id, RoleId = staffRole.Id });
+
+        var customer = new Customer
+        {
+            Id = Guid.NewGuid(),
+            CustomerCode = $"PGW-{Guid.NewGuid():N}"[..12],
+            Name = "PG Wallet Player",
+            IsActive = true
+        };
+        var device = new Device { Id = Guid.NewGuid(), DeviceCode = $"PCW-{Guid.NewGuid():N}"[..10], DisplayName = "Wallet Rig", RegistrationStatus = "APPROVED" };
+        db.Customers.Add(customer);
+        db.Devices.Add(device);
+
+        var session = new GamingSession
+        {
+            Id = Guid.NewGuid(),
+            DeviceId = device.Id,
+            CustomerId = customer.Id,
+            CustomerName = customer.Name,
+            SessionStatus = "ACTIVE",
+            PricingType = "HOURLY",
+            AppliedRateName = "Standard",
+            AppliedHourlyRate = 180m,
+            AllocatedDurationMinutes = 60,
+            StartTimeUtc = DateTime.UtcNow,
+            EndTimeUtc = DateTime.UtcNow.AddMinutes(60),
+            TotalAmount = 180m,
+            PaymentStatus = "PENDING"
+        };
+        var invoice = new SessionInvoice
+        {
+            Id = Guid.NewGuid(),
+            SessionId = session.Id,
+            InvoiceNumber = $"INV-PGW-{Guid.NewGuid():N}"[..16],
+            Subtotal = 180m,
+            TotalAmount = 180m,
+            Currency = "INR",
+            InvoiceStatus = "ISSUED"
+        };
+        db.GamingSessions.Add(session);
+        db.SessionInvoices.Add(invoice);
+        await db.SaveChangesAsync();
+
+        var adminClient = ClientFor(_factory, jwt, adminUser, "ADMIN");
+        var staffClient = ClientFor(_factory, jwt, staffUser, "STAFF");
+
+        // 1. Provision & Cash top-up INR 200
+        (await adminClient.PostAsJsonAsync($"/api/customers/{customer.Id}/wallet", new { currency = "INR" })).StatusCode.Should().Be(HttpStatusCode.OK);
+        var topUpRes = await adminClient.PostAsJsonAsync($"/api/customers/{customer.Id}/wallet/top-ups", new
+        {
+            amount = 200m,
+            idempotencyKey = $"pg-topup-{Guid.NewGuid():N}",
+            reference = "PG-RCPT-1",
+            reason = "PG wallet test top-up"
+        });
+        topUpRes.StatusCode.Should().Be(HttpStatusCode.OK);
+        (await topUpRes.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("wallet").GetProperty("balance").GetDecimal().Should().Be(200m);
+
+        // 2. Two concurrent HTTP wallet debits of 180m with DISTINCT keys: exactly ONE succeeds, ONE fails (no overspend / double pay)
+        var t1 = staffClient.PostAsJsonAsync($"/api/billing/invoices/{invoice.Id}/wallet-debits", new { amount = 180m, idempotencyKey = $"pg-d1-{Guid.NewGuid():N}", allowPartial = false });
+        var t2 = staffClient.PostAsJsonAsync($"/api/billing/invoices/{invoice.Id}/wallet-debits", new { amount = 180m, idempotencyKey = $"pg-d2-{Guid.NewGuid():N}", allowPartial = false });
+        var responses = await Task.WhenAll(t1, t2);
+        responses.Count(r => r.StatusCode == HttpStatusCode.OK).Should().Be(1);
+        responses.Count(r => r.StatusCode == HttpStatusCode.Conflict).Should().Be(1);
+
+        var afterDebitWallet = await staffClient.GetFromJsonAsync<JsonElement>($"/api/customers/{customer.Id}/wallet");
+        afterDebitWallet.GetProperty("balance").GetDecimal().Should().Be(20m);
+
+        // 3. Refund 180m back to wallet (ADMIN+) -> balance becomes 200m
+        var refundRes = await adminClient.PostAsJsonAsync($"/api/billing/invoices/{invoice.Id}/wallet-refunds", new
+        {
+            amount = 180m,
+            idempotencyKey = $"pg-ref-{Guid.NewGuid():N}",
+            reason = "PG wallet refund verification"
+        });
+        refundRes.StatusCode.Should().Be(HttpStatusCode.OK);
+        var refundJson = await refundRes.Content.ReadFromJsonAsync<JsonElement>();
+        refundJson.GetProperty("wallet").GetProperty("balance").GetDecimal().Should().Be(200m);
+        refundJson.GetProperty("invoiceStatus").GetString().Should().Be("REFUNDED");
+
+        var ledger = await staffClient.GetFromJsonAsync<JsonElement>($"/api/customers/{customer.Id}/wallet/transactions");
+        ledger.GetProperty("totalCount").GetInt32().Should().Be(3); // TOP_UP, DEBIT, REFUND
+    }
+}
+
