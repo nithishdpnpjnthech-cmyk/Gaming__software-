@@ -472,7 +472,7 @@ public class SessionPricingAndLifecycleTests
         transactions.Should().HaveCount(2);
 
         var initialTx = transactions[0];
-        initialTx.TransactionType.Should().Be("ADJUSTMENT");
+        initialTx.TransactionType.Should().Be("INITIAL_PAYMENT"); // M02: settlements are typed as payments; ADJUSTMENT now means a correction of one
         initialTx.Amount.Should().BePositive();
         initialTx.IdempotencyKey.Should().NotBeNullOrWhiteSpace();
 
@@ -568,7 +568,7 @@ public class SessionPricingAndLifecycleTests
         payments.Should().BeEmpty();
         var p1 = await new BillingService(db).ConfirmCashAsync(inv1.Id, inv1.TotalAmount, "initial-cash", adminId, default);
         p1.InvoiceId.Should().Be(inv1.Id);
-        p1.PaymentType.Should().Be("ADJUSTMENT");
+        p1.PaymentType.Should().Be("INITIAL_PAYMENT");
         p1.Amount.Should().Be(session.TotalAmount);
         p1.PaymentStatus.Should().Be("PAID");
         p1.IdempotencyKey.Should().NotBeNullOrWhiteSpace();

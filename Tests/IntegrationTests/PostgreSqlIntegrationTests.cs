@@ -964,7 +964,7 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
         // 6. Verify compatibility VIEW session_transactions reads from session_payments!
         var txRows = await sessionRepo.GetTransactionsForSessionAsync(sessionDto.Id);
         txRows.Should().ContainSingle(); // Extension approval does not record a payment.
-        txRows[0].TransactionType.Should().Be("ADJUSTMENT");
+        txRows[0].TransactionType.Should().Be("INITIAL_PAYMENT");
         (await NetPaymentsAsync()).Should().Be(initialNet + sessionDto.TotalAmount);
 
         // Confirm an actual manual-cash record explicitly; replay the same key without a second ledger entry.

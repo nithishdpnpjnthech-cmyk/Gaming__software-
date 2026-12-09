@@ -1300,7 +1300,8 @@ public interface IPricingEngine
         Guid? packageId = null,
         decimal discountAmount = 0,
         DateTime? calculationTimeUtc = null,
-        CancellationToken ct = default);
+        CancellationToken ct = default,
+        Guid? rateId = null);
 
     /// <summary>Prices an extension from the session's immutable snapshot, never from current settings.</summary>
     Task<PriceCalculationResultDto> CalculateExtensionPriceAsync(
@@ -1537,7 +1538,7 @@ public interface IGamingSessionService
     Task<List<SessionPackageDto>> GetPackagesAsync(CancellationToken ct = default);
     Task<List<SessionRateDto>> GetRatesAsync(CancellationToken ct = default);
     Task<List<SessionEventDto>> GetSessionEventsAsync(Guid sessionId, CancellationToken ct = default);
-    Task<PriceCalculationResultDto> CalculatePriceAsync(string pricingType, int durationMinutes, Guid? packageId = null, decimal discount = 0, CancellationToken ct = default);
+    Task<PriceCalculationResultDto> CalculatePriceAsync(string pricingType, int durationMinutes, Guid? packageId = null, decimal discount = 0, CancellationToken ct = default, Guid? rateId = null);
     Task<PriceCalculationResultDto> CreateQuoteAsync(CreateQuoteRequestDto request, Guid adminUserId, CancellationToken ct = default);
     Task<PriceCalculationResultDto?> GetQuoteAsync(Guid quoteId, CancellationToken ct = default);
 
@@ -1561,7 +1562,6 @@ public class GamingSessionService : IGamingSessionService
     private ITaxConfigurationProvider _taxConfig => _taxConfigProvider
         ?? throw new InvalidOperationException("Binding quotes are not available: no tax configuration provider is registered.");
     private readonly SessionPostCommitActions _postCommit;
-    private readonly IConfiguration? _configuration;
 
     public GamingSessionService(
         ISessionRepository sessionRepo,
@@ -1582,7 +1582,6 @@ public class GamingSessionService : IGamingSessionService
         _hubContext = hubContext;
         _logger = logger;
         _postCommit = postCommit ?? new SessionPostCommitActions();
-        _configuration = configuration;
     }
 
     public async Task<GamingSessionDto> StartSessionAsync(StartSessionRequestDto request, Guid adminUserId, CancellationToken ct = default)
@@ -2455,7 +2454,6 @@ public class GamingSessionService : IGamingSessionService
             PeakStartHour = r.PeakStartHour,
             PeakEndHour = r.PeakEndHour,
             IsActive = r.IsActive,
-            Description = r.Description,
             IsDefault = r.IsDefault,
             MinimumCharge = r.MinimumCharge
         }).ToList();

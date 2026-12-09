@@ -1,0 +1,54 @@
+﻿pay0 GamingCafe.Api.Tests total=213 passed=209 failed=4 notExecuted=0
+pay4 GamingCafe.Api.Tests total=230 passed=226 failed=4 notExecuted=0
+  FAILED GamingCafe.Api.Tests.JwtAndAuthTests.AcknowledgeCommand_EnforcesWakeScheduledAndDistinctFailureRejectedUnsupportedRules
+  FAILED GamingCafe.Api.Tests.SessionPricingAndLifecycleTests.StartSession_ValidatesSignedQuoteAndRejectsTamperedExpiredOrChangedRates
+  FAILED GamingCafe.Api.Tests.SessionPricingAndLifecycleTests.RemoteCommandsAndAcknowledgements_DoNotAlterActiveOrPausedSessionTimers
+  FAILED GamingCafe.Api.Tests.SessionPricingAndLifecycleTests.PricingEngine_SelectsRequestedRateAndIncludesSignedQuoteMetadata
+pay0 GamingCafe.IntegrationTests total=190 passed=145 failed=22 notExecuted=0
+pay4 GamingCafe.IntegrationTests total=200 passed=160 failed=17 notExecuted=0
+  FAILED GamingCafe.IntegrationTests.PackagedMigrationTests.ExtensionCrossingExpiry_UsesLifecycleServicesAndPreservesPaidLedger
+  FAILED GamingCafe.IntegrationTests.DeviceFlowHttpTests.Ack_HttpPublishesAcceptedTransitionOnly_AndLegacyAcknowledgedCannotComplete
+  FAILED GamingCafe.IntegrationTests.K01DeviceLifecycleTests.RegistrationHeartbeatTimeoutAndRevocationUsePersistedState
+  FAILED GamingCafe.IntegrationTests.DeviceFlowHttpTests.CommandDeadline_ExpiresWithoutAcceptingLateSuccess(received: True)
+  FAILED GamingCafe.IntegrationTests.DeviceFlowHttpTests.AgentReceipt_IsDurableAndIdempotentAcrossReconnectWithoutCompletingCommand(status: "FAILED", error: "Agent execution failed")
+  FAILED GamingCafe.IntegrationTests.DeviceFlowHttpTests.CommandDeadline_ExpiresWithoutAcceptingLateSuccess(received: False)
+  FAILED GamingCafe.IntegrationTests.PackagedMigrationTests.Upgrade_RefusesAnIncompleteExistingStationStage
+  FAILED GamingCafe.IntegrationTests.PostgreSqlIntegrationTests.PostgreSql_NetworkTypes_SessionLifecycle_InvoicePayment_And_TransactionRollback
+  FAILED GamingCafe.IntegrationTests.DeviceFlowHttpTests.Tasks11To20_EnforcesRoleMatrixErrorsPowerSessionIsolationAndK03R01Lifecycle
+  FAILED GamingCafe.IntegrationTests.StationMigrationTests.LegacyAndStationStart_UseSameRoute_AndAdminCanReviewAndAssign
+  FAILED GamingCafe.IntegrationTests.DeviceFlowHttpTests.ConnectedAgent_CommandRunsRealSignalRHandlerAndPersistsOutcome(commandType: "SHUTDOWN", scenario: 1)
+  FAILED GamingCafe.IntegrationTests.DeviceFlowHttpTests.AgentReceipt_IsDurableAndIdempotentAcrossReconnectWithoutCompletingCommand(status: "SUCCEEDED", error: null)
+  FAILED GamingCafe.IntegrationTests.K01LayoutTests.AssignmentsAreUniquePersistedMovableAndRevocationAware
+  FAILED GamingCafe.IntegrationTests.ObservedLockRecoveryTests.RetryExhaustion_MaintenancePreservation_AndRealAgentWorkerRecoveryWorkEndToEnd
+  FAILED GamingCafe.IntegrationTests.DeviceFlowHttpTests.ConnectedAgent_CommandRunsRealSignalRHandlerAndPersistsOutcome(commandType: "LOCK", scenario: 1)
+  FAILED GamingCafe.IntegrationTests.DeviceFlowHttpTests.Task25_FailingCommandEndToEndAcceptance_AgentExecutorJournalToPostgresAndDistinctTerminalStatuses
+  FAILED GamingCafe.IntegrationTests.SessionManagerHttpTests.PricingQuoteToSessionStartAndPartialThenFullCashInvoiceWorkflow_PersistsAndValidatesOverHttp
+--- M02 unit tests (pay4)
+  Passed CafeDay_IsTheLocalDayInIndia
+  Passed InvoiceStatus_FollowsTheLedger(settled: 40, refunded: 0, expected: "PARTIALLY_PAID")
+  Passed InvoiceStatus_FollowsTheLedger(settled: 0, refunded: 0, expected: "ISSUED")
+  Passed SessionStatus_CombinesItsInvoices(invoices: ["REFUNDED"], expected: "REFUNDED")
+  Passed SessionStatus_CombinesItsInvoices(invoices: ["PAID", "ISSUED"], expected: "PARTIALLY_PAID")
+  Passed Service_RecordsUpiAndCardOnlyWithAReference_ReplaysRetries_AndRejectsAReusedKey
+  Passed SessionStatus_CombinesItsInvoices(invoices: ["CANCELLED", "ISSUED"], expected: "PENDING")
+  Passed InvoiceStatus_FollowsTheLedger(settled: 100, refunded: 30, expected: "PAID")
+  Passed SessionStatus_CombinesItsInvoices(invoices: ["REFUNDED", "ISSUED"], expected: "PENDING")
+  Passed SessionStatus_CombinesItsInvoices(invoices: ["PARTIALLY_PAID", "PAID"], expected: "PARTIALLY_PAID")
+  Passed Balance_CountsPaymentsVoidsAndCorrections_RefundsDoNotReopenTheBalance_LegacyDiscountsReduceWhatIsDue
+  Passed SessionStatus_CombinesItsInvoices(invoices: ["REFUNDED", "PAID"], expected: "PAID")
+  Passed InvoiceStatus_FollowsTheLedger(settled: 100, refunded: 100, expected: "REFUNDED")
+  Passed SessionStatus_CombinesItsInvoices(invoices: ["PAID"], expected: "PAID")
+  Passed InvoiceStatus_FollowsTheLedger(settled: 100, refunded: 0, expected: "PAID")
+  Passed Fingerprint_IsStable_AndChangesWithEveryPayloadField
+  Passed Service_RefundVoidAndAdjust_ActOnOnePayment_AndRespectWhatIsLeft
+--- M02 integration tests (pay4)
+  Passed M02PaymentRecordingTests.ConcurrentRequests_NeverDuplicateOrOverpay
+  Passed M02PaymentReconciliationTests.DayEnd_ReportsADiscrepancy_WhenCountedCashDiffers
+  Passed M02PaymentReconciliationTests.DayEnd_ReconcilesInvoicesPaymentsReceiptsAndCash_AndIsRecordedOnce
+  Passed M02PaymentRecordingTests.SameKeyWithADifferentPayload_IsRejected_AndTheOriginalPaymentStands
+  Passed M02PaymentRecordingTests.AFailureInsideTheTransaction_RollsBackThePaymentReceiptAuditAndStatus
+  Passed M02PaymentRecordingTests.CashUpiAndCard_AreRecordedAsSeparatePaymentRows_EachWithItsOwnReceipt
+  Passed M02PaymentRecordingTests.ReceiptsAreUniquePerPayment_AndCanBeLookedUpByNumber
+  Passed M02PaymentRecordingTests.RefundsVoidsAndCorrections_AppendLinkedRows_KeepHistory_AndNeedAnAdministrator
+  Passed M02PaymentRecordingTests.PartialPayments_TrackTheOutstandingBalance_AndOverpaymentIsRejected
+  Passed M02PaymentRecordingTests.RetryWithSameKeyAndPayload_ReturnsTheOriginalPayment_AndWritesNothingNew

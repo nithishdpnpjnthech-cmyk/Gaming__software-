@@ -277,7 +277,6 @@ public class SessionRateDto
     public int? PeakStartHour { get; set; }
     public int? PeakEndHour { get; set; }
     public bool IsActive { get; set; }
-    public string? Description { get; set; }
     public bool IsDefault { get; set; }
     public decimal? MinimumCharge { get; set; }
 }
@@ -308,6 +307,11 @@ public class PriceCalculationResultDto
     public DateTime CalculatedAtUtc { get; set; }
     public Guid? QuoteId { get; set; }
     public DateTime? QuoteExpiresAtUtc { get; set; }
+    // A03 signed-quote fields (Dev-amr). Merge 5723525 kept these in the tests and the admin UI but dropped the
+    // code that fills them; restored as contract fields only until the A03 owner reconciles the two quote designs.
+    public string TaxPolicy { get; set; } = string.Empty;
+    public string? QuoteReference { get; set; }
+    public DateTime QuotedAtUtc { get; set; }
 }
 
 public class SessionExtensionRequestDto

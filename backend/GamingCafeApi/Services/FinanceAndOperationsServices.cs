@@ -112,7 +112,7 @@ public sealed class CashDrawerService(GamingCafeDbContext db)
             : null;
 
         var cashPaymentsDuringShift = await db.SessionPayments
-            .Where(p => p.PaymentMethod == "CASH" && p.PaymentStatus == "PAID" && p.PaidAt >= shift.OpenedAtUtc && p.PaidAt <= now)
+            .Where(p => p.PaymentMethod == "CASH" && p.PaymentStatus == "PAID" && !(p.PaymentType == "ADJUSTMENT" && p.RelatedPaymentId == null && p.Amount < 0) && p.PaidAt >= shift.OpenedAtUtc && p.PaidAt <= now)
             .SumAsync(p => (decimal?)p.Amount, ct) ?? 0m;
         var refundsDuringShift = await db.SessionPayments
             .Where(p => p.PaymentMethod == "CASH" && p.PaymentStatus == "REFUNDED" && p.PaidAt >= shift.OpenedAtUtc && p.PaidAt <= now)
@@ -177,7 +177,7 @@ public sealed class CashDrawerService(GamingCafeDbContext db)
         {
             var windowEnd = shift.ClosedAtUtc ?? now;
             var cashReceived = await db.SessionPayments.AsNoTracking()
-                .Where(p => p.PaymentMethod == "CASH" && p.PaymentStatus == "PAID" && p.PaidAt >= shift.OpenedAtUtc && p.PaidAt <= windowEnd)
+                .Where(p => p.PaymentMethod == "CASH" && p.PaymentStatus == "PAID" && !(p.PaymentType == "ADJUSTMENT" && p.RelatedPaymentId == null && p.Amount < 0) && p.PaidAt >= shift.OpenedAtUtc && p.PaidAt <= windowEnd)
                 .SumAsync(p => (decimal?)p.Amount, ct) ?? 0m;
             var netRefunds = await db.SessionPayments.AsNoTracking()
                 .Where(p => p.PaymentMethod == "CASH" && p.PaymentStatus == "REFUNDED" && p.PaidAt >= shift.OpenedAtUtc && p.PaidAt <= windowEnd)
@@ -212,7 +212,7 @@ public sealed class CashDrawerService(GamingCafeDbContext db)
             .ToListAsync(ct);
 
         var dayCashReceived = await db.SessionPayments.AsNoTracking()
-            .Where(p => p.PaymentMethod == "CASH" && p.PaymentStatus == "PAID" && p.PaidAt >= dayStart && p.PaidAt < dayEnd)
+            .Where(p => p.PaymentMethod == "CASH" && p.PaymentStatus == "PAID" && !(p.PaymentType == "ADJUSTMENT" && p.RelatedPaymentId == null && p.Amount < 0) && p.PaidAt >= dayStart && p.PaidAt < dayEnd)
             .SumAsync(p => (decimal?)p.Amount, ct) ?? 0m;
         var dayCashRefunded = Math.Abs(await db.SessionPayments.AsNoTracking()
             .Where(p => p.PaymentMethod == "CASH" && p.PaymentStatus == "REFUNDED" && p.PaidAt >= dayStart && p.PaidAt < dayEnd)
