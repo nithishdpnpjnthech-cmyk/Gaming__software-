@@ -1,7 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import axios from "axios";
-import { layoutsApi, type LayoutStation } from "../../../services/layouts";
+import { layoutSaveError, layoutsApi, type LayoutStation } from "../../../services/layouts";
 
 const empty = { name: "", x: 0, y: 0, width: 10, height: 10 };
 export function ServerLayoutEditor({ selectedId, onSelect, close }: {
@@ -17,6 +16,7 @@ export function ServerLayoutEditor({ selectedId, onSelect, close }: {
   const [deviceId, setDeviceId] = useState("");
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
+  const [failed, setFailed] = useState(false);
   const [resizing, setResizing] = useState<{ startX: number; startY: number; startW: number; startH: number } | null>(null);
   const station = detail.data?.stations.find(s => s.id === stationId);
 
@@ -29,7 +29,7 @@ export function ServerLayoutEditor({ selectedId, onSelect, close }: {
     };
     const onUp = () => {
       setResizing(null);
-      setMessage("Size changed locally. Select Save station to persist it.");
+      setFailed(false); setMessage("Size changed locally. Not saved yet: select Save station to store it on the server.");
     };
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
@@ -39,13 +39,15 @@ export function ServerLayoutEditor({ selectedId, onSelect, close }: {
     await Promise.all([cache.invalidateQueries({ queryKey: ["server-layouts"] }), cache.invalidateQueries({ queryKey: ["server-layout"] }), cache.invalidateQueries({ queryKey: ["server-layout-available"] })]);
   }
   async function run(action: () => Promise<void>, success: string) {
-    setBusy(true); setMessage("");
+    setBusy(true); setMessage(""); setFailed(false);
     try { await action(); await refresh(); setMessage(success); }
     catch (error) {
+      const failure = layoutSaveError(error);
+      // Never keep an unsaved local edit on top of a conflicting server change.
+      if (failure.conflict) { setStationId(""); setForm(empty); }
       await refresh();
-      setMessage(axios.isAxiosError(error) && error.response?.status === 409
-        ? "The layout changed or the device is already assigned, or the station overlaps another station. Reloaded the server state; review it before retrying."
-        : "The server could not save this change. Check permissions and connection, then retry.");
+      setFailed(true);
+      setMessage(failure.message);
     } finally { setBusy(false); }
   }
   function edit(s: LayoutStation) {
@@ -55,7 +57,8 @@ export function ServerLayoutEditor({ selectedId, onSelect, close }: {
     event.preventDefault();
     if (!detail.data) return;
     const value = { ...form, name: form.name.trim(), revision: detail.data.revision };
-    if (!value.name || [value.x, value.y, value.width, value.height].some(n => !Number.isFinite(n)) || value.x < 0 || value.y < 0 || value.width <= 0 || value.height <= 0) { setMessage("Enter a station name and valid coordinates and dimensions."); return; }
+    if (detail.data.stations.some(s => s.id !== stationId && s.name.trim().toLowerCase() === value.name.toLowerCase())) { setFailed(true); setMessage("Another station in this layout already has that name."); return; }
+    if (!value.name || [value.x, value.y, value.width, value.height].some(n => !Number.isFinite(n)) || value.x < 0 || value.y < 0 || value.width <= 0 || value.height <= 0) { setFailed(true); setMessage("Enter a station name and valid coordinates and dimensions."); return; }
     void run(async () => {
       if (stationId) await layoutsApi.updateStation(selectedId, stationId, value);
       else { const created = await layoutsApi.addStation(selectedId, value); setStationId(created.id); }
@@ -64,7 +67,7 @@ export function ServerLayoutEditor({ selectedId, onSelect, close }: {
   return <section className="panel stack">
     <div className="row spread"><h2>Server floor layout</h2><button className="secondary" onClick={close}>Done</button></div>
     <p>Drag a station to change its position, edit its dimensions below, then save. Each change is saved separately; device records are not deleted.</p>
-    {message && <p role="status">{message}</p>}
+    {message && <p role={failed ? "alert" : "status"}>{message}</p>}
     {list.isError && <p role="alert">Layouts could not be loaded. <button onClick={() => void list.refetch()}>Retry</button></p>}
     <label>Layout <select value={selectedId} onChange={e => { onSelect(e.target.value); setStationId(""); setForm(empty); }}>
       <option value="">Choose a layout</option>{list.data?.map(l => <option key={l.id} value={l.id}>{l.name}</option>)}
@@ -82,7 +85,7 @@ export function ServerLayoutEditor({ selectedId, onSelect, close }: {
         const rect = e.currentTarget.getBoundingClientRect();
         setStationId(moved.id);
         setForm({ name: moved.name, x: Math.max(0, Math.round((e.clientX - rect.left) / 4)), y: Math.max(0, Math.round((e.clientY - rect.top) / 4)), width: moved.width, height: moved.height });
-        setMessage("Position changed locally. Select Save station to persist it.");
+        setFailed(false); setMessage("Position changed locally. Not saved yet: select Save station to store it on the server.");
       }}>
         {detail.data.stations.map(s => {
           const p = stationId === s.id ? form : s;
@@ -99,11 +102,11 @@ export function ServerLayoutEditor({ selectedId, onSelect, close }: {
         <button className="primary" disabled={busy}>{stationId ? "Save station" : "Create station"}</button>
       </form>
       {station && <div className="stack">
-        <p>Assigned device: {station.deviceId ?? "None"}</p>
+        <p>Assigned PC: {station.deviceId ? station.deviceCode ?? station.deviceId : "None"}</p>
         {!station.deviceId && <button disabled={busy} onClick={() => void run(async () => { await layoutsApi.deleteStation(selectedId, station.id, detail.data!.revision); setStationId(""); setForm(empty); }, "Unassigned station removed.")}>Remove unassigned station</button>}
         {station.deviceId ? <button disabled={busy} onClick={() => void run(() => layoutsApi.unassign(selectedId, station.id, detail.data!.revision), "Device unassigned.")}>Unassign device</button> : <>
           {available.isError && <p role="alert">Available devices could not be loaded.</p>}
-          <label>Available device <select value={deviceId} onChange={e => setDeviceId(e.target.value)}><option value="">Choose a device</option>{available.data?.map(d => <option key={d.id} value={d.id}>{d.displayName || d.deviceCode}</option>)}</select></label>
+          <label>Available device <select value={deviceId} onChange={e => setDeviceId(e.target.value)}><option value="">Choose a device</option>{available.data?.map(d => <option key={d.id} value={d.id}>{d.displayName && d.displayName !== d.deviceCode ? `${d.displayName} (${d.deviceCode})` : d.deviceCode}{d.isOnline ? "" : " - offline"}</option>)}</select></label>
           <button disabled={busy || !deviceId} onClick={() => void run(() => layoutsApi.assign(selectedId, station.id, deviceId, detail.data!.revision), "Device assigned.")}>Assign device</button>
         </>}
       </div>}
