@@ -197,6 +197,72 @@ public class BusinessModulesTests
         okMsg.DeliveryStatus.Should().Be("DELIVERED");
     }
 
+    [Fact]
+    public async Task BookingService_AvailabilityModificationAndConflictValidation_EnforcedCorrectly()
+    {
+        await using var db = CreateDb();
+        var staff = Guid.NewGuid();
+        var customer = new Customer { Id = Guid.NewGuid(), CustomerCode = "B-1", Name = "Booked Gamer", IsActive = true };
+        var dev1 = new Device { Id = Guid.NewGuid(), DeviceCode = "BK-01", DisplayName = "Station 01", RegistrationStatus = "APPROVED" };
+        var dev2 = new Device { Id = Guid.NewGuid(), DeviceCode = "BK-02", DisplayName = "Station 02", RegistrationStatus = "APPROVED" };
+        var maint = new Device { Id = Guid.NewGuid(), DeviceCode = "BK-03", DisplayName = "Station 03", RegistrationStatus = "APPROVED", IsMaintenance = true };
+        db.Customers.Add(customer);
+        db.Devices.AddRange(dev1, dev2, maint);
+
+        // Active session on dev2 occupies [now .. now + 90m]
+        var now = DateTime.UtcNow;
+        db.GamingSessions.Add(new GamingSession
+        {
+            Id = Guid.NewGuid(),
+            DeviceId = dev2.Id,
+            CustomerName = "Active Player",
+            SessionStatus = "ACTIVE",
+            AllocatedDurationMinutes = 90,
+            StartTimeUtc = now,
+            EndTimeUtc = now.AddMinutes(90),
+        });
+        await db.SaveChangesAsync();
+
+        var bookingSvc = new BookingService(db, new StubSessionService());
+
+        // Reject past start time & out-of-range duration
+        await FluentActions.Invoking(() => bookingSvc.CreateBookingAsync(customer.Id, dev1.Id, now.AddHours(-1), 60, null, staff))
+            .Should().ThrowAsync<ArgumentException>();
+        await FluentActions.Invoking(() => bookingSvc.CreateBookingAsync(customer.Id, dev1.Id, now.AddHours(2), 0, null, staff))
+            .Should().ThrowAsync<ArgumentException>();
+
+        // Reject booking overlapping active session on dev2
+        var sessionConflict = await FluentActions.Invoking(() => bookingSvc.CreateBookingAsync(customer.Id, dev2.Id, now.AddMinutes(20), 60, null, staff))
+            .Should().ThrowAsync<BookingConflictException>();
+        sessionConflict.Which.Conflicts.Should().ContainSingle(c => c.Source == "ACTIVE_SESSION" && c.DeviceId == dev2.Id);
+
+        // Create booking on dev1
+        var slotStart = now.AddHours(3);
+        var created = await bookingSvc.CreateBookingAsync(customer.Id, dev1.Id, slotStart, 60, "Initial", staff);
+
+        // Check availability for overlapping slot: dev1 busy, dev2 free at +3h, maint unavailable
+        var avail = await bookingSvc.CheckAvailabilityAsync(slotStart.AddMinutes(15), 60);
+        avail.Stations.Single(s => s.DeviceId == dev1.Id).Available.Should().BeFalse();
+        avail.Stations.Single(s => s.DeviceId == dev1.Id).Conflicts.Should().ContainSingle(c => c.Source == "BOOKING" && c.ReferenceId == created.Id);
+        avail.Stations.Single(s => s.DeviceId == dev2.Id).Available.Should().BeTrue();
+        avail.Stations.Single(s => s.DeviceId == maint.Id).Available.Should().BeFalse();
+
+        // Excluding self makes dev1 available during edit
+        var availExcludeSelf = await bookingSvc.CheckAvailabilityAsync(slotStart, 60, dev1.Id, created.Id);
+        availExcludeSelf.Stations.Should().ContainSingle(s => s.DeviceId == dev1.Id && s.Available);
+
+        // Modify booking to dev2 + 4h succeeds; cancelled booking cannot be modified
+        var updated = await bookingSvc.UpdateBookingAsync(created.Id, customer.Id, dev2.Id, slotStart.AddHours(1), 90, "Moved rig", staff);
+        updated.DeviceId.Should().Be(dev2.Id);
+        updated.DurationMinutes.Should().Be(90);
+        updated.Notes.Should().Be("Moved rig");
+
+        var cancelled = await bookingSvc.CancelBookingAsync(updated.Id, "Changed mind", staff);
+        cancelled.Status.Should().Be("CANCELLED");
+        await FluentActions.Invoking(() => bookingSvc.UpdateBookingAsync(updated.Id, customer.Id, dev1.Id, slotStart.AddHours(2), 60, null, staff))
+            .Should().ThrowAsync<InvalidOperationException>();
+    }
+
     private sealed class StubSessionService : IGamingSessionService
     {
         public Task<GamingSessionDto> StartSessionAsync(StartSessionRequestDto request, Guid adminUserId, CancellationToken ct = default) =>

@@ -100,6 +100,33 @@ export interface StationBookingDto {
   notes?: string | null;
 }
 
+export interface BookingConflictSlotDto {
+  source: "BOOKING" | "ACTIVE_SESSION" | string;
+  referenceId: string;
+  deviceId: string;
+  status: string;
+  startTimeUtc: string;
+  endTimeUtc: string;
+  customerName?: string | null;
+}
+
+export interface StationAvailabilityDto {
+  deviceId: string;
+  deviceCode: string;
+  displayName: string;
+  isMaintenance: boolean;
+  available: boolean;
+  unavailableReason?: string | null;
+  conflicts: BookingConflictSlotDto[];
+}
+
+export interface BookingAvailabilityResponseDto {
+  startTimeUtc: string;
+  endTimeUtc: string;
+  durationMinutes: number;
+  stations: StationAvailabilityDto[];
+}
+
 export interface GameDto {
   id: string;
   title: string;
@@ -207,9 +234,16 @@ export const posApi = {
 };
 
 export const bookingsApi = {
-  list: (status?: string) => apiClient.get<StationBookingDto[]>("/bookings", { params: { status } }).then(r => r.data),
+  list: (filter?: string | { status?: string; fromUtc?: string; toUtc?: string; deviceId?: string; customerId?: string }) => {
+    const params = typeof filter === "string" ? { status: filter } : filter;
+    return apiClient.get<StationBookingDto[]>("/bookings", { params }).then(r => r.data);
+  },
+  availability: (params: { startTimeUtc: string; durationMinutes: number; deviceId?: string; excludeBookingId?: string }) =>
+    apiClient.get<BookingAvailabilityResponseDto>("/bookings/availability", { params }).then(r => r.data),
   create: (payload: { customerId: string; deviceId: string; startTimeUtc: string; durationMinutes: number; notes?: string }) =>
     apiClient.post<StationBookingDto>("/bookings", payload).then(r => r.data),
+  update: (id: string, payload: { customerId: string; deviceId: string; startTimeUtc: string; durationMinutes: number; notes?: string }) =>
+    apiClient.put<StationBookingDto>(`/bookings/${id}`, payload).then(r => r.data),
   confirm: (id: string) => apiClient.post<StationBookingDto>(`/bookings/${id}/confirm`).then(r => r.data),
   cancel: (id: string, reason?: string) => apiClient.post<StationBookingDto>(`/bookings/${id}/cancel`, { reason }).then(r => r.data),
   convertToSession: (id: string) => apiClient.post(`/bookings/${id}/convert-session`).then(r => r.data),

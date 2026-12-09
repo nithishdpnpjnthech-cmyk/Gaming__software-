@@ -233,6 +233,14 @@ public class Tasks11To14PostgreSqlTests : IClassFixture<WebApplicationFactory<Pr
 
         var ledger = await staffClient.GetFromJsonAsync<JsonElement>($"/api/customers/{customer.Id}/wallet/transactions");
         ledger.GetProperty("totalCount").GetInt32().Should().Be(3); // TOP_UP, DEBIT, REFUND
+
+        var filteredDebit = await staffClient.GetFromJsonAsync<JsonElement>($"/api/customers/{customer.Id}/wallet/transactions?type=DEBIT&offset=0&limit=1");
+        filteredDebit.GetProperty("totalCount").GetInt32().Should().Be(1);
+        filteredDebit.GetProperty("items").EnumerateArray().Single().GetProperty("transactionType").GetString().Should().Be("DEBIT");
+
+        var pagedLedger = await staffClient.GetFromJsonAsync<JsonElement>($"/api/customers/{customer.Id}/wallet/transactions?offset=1&limit=2");
+        pagedLedger.GetProperty("totalCount").GetInt32().Should().Be(3);
+        pagedLedger.GetProperty("items").GetArrayLength().Should().Be(2);
     }
 
     [Fact]
@@ -584,6 +592,110 @@ public class Tasks11To14PostgreSqlTests : IClassFixture<WebApplicationFactory<Pr
         pendingAfter.RegistrationStatus.Should().Be("PENDING");
         var cashierRolesAfter = await db.UserRoles.AsNoTracking().Where(ur => ur.UserId == cashier.Id).Select(ur => ur.RoleId).ToListAsync();
         cashierRolesAfter.Should().Equal(staffRole.Id);
+    }
+
+    [Fact]
+    public async Task Tasks4And5_PostgreSql_BookingCrudAvailability_AndConcurrentConflictLock_EnforcedOverHttp()
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+        var jwt = scope.ServiceProvider.GetRequiredService<IJwtTokenService>();
+
+        var staffRole = await db.Roles.FirstAsync(r => r.Code == "STAFF");
+        var staffUser = await IntegrationTestUser.CreateAsync(db);
+        db.UserRoles.Add(new UserRole { UserId = staffUser.Id, RoleId = staffRole.Id });
+
+        var customer = new Customer
+        {
+            Id = Guid.NewGuid(),
+            CustomerCode = $"BK-{Guid.NewGuid():N}"[..12],
+            Name = "Booking Player",
+            IsActive = true,
+        };
+        var devA = new Device { Id = Guid.NewGuid(), DeviceCode = $"BKA-{Guid.NewGuid():N}"[..10], DisplayName = "Booking Rig A", RegistrationStatus = "APPROVED" };
+        var devB = new Device { Id = Guid.NewGuid(), DeviceCode = $"BKB-{Guid.NewGuid():N}"[..10], DisplayName = "Booking Rig B", RegistrationStatus = "APPROVED" };
+        db.Customers.Add(customer);
+        db.Devices.AddRange(devA, devB);
+        await db.SaveChangesAsync();
+
+        var client = ClientFor(_factory, jwt, staffUser, "STAFF");
+        var startUtc = DateTime.UtcNow.AddHours(4);
+
+        // Concurrent booking requests for the same station & overlapping slot -> 1 succeeds (200), 1 gets 409 Conflict with structured conflicts
+        var req1 = client.PostAsJsonAsync("/api/bookings", new
+        {
+            customerId = customer.Id,
+            deviceId = devA.Id,
+            startTimeUtc = startUtc,
+            durationMinutes = 60,
+            notes = "Slot race 1"
+        });
+        var req2 = client.PostAsJsonAsync("/api/bookings", new
+        {
+            customerId = customer.Id,
+            deviceId = devA.Id,
+            startTimeUtc = startUtc.AddMinutes(30),
+            durationMinutes = 60,
+            notes = "Slot race 2"
+        });
+        var raceResults = await Task.WhenAll(req1, req2);
+        raceResults.Count(r => r.StatusCode == HttpStatusCode.OK).Should().Be(1);
+        raceResults.Count(r => r.StatusCode == HttpStatusCode.Conflict).Should().Be(1);
+
+        var okResponse = raceResults.Single(r => r.StatusCode == HttpStatusCode.OK);
+        var conflictResponse = raceResults.Single(r => r.StatusCode == HttpStatusCode.Conflict);
+        var createdBooking = await okResponse.Content.ReadFromJsonAsync<JsonElement>();
+        var bookingId = createdBooking.GetProperty("id").GetGuid();
+        var conflictBody = await conflictResponse.Content.ReadFromJsonAsync<JsonElement>();
+        conflictBody.GetProperty("conflicts").GetArrayLength().Should().BeGreaterThanOrEqualTo(1);
+
+        // Availability endpoint reflects busy devA and free devB
+        var availUrl = $"/api/bookings/availability?startTimeUtc={Uri.EscapeDataString(startUtc.ToString("O"))}&durationMinutes=60";
+        var availJson = await client.GetFromJsonAsync<JsonElement>(availUrl);
+        var stations = availJson.GetProperty("stations").EnumerateArray().ToList();
+        stations.Single(s => s.GetProperty("deviceId").GetGuid() == devA.Id).GetProperty("available").GetBoolean().Should().BeFalse();
+        stations.Single(s => s.GetProperty("deviceId").GetGuid() == devB.Id).GetProperty("available").GetBoolean().Should().BeTrue();
+
+        // Modify booking to devB & confirm persistence via fresh GET
+        var updateRes = await client.PutAsJsonAsync($"/api/bookings/{bookingId}", new
+        {
+            customerId = customer.Id,
+            deviceId = devB.Id,
+            startTimeUtc = startUtc.AddHours(1),
+            durationMinutes = 90,
+            notes = "Moved to B"
+        });
+        updateRes.StatusCode.Should().Be(HttpStatusCode.OK);
+
+        var confirmRes = await client.PostAsync($"/api/bookings/{bookingId}/confirm", null);
+        confirmRes.StatusCode.Should().Be(HttpStatusCode.OK);
+
+        var listRes = await client.GetFromJsonAsync<List<JsonElement>>($"/api/bookings?deviceId={devB.Id}&customerId={customer.Id}&status=CONFIRMED");
+        listRes.Should().ContainSingle(b => b.GetProperty("id").GetGuid() == bookingId && b.GetProperty("durationMinutes").GetInt32() == 90);
+
+        // Concurrent confirm / overlap check ensures conflicting second booking cannot be created or confirmed on same slot
+        var duplicateOverlap = await client.PostAsJsonAsync("/api/bookings", new
+        {
+            customerId = customer.Id,
+            deviceId = devB.Id,
+            startTimeUtc = startUtc.AddHours(1).AddMinutes(15),
+            durationMinutes = 30,
+            notes = "Should conflict with confirmed booking"
+        });
+        duplicateOverlap.StatusCode.Should().Be(HttpStatusCode.Conflict);
+
+        // Old slot on devA is now available again
+        var availAfterMove = await client.GetFromJsonAsync<JsonElement>(availUrl);
+        availAfterMove.GetProperty("stations").EnumerateArray()
+            .Single(s => s.GetProperty("deviceId").GetGuid() == devA.Id)
+            .GetProperty("available").GetBoolean().Should().BeTrue();
+
+        // Cancel releases slot
+        var cancelRes = await client.PostAsJsonAsync($"/api/bookings/{bookingId}/cancel", new { reason = "No show" });
+        cancelRes.StatusCode.Should().Be(HttpStatusCode.OK);
+        var availAfterCancel = await client.GetFromJsonAsync<JsonElement>(
+            $"/api/bookings/availability?startTimeUtc={Uri.EscapeDataString(startUtc.AddHours(1).ToString("O"))}&durationMinutes=90&deviceId={devB.Id}");
+        availAfterCancel.GetProperty("stations").EnumerateArray().Single().GetProperty("available").GetBoolean().Should().BeTrue();
     }
 }
 

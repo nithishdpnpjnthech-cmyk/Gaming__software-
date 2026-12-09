@@ -25,7 +25,7 @@ vi.mock("../../services/modulesApi", () => ({
   expensesApi: { categories: vi.fn(), createCategory: vi.fn(), list: vi.fn(), create: vi.fn(), reverse: vi.fn() },
   offersApi: { list: vi.fn(), create: vi.fn(), toggle: vi.fn(), applyToInvoice: vi.fn() },
   posApi: { categories: vi.fn(), createCategory: vi.fn(), products: vi.fn(), createProduct: vi.fn(), updateProduct: vi.fn(), orders: vi.fn(), movements: vi.fn(), createOrder: vi.fn(), cancelOrder: vi.fn() },
-  bookingsApi: { list: vi.fn(), create: vi.fn(), confirm: vi.fn(), cancel: vi.fn(), convertToSession: vi.fn() },
+  bookingsApi: { list: vi.fn(), availability: vi.fn(), create: vi.fn(), update: vi.fn(), confirm: vi.fn(), cancel: vi.fn(), convertToSession: vi.fn() },
   gamesApi: { list: vi.fn(), create: vi.fn(), update: vi.fn() },
   tournamentsApi: { list: vi.fn(), create: vi.fn(), registerParticipant: vi.fn(), removeParticipant: vi.fn(), updateStatus: vi.fn(), recordResult: vi.fn() },
 }));
@@ -186,5 +186,90 @@ describe("Server-backed business modules", () => {
     wrap(<CashDrawer />);
     expect(await screen.findByText(/Cash adjustments \(additions\/withdrawals\) require Manager or Owner authorization/)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Record movement" })).not.toBeInTheDocument();
+  });
+
+  it("Bookings checks availability, edits booking, and surfaces 409 conflict slots cleanly", async () => {
+    const startIso = new Date(Date.now() + 2 * 3600_000).toISOString();
+    const endIso = new Date(Date.now() + 3 * 3600_000).toISOString();
+    const bookingRow = {
+      id: "bk-1",
+      customerId: "cust-1",
+      customer: { name: "Alice" },
+      deviceId: "dev-1",
+      device: { displayName: "PC 01", deviceCode: "PC01" },
+      startTimeUtc: startIso,
+      durationMinutes: 60,
+      endTimeUtc: endIso,
+      status: "PENDING" as const,
+      notes: "Window seat",
+    };
+
+    const { apiClient } = await import("../../../../src/services/api");
+    vi.mocked(apiClient.get).mockImplementation((url: string) => {
+      if (url === "/customers") return Promise.resolve({ data: [{ id: "cust-1", name: "Alice", isActive: true }] }) as never;
+      if (url === "/devices") return Promise.resolve({ data: [{ id: "dev-1", deviceCode: "PC01", displayName: "PC 01", registrationStatus: "APPROVED" }] }) as never;
+      return Promise.resolve({ data: [] }) as never;
+    });
+
+    vi.mocked(bookingsApi.list).mockResolvedValue([bookingRow]);
+    vi.mocked(bookingsApi.availability).mockResolvedValue({
+      startTimeUtc: startIso,
+      endTimeUtc: endIso,
+      durationMinutes: 60,
+      stations: [
+        {
+          deviceId: "dev-1",
+          deviceCode: "PC01",
+          displayName: "PC 01",
+          isMaintenance: false,
+          available: false,
+          unavailableReason: "Selected station already has a pending booking.",
+          conflicts: [
+            {
+              source: "BOOKING",
+              referenceId: "bk-1",
+              deviceId: "dev-1",
+              status: "PENDING",
+              startTimeUtc: startIso,
+              endTimeUtc: endIso,
+              customerName: "Alice",
+            },
+          ],
+        },
+      ],
+    });
+    vi.mocked(bookingsApi.update).mockResolvedValue({ ...bookingRow, durationMinutes: 90, notes: "Extended" });
+
+    wrap(<Bookings />);
+    expect(await screen.findByRole("button", { name: "Edit" })).toBeInTheDocument();
+
+    // Selecting PC 01 shows live conflict feedback before submit
+    fireEvent.change(screen.getByLabelText("Station"), { target: { value: "dev-1" } });
+    expect(await screen.findByText(/Slot conflict on PC 01/i)).toBeInTheDocument();
+
+    // Attempting submit while station is unavailable blocks create call and alerts operator
+    fireEvent.change(screen.getByLabelText("Customer"), { target: { value: "cust-1" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create booking" }));
+    await waitFor(() => expect(bookingsApi.create).not.toHaveBeenCalled());
+
+    // Edit existing booking when availability check excluding self passes
+    vi.mocked(bookingsApi.availability).mockResolvedValue({
+      startTimeUtc: startIso,
+      endTimeUtc: endIso,
+      durationMinutes: 90,
+      stations: [{ deviceId: "dev-1", deviceCode: "PC01", displayName: "PC 01", isMaintenance: false, available: true, unavailableReason: null, conflicts: [] }],
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    fireEvent.change(screen.getByLabelText("Booking duration minutes"), { target: { value: "90" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save booking changes" }));
+
+    await waitFor(() => expect(bookingsApi.update).toHaveBeenCalledWith("bk-1", expect.objectContaining({ durationMinutes: 90 })));
+    expect(await screen.findByText(/Booking updated/i)).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText("Filter bookings by customer"), { target: { value: "cust-1" } });
+    fireEvent.change(screen.getByLabelText("Filter bookings by station"), { target: { value: "dev-1" } });
+    await waitFor(() =>
+      expect(bookingsApi.list).toHaveBeenCalledWith(expect.objectContaining({ customerId: "cust-1", deviceId: "dev-1" }))
+    );
   });
 });

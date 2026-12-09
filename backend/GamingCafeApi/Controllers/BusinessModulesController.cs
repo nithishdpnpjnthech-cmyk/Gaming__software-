@@ -200,8 +200,30 @@ public class BusinessModulesController(
 
     // --- Bookings ---
     [HttpGet("bookings")]
-    public async Task<IActionResult> ListBookings([FromQuery] string? status, [FromQuery] DateTime? fromUtc, [FromQuery] DateTime? toUtc, CancellationToken ct) =>
-        Ok(await bookings.ListBookingsAsync(status, fromUtc, toUtc, ct));
+    public async Task<IActionResult> ListBookings(
+        [FromQuery] string? status,
+        [FromQuery] DateTime? fromUtc,
+        [FromQuery] DateTime? toUtc,
+        [FromQuery] Guid? deviceId,
+        [FromQuery] Guid? customerId,
+        CancellationToken ct) =>
+        Ok(await bookings.ListBookingsAsync(status, fromUtc, toUtc, deviceId, customerId, ct));
+
+    [HttpGet("bookings/availability")]
+    public async Task<IActionResult> CheckBookingAvailability(
+        [FromQuery] DateTime? startTimeUtc,
+        [FromQuery] int durationMinutes = 60,
+        [FromQuery] Guid? deviceId = null,
+        [FromQuery] Guid? excludeBookingId = null,
+        CancellationToken ct = default)
+    {
+        if (!startTimeUtc.HasValue)
+            return BadRequest(new { message = "startTimeUtc is required." });
+
+        try { return Ok(await bookings.CheckAvailabilityAsync(startTimeUtc.Value, durationMinutes, deviceId, excludeBookingId, ct)); }
+        catch (KeyNotFoundException ex) { return NotFound(new { message = ex.Message }); }
+        catch (ArgumentException ex) { return BadRequest(new { message = ex.Message }); }
+    }
 
     [HttpPost("bookings")]
     public async Task<IActionResult> CreateBooking([FromBody] CreateBookingRequest req, CancellationToken ct)
@@ -209,6 +231,17 @@ public class BusinessModulesController(
         try { return Ok(await bookings.CreateBookingAsync(req.CustomerId, req.DeviceId, req.StartTimeUtc, req.DurationMinutes, req.Notes, CurrentUserId(), ct)); }
         catch (KeyNotFoundException ex) { return NotFound(new { message = ex.Message }); }
         catch (ArgumentException ex) { return BadRequest(new { message = ex.Message }); }
+        catch (BookingConflictException ex) { return Conflict(new { message = ex.Message, conflicts = ex.Conflicts }); }
+        catch (InvalidOperationException ex) { return Conflict(new { message = ex.Message }); }
+    }
+
+    [HttpPut("bookings/{id:guid}")]
+    public async Task<IActionResult> UpdateBooking(Guid id, [FromBody] CreateBookingRequest req, CancellationToken ct)
+    {
+        try { return Ok(await bookings.UpdateBookingAsync(id, req.CustomerId, req.DeviceId, req.StartTimeUtc, req.DurationMinutes, req.Notes, CurrentUserId(), ct)); }
+        catch (KeyNotFoundException ex) { return NotFound(new { message = ex.Message }); }
+        catch (ArgumentException ex) { return BadRequest(new { message = ex.Message }); }
+        catch (BookingConflictException ex) { return Conflict(new { message = ex.Message, conflicts = ex.Conflicts }); }
         catch (InvalidOperationException ex) { return Conflict(new { message = ex.Message }); }
     }
 
@@ -217,6 +250,7 @@ public class BusinessModulesController(
     {
         try { return Ok(await bookings.ConfirmBookingAsync(id, CurrentUserId(), ct)); }
         catch (KeyNotFoundException ex) { return NotFound(new { message = ex.Message }); }
+        catch (BookingConflictException ex) { return Conflict(new { message = ex.Message, conflicts = ex.Conflicts }); }
         catch (InvalidOperationException ex) { return Conflict(new { message = ex.Message }); }
     }
 

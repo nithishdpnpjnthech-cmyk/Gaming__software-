@@ -489,5 +489,33 @@ describe('UsersPage and RolesPage staff/RBAC integration', () => {
     expect((screen.getByRole('button', { name: /Edit/i }) as HTMLButtonElement).disabled).toBe(true);
     expect((screen.getByRole('button', { name: /Deactivate/i }) as HTMLButtonElement).disabled).toBe(true);
   });
+
+  it('filters CustomerPage wallet transactions by type via backend params', async () => {
+    authState.user = { id: 'owner-1', username: 'owner', roles: ['SUPER_ADMIN'] };
+    const alice = { id: 'cust-1', customerCode: 'CUST-0001', name: 'Alice Gamer', phone: '+91 9876543210', email: 'alice@example.com', isActive: true };
+    (apiClient.get as any).mockImplementation((url: string, config?: any) => {
+      if (url === '/customers') return Promise.resolve({ data: [alice], headers: { 'x-total-count': '1' } });
+      if (url === '/customers/cust-1/wallet') {
+        return Promise.resolve({ data: { provisioned: true, walletId: 'w-1', customerId: 'cust-1', customerCode: 'CUST-0001', customerName: 'Alice Gamer', customerIsActive: true, currency: 'INR', balance: 300, status: 'ACTIVE' } });
+      }
+      if (url === '/customers/cust-1/wallet/transactions') {
+        return Promise.resolve({ data: { totalCount: 1, offset: config?.params?.offset ?? 0, limit: 25, items: [] } });
+      }
+      return Promise.resolve({ data: [], headers: {} });
+    });
+
+    render(
+      <MemoryRouter>
+        <CustomerPage />
+      </MemoryRouter>
+    );
+    fireEvent.click(await screen.findByText('Alice Gamer'));
+    fireEvent.change(await screen.findByLabelText('Wallet transaction type filter'), { target: { value: 'DEBIT' } });
+    await waitFor(() =>
+      expect(apiClient.get).toHaveBeenCalledWith('/customers/cust-1/wallet/transactions', expect.objectContaining({
+        params: expect.objectContaining({ offset: 0, type: 'DEBIT' }),
+      }))
+    );
+  });
 });
 

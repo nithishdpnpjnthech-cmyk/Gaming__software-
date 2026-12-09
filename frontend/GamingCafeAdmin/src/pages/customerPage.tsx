@@ -60,6 +60,9 @@ export function CustomerPage() {
   const [paymentsError, setPaymentsError] = useState('');
   const [walletStatus, setWalletStatus] = useState<CustomerWalletStatus | null>(null);
   const [walletTransactions, setWalletTransactions] = useState<WalletTransactionItem[]>([]);
+  const [walletTxTotal, setWalletTxTotal] = useState<number>(0);
+  const [walletTxOffset, setWalletTxOffset] = useState(0);
+  const [walletTxType, setWalletTxType] = useState<string>('');
   const [walletError, setWalletError] = useState('');
   const [walletFeedback, setWalletFeedback] = useState('');
   const [walletBusy, setWalletBusy] = useState(false);
@@ -137,18 +140,37 @@ export function CustomerPage() {
     const request = new AbortController();
     setWalletStatus(null);
     setWalletTransactions([]);
+    setWalletTxTotal(0);
     setWalletError('');
 
     getCustomerWallet(customerId, request.signal)
       .then(wallet => { if (wallet) setWalletStatus(wallet); })
       .catch(err => { if (!request.signal.aborted) setWalletError(readApiError(err).message || 'Wallet status could not be loaded.'); });
 
-    listWalletTransactions(customerId, { offset: 0, limit: 25 }, request.signal)
-      .then(page => setWalletTransactions(page.items))
-      .catch(() => { /* Wait for wallet check / keep ledger clean when unprovisioned */ });
-
     return () => request.abort();
   }, [customerId, historyRevision]);
+
+  useEffect(() => {
+    if (!customerId) return;
+    const request = new AbortController();
+
+    listWalletTransactions(
+      customerId,
+      { offset: walletTxOffset, limit: pageSize, ...(walletTxType ? { type: walletTxType } : {}) },
+      request.signal,
+    )
+      .then(page => {
+        setWalletTransactions(page.items);
+        setWalletTxTotal(page.totalCount);
+      })
+      .catch(err => {
+        if (!request.signal.aborted && walletStatus?.provisioned) {
+          setWalletError(readApiError(err).message || 'Wallet transactions could not be loaded.');
+        }
+      });
+
+    return () => request.abort();
+  }, [customerId, walletTxOffset, walletTxType, pageSize, historyRevision]);
 
   async function handleProvisionWallet() {
     if (!selected || !canEdit || walletBusy) return;
@@ -206,6 +228,8 @@ export function CustomerPage() {
     setHistoryOffset(0);
     setInvoiceOffset(0);
     setPaymentOffset(0);
+    setWalletTxOffset(0);
+    setWalletTxType('');
     setSessionsTotal(null);
     setInvoicesTotal(null);
     setPaymentsTotal(null);
@@ -469,6 +493,14 @@ export function CustomerPage() {
                       Provision Wallet
                     </button>
                   )}
+                  <button
+                    type="button"
+                    disabled={walletBusy}
+                    onClick={() => setHistoryRevision(v => v + 1)}
+                    className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-300 hover:bg-slate-800 disabled:opacity-50"
+                  >
+                    Refresh wallet
+                  </button>
                 </div>
 
                 {walletError && <p role="alert" className="text-xs text-rose-400">{walletError}</p>}
@@ -514,8 +546,25 @@ export function CustomerPage() {
                   </form>
                 )}
 
-                <div className="space-y-1">
-                  <div className="text-xs font-semibold text-slate-400">Wallet Ledger</div>
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="font-semibold text-slate-400">Wallet Ledger</span>
+                    <label className="flex items-center gap-1.5 text-slate-400">
+                      Type
+                      <select
+                        aria-label="Wallet transaction type filter"
+                        value={walletTxType}
+                        onChange={e => { setWalletTxType(e.target.value); setWalletTxOffset(0); }}
+                        className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-white"
+                      >
+                        <option value="">All types</option>
+                        <option value="TOP_UP">TOP_UP</option>
+                        <option value="DEBIT">DEBIT</option>
+                        <option value="REFUND">REFUND</option>
+                        <option value="REVERSAL">REVERSAL</option>
+                      </select>
+                    </label>
+                  </div>
                   {walletTransactions.length === 0 ? (
                     <p className="text-xs text-slate-500">No wallet transactions recorded yet.</p>
                   ) : (
@@ -534,6 +583,25 @@ export function CustomerPage() {
                       ))}
                     </ul>
                   )}
+                  <div className="flex flex-wrap items-center gap-4 text-xs">
+                    <button
+                      type="button"
+                      disabled={walletTxOffset === 0}
+                      onClick={() => setWalletTxOffset(Math.max(0, walletTxOffset - pageSize))}
+                    >
+                      Previous wallet transactions
+                    </button>
+                    <span className="text-slate-400">
+                      Page {Math.floor(walletTxOffset / pageSize) + 1} of {Math.max(1, Math.ceil(walletTxTotal / pageSize))} · {walletTxTotal} total
+                    </span>
+                    <button
+                      type="button"
+                      disabled={walletTxOffset + walletTransactions.length >= walletTxTotal}
+                      onClick={() => setWalletTxOffset(walletTxOffset + pageSize)}
+                    >
+                      Next wallet transactions
+                    </button>
+                  </div>
                 </div>
               </div>
             </div>
