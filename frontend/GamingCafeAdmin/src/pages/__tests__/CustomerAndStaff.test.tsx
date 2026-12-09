@@ -517,5 +517,21 @@ describe('UsersPage and RolesPage staff/RBAC integration', () => {
       }))
     );
   });
+
+  it('shows an unavailable wallet response without displaying a zero balance or offering provisioning', async () => {
+    authState.user = { id: 'owner-1', username: 'owner', roles: ['SUPER_ADMIN'] };
+    const alice = { id: 'cust-1', customerCode: 'CUST-0001', name: 'Alice Gamer', isActive: true };
+    vi.mocked(apiClient.get).mockImplementation(async (url: string) => {
+      if (url === '/customers') return { data: [alice], headers: { 'x-total-count': '1' } };
+      if (url === '/customers/cust-1/wallet') throw new Error('Wallet service unavailable');
+      return { data: [], headers: {} };
+    });
+    render(<MemoryRouter><CustomerPage /></MemoryRouter>);
+    fireEvent.click(await screen.findByText('Alice Gamer'));
+    expect(await screen.findByText('Wallet service unavailable')).toHaveAttribute('role', 'alert');
+    expect(screen.queryByText('INR 0.00')).toBeNull();
+    expect(screen.queryByText('NOT_PROVISIONED')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Provision Wallet' })).toBeNull();
+  });
 });
 

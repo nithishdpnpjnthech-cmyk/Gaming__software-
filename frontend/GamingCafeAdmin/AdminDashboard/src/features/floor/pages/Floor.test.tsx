@@ -79,6 +79,12 @@ describe("Floor operational entry points", () => {
     expect(details.queryByRole("button", { name: "Start session" })).not.toBeInTheDocument();
   });
 
+  it("keeps the station details entry point without advertising demo group checkout", () => {
+    showStation(false);
+    expect(screen.getByRole("complementary", { name: "Station details" })).toBeInTheDocument();
+    expect(screen.queryByText(/create a group|group checkout|book \d+ stations/i)).toBeNull();
+  });
+
   it("hides lock controls from cashiers without hiding session actions", () => {
     showStation(true);
     const details = within(screen.getByRole("complementary", { name: "Station details" }));

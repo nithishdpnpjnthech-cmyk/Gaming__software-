@@ -34,6 +34,109 @@ public class Tasks11To14PostgreSqlTests : IClassFixture<WebApplicationFactory<Pr
     }
 
     [Fact]
+    public async Task Pos_PostgreSql_QuotesReplaysAndConcurrentSalesPreserveStock()
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+        db.Database.IsNpgsql().Should().BeTrue();
+        var jwt = scope.ServiceProvider.GetRequiredService<IJwtTokenService>();
+        var staff = await IntegrationTestUser.CreateAsync(db);
+        var admin = await IntegrationTestUser.CreateAsync(db);
+        var customer = new Customer { CustomerCode = $"P-{Guid.NewGuid():N}"[..18], Name = "POS verification customer", IsActive = true };
+        db.Customers.Add(customer);
+        foreach (var (user, code) in new[] { (staff, "STAFF"), (admin, "ADMIN") })
+        {
+            var role = await db.Roles.SingleAsync(r => r.Code == code);
+            db.UserRoles.Add(new UserRole { UserId = user.Id, RoleId = role.Id });
+        }
+        await db.SaveChangesAsync();
+
+        using var staffClient = ClientFor(_factory, jwt, staff, "STAFF");
+        using var adminClient = ClientFor(_factory, jwt, admin, "ADMIN");
+        using var anonymous = _factory.CreateClient();
+        var pos = scope.ServiceProvider.GetRequiredService<PosService>();
+        var category = await pos.CreateCategoryAsync($"POS verification {Guid.NewGuid():N}", admin.Id);
+        var product = await pos.CreateProductAsync(category.Id, "Tea", 12.50m, 2, true, admin.Id);
+        var second = await pos.CreateProductAsync(category.Id, "Water", 5m, 3, true, admin.Id);
+        const string orders = "/api/pos/orders";
+        var items = new[] { new { productId = product.Id, quantity = 2 } };
+        var request = new { items, paymentMethod = "CASH", customerId = customer.Id, requestId = Guid.NewGuid(), expectedTotal = 25m };
+
+        (await anonymous.PostAsJsonAsync(orders, request)).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        (await staffClient.PostAsJsonAsync("/api/pos/categories", new { name = "Forbidden" })).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        (await staffClient.PutAsJsonAsync($"/api/pos/products/{product.Id}", new { restockDelta = 1 }))
+            .StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        (await staffClient.PostAsJsonAsync(orders, request with { paymentMethod = "INVALID" })).StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        (await staffClient.PostAsJsonAsync(orders, request with { expectedTotal = 1m })).StatusCode.Should().Be(HttpStatusCode.Conflict);
+        (await staffClient.PostAsJsonAsync(orders, new { items, request.paymentMethod, customerId = Guid.NewGuid() }))
+            .StatusCode.Should().Be(HttpStatusCode.NotFound);
+        var quote = await staffClient.PostAsJsonAsync(orders + "/quote", new { items });
+        quote.StatusCode.Should().Be(HttpStatusCode.OK);
+        (await quote.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("totalAmount").GetDecimal().Should().Be(25m);
+
+        var failed = await staffClient.PostAsJsonAsync(orders, new
+        {
+            items = new[] { new { productId = second.Id, quantity = 1 }, new { productId = product.Id, quantity = 3 } },
+            request.paymentMethod
+        });
+        failed.StatusCode.Should().Be(HttpStatusCode.Conflict);
+        var conflict = await failed.Content.ReadFromJsonAsync<JsonElement>();
+        conflict.GetProperty("code").GetString().Should().Be("INSUFFICIENT_STOCK");
+        conflict.GetProperty("availableQuantity").GetInt32().Should().Be(2);
+        (await db.PosProducts.AsNoTracking().SingleAsync(p => p.Id == second.Id)).StockQuantity.Should().Be(3);
+
+        var concurrent = await Task.WhenAll(
+            staffClient.PostAsJsonAsync(orders, request),
+            staffClient.PostAsJsonAsync(orders, request),
+            staffClient.PostAsJsonAsync(orders, request with { requestId = Guid.NewGuid() }));
+        // A distinct request may win the race. Exactly one row and one stock movement survive either way.
+        var accepted = concurrent.Where(response => response.StatusCode == HttpStatusCode.OK).ToArray();
+        accepted.Length.Should().BeInRange(1, 2);
+        concurrent.Count(response => response.StatusCode == HttpStatusCode.Conflict).Should().Be(3 - accepted.Length);
+        var order = await accepted[0].Content.ReadFromJsonAsync<JsonElement>();
+        var orderId = order.GetProperty("id").GetGuid();
+        foreach (var response in accepted.Skip(1))
+            (await response.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetGuid().Should().Be(orderId);
+        var replay = await staffClient.PostAsJsonAsync(orders, request with { requestId = orderId });
+        replay.StatusCode.Should().Be(HttpStatusCode.OK);
+        (await adminClient.PostAsJsonAsync(orders, request with { requestId = orderId })).StatusCode.Should().Be(HttpStatusCode.Conflict);
+        (await staffClient.PostAsJsonAsync(orders, request with { requestId = orderId, paymentMethod = "CARD" }))
+            .StatusCode.Should().Be(HttpStatusCode.Conflict);
+        order.GetProperty("totalAmount").GetDecimal().Should().Be(25m);
+        using var reloadedFactory = new WebApplicationFactory<Program>();
+        using var reloadedClient = ClientFor(reloadedFactory, jwt, staff, "STAFF");
+        var persisted = await reloadedClient.GetFromJsonAsync<JsonElement>(orders);
+        var reloadedOrder = persisted.EnumerateArray().Single(row => row.GetProperty("id").GetGuid() == orderId);
+        reloadedOrder.GetProperty("items")[0].GetProperty("lineTotal").GetDecimal().Should().Be(25m);
+        reloadedOrder.GetProperty("customerId").GetGuid().Should().Be(customer.Id);
+        reloadedOrder.GetProperty("customer").GetProperty("name").GetString().Should().Be(customer.Name);
+        (await db.PosProducts.AsNoTracking().SingleAsync(p => p.Id == product.Id)).StockQuantity.Should().Be(0);
+        (await db.PosStockMovements.CountAsync(m => m.ProductId == product.Id && m.MovementType == "SALE")).Should().Be(1);
+        (await db.PosOrderItems.CountAsync(item => item.ProductId == product.Id)).Should().Be(1);
+
+        var cancelPath = $"{orders}/{orderId}/cancel";
+        var cancellation = new { reason = "Verification reversal" };
+        (await staffClient.PostAsJsonAsync(cancelPath, cancellation)).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        var reversals = await Task.WhenAll(adminClient.PostAsJsonAsync(cancelPath, cancellation), adminClient.PostAsJsonAsync(cancelPath, cancellation));
+        reversals.Select(response => response.StatusCode).Should().BeEquivalentTo(new[] { HttpStatusCode.OK, HttpStatusCode.Conflict });
+        (await db.PosProducts.AsNoTracking().SingleAsync(p => p.Id == product.Id)).StockQuantity.Should().Be(2);
+        (await db.PosStockMovements.CountAsync(m => m.ReferenceId == orderId && m.MovementType == "REVERSAL")).Should().Be(1);
+
+        var saleAndRestock = await Task.WhenAll(
+            staffClient.PostAsJsonAsync(orders, request with { requestId = Guid.NewGuid() }),
+            adminClient.PutAsJsonAsync($"/api/pos/products/{product.Id}", new
+            {
+                restockDelta = 3, reason = "Verification restock"
+            }));
+        saleAndRestock.Should().OnlyContain(response => response.StatusCode == HttpStatusCode.OK);
+        var restocked = await db.PosProducts.AsNoTracking().SingleAsync(p => p.Id == product.Id);
+        restocked.StockQuantity.Should().Be(3);
+        restocked.Name.Should().Be(product.Name);
+        restocked.SellingPrice.Should().Be(product.SellingPrice);
+        restocked.IsAvailable.Should().BeTrue();
+    }
+
+    [Fact]
     public async Task Task11_PostgreSql_NotificationsPersistPerUser_WithStrictIsolation()
     {
         using var scope = _factory.Services.CreateScope();

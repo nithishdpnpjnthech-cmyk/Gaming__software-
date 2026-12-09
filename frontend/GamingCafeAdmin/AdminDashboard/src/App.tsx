@@ -299,7 +299,6 @@ const deviceModules = [
   { label: "Remote commands", path: remoteCommandsPath, icon: <Terminal size={17} />, Screen: RemoteCommands },
 ];
 const deviceReadRoles: Role[] = ["Owner", "Manager", "Cashier"];
-const unavailableDemoPaths = new Set<string>();
 
 const navigation = [
   {
@@ -479,7 +478,7 @@ function Dashboard() {
         signOut();
       }}
     >
-      <div className="muted" role="status">Admin browser SignalR feed: {connection} · <a href="/operations.html">Backend operations</a></div>
+      <div className="muted" role="status">Admin browser SignalR feed: {connection}</div>
       {data && !query.isError && connection !== "Connected" && (
         <p role="status">Live updates are unavailable. Dashboard data still refreshes through the API.</p>
       )}
@@ -514,9 +513,7 @@ function Dashboard() {
                 path={module.path === "/floor" ? "/floor/:stationId?" : module.path}
                 element={
                   permitted({ ...module, Screen }) ? (
-                    unavailableDemoPaths.has(module.path) ? (
-                      <EmptyState title={module.label + " unavailable"} detail="This feature is not connected to the server." />
-                    ) : <Screen data={data} />
+                    <Screen data={data} />
                   ) : (
                     <EmptyState
                       title="Access restricted"

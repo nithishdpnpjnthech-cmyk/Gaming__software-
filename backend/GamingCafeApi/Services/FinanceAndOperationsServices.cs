@@ -465,8 +465,64 @@ public sealed class OfferService(GamingCafeDbContext db)
     }
 }
 
+public sealed record PosQuoteLine(Guid ProductId, string ProductName, int Quantity, decimal UnitPrice, decimal LineTotal);
+public sealed record PosQuote(IReadOnlyList<PosQuoteLine> Items, decimal TotalAmount);
+public sealed class PosStockException(Guid productId, string productName, int requested, int available)
+    : InvalidOperationException($"Insufficient stock for '{productName}' (available: {available}).")
+{
+    public Guid ProductId { get; } = productId;
+    public int RequestedQuantity { get; } = requested;
+    public int AvailableQuantity { get; } = available;
+}
+
 public sealed class PosService(GamingCafeDbContext db)
 {
+    private async Task LockProductsAsync(IEnumerable<Guid> ids, CancellationToken ct)
+    {
+        if (!db.Database.IsNpgsql()) return;
+        foreach (var id in ids.Distinct().Order())
+            await db.Database.ExecuteSqlInterpolatedAsync($"SELECT id FROM pos_products WHERE id = {id} FOR UPDATE", ct);
+    }
+
+    private static void ValidateItems(IReadOnlyList<(Guid ProductId, int Quantity)> items)
+    {
+        if (items.Count == 0) throw new ArgumentException("At least one order item is required.");
+        if (items.Any(item => item.ProductId == Guid.Empty || item.Quantity <= 0))
+            throw new ArgumentException("Each item requires a product and a positive quantity.");
+        if (items.Select(item => item.ProductId).Distinct().Count() != items.Count)
+            throw new ArgumentException("Provide one line per product.");
+    }
+
+    private async Task<Dictionary<Guid, PosProduct>> LoadOrderProductsAsync(
+        IReadOnlyList<(Guid ProductId, int Quantity)> items, bool tracking, CancellationToken ct)
+    {
+        var ids = items.Select(item => item.ProductId).ToArray();
+        var query = db.PosProducts.Include(p => p.Category).Where(p => ids.Contains(p.Id));
+        return await (tracking ? query : query.AsNoTracking()).ToDictionaryAsync(p => p.Id, ct);
+    }
+
+    private static PosQuote PriceOrder(IReadOnlyList<(Guid ProductId, int Quantity)> items, Dictionary<Guid, PosProduct> products)
+    {
+        var lines = new List<PosQuoteLine>(items.Count);
+        foreach (var (id, quantity) in items)
+        {
+            if (!products.TryGetValue(id, out var product)) throw new KeyNotFoundException($"Product {id} not found.");
+            if (!product.IsAvailable || product.Category?.IsActive == false)
+                throw new InvalidOperationException($"Product '{product.Name}' is currently unavailable.");
+            if (product.StockQuantity < quantity)
+                throw new PosStockException(id, product.Name, quantity, product.StockQuantity);
+            lines.Add(new PosQuoteLine(id, product.Name, quantity, product.SellingPrice, decimal.Round(product.SellingPrice * quantity, 2)));
+        }
+        var total = lines.Sum(line => line.LineTotal);
+        if (total > 99_999_999.99m) throw new ArgumentException("Order total exceeds the supported range.");
+        return new PosQuote(lines, total);
+    }
+
+    public async Task<PosQuote> QuoteOrderAsync(IReadOnlyList<(Guid ProductId, int Quantity)> items, CancellationToken ct)
+    {
+        ValidateItems(items);
+        return PriceOrder(items, await LoadOrderProductsAsync(items, false, ct));
+    }
     public Task<List<PosCategory>> ListCategoriesAsync(CancellationToken ct = default) =>
         db.PosCategories.AsNoTracking().OrderBy(c => c.Name).ToListAsync(ct);
 
@@ -474,6 +530,7 @@ public sealed class PosService(GamingCafeDbContext db)
     {
         var trimmed = (name ?? string.Empty).Trim();
         if (string.IsNullOrWhiteSpace(trimmed)) throw new ArgumentException("Category name is required.");
+        if (trimmed.Length > 100) throw new ArgumentException("Category name cannot exceed 100 characters.");
         if (await db.PosCategories.AnyAsync(c => c.Name.ToLower() == trimmed.ToLower(), ct))
             throw new InvalidOperationException("Product category already exists.");
         var cat = new PosCategory { Id = Guid.NewGuid(), Name = trimmed, IsActive = true, CreatedAtUtc = DateTime.UtcNow };
@@ -488,8 +545,7 @@ public sealed class PosService(GamingCafeDbContext db)
 
     public async Task<PosProduct> CreateProductAsync(Guid categoryId, string name, decimal sellingPrice, int stockQuantity, bool isAvailable, Guid userId, CancellationToken ct = default)
     {
-        if (string.IsNullOrWhiteSpace(name)) throw new ArgumentException("Product name is required.");
-        if (sellingPrice < 0) throw new ArgumentException("Selling price cannot be negative.");
+        ValidateProduct(name, sellingPrice);
         if (stockQuantity < 0) throw new ArgumentException("Stock quantity cannot be negative.");
         if (!await db.PosCategories.AnyAsync(c => c.Id == categoryId, ct))
             throw new KeyNotFoundException("Product category not found.");
@@ -525,24 +581,34 @@ public sealed class PosService(GamingCafeDbContext db)
         return product;
     }
 
-    public async Task<PosProduct> UpdateProductAsync(Guid productId, string name, decimal sellingPrice, bool isAvailable, int? restockDelta, string? reason, Guid userId, CancellationToken ct = default)
+    public async Task<PosProduct> UpdateProductAsync(Guid productId, string? name, decimal? sellingPrice, bool? isAvailable, int? restockDelta, string? reason, Guid userId, CancellationToken ct = default)
     {
-        if (string.IsNullOrWhiteSpace(name)) throw new ArgumentException("Product name is required.");
-        if (sellingPrice < 0) throw new ArgumentException("Selling price cannot be negative.");
+        var editingCatalog = name != null || sellingPrice.HasValue || isAvailable.HasValue;
+        if (editingCatalog && (name == null || !sellingPrice.HasValue || !isAvailable.HasValue))
+            throw new ArgumentException("Product name, price, and availability must be supplied together.");
+        if (editingCatalog) ValidateProduct(name!, sellingPrice!.Value);
+        if (!editingCatalog && restockDelta.GetValueOrDefault() == 0)
+            throw new ArgumentException("Provide a non-zero stock adjustment.");
 
+        if (reason?.Trim().Length > 300) throw new ArgumentException("Adjustment reason cannot exceed 300 characters.");
+        await using var tx = db.Database.IsRelational() ? await db.Database.BeginTransactionAsync(ct) : null;
+        await LockProductsAsync([productId], ct);
         var product = await db.PosProducts.FirstOrDefaultAsync(p => p.Id == productId, ct)
             ?? throw new KeyNotFoundException("Product not found.");
+        var nextQty = (long)product.StockQuantity + restockDelta.GetValueOrDefault();
+        if (nextQty is < 0 or > int.MaxValue) throw new InvalidOperationException("Inventory quantity is outside the supported range.");
         var now = DateTime.UtcNow;
-        product.Name = name.Trim();
-        product.SellingPrice = decimal.Round(sellingPrice, 2);
-        product.IsAvailable = isAvailable;
+        if (editingCatalog)
+        {
+            product.Name = name!.Trim();
+            product.SellingPrice = decimal.Round(sellingPrice!.Value, 2);
+            product.IsAvailable = isAvailable!.Value;
+        }
         product.UpdatedAtUtc = now;
 
         if (restockDelta.HasValue && restockDelta.Value != 0)
         {
-            int nextQty = product.StockQuantity + restockDelta.Value;
-            if (nextQty < 0) throw new InvalidOperationException("Inventory quantity cannot become negative.");
-            product.StockQuantity = nextQty;
+            product.StockQuantity = (int)nextQty;
             db.PosStockMovements.Add(new PosStockMovement
             {
                 Id = Guid.NewGuid(),
@@ -557,7 +623,16 @@ public sealed class PosService(GamingCafeDbContext db)
 
         db.AuditLogs.Add(new AuditLog { UserId = userId, Action = "POS_PRODUCT_UPDATED", TargetType = "PosProduct", TargetId = product.Id, OccurredAt = now });
         await db.SaveChangesAsync(ct);
+        if (tx != null) await tx.CommitAsync(ct);
         return product;
+    }
+
+    private static void ValidateProduct(string name, decimal price)
+    {
+        if (string.IsNullOrWhiteSpace(name) || name.Trim().Length > 150)
+            throw new ArgumentException("Product name must contain 1 to 150 characters.");
+        if (price is < 0 or > 99_999_999.99m)
+            throw new ArgumentException("Selling price is outside the supported range.");
     }
 
     public Task<List<PosOrder>> ListOrdersAsync(int limit = 50, CancellationToken ct = default) =>
@@ -571,43 +646,73 @@ public sealed class PosService(GamingCafeDbContext db)
         return query.OrderByDescending(m => m.OccurredAtUtc).Take(100).ToListAsync(ct);
     }
 
-    public async Task<PosOrder> CreateOrderAsync(List<(Guid ProductId, int Quantity)> items, string paymentMethod, Guid? customerId, Guid? sessionId, Guid userId, CancellationToken ct = default)
+    public async Task<PosOrder> CreateOrderAsync(List<(Guid ProductId, int Quantity)> items, string paymentMethod, Guid? customerId, Guid? sessionId, Guid userId, CancellationToken ct = default, Guid? requestId = null, decimal? expectedTotal = null)
     {
-        if (items == null || items.Count == 0) throw new ArgumentException("At least one order item is required.");
-        if (string.IsNullOrWhiteSpace(paymentMethod)) throw new ArgumentException("Payment method is required.");
+        ValidateItems(items);
+        var method = paymentMethod?.Trim().ToUpperInvariant();
+        if (method is not ("CASH" or "UPI" or "CARD"))
+            throw new ArgumentException("Select Cash, UPI, or Card.");
+        if (requestId == Guid.Empty) throw new ArgumentException("Request ID must be a non-empty UUID.");
 
         var useTx = db.Database.IsRelational();
         await using var tx = useTx ? await db.Database.BeginTransactionAsync(ct) : null;
+        if (requestId is Guid id)
+        {
+            if (db.Database.IsNpgsql())
+                await db.Database.ExecuteSqlInterpolatedAsync($"SELECT pg_advisory_xact_lock(hashtextextended({"pos-order:" + id}, 0))", ct);
+            var existing = await db.PosOrders.AsNoTracking().Include(o => o.Items).Include(o => o.Customer)
+                .FirstOrDefaultAsync(o => o.Id == id, ct);
+            if (existing != null)
+            {
+                var quantities = items.ToDictionary(item => item.ProductId, item => item.Quantity);
+                if (existing.CreatedByUserId != userId || existing.PaymentMethod != method ||
+                    existing.CustomerId != customerId || existing.SessionId != sessionId ||
+                    (expectedTotal.HasValue && existing.TotalAmount != expectedTotal.Value) ||
+                    existing.Items.Count != quantities.Count ||
+                    existing.Items.Any(item => quantities.GetValueOrDefault(item.ProductId) != item.Quantity))
+                    throw new InvalidOperationException("Request ID was already used for another order.");
+                return existing;
+            }
+        }
+
+        if (customerId.HasValue && !await db.Customers.AnyAsync(c => c.Id == customerId && c.IsActive, ct))
+            throw new KeyNotFoundException("Active customer not found.");
+        if (sessionId.HasValue)
+        {
+            var session = await db.GamingSessions.AsNoTracking().FirstOrDefaultAsync(s => s.Id == sessionId, ct)
+                ?? throw new KeyNotFoundException("Session not found.");
+            if (customerId.HasValue && session.CustomerId != customerId)
+                throw new ArgumentException("The selected customer does not match the session.");
+        }
+
+        await LockProductsAsync(items.Select(item => item.ProductId), ct);
+        var products = await LoadOrderProductsAsync(items, true, ct);
+        var quote = PriceOrder(items, products);
+        if (expectedTotal.HasValue && quote.TotalAmount != expectedTotal.Value)
+            throw new InvalidOperationException("Order prices changed. Review the refreshed total before trying again.");
 
         var now = DateTime.UtcNow;
         var order = new PosOrder
         {
-            Id = Guid.NewGuid(),
+            Id = requestId ?? Guid.NewGuid(),
             OrderNumber = $"POS-{now:yyyyMMdd}-{Guid.NewGuid().ToString("N")[..6].ToUpperInvariant()}",
             CustomerId = customerId,
             SessionId = sessionId,
-            PaymentMethod = paymentMethod.Trim().ToUpperInvariant(),
+            PaymentMethod = method,
             PaymentStatus = "PAID",
+            TotalAmount = quote.TotalAmount,
             CreatedByUserId = userId,
             CreatedAtUtc = now
         };
 
-        decimal total = 0m;
-        foreach (var (productId, quantity) in items)
+        foreach (var line in quote.Items)
         {
-            if (quantity <= 0) throw new ArgumentException("Item quantity must be positive.");
-            var product = await db.PosProducts.FirstOrDefaultAsync(p => p.Id == productId, ct)
-                ?? throw new KeyNotFoundException($"Product {productId} not found.");
-            if (!product.IsAvailable)
-                throw new InvalidOperationException($"Product '{product.Name}' is currently unavailable.");
-            if (product.StockQuantity < quantity)
-                throw new InvalidOperationException($"Insufficient stock for '{product.Name}' (available: {product.StockQuantity}).");
+            var productId = line.ProductId;
+            var quantity = line.Quantity;
+            var product = products[productId];
 
             product.StockQuantity -= quantity;
             product.UpdatedAtUtc = now;
-
-            decimal lineTotal = decimal.Round(product.SellingPrice * quantity, 2);
-            total += lineTotal;
 
             order.Items.Add(new PosOrderItem
             {
@@ -617,7 +722,7 @@ public sealed class PosService(GamingCafeDbContext db)
                 ProductNameSnapshot = product.Name,
                 UnitPriceSnapshot = product.SellingPrice,
                 Quantity = quantity,
-                LineTotal = lineTotal
+                LineTotal = line.LineTotal
             });
 
             db.PosStockMovements.Add(new PosStockMovement
@@ -633,7 +738,6 @@ public sealed class PosService(GamingCafeDbContext db)
             });
         }
 
-        order.TotalAmount = decimal.Round(total, 2);
         db.PosOrders.Add(order);
         db.AuditLogs.Add(new AuditLog
         {
@@ -653,23 +757,32 @@ public sealed class PosService(GamingCafeDbContext db)
     public async Task<PosOrder> CancelOrderAsync(Guid orderId, string reason, Guid userId, CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(reason)) throw new ArgumentException("Cancellation reason is required.");
+        reason = reason.Trim();
+        if (reason.Length > 300) throw new ArgumentException("Cancellation reason cannot exceed 300 characters.");
         var useTx = db.Database.IsRelational();
         await using var tx = useTx ? await db.Database.BeginTransactionAsync(ct) : null;
+        if (db.Database.IsNpgsql())
+            await db.Database.ExecuteSqlInterpolatedAsync($"SELECT id FROM pos_orders WHERE id = {orderId} FOR UPDATE", ct);
 
         var order = await db.PosOrders.Include(o => o.Items).FirstOrDefaultAsync(o => o.Id == orderId, ct)
             ?? throw new KeyNotFoundException("POS order not found.");
         if (order.PaymentStatus == "CANCELLED")
             throw new InvalidOperationException("POS order is already cancelled.");
 
+        await LockProductsAsync(order.Items.Select(item => item.ProductId), ct);
+        var quantities = order.Items.GroupBy(item => item.ProductId)
+            .ToDictionary(group => group.Key, group => group.Sum(item => (long)item.Quantity));
+        var productIds = quantities.Keys.ToArray();
+        var products = await db.PosProducts.Where(p => productIds.Contains(p.Id)).ToDictionaryAsync(p => p.Id, ct);
+        if (quantities.Any(item => products[item.Key].StockQuantity + item.Value > int.MaxValue))
+            throw new InvalidOperationException("Reversing the order would exceed the supported inventory quantity.");
+
         var now = DateTime.UtcNow;
         foreach (var item in order.Items)
         {
-            var product = await db.PosProducts.FirstOrDefaultAsync(p => p.Id == item.ProductId, ct);
-            if (product != null)
-            {
-                product.StockQuantity += item.Quantity;
-                product.UpdatedAtUtc = now;
-            }
+            var product = products[item.ProductId];
+            product.StockQuantity += item.Quantity;
+            product.UpdatedAtUtc = now;
             db.PosStockMovements.Add(new PosStockMovement
             {
                 Id = Guid.NewGuid(),
@@ -677,7 +790,7 @@ public sealed class PosService(GamingCafeDbContext db)
                 MovementType = "REVERSAL",
                 QuantityDelta = item.Quantity,
                 ReferenceId = order.Id,
-                Reason = $"Cancelled {order.OrderNumber}: {reason.Trim()}",
+                Reason = reason,
                 RecordedByUserId = userId,
                 OccurredAtUtc = now
             });
@@ -685,7 +798,7 @@ public sealed class PosService(GamingCafeDbContext db)
 
         order.PaymentStatus = "CANCELLED";
         order.CancelledByUserId = userId;
-        order.CancellationReason = reason.Trim();
+        order.CancellationReason = reason;
         order.CancelledAtUtc = now;
 
         db.AuditLogs.Add(new AuditLog

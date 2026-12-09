@@ -130,6 +130,26 @@ public class BusinessModulesTests
     }
 
     [Fact]
+    public async Task Pos_StockOnlyUpdatePreservesCatalogAndRejectsPartialMetadata()
+    {
+        await using var db = CreateDb();
+        var user = Guid.NewGuid();
+        var service = new PosService(db);
+        var category = await service.CreateCategoryAsync("Drinks", user);
+        var product = await service.CreateProductAsync(category.Id, "Juice", 23.50m, 2, false, user);
+
+        await FluentActions.Invoking(() => service.UpdateProductAsync(product.Id, "Stale name", null, null, 3, null, user))
+            .Should().ThrowAsync<ArgumentException>();
+        (await db.PosStockMovements.CountAsync()).Should().Be(1);
+        var restocked = await service.UpdateProductAsync(product.Id, null, null, null, 3, "Delivery", user);
+        restocked.StockQuantity.Should().Be(5);
+        restocked.Name.Should().Be("Juice");
+        restocked.SellingPrice.Should().Be(23.50m);
+        restocked.IsAvailable.Should().BeFalse();
+        (await db.PosStockMovements.CountAsync()).Should().Be(2);
+    }
+
+    [Fact]
     public async Task Bookings_Games_And_Tournaments_EnforceOverlapAndLimits()
     {
         await using var db = CreateDb();

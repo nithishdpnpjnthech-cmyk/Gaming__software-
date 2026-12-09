@@ -24,7 +24,7 @@ vi.mock("../../services/modulesApi", () => ({
   cashDrawerApi: { current: vi.fn(), shifts: vi.fn(), reconciliation: vi.fn().mockResolvedValue(null), open: vi.fn(), move: vi.fn(), close: vi.fn() },
   expensesApi: { categories: vi.fn(), createCategory: vi.fn(), list: vi.fn(), create: vi.fn(), reverse: vi.fn() },
   offersApi: { list: vi.fn(), create: vi.fn(), toggle: vi.fn(), applyToInvoice: vi.fn() },
-  posApi: { categories: vi.fn(), createCategory: vi.fn(), products: vi.fn(), createProduct: vi.fn(), updateProduct: vi.fn(), orders: vi.fn(), movements: vi.fn(), createOrder: vi.fn(), cancelOrder: vi.fn() },
+  posApi: { categories: vi.fn(), createCategory: vi.fn(), products: vi.fn(), createProduct: vi.fn(), updateProduct: vi.fn(), orders: vi.fn(), movements: vi.fn(), quote: vi.fn(), createOrder: vi.fn(), cancelOrder: vi.fn() },
   bookingsApi: { list: vi.fn(), availability: vi.fn(), create: vi.fn(), update: vi.fn(), confirm: vi.fn(), cancel: vi.fn(), convertToSession: vi.fn() },
   gamesApi: { list: vi.fn(), create: vi.fn(), update: vi.fn() },
   tournamentsApi: { list: vi.fn(), create: vi.fn(), registerParticipant: vi.fn(), removeParticipant: vi.fn(), updateStatus: vi.fn(), recordResult: vi.fn() },
@@ -100,6 +100,8 @@ describe("Server-backed business modules", () => {
 
     wrap(<Food />);
     expect(await screen.findByText("Food & POS")).toBeInTheDocument();
+    expect(await screen.findByText("No POS products have been added.")).toBeInTheDocument();
+    expect(await screen.findByText("No POS orders recorded.")).toBeInTheDocument();
 
     wrap(<Bookings />);
     expect(await screen.findByText("Bookings")).toBeInTheDocument();
@@ -109,6 +111,108 @@ describe("Server-backed business modules", () => {
 
     wrap(<Tournaments />);
     expect(await screen.findByText("Lan Cup")).toBeInTheDocument();
+  });
+
+  it("quotes a valid cart, recovers the same order after the page reopens and refreshes persisted stock", async () => {
+    useAuth.getState().signIn("staff", "Cashier");
+    const product = { id: "p1", categoryId: "c1", name: "Tea", stockQuantity: 2, isAvailable: true, sellingPrice: 12 };
+    const order = {
+      id: "o1", orderNumber: "POS-123", totalAmount: 13, paymentStatus: "PAID" as const, paymentMethod: "CASH",
+      createdAtUtc: "2026-12-10T12:00:00Z",
+      items: [{ id: "l1", productId: "p1", productNameSnapshot: "Tea", quantity: 1, unitPriceSnapshot: 13, lineTotal: 13 }],
+    };
+    vi.mocked(posApi.categories).mockResolvedValue([]);
+    vi.mocked(posApi.movements).mockResolvedValue([]);
+    vi.mocked(posApi.products).mockResolvedValueOnce([product]).mockResolvedValue([{ ...product, stockQuantity: 0 }]);
+    vi.mocked(posApi.orders).mockResolvedValueOnce([]).mockResolvedValue([order]);
+    vi.mocked(posApi.quote).mockResolvedValue({
+      items: [{ productId: "p1", productName: "Tea", quantity: 1, unitPrice: 13, lineTotal: 13 }],
+      totalAmount: 13,
+    });
+    vi.mocked(posApi.createOrder).mockRejectedValueOnce(new Error("Connection lost")).mockResolvedValueOnce(order);
+    const { unmount } = wrap(<Food />);
+
+    const quantity = await screen.findByRole("spinbutton", { name: "Quantity for Tea" });
+    expect(screen.queryByRole("button", { name: "Restock" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Add product" })).toBeNull();
+    fireEvent.change(quantity, { target: { value: "3" } });
+    expect(screen.getByRole("alert")).toHaveTextContent("within the available stock");
+    expect(screen.getByRole("button", { name: "Create POS order" })).toBeDisabled();
+    expect(posApi.quote).not.toHaveBeenCalled();
+    fireEvent.change(quantity, { target: { value: "1" } });
+    expect(await screen.findByText(/Order total/)).toHaveTextContent("13");
+    const submit = screen.getByRole("button", { name: "Create POS order" });
+    fireEvent.click(submit);
+    fireEvent.click(submit);
+    await screen.findByRole("button", { name: "Retry POS order" });
+    unmount();
+    wrap(<Food />);
+    fireEvent.click(await screen.findByRole("button", { name: "Retry POS order" }));
+    await waitFor(() => expect(posApi.createOrder).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(posApi.createOrder).mock.calls[1][0]).toEqual(vi.mocked(posApi.createOrder).mock.calls[0][0]);
+    expect(vi.mocked(posApi.createOrder).mock.calls[0][0].expectedTotal).toBe(13);
+    expect(await screen.findByText(/POS-123 · PAID/)).toBeInTheDocument();
+    expect(await screen.findByText("Out of stock")).toBeInTheDocument();
+    expect(screen.getByText("POS-123")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
+  });
+
+  it("shows a loading state and an actionable permission failure for the POS catalog", async () => {
+    vi.mocked(posApi.categories).mockResolvedValue([]);
+    vi.mocked(posApi.orders).mockResolvedValue([]);
+    vi.mocked(posApi.movements).mockResolvedValue([]);
+    let rejectCatalog!: (error: unknown) => void;
+    vi.mocked(posApi.products).mockReturnValueOnce(new Promise((_, reject) => { rejectCatalog = reject; }))
+      .mockResolvedValueOnce([]);
+    wrap(<Food />);
+    expect(screen.getAllByRole("status", { name: "Loading" }).length).toBeGreaterThan(0);
+    await waitFor(() => expect(rejectCatalog).toBeTypeOf("function"));
+    rejectCatalog({ isAxiosError: true, response: { status: 403 } });
+    expect(await screen.findByText(/Products · You don't have permission/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("No POS products have been added.")).toBeInTheDocument();
+  });
+
+  it("restocks a product without resubmitting cached catalog fields", async () => {
+    const product = { id: "p1", categoryId: "c1", name: "Tea", stockQuantity: 2, isAvailable: true, sellingPrice: 12 };
+    vi.mocked(posApi.categories).mockResolvedValue([]);
+    vi.mocked(posApi.orders).mockResolvedValue([]);
+    vi.mocked(posApi.movements).mockResolvedValue([]);
+    vi.mocked(posApi.products).mockResolvedValue([product]);
+    vi.mocked(posApi.updateProduct).mockResolvedValue({ ...product, stockQuantity: 5 });
+    const prompt = vi.spyOn(window, "prompt").mockReturnValueOnce("-3").mockReturnValueOnce("3");
+    try {
+      wrap(<Food />);
+      fireEvent.click(await screen.findByRole("button", { name: "Restock" }));
+      expect(screen.getByRole("alert")).toHaveTextContent("positive whole restock quantity");
+      expect(posApi.updateProduct).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole("button", { name: "Restock" }));
+      expect(await screen.findByText("Inventory updated.")).toBeInTheDocument();
+      expect(posApi.updateProduct).toHaveBeenCalledExactlyOnceWith("p1", { restockDelta: 3, reason: "Manual restock" });
+    } finally {
+      prompt.mockRestore();
+    }
+  });
+
+  it("shows the server stock conflict and refreshes the catalog without confirming an order", async () => {
+    const product = { id: "p1", categoryId: "c1", name: "Tea", stockQuantity: 1, isAvailable: true, sellingPrice: 12 };
+    vi.mocked(posApi.categories).mockResolvedValue([]);
+    vi.mocked(posApi.movements).mockResolvedValue([]);
+    vi.mocked(posApi.products).mockResolvedValueOnce([product]).mockResolvedValue([{ ...product, stockQuantity: 0 }]);
+    vi.mocked(posApi.orders).mockResolvedValue([]);
+    vi.mocked(posApi.quote).mockResolvedValue({ items: [], totalAmount: 12 });
+    vi.mocked(posApi.createOrder).mockRejectedValueOnce({
+      isAxiosError: true,
+      response: { status: 409, data: { code: "INSUFFICIENT_STOCK", message: "Insufficient stock for Tea (available: 0)." } },
+    });
+    wrap(<Food />);
+    fireEvent.change(await screen.findByRole("spinbutton", { name: "Quantity for Tea" }), { target: { value: "1" } });
+    await screen.findByText(/Order total/);
+    fireEvent.click(screen.getByRole("button", { name: "Create POS order" }));
+    expect(await screen.findByText("Insufficient stock for Tea (available: 0).")).toBeInTheDocument();
+    expect(await screen.findByText("Out of stock")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Create POS order" })).toBeDisabled();
+    expect(screen.queryByText(/· PAID ·/)).toBeNull();
   });
 
   it("CashDrawer shows daily reconciliation totals and blocks duplicate close on cancel", async () => {

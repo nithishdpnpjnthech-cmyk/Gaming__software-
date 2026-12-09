@@ -144,7 +144,14 @@ export function CustomerPage() {
     setWalletError('');
 
     getCustomerWallet(customerId, request.signal)
-      .then(wallet => { if (wallet) setWalletStatus(wallet); })
+      .then(wallet => {
+        if (request.signal.aborted) return;
+        if (!wallet || wallet.customerId !== customerId) {
+          setWalletError('Wallet status could not be loaded.');
+          return;
+        }
+        setWalletStatus(wallet);
+      })
       .catch(err => { if (!request.signal.aborted) setWalletError(readApiError(err).message || 'Wallet status could not be loaded.'); });
 
     return () => request.abort();
@@ -225,6 +232,11 @@ export function CustomerPage() {
 
   function select(customer: Customer | null) {
     setSelected(customer);
+    if (customer?.id !== selected?.id) {
+      setWalletStatus(null);
+      setWalletError('');
+      setWalletFeedback('');
+    }
     setHistoryOffset(0);
     setInvoiceOffset(0);
     setPaymentOffset(0);
@@ -477,13 +489,14 @@ export function CustomerPage() {
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <h2 className="font-semibold">Prepaid Wallet</h2>
-                    <p className="text-xs text-slate-400">
-                      Status: <span className="font-mono text-slate-200">{walletStatus?.status ?? 'NOT_PROVISIONED'}</span>
-                      {' · '}
-                      Balance: <span className="font-semibold text-emerald-400">{walletStatus?.currency ?? 'INR'} {(walletStatus?.balance ?? 0).toFixed(2)}</span>
-                    </p>
+                    {walletStatus?.customerId === selected.id ? (
+                      <p className="text-xs text-slate-400">
+                        Status: <span className="font-mono text-slate-200">{walletStatus.status}</span>
+                        {walletStatus.provisioned && <> · Balance: <span className="font-semibold text-emerald-400">{walletStatus.currency} {walletStatus.balance.toFixed(2)}</span></>}
+                      </p>
+                    ) : !walletError && <p role="status" className="text-xs text-slate-400">Loading wallet status…</p>}
                   </div>
-                  {canEdit && selected.isActive && (!walletStatus || !walletStatus.provisioned) && (
+                  {canEdit && selected.isActive && walletStatus?.customerId === selected.id && !walletStatus.provisioned && (
                     <button
                       type="button"
                       disabled={walletBusy}
