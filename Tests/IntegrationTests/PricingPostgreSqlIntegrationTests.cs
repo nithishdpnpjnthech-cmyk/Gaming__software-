@@ -134,4 +134,52 @@ public class PricingPostgreSqlIntegrationTests : IClassFixture<WebApplicationFac
             await db.SaveChangesAsync();
         }
     }
+
+    [Fact]
+    public async Task Api_TaxSettingsUpdateBySuperAdmin_PersistsAndUpdatesCalculatePriceQuote()
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+        var keys = new[] { BillingSettingKeys.TaxPercent, BillingSettingKeys.TaxMethod, BillingSettingKeys.ZeroTaxApproved, BillingSettingKeys.QuoteValidityMinutes };
+        var saved = await db.SystemSettings.AsNoTracking().Where(s => keys.Contains(s.SettingKey)).ToListAsync();
+        var jwt = scope.ServiceProvider.GetRequiredService<IJwtTokenService>();
+        var actor = await IntegrationTestUser.CreateAsync(db);
+        var client = _factory.CreateClient();
+
+        try
+        {
+            if (!await db.SessionRates.AnyAsync(r => r.IsActive && r.IsDefault))
+            {
+                db.SessionRates.Add(new SessionRate { Name = $"TaxTest-{Guid.NewGuid():N}"[..20], HourlyRate = 100m, IsActive = true, IsDefault = true });
+                await db.SaveChangesAsync();
+            }
+
+            // STAFF & ADMIN cannot mutate tax settings
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", jwt.GenerateUserToken(actor, ["ADMIN"], []));
+            (await client.PutAsJsonAsync($"/api/settings/{BillingSettingKeys.TaxPercent}", "12.5")).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+
+            // SUPER_ADMIN updates tax settings and quote updates live
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", jwt.GenerateUserToken(actor, ["SUPER_ADMIN"], []));
+            (await client.PutAsJsonAsync($"/api/settings/{BillingSettingKeys.TaxPercent}", "12.5")).StatusCode.Should().Be(HttpStatusCode.OK);
+            (await client.PutAsJsonAsync($"/api/settings/{BillingSettingKeys.TaxMethod}", "\"EXCLUSIVE\"")).StatusCode.Should().Be(HttpStatusCode.OK);
+            (await client.PutAsJsonAsync($"/api/settings/{BillingSettingKeys.QuoteValidityMinutes}", "20")).StatusCode.Should().Be(HttpStatusCode.OK);
+
+            var quoteResp = await client.GetAsync("/api/sessions/calculate-price?pricingType=HOURLY&durationMinutes=60");
+            quoteResp.StatusCode.Should().Be(HttpStatusCode.OK);
+            var quote = await quoteResp.Content.ReadFromJsonAsync<JsonElement>();
+            quote.GetProperty("gstPercentage").GetDecimal().Should().Be(12.5m);
+            quote.GetProperty("taxMethod").GetString().Should().Be("EXCLUSIVE");
+            var baseAmount = quote.GetProperty("baseAmount").GetDecimal();
+            var taxAmount = quote.GetProperty("taxAmount").GetDecimal();
+            taxAmount.Should().Be(Math.Round(baseAmount * 0.125m, 2, MidpointRounding.AwayFromZero));
+            quote.GetProperty("totalAmount").GetDecimal().Should().Be(baseAmount + taxAmount);
+        }
+        finally
+        {
+            db.ChangeTracker.Clear();
+            db.SystemSettings.RemoveRange(await db.SystemSettings.Where(s => keys.Contains(s.SettingKey)).ToListAsync());
+            db.SystemSettings.AddRange(saved);
+            await db.SaveChangesAsync();
+        }
+    }
 }

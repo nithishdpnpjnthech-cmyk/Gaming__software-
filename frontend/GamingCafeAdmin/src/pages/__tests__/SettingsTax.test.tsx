@@ -2,9 +2,14 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { SettingsPage } from '../SettingsPage';
 import { apiClient } from '../../services/api';
+import { fetchSessionPriceQuote } from '../../services/session-billing-api';
 
 vi.mock('../../services/api', () => ({
   apiClient: { get: vi.fn(), put: vi.fn() },
+}));
+
+vi.mock('../../services/session-billing-api', () => ({
+  fetchSessionPriceQuote: vi.fn(),
 }));
 
 vi.mock('../../contexts/AuthContext', () => ({
@@ -79,5 +84,47 @@ describe('SettingsPage tax settings', () => {
     fireEvent.submit(screen.getByText('Save tax settings').closest('form')!);
     await waitFor(() => expect(screen.getByRole('status').textContent).toContain('Tax settings saved'));
     expect(apiClient.put).toHaveBeenCalledWith('/settings/billing.quote_validity_minutes', JSON.stringify('30'));
+  });
+
+  it('refreshes persisted settings after save and verifies a live quote from PricingEngine', async () => {
+    (apiClient.get as any)
+      .mockResolvedValueOnce({ data: { 'billing.tax_percent': '10', 'billing.tax_method': '"INCLUSIVE"' } })
+      .mockResolvedValueOnce({ data: { 'billing.tax_percent': '18', 'billing.tax_method': '"EXCLUSIVE"', 'billing.quote_validity_minutes': '15' } });
+    (fetchSessionPriceQuote as any).mockResolvedValue({
+      pricingType: 'HOURLY',
+      appliedRateName: 'Standard Hourly',
+      baseAmount: 100,
+      gstPercentage: 18,
+      taxMethod: 'EXCLUSIVE',
+      taxAmount: 18,
+      totalAmount: 118,
+    });
+
+    render(<SettingsPage />);
+    expect((await screen.findByLabelText('Tax percentage') as HTMLInputElement).value).toBe('10');
+
+    fireEvent.change(screen.getByLabelText('Tax percentage'), { target: { value: '18' } });
+    fireEvent.change(screen.getByLabelText('How tax is applied'), { target: { value: 'EXCLUSIVE' } });
+    fireEvent.click(screen.getByText('Save tax settings'));
+
+    await waitFor(() => expect(screen.getByRole('status').textContent).toContain('Tax settings saved'));
+    await waitFor(() => expect((apiClient.get as any).mock.calls.length).toBeGreaterThanOrEqual(2));
+
+    fireEvent.click(screen.getByText('Verify live quote'));
+    await waitFor(() => expect(fetchSessionPriceQuote).toHaveBeenCalledWith({
+      pricingType: 'HOURLY',
+      durationMinutes: 60,
+    }));
+    expect(await screen.findByText('Standard Hourly')).toBeTruthy();
+    expect(screen.getByText('18% (EXCLUSIVE)')).toBeTruthy();
+    expect(screen.getByText('₹18.00')).toBeTruthy();
+    expect(screen.getByText('₹118.00')).toBeTruthy();
+  });
+
+  it('displays server error when live quote verification fails', async () => {
+    (fetchSessionPriceQuote as any).mockRejectedValue({ response: { data: { message: 'Tax configuration incomplete' } } });
+    render(<SettingsPage />);
+    fireEvent.click(await screen.findByText('Verify live quote'));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Tax configuration incomplete');
   });
 });

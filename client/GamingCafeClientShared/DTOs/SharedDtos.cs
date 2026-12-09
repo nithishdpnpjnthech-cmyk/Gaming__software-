@@ -277,7 +277,6 @@ public class SessionRateDto
     public int? PeakStartHour { get; set; }
     public int? PeakEndHour { get; set; }
     public bool IsActive { get; set; }
-    public string? Description { get; set; }
     public bool IsDefault { get; set; }
     public decimal? MinimumCharge { get; set; }
 }

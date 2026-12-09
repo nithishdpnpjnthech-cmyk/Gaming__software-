@@ -37,14 +37,39 @@ public sealed class CustomerService(GamingCafeDbContext db)
 
     public async Task<CustomerDto?> SaveAsync(Guid? id, SaveCustomerRequest request, Guid actor, CancellationToken ct)
     {
+        var cleanName = request.Name?.Trim() ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(cleanName))
+            throw new ArgumentException("Customer name is required.");
+
+        var cleanPhone = string.IsNullOrWhiteSpace(request.Phone) ? null : request.Phone.Trim();
+        var cleanEmail = string.IsNullOrWhiteSpace(request.Email) ? null : request.Email.Trim();
+
         var customer = id.HasValue
             ? await db.Customers.SingleOrDefaultAsync(c => c.Id == id, ct)
             : new Customer { CustomerCode = $"CUST-{Guid.NewGuid():N}" };
         if (customer == null) return null;
 
-        customer.Name = request.Name.Trim();
-        customer.Phone = request.Phone?.Trim();
-        customer.Email = request.Email?.Trim();
+        if (cleanPhone != null)
+        {
+            var normalizedPhone = cleanPhone.ToLowerInvariant();
+            var phoneExists = await db.Customers.AsNoTracking()
+                .AnyAsync(c => c.Id != customer.Id && c.Phone != null && c.Phone.ToLower() == normalizedPhone, ct);
+            if (phoneExists)
+                throw new InvalidOperationException("A customer with this phone number already exists.");
+        }
+
+        if (cleanEmail != null)
+        {
+            var normalizedEmail = cleanEmail.ToLowerInvariant();
+            var emailExists = await db.Customers.AsNoTracking()
+                .AnyAsync(c => c.Id != customer.Id && c.Email != null && c.Email.ToLower() == normalizedEmail, ct);
+            if (emailExists)
+                throw new InvalidOperationException("A customer with this email address already exists.");
+        }
+
+        customer.Name = cleanName;
+        customer.Phone = cleanPhone;
+        customer.Email = cleanEmail;
         customer.IsActive = request.IsActive;
         customer.UpdatedAtUtc = DateTime.UtcNow;
 
@@ -58,7 +83,14 @@ public sealed class CustomerService(GamingCafeDbContext db)
             Details = JsonSerializer.Serialize(new { customer.IsActive }),
             OccurredAt = customer.UpdatedAtUtc
         });
-        await db.SaveChangesAsync(ct);
+        try
+        {
+            await db.SaveChangesAsync(ct);
+        }
+        catch (DbUpdateException ex)
+        {
+            throw new InvalidOperationException("Customer record conflicts with an existing customer.", ex);
+        }
         return new CustomerDto
         {
             Id = customer.Id,

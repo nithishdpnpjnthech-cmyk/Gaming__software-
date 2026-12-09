@@ -39,8 +39,19 @@ public sealed class CustomerController(CustomerService customers) : ControllerBa
     private async Task<ActionResult<CustomerDto>> SaveAsync(Guid? id, SaveCustomerRequest request, CancellationToken ct)
     {
         if (!Guid.TryParse(User.FindFirstValue(ClaimTypes.NameIdentifier), out var actor)) return Forbid();
-        var customer = await customers.SaveAsync(id, request, actor, ct);
-        if (customer is null) return NotFound();
-        return id.HasValue ? Ok(customer) : StatusCode(StatusCodes.Status201Created, customer);
+        try
+        {
+            var customer = await customers.SaveAsync(id, request, actor, ct);
+            if (customer is null) return NotFound();
+            return id.HasValue ? Ok(customer) : StatusCode(StatusCodes.Status201Created, customer);
+        }
+        catch (ArgumentException ex)
+        {
+            return BadRequest(new { message = ex.Message });
+        }
+        catch (InvalidOperationException ex)
+        {
+            return Conflict(new { message = ex.Message });
+        }
     }
 }

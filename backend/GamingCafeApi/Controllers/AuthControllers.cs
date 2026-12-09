@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.ComponentModel.DataAnnotations;
 using System.Linq;
 using System.Security.Claims;
+using System.Text.Json;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
@@ -92,6 +94,13 @@ public class AuthController : ControllerBase
 [Authorize(Roles = "SUPER_ADMIN,ADMIN")]
 public class UsersController : ControllerBase
 {
+    private static readonly HashSet<string> ValidRoleCodes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "SUPER_ADMIN",
+        "ADMIN",
+        "STAFF"
+    };
+
     private readonly GamingCafeDbContext _db;
 
     public UsersController(GamingCafeDbContext db)
@@ -99,13 +108,61 @@ public class UsersController : ControllerBase
         _db = db;
     }
 
-    [HttpGet]
-    public async Task<IActionResult> GetAll()
+    private Guid CurrentActorId()
     {
-        var users = await _db.Users
+        var raw = User.FindFirstValue(ClaimTypes.NameIdentifier) ?? User.FindFirstValue("sub");
+        return Guid.TryParse(raw, out var id) ? id : Guid.Empty;
+    }
+
+    private bool IsCallerSuperAdmin() => User.IsInRole("SUPER_ADMIN");
+
+    private static List<string> NormalizeRoles(IEnumerable<string>? roles) =>
+        (roles ?? [])
+        .Where(r => !string.IsNullOrWhiteSpace(r))
+        .Select(r => r.Trim().ToUpperInvariant())
+        .Distinct(StringComparer.Ordinal)
+        .ToList();
+
+    private static bool IsValidEmail(string? email) =>
+        string.IsNullOrWhiteSpace(email) || new EmailAddressAttribute().IsValid(email.Trim());
+
+    [HttpGet]
+    public async Task<IActionResult> GetAll(
+        [FromQuery] string? search = null,
+        [FromQuery] string? role = null,
+        [FromQuery] bool? isActive = null,
+        [FromQuery] int offset = 0,
+        [FromQuery] int limit = 100)
+    {
+        if (offset < 0 || limit < 1 || limit > 100)
+            return BadRequest(new { message = "Invalid pagination bounds." });
+
+        var query = _db.Users.AsNoTracking()
             .Include(u => u.UserRoles)
             .ThenInclude(ur => ur.Role)
+            .AsQueryable();
+
+        if (!string.IsNullOrWhiteSpace(search))
+        {
+            var term = search.Trim().ToLowerInvariant();
+            query = query.Where(u => u.Username.ToLower().Contains(term)
+                || (u.Email != null && u.Email.ToLower().Contains(term)));
+        }
+
+        if (!string.IsNullOrWhiteSpace(role))
+        {
+            var normalizedRole = role.Trim().ToUpperInvariant();
+            query = query.Where(u => u.UserRoles.Any(ur => ur.Role != null && ur.Role.Code == normalizedRole));
+        }
+
+        if (isActive.HasValue)
+            query = query.Where(u => u.IsActive == isActive.Value);
+
+        var users = await query
             .OrderBy(u => u.Username)
+            .ThenBy(u => u.Id)
+            .Skip(offset)
+            .Take(limit)
             .Select(u => new
             {
                 u.Id,
@@ -122,52 +179,213 @@ public class UsersController : ControllerBase
     }
 
     public record CreateUserRequest(string Username, string? Email, string Password, List<string> Roles);
+    public record UpdateUserRequest(string? Email, bool? IsActive, List<string>? Roles);
+    public record AssignRolesRequest(List<string> Roles);
 
     [HttpPost]
     public async Task<IActionResult> Create([FromBody] CreateUserRequest req)
     {
-        if (string.IsNullOrWhiteSpace(req.Username) || string.IsNullOrWhiteSpace(req.Password))
-            return BadRequest(new { message = "Username and password are required." });
+        var username = req.Username?.Trim() ?? string.Empty;
+        var email = string.IsNullOrWhiteSpace(req.Email) ? null : req.Email.Trim();
+        var password = req.Password ?? string.Empty;
+        if (username.Length < 3 || username.Length > 100 || string.IsNullOrWhiteSpace(password) || password.Length < 8)
+            return BadRequest(new { message = "Username (3-100 chars) and password (at least 8 characters) are required." });
 
-        if (await _db.Users.AnyAsync(u => u.Username.ToLower() == req.Username.ToLower()))
+        if (!IsValidEmail(email))
+            return BadRequest(new { message = "Enter a valid email address." });
+
+        var requestedRoles = NormalizeRoles(req.Roles);
+        if (requestedRoles.Count == 0 || requestedRoles.Any(r => !ValidRoleCodes.Contains(r)))
+            return BadRequest(new { message = "At least one valid role (SUPER_ADMIN, ADMIN, STAFF) is required." });
+
+        if (!IsCallerSuperAdmin() && requestedRoles.Any(r => r is "SUPER_ADMIN" or "ADMIN"))
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = "Only SUPER_ADMIN may assign privileged ADMIN or SUPER_ADMIN roles." });
+
+        if (await _db.Users.AnyAsync(u => u.Username.ToLower() == username.ToLower()))
             return Conflict(new { message = "Username already exists." });
 
+        if (email != null && await _db.Users.AnyAsync(u => u.Email != null && u.Email.ToLower() == email.ToLower()))
+            return Conflict(new { message = "Email already exists." });
+
+        var dbRoles = await _db.Roles.Where(r => requestedRoles.Contains(r.Code)).ToListAsync();
+        if (dbRoles.Count != requestedRoles.Count)
+            return BadRequest(new { message = "One or more selected roles are not provisioned in the system." });
+
+        var now = DateTime.UtcNow;
         var user = new User
         {
-            Username = req.Username,
-            Email = req.Email,
-            PasswordHash = BCrypt.Net.BCrypt.HashPassword(req.Password),
+            Username = username,
+            Email = email,
+            PasswordHash = BCrypt.Net.BCrypt.HashPassword(password),
             IsActive = true,
-            CreatedAt = DateTime.UtcNow,
-            UpdatedAt = DateTime.UtcNow
+            CreatedAt = now,
+            UpdatedAt = now
         };
 
-        if (req.Roles != null && req.Roles.Count > 0)
-        {
-            var dbRoles = await _db.Roles.Where(r => req.Roles.Contains(r.Code)).ToListAsync();
-            foreach (var r in dbRoles)
-            {
-                user.UserRoles.Add(new UserRole { RoleId = r.Id, UserId = user.Id });
-            }
-        }
+        foreach (var r in dbRoles)
+            user.UserRoles.Add(new UserRole { RoleId = r.Id, UserId = user.Id, AssignedAt = now });
 
         await _db.Users.AddAsync(user);
+        _db.AuditLogs.Add(new AuditLog
+        {
+            UserId = CurrentActorId() == Guid.Empty ? null : CurrentActorId(),
+            Action = "USER_CREATED",
+            TargetType = "User",
+            TargetId = user.Id,
+            Details = JsonSerializer.Serialize(new { user.Username, Roles = requestedRoles }),
+            OccurredAt = now
+        });
         await _db.SaveChangesAsync();
 
-        return CreatedAtAction(nameof(GetAll), new { id = user.Id }, new { user.Id, user.Username });
+        return CreatedAtAction(nameof(GetAll), new { id = user.Id }, new
+        {
+            user.Id,
+            user.Username,
+            user.Email,
+            user.IsActive,
+            user.CreatedAt,
+            user.UpdatedAt,
+            Roles = requestedRoles
+        });
     }
+
+    [HttpPut("{id:guid}")]
+    public async Task<IActionResult> Update(Guid id, [FromBody] UpdateUserRequest req)
+    {
+        var user = await _db.Users
+            .Include(u => u.UserRoles)
+            .ThenInclude(ur => ur.Role)
+            .FirstOrDefaultAsync(u => u.Id == id);
+        if (user == null) return NotFound();
+
+        var existingRoles = user.UserRoles.Select(ur => ur.Role?.Code ?? "").Where(c => !string.IsNullOrEmpty(c)).ToList();
+        var callerSuperAdmin = IsCallerSuperAdmin();
+        if (!callerSuperAdmin && existingRoles.Any(r => r is "SUPER_ADMIN" or "ADMIN"))
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = "Only SUPER_ADMIN may modify ADMIN or SUPER_ADMIN accounts." });
+
+        if (req.Email != null)
+        {
+            var cleanEmail = string.IsNullOrWhiteSpace(req.Email) ? null : req.Email.Trim();
+            if (!IsValidEmail(cleanEmail))
+                return BadRequest(new { message = "Enter a valid email address." });
+            if (cleanEmail != null && await _db.Users.AnyAsync(u => u.Id != user.Id && u.Email != null && u.Email.ToLower() == cleanEmail.ToLower()))
+                return Conflict(new { message = "Email already exists." });
+            user.Email = cleanEmail;
+        }
+
+        if (req.Roles != null)
+        {
+            var requestedRoles = NormalizeRoles(req.Roles);
+            if (requestedRoles.Count == 0 || requestedRoles.Any(r => !ValidRoleCodes.Contains(r)))
+                return BadRequest(new { message = "At least one valid role (SUPER_ADMIN, ADMIN, STAFF) is required." });
+            if (!callerSuperAdmin && requestedRoles.Any(r => r is "SUPER_ADMIN" or "ADMIN"))
+                return StatusCode(StatusCodes.Status403Forbidden, new { message = "Only SUPER_ADMIN may assign privileged ADMIN or SUPER_ADMIN roles." });
+
+            if (existingRoles.Contains("SUPER_ADMIN") && !requestedRoles.Contains("SUPER_ADMIN"))
+            {
+                var otherActiveSuperAdmin = await _db.Users.AnyAsync(u => u.Id != user.Id && u.IsActive &&
+                    u.UserRoles.Any(ur => ur.Role != null && ur.Role.Code == "SUPER_ADMIN"));
+                if (!otherActiveSuperAdmin)
+                    return Conflict(new { message = "Cannot remove SUPER_ADMIN from the last active SUPER_ADMIN account." });
+            }
+
+            var dbRoles = await _db.Roles.Where(r => requestedRoles.Contains(r.Code)).ToListAsync();
+            if (dbRoles.Count != requestedRoles.Count)
+                return BadRequest(new { message = "One or more selected roles are not provisioned in the system." });
+
+            _db.UserRoles.RemoveRange(user.UserRoles);
+            user.UserRoles.Clear();
+            var assignedAt = DateTime.UtcNow;
+            foreach (var r in dbRoles)
+                user.UserRoles.Add(new UserRole { UserId = user.Id, RoleId = r.Id, Role = r, AssignedAt = assignedAt });
+        }
+
+        if (req.IsActive.HasValue)
+        {
+            if (!req.IsActive.Value && user.Id == CurrentActorId())
+                return Conflict(new { message = "You cannot deactivate your own account." });
+            if (!req.IsActive.Value && (user.UserRoles.Any(ur => ur.Role?.Code == "SUPER_ADMIN") || existingRoles.Contains("SUPER_ADMIN")))
+            {
+                var otherActiveSuperAdmin = await _db.Users.AnyAsync(u => u.Id != user.Id && u.IsActive &&
+                    u.UserRoles.Any(ur => ur.Role != null && ur.Role.Code == "SUPER_ADMIN"));
+                if (!otherActiveSuperAdmin)
+                    return Conflict(new { message = "Cannot deactivate the last active SUPER_ADMIN account." });
+            }
+            user.IsActive = req.IsActive.Value;
+        }
+
+        var now = DateTime.UtcNow;
+        user.UpdatedAt = now;
+        var updatedRoles = user.UserRoles
+            .Select(ur => ur.Role?.Code ?? "")
+            .Where(c => !string.IsNullOrEmpty(c))
+            .ToList();
+        _db.AuditLogs.Add(new AuditLog
+        {
+            UserId = CurrentActorId() == Guid.Empty ? null : CurrentActorId(),
+            Action = "USER_UPDATED",
+            TargetType = "User",
+            TargetId = user.Id,
+            Details = JsonSerializer.Serialize(new { user.Email, user.IsActive, Roles = updatedRoles }),
+            OccurredAt = now
+        });
+        await _db.SaveChangesAsync();
+
+        return Ok(new
+        {
+            user.Id,
+            user.Username,
+            user.Email,
+            user.IsActive,
+            user.CreatedAt,
+            user.UpdatedAt,
+            Roles = updatedRoles
+        });
+    }
+
+    [HttpPut("{id:guid}/roles")]
+    public Task<IActionResult> AssignRoles(Guid id, [FromBody] AssignRolesRequest req) =>
+        Update(id, new UpdateUserRequest(null, null, req.Roles));
 
     [HttpPut("{id:guid}/status")]
     public async Task<IActionResult> UpdateStatus(Guid id, [FromBody] bool isActive)
     {
-        var user = await _db.Users.FindAsync(id);
+        var user = await _db.Users
+            .Include(u => u.UserRoles)
+            .ThenInclude(ur => ur.Role)
+            .FirstOrDefaultAsync(u => u.Id == id);
         if (user == null) return NotFound();
 
+        var existingRoles = user.UserRoles.Select(ur => ur.Role?.Code ?? "").Where(c => !string.IsNullOrEmpty(c)).ToList();
+        if (!IsCallerSuperAdmin() && existingRoles.Any(r => r is "SUPER_ADMIN" or "ADMIN"))
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = "Only SUPER_ADMIN may change status for ADMIN or SUPER_ADMIN accounts." });
+
+        if (!isActive && user.Id == CurrentActorId())
+            return Conflict(new { message = "You cannot deactivate your own account." });
+
+        if (!isActive && existingRoles.Contains("SUPER_ADMIN"))
+        {
+            var otherActiveSuperAdmin = await _db.Users.AnyAsync(u => u.Id != user.Id && u.IsActive &&
+                u.UserRoles.Any(ur => ur.Role != null && ur.Role.Code == "SUPER_ADMIN"));
+            if (!otherActiveSuperAdmin)
+                return Conflict(new { message = "Cannot deactivate the last active SUPER_ADMIN account." });
+        }
+
+        var now = DateTime.UtcNow;
         user.IsActive = isActive;
-        user.UpdatedAt = DateTime.UtcNow;
+        user.UpdatedAt = now;
+        _db.AuditLogs.Add(new AuditLog
+        {
+            UserId = CurrentActorId() == Guid.Empty ? null : CurrentActorId(),
+            Action = "USER_STATUS_UPDATED",
+            TargetType = "User",
+            TargetId = user.Id,
+            Details = JsonSerializer.Serialize(new { user.IsActive }),
+            OccurredAt = now
+        });
         await _db.SaveChangesAsync();
 
-        return Ok(new { user.Id, user.IsActive });
+        return Ok(new { user.Id, user.IsActive, user.UpdatedAt });
     }
 }
 

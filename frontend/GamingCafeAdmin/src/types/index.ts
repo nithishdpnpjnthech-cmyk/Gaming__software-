@@ -203,6 +203,8 @@ export interface PriceQuote {
   appliedRateName?: string | null;
   rateDescription?: string | null;
   taxPolicy?: string | null;
+  taxMethod?: string;
+  roundingRule?: string;
   quoteReference?: string | null;
   quotedAtUtc?: string | null;
   quoteExpiresAtUtc?: string | null;

@@ -2,11 +2,15 @@ import { FormEvent, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
 import { apiClient } from '../services/api';
+import { readApiError } from '../services/api-error';
+import { listInvoices, listPaymentHistory, resolveInvoicePaidAmount, resolveInvoiceRemainingBalance } from '../services/session-billing-api';
+import type { InvoiceDetail, PaymentHistoryRecord } from '../types';
 
 type Customer = { id: string; customerCode: string; name: string; phone: string | null; email: string | null; isActive: boolean };
 type Session = { id: string; status: string; startedAt: string | null; totalAmount: number };
 const emptyForm = { name: '', phone: '', email: '', isActive: true };
-const pageSize = 25;
+const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const phonePattern = /^[+\d\s()-]{7,20}$/;
 
 export function CustomerPage() {
   const { user } = useAuth();
@@ -14,16 +18,23 @@ export function CustomerPage() {
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [query, setQuery] = useState('');
   const [offset, setOffset] = useState(0);
+  const [pageSize, setPageSize] = useState(25);
   const [revision, setRevision] = useState(0);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
+  const [formError, setFormError] = useState('');
   const [feedback, setFeedback] = useState('');
   const [selected, setSelected] = useState<Customer | null>(null);
   const [form, setForm] = useState(emptyForm);
+  const [historyRevision, setHistoryRevision] = useState(0);
   const [history, setHistory] = useState<Session[] | null>(null);
   const [historyError, setHistoryError] = useState(false);
   const [historyOffset, setHistoryOffset] = useState(0);
+  const [customerInvoices, setCustomerInvoices] = useState<InvoiceDetail[] | null>(null);
+  const [invoicesError, setInvoicesError] = useState('');
+  const [customerPayments, setCustomerPayments] = useState<PaymentHistoryRecord[] | null>(null);
+  const [paymentsError, setPaymentsError] = useState('');
 
   useEffect(() => {
     const request = new AbortController();
@@ -31,10 +42,10 @@ export function CustomerPage() {
     setError('');
     apiClient.get<Customer[]>('/customers', { params: { search: query, offset, limit: pageSize }, signal: request.signal })
       .then(result => setCustomers(result.data))
-      .catch(() => { if (!request.signal.aborted) setError('Customers could not be loaded.'); })
+      .catch(err => { if (!request.signal.aborted) setError(readApiError(err).message || 'Customers could not be loaded.'); })
       .finally(() => { if (!request.signal.aborted) setLoading(false); });
     return () => request.abort();
-  }, [query, offset, revision]);
+  }, [query, offset, pageSize, revision]);
 
   const customerId = selected?.id;
   useEffect(() => {
@@ -42,29 +53,58 @@ export function CustomerPage() {
     const request = new AbortController();
     setHistory(null);
     setHistoryError(false);
+    setCustomerInvoices(null);
+    setInvoicesError('');
+    setCustomerPayments(null);
+    setPaymentsError('');
+
     apiClient.get<Session[]>(`/customers/${customerId}/sessions`, {
       params: { offset: historyOffset, limit: pageSize }, signal: request.signal,
     }).then(result => setHistory(result.data))
       .catch(() => { if (!request.signal.aborted) setHistoryError(true); });
+
+    listInvoices({ customerId, offset: 0, limit: pageSize }, request.signal)
+      .then(rows => setCustomerInvoices(rows))
+      .catch(err => { if (!request.signal.aborted) setInvoicesError(readApiError(err).message || 'Invoices could not be loaded.'); });
+
+    listPaymentHistory({ customerId, offset: 0, limit: pageSize }, request.signal)
+      .then(rows => setCustomerPayments(rows))
+      .catch(err => { if (!request.signal.aborted) setPaymentsError(readApiError(err).message || 'Payment history could not be loaded.'); });
+
     return () => request.abort();
-  }, [customerId, historyOffset]);
+  }, [customerId, historyOffset, pageSize, historyRevision]);
 
   function select(customer: Customer | null) {
     setSelected(customer);
     setHistoryOffset(0);
     setForm(customer ? { name: customer.name, phone: customer.phone ?? '', email: customer.email ?? '', isActive: customer.isActive } : emptyForm);
+    setFormError('');
     setFeedback('');
   }
 
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!form.name.trim()) {
-      setFeedback('Enter a customer name.');
+    const cleanName = form.name.trim();
+    const cleanPhone = form.phone.trim();
+    const cleanEmail = form.email.trim();
+    setFormError('');
+    setFeedback('');
+
+    if (!cleanName) {
+      setFormError('Enter a customer name.');
       return;
     }
+    if (cleanPhone && !phonePattern.test(cleanPhone)) {
+      setFormError('Enter a valid phone number (7-20 characters).');
+      return;
+    }
+    if (cleanEmail && !emailPattern.test(cleanEmail)) {
+      setFormError('Enter a valid email address.');
+      return;
+    }
+
     setSaving(true);
-    setFeedback('');
-    const payload = { ...form, phone: form.phone.trim() || null, email: form.email.trim() || null };
+    const payload = { ...form, name: cleanName, phone: cleanPhone || null, email: cleanEmail || null };
     try {
       const response = await (selected
         ? apiClient.put<Customer>(`/customers/${selected.id}`, payload)
@@ -72,23 +112,39 @@ export function CustomerPage() {
       select(response.data);
       setFeedback('Customer saved.');
       setRevision(value => value + 1);
-    } catch {
-      setFeedback('Customer could not be saved. Check the contact details and try again.');
+    } catch (err) {
+      setFormError(readApiError(err).message || 'Customer could not be saved.');
     } finally {
       setSaving(false);
     }
   }
 
+  const pageNumber = Math.floor(offset / pageSize) + 1;
   const input = 'w-full rounded border border-slate-700 bg-slate-950 px-3 py-2';
   return (
     <div className="space-y-5">
       <h1 className="text-2xl font-bold">Customers</h1>
       <div className="grid gap-5 lg:grid-cols-2">
         <section className="space-y-3 rounded-xl border border-slate-800 bg-slate-900 p-4">
-          <label className="block space-y-1">
-            <span>Search by name, code, phone or email</span>
-            <input className={input} maxLength={100} value={query} onChange={event => { setQuery(event.target.value); setOffset(0); }} />
-          </label>
+          <div className="flex flex-wrap gap-3 items-end">
+            <label className="block flex-1 space-y-1">
+              <span>Search by name, code, phone or email</span>
+              <input className={input} maxLength={100} value={query} onChange={event => { setQuery(event.target.value); setOffset(0); }} />
+            </label>
+            <label className="block space-y-1">
+              <span>Page size</span>
+              <select
+                aria-label="Customer page size"
+                className="rounded border border-slate-700 bg-slate-950 px-2.5 py-2 text-sm"
+                value={pageSize}
+                onChange={event => { setPageSize(Number(event.target.value)); setOffset(0); setHistoryOffset(0); }}
+              >
+                <option value={10}>10</option>
+                <option value={25}>25</option>
+                <option value={50}>50</option>
+              </select>
+            </label>
+          </div>
           {loading && <p role="status">Loading customers…</p>}
           {error && <p role="alert">{error} <button type="button" onClick={() => setRevision(value => value + 1)}>Retry</button></p>}
           {!loading && !error && customers.length === 0 && <p>No customers found.</p>}
@@ -98,21 +154,27 @@ export function CustomerPage() {
                 <li key={customer.id}>
                   <button type="button" disabled={saving} onClick={() => select(customer)}
                     aria-pressed={selected?.id === customer.id} className="flex w-full justify-between gap-3 py-2 text-left">
-                    <span>{customer.name} <span className="text-sm text-slate-400">{customer.customerCode}</span></span>
+                    <span>
+                      {customer.name} <span className="text-sm text-slate-400">{customer.customerCode}</span>
+                      {(customer.phone || customer.email) && (
+                        <span className="block text-xs text-slate-400">{[customer.phone, customer.email].filter(Boolean).join(' · ')}</span>
+                      )}
+                    </span>
                     <span>{customer.isActive ? 'Active' : 'Inactive'}</span>
                   </button>
                 </li>
               ))}
             </ul>
           )}
-          <div className="flex gap-4">
-            <button type="button" disabled={loading || offset === 0} onClick={() => setOffset(offset - pageSize)}>Previous</button>
+          <div className="flex items-center gap-4 text-sm">
+            <button type="button" disabled={loading || offset === 0} onClick={() => setOffset(Math.max(0, offset - pageSize))}>Previous</button>
+            <span className="text-slate-400">Page {pageNumber} ({customers.length} shown)</span>
             <button type="button" disabled={loading || customers.length < pageSize} onClick={() => setOffset(offset + pageSize)}>Next</button>
           </div>
         </section>
         <section className="space-y-4 rounded-xl border border-slate-800 bg-slate-900 p-4">
           {canEdit && (
-            <form className="space-y-3" onSubmit={save}>
+            <form className="space-y-3" noValidate onSubmit={save}>
               <h2 className="font-semibold">{selected ? 'Edit customer' : 'Register customer'}</h2>
               <fieldset disabled={saving} className="space-y-3">
                 <label className="block">Name<input className={input} required maxLength={100} value={form.name} onChange={e => setForm({ ...form, name: e.target.value })} /></label>
@@ -124,25 +186,62 @@ export function CustomerPage() {
                   {selected && <button type="button" onClick={() => select(null)}>New customer</button>}
                 </div>
               </fieldset>
-              {feedback && <p role="status">{feedback}</p>}
+              {formError && <p role="alert" className="text-rose-400 text-sm">{formError}</p>}
+              {feedback && <p role="status" className="text-emerald-400 text-sm">{feedback}</p>}
             </form>
           )}
           {selected && (
-            <div className="space-y-2">
-              {canEdit && selected.isActive && (
-                <Link className="text-emerald-400 underline" to="/sessions/manage" state={{ customer: selected }}>Choose a PC for this customer</Link>
-              )}
+            <div className="space-y-4 border-t border-slate-800 pt-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                {canEdit && selected.isActive && (
+                  <Link className="text-emerald-400 underline" to="/sessions/manage" state={{ customer: selected }}>Choose a PC for this customer</Link>
+                )}
+                <button type="button" className="text-xs text-slate-300 underline" onClick={() => setHistoryRevision(v => v + 1)}>Refresh history</button>
+              </div>
               {!canEdit && <p>{selected.name} · {selected.email ?? 'No email'} · {selected.phone ?? 'No phone'}</p>}
-              <h2 className="font-semibold">Session history</h2>
-              {historyError && <p role="alert">Session history could not be loaded.</p>}
-              {!historyError && !history && <p role="status">Loading session history…</p>}
-              {history?.length === 0 && <p>No sessions on this page.</p>}
-              <ul className="space-y-1">
-                {history?.map(session => <li key={session.id}>{session.startedAt ? new Date(session.startedAt).toLocaleString() : 'Unstarted'} · {session.status} · ₹{session.totalAmount.toFixed(2)}</li>)}
-              </ul>
-              <div className="flex gap-4">
-                <button type="button" disabled={historyOffset === 0} onClick={() => setHistoryOffset(historyOffset - pageSize)}>Previous sessions</button>
-                <button type="button" disabled={!history || history.length < pageSize} onClick={() => setHistoryOffset(historyOffset + pageSize)}>Next sessions</button>
+
+              <div className="space-y-2">
+                <h2 className="font-semibold">Session history</h2>
+                {historyError && <p role="alert">Session history could not be loaded.</p>}
+                {!historyError && !history && <p role="status">Loading session history…</p>}
+                {history?.length === 0 && <p>No sessions on this page.</p>}
+                <ul className="space-y-1 text-sm">
+                  {history?.map(session => <li key={session.id}>{session.startedAt ? new Date(session.startedAt).toLocaleString() : 'Unstarted'} · {session.status} · ₹{session.totalAmount.toFixed(2)}</li>)}
+                </ul>
+                <div className="flex gap-4 text-sm">
+                  <button type="button" disabled={historyOffset === 0} onClick={() => setHistoryOffset(Math.max(0, historyOffset - pageSize))}>Previous sessions</button>
+                  <button type="button" disabled={!history || history.length < pageSize} onClick={() => setHistoryOffset(historyOffset + pageSize)}>Next sessions</button>
+                </div>
+              </div>
+
+              <div className="space-y-2 border-t border-slate-800 pt-3">
+                <h2 className="font-semibold">Invoice history</h2>
+                {invoicesError && <p role="alert" className="text-rose-400 text-sm">{invoicesError}</p>}
+                {!invoicesError && !customerInvoices && <p role="status" className="text-sm text-slate-400">Loading customer invoices…</p>}
+                {customerInvoices?.length === 0 && <p className="text-sm text-slate-400">No invoices recorded for this customer.</p>}
+                <ul className="space-y-1 text-sm">
+                  {customerInvoices?.map(inv => (
+                    <li key={inv.id} className="flex flex-wrap justify-between gap-2 border-b border-slate-800/60 pb-1">
+                      <span>{inv.invoiceNumber} · {inv.invoiceStatus}</span>
+                      <span>Total ₹{inv.totalAmount.toFixed(2)} · Paid ₹{resolveInvoicePaidAmount(inv).toFixed(2)} · Balance ₹{resolveInvoiceRemainingBalance(inv).toFixed(2)}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+
+              <div className="space-y-2 border-t border-slate-800 pt-3">
+                <h2 className="font-semibold">Payment history</h2>
+                {paymentsError && <p role="alert" className="text-rose-400 text-sm">{paymentsError}</p>}
+                {!paymentsError && !customerPayments && <p role="status" className="text-sm text-slate-400">Loading customer payments…</p>}
+                {customerPayments?.length === 0 && <p className="text-sm text-slate-400">No payments recorded for this customer.</p>}
+                <ul className="space-y-1 text-sm">
+                  {customerPayments?.map(pay => (
+                    <li key={pay.id} className="flex flex-wrap justify-between gap-2 border-b border-slate-800/60 pb-1">
+                      <span>{new Date(pay.paidAt).toLocaleString()} · {pay.invoiceNumber ?? pay.invoiceId} · {pay.paymentMethod} ({pay.paymentStatus}){pay.paymentReference ? ` · Ref: ${pay.paymentReference}` : ''}</span>
+                      <span>{pay.currency} {pay.amount.toFixed(2)}</span>
+                    </li>
+                  ))}
+                </ul>
               </div>
             </div>
           )}
