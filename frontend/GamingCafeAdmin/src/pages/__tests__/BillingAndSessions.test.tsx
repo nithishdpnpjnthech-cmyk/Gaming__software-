@@ -307,6 +307,102 @@ describe('BillingPage', () => {
     expect(await screen.findByRole('status')).toHaveTextContent('Cash payment confirmed.');
   });
 
+  it('BillingPage supports prepaid wallet debit and wallet refund for registered customer invoices', async () => {
+    const walletInvoice = {
+      id: 'inv-wlt-1',
+      sessionId: 'sess-wlt-1',
+      invoiceNumber: 'INV-2026-WLT',
+      customerId: 'cust-1',
+      customerName: 'Alice Gamer',
+      createdAtUtc: '2026-12-09T00:00:00Z',
+      currency: 'INR',
+      subtotal: 120,
+      discountAmount: 0,
+      taxAmount: 0,
+      totalAmount: 120,
+      paidAmount: 0,
+      remainingBalance: 120,
+      invoiceStatus: 'ISSUED',
+      payments: [],
+    };
+    const paidWalletInvoice = {
+      ...walletInvoice,
+      paidAmount: 120,
+      remainingBalance: 0,
+      invoiceStatus: 'PAID',
+      payments: [
+        {
+          id: 'pay-wlt-1',
+          paymentType: 'INITIAL_PAYMENT',
+          paymentMethod: 'WALLET',
+          paymentStatus: 'PAID',
+          amount: 120,
+          paymentReference: 'WLT-REF-1',
+          paidAt: '2026-12-09T01:00:00Z',
+        },
+      ],
+    };
+
+    let paid = false;
+    (apiClient.get as any).mockImplementation((url: string) => {
+      if (url === '/billing/invoices/inv-wlt-1') return Promise.resolve({ data: paid ? paidWalletInvoice : walletInvoice });
+      if (url === '/customers/cust-1/wallet') {
+        return Promise.resolve({
+          data: {
+            provisioned: true,
+            walletId: 'wal-1',
+            customerId: 'cust-1',
+            customerCode: 'CUST-1',
+            customerName: 'Alice Gamer',
+            customerIsActive: true,
+            currency: 'INR',
+            balance: paid ? 180 : 300,
+            status: 'ACTIVE',
+          },
+        });
+      }
+      return Promise.resolve({ data: [paid ? paidWalletInvoice : walletInvoice] });
+    });
+    (apiClient.post as any).mockImplementation((url: string) => {
+      if (url.endsWith('/wallet-debits')) {
+        paid = true;
+        return Promise.resolve({
+          data: {
+            wallet: { provisioned: true, walletId: 'wal-1', customerId: 'cust-1', customerCode: 'CUST-1', customerName: 'Alice Gamer', customerIsActive: true, currency: 'INR', balance: 180, status: 'ACTIVE' },
+          },
+        });
+      }
+      return Promise.resolve({
+        data: {
+          wallet: { provisioned: true, walletId: 'wal-1', customerId: 'cust-1', customerCode: 'CUST-1', customerName: 'Alice Gamer', customerIsActive: true, currency: 'INR', balance: 300, status: 'ACTIVE' },
+        },
+      });
+    });
+
+    render(<BillingPage />);
+    expect(await screen.findByText('INV-2026-WLT')).toBeInTheDocument();
+    fireEvent.click(screen.getByText('Details'));
+
+    const walletBtn = await screen.findByRole('button', { name: /Pay with Prepaid Wallet/i });
+    fireEvent.click(walletBtn);
+    await waitFor(() =>
+      expect(apiClient.post).toHaveBeenCalledWith(
+        '/billing/invoices/inv-wlt-1/wallet-debits',
+        expect.objectContaining({ amount: 120, allowPartial: false }),
+      )
+    );
+
+    const refundBtn = await screen.findByRole('button', { name: 'Refund to Prepaid Wallet' });
+    fireEvent.change(screen.getByLabelText('Wallet refund reason'), { target: { value: 'Session cancelled early' } });
+    fireEvent.click(refundBtn);
+    await waitFor(() =>
+      expect(apiClient.post).toHaveBeenCalledWith(
+        '/billing/invoices/inv-wlt-1/wallet-refunds',
+        expect.objectContaining({ amount: 120, reason: 'Session cancelled early' }),
+      )
+    );
+  });
+
 });
 
 const station = { id: 'dev-1', deviceCode: 'PC-01', displayName: 'Station 1', registrationStatus: 'APPROVED', isOnline: true, isMaintenance: false };
@@ -1161,11 +1257,12 @@ describe('Session Manager', () => {
     fireEvent.change(rateSelect, { target: { value: goldRate.id } });
     fireEvent.click(screen.getByRole('button', { name: '120m' }));
 
-    // Verify full server breakdown and disabled Prepaid Wallet status
+    // Verify full server breakdown and enabled Prepaid Wallet for registered customer (UPI remains unavailable)
     expect(await screen.findAllByText('₹240.00')).not.toHaveLength(0);
     expect(screen.getAllByText('VIP RTX 4090').length).toBeGreaterThan(0);
     expect(screen.getByText('GST 18% included')).toBeVisible();
-    expect(screen.getByRole('option', { name: /Prepaid Wallet \(Unavailable\)/ })).toBeDisabled();
+    expect(screen.getByRole('option', { name: /Prepaid Wallet/ })).not.toBeDisabled();
+    expect(screen.getByRole('option', { name: /UPI \(Unavailable\)/ })).toBeDisabled();
 
     // Invalid duration (0) blocks submit & shows client validation
     const durationInput = screen.getByDisplayValue('120');
@@ -1405,5 +1502,40 @@ describe('Session Manager', () => {
     expect(await screen.findByText(/Selected hourly rate no longer matches the quote/)).toBeVisible();
     expect(submitBtn).toBeDisabled();
     expect(apiClient.post).not.toHaveBeenCalled();
+  });
+
+  it('enables WALLET_NOW settlement option when registered customer wallet is loaded while keeping guest sessions blocked', async () => {
+    responses['/sessions/rates'] = [{ id: 'rate-a', name: 'Standard', hourlyRate: 100, isActive: true, isDefault: true }];
+    responses['/customers/customer-1/wallet'] = {
+      provisioned: true,
+      walletId: 'wal-1',
+      customerId: 'customer-1',
+      customerCode: 'CUST-1',
+      customerName: 'Anika Rao',
+      customerIsActive: true,
+      currency: 'INR',
+      balance: 500,
+      status: 'ACTIVE',
+    };
+    responses['/sessions/calculate-price'] = {
+      pricingType: 'HOURLY',
+      durationMinutes: 60,
+      rateId: 'rate-a',
+      totalAmount: 100,
+      quoteReference: 'GCMS-Q.valid-wallet',
+      quoteExpiresAtUtc: new Date(Date.now() + 180_000).toISOString(),
+    };
+
+    const { unmount } = (renderSessions({ customer: true }), { unmount: () => {} });
+    fireEvent.click(await screen.findByRole('button', { name: 'Start Session' }));
+    const walletOpt = await screen.findByRole('option', { name: /Prepaid Wallet \(INR 500\.00\)/i }) as HTMLOptionElement;
+    expect(walletOpt.disabled).toBe(false);
+    unmount();
+
+    cleanup();
+    renderSessions({ customer: false });
+    fireEvent.click(await screen.findByRole('button', { name: 'Start Session' }));
+    const guestWalletOpt = await screen.findByRole('option', { name: /Prepaid Wallet \(Select customer\)/i }) as HTMLOptionElement;
+    expect(guestWalletOpt.disabled).toBe(true);
   });
 });

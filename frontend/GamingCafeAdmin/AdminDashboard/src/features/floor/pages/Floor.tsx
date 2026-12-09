@@ -59,10 +59,11 @@ export function Floor({ data }: { data: Cafe }) {
     navigate(value ? "/floor/" + value : "/floor");
   const [group, setGroup] = useState<FloorSelection | null>(null);
   const [editing, setEditing] = useState(false);
-  const [chosenLayout, setChosenLayoutState] = useState(() => localStorage.getItem("gcms-selected-layout") ?? "");
-  const setChosenLayout = (id: string) => { setChosenLayoutState(id); if (id) localStorage.setItem("gcms-selected-layout", id); else localStorage.removeItem("gcms-selected-layout"); };
+  // The database is the source of truth for layouts. The choice of layout is
+  // only kept for this page visit; without one the first saved layout is shown.
+  const [chosenLayout, setChosenLayout] = useState("");
   const serverLayouts = useQuery({ queryKey: ["server-layouts"], queryFn: layoutsApi.list, enabled: !!data.liveSummary });
-  const selectedLayout = serverLayouts.data?.some(l => l.id === chosenLayout) ? chosenLayout : (serverLayouts.data?.length === 1 ? serverLayouts.data[0].id : "");
+  const selectedLayout = serverLayouts.data?.some(l => l.id === chosenLayout) ? chosenLayout : (serverLayouts.data?.[0]?.id ?? "");
   const serverLayout = useQuery({ queryKey: ["server-layout", selectedLayout], queryFn: () => layoutsApi.get(selectedLayout), enabled: !!data.liveSummary && !!selectedLayout });
   const [view, setView] = useState<(typeof viewNames)[number]>(() =>
     window.matchMedia("(max-width: 680px)").matches ? "Cards" : "Floor Plan",
@@ -73,6 +74,8 @@ export function Floor({ data }: { data: Cafe }) {
   const [extra, setExtra] = useState<string[]>([]);
   const notify = useToasts((s) => s.notify);
   const role = useAuth((s) => s.user?.role);
+  // Matches the server: only SUPER_ADMIN (Owner) and ADMIN (Manager) may edit layouts.
+  const canEditLayout = !!data.liveSummary && (role === "Owner" || role === "Manager");
   const canStart = mayStartSession(role);
   const now = useClock();
   const [action, setAction] = useState("");
@@ -295,15 +298,22 @@ export function Floor({ data }: { data: Cafe }) {
       <PageHeading
         title="Live floor map"
         description="Live stations and sessions from the server."
+        actions={
+          canEditLayout && !editing && (
+            <button className="secondary" onClick={() => setEditing(true)}>
+              Floor layout editor
+            </button>
+          )
+        }
       />
       {editing ? (
         <ServerLayoutEditor selectedId={selectedLayout} onSelect={setChosenLayout} close={() => setEditing(false)} />
       ) : (
         <>
           {data.liveSummary && <div className="row">
-            {serverLayouts.isError ? <p role="alert">Server layouts could not be loaded; the displayed positions are local. <button onClick={() => void serverLayouts.refetch()}>Retry</button></p> : <label>Server layout <select value={selectedLayout} onChange={e => setChosenLayout(e.target.value)}><option value="">{serverLayouts.data?.length ? "Choose a layout" : "No server layout"}</option>{serverLayouts.data?.map(l => <option key={l.id} value={l.id}>{l.name}</option>)}</select></label>}
-            {serverLayout.isError && <p role="alert">The selected server layout could not be loaded; displayed positions are local.</p>}
-            {!selectedLayout && !serverLayouts.isError && <span>Showing local positions until a server layout is selected.</span>}
+            {serverLayouts.isError ? <p role="alert">Saved layouts could not be loaded, so PCs are shown in default order. <button onClick={() => void serverLayouts.refetch()}>Retry</button></p> : <label>Server layout <select value={selectedLayout} onChange={e => setChosenLayout(e.target.value)}><option value="">{serverLayouts.data?.length ? "Choose a layout" : "No server layout"}</option>{serverLayouts.data?.map(l => <option key={l.id} value={l.id}>{l.name}</option>)}</select></label>}
+            {serverLayout.isError && <p role="alert">The selected layout could not be loaded, so PCs are shown in default order. <button onClick={() => void serverLayout.refetch()}>Retry</button></p>}
+            {serverLayouts.isSuccess && !serverLayouts.data.length && <span>No floor layout has been saved yet, so PCs are shown in default order.{canEditLayout ? " Open the floor layout editor to create one." : ""}</span>}
           </div>}
           <PendingPcReviewPanel />
           <section

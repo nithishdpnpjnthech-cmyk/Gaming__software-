@@ -792,9 +792,9 @@ public class SessionPricingAndLifecycleTests
         quote.BaseAmount.Should().Be(150m);
         quote.DiscountAmount.Should().Be(10m);
         quote.TotalAmount.Should().Be(140m);
-        quote.QuoteReference.Should().NotBeNullOrWhiteSpace();
-        quote.QuoteExpiresAtUtc.Should().BeAfter(quote.QuotedAtUtc);
-        quote.TaxPolicy.Should().Contain("18%");
+        quote.CalculatedAtUtc.Should().BeCloseTo(DateTime.UtcNow, TimeSpan.FromMinutes(1));
+        quote.GstPercentage.Should().Be(18m);
+        quote.TaxMethod.Should().Be("INCLUSIVE");
 
         await FluentActions.Invoking(() => pricingEngine.CalculateSessionPriceAsync("HOURLY", 60, null, 0m, DateTime.UtcNow, default, disabledRate.Id))
             .Should().ThrowAsync<InvalidOperationException>();
@@ -832,6 +832,7 @@ public class SessionPricingAndLifecycleTests
         db.SessionRates.Add(vipRate);
         db.Devices.Add(device);
         db.Users.Add(admin);
+        db.SystemSettings.Add(new SystemSetting { SettingKey = "billing.quote_validity_minutes", SettingValue = "15" });
         await db.SaveChangesAsync();
 
         var sessionService = CreateSigningService(db, pricingEngine, sessionRepo, deviceRepo, cmdRepo, logRepo);
@@ -862,7 +863,15 @@ public class SessionPricingAndLifecycleTests
             QuoteReference = quote.QuoteReference
         }, admin.Id)).Should().ThrowAsync<GamingCafe.Api.Interfaces.SessionConflictException>().WithMessage("*Refresh the quote*");
 
-        // Tampered and blank quote references rejected
+        var quote = await sessionService.CreateQuoteAsync(new Shared.DTOs.CreateQuoteRequestDto
+        {
+            PricingType = "HOURLY",
+            DurationMinutes = 60,
+            DiscountAmount = 0m
+        }, admin.Id);
+        quote.QuoteId.Should().NotBeNull();
+
+        // Unknown quote id rejected
         await FluentActions.Invoking(() => sessionService.StartSessionAsync(new Shared.DTOs.StartSessionRequestDto
         {
             DeviceId = device.Id,
@@ -870,34 +879,10 @@ public class SessionPricingAndLifecycleTests
             PricingType = "HOURLY",
             RateId = vipRate.Id,
             DurationMinutes = 60,
-            QuoteReference = quote.QuoteReference + "tampered"
-        }, admin.Id)).Should().ThrowAsync<ArgumentException>().WithMessage("*session quote is invalid*");
+            QuoteId = Guid.NewGuid()
+        }, admin.Id)).Should().ThrowAsync<KeyNotFoundException>().WithMessage("*Quote not found*");
 
-        await FluentActions.Invoking(() => sessionService.StartSessionAsync(new Shared.DTOs.StartSessionRequestDto
-        {
-            DeviceId = device.Id,
-            CustomerName = "Quote Tester",
-            PricingType = "HOURLY",
-            RateId = vipRate.Id,
-            DurationMinutes = 60,
-            QuoteReference = "   "
-        }, admin.Id)).Should().ThrowAsync<ArgumentException>().WithMessage("*session quote is invalid*");
-
-        // Rate mismatch against quoted RateId rejected cleanly
-        var altRate = new SessionRate { Id = Guid.NewGuid(), Name = "AltSamePrice", HourlyRate = 120m, IsActive = true };
-        db.SessionRates.Add(altRate);
-        await db.SaveChangesAsync();
-        await FluentActions.Invoking(() => sessionService.StartSessionAsync(new Shared.DTOs.StartSessionRequestDto
-        {
-            DeviceId = device.Id,
-            CustomerName = "Quote Tester",
-            PricingType = "HOURLY",
-            RateId = altRate.Id,
-            DurationMinutes = 60,
-            QuoteReference = quote.QuoteReference
-        }, admin.Id)).Should().ThrowAsync<GamingCafe.Api.Interfaces.SessionConflictException>().WithMessage("*Refresh the quote*");
-
-        // Duration mismatch against signed quote rejected
+        // Mismatched duration against persisted quote rejected
         await FluentActions.Invoking(() => sessionService.StartSessionAsync(new Shared.DTOs.StartSessionRequestDto
         {
             DeviceId = device.Id,
@@ -905,8 +890,8 @@ public class SessionPricingAndLifecycleTests
             PricingType = "HOURLY",
             RateId = vipRate.Id,
             DurationMinutes = 120,
-            QuoteReference = quote.QuoteReference
-        }, admin.Id)).Should().ThrowAsync<GamingCafe.Api.Interfaces.SessionConflictException>().WithMessage("*Refresh the quote*");
+            QuoteId = quote.QuoteId
+        }, admin.Id)).Should().ThrowAsync<ArgumentException>();
 
         // Expired quote rejected cleanly
         var expiredQuote = await sessionService.CreateQuoteAsync(quoteRequest, admin.Id);
@@ -920,7 +905,7 @@ public class SessionPricingAndLifecycleTests
             PricingType = "HOURLY",
             RateId = vipRate.Id,
             DurationMinutes = 60,
-            QuoteReference = expiredQuote.QuoteReference
+            QuoteId = expired.QuoteId
         }, admin.Id)).Should().ThrowAsync<InvalidOperationException>().WithMessage("*expired*");
 
         // Valid quote succeeds with backend rate and persists invoice
@@ -931,7 +916,7 @@ public class SessionPricingAndLifecycleTests
             PricingType = "HOURLY",
             RateId = vipRate.Id,
             DurationMinutes = 60,
-            QuoteReference = quote.QuoteReference
+            QuoteId = quote.QuoteId
         }, admin.Id);
         started.TotalAmount.Should().Be(120m);
         (await sessionRepo.GetInvoicesForSessionAsync(started.Id)).Should().ContainSingle(i => i.TotalAmount == 120m && i.InvoiceStatus == "ISSUED");

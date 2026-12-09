@@ -182,6 +182,7 @@ export interface SessionRate {
   peakRate?: number | null;
   peakStartHour?: number | null;
   peakEndHour?: number | null;
+  minimumCharge?: number | null;
   isActive: boolean;
   isDefault: boolean;
 }
@@ -203,7 +204,8 @@ export interface PriceQuote {
   appliedRateName?: string | null;
   rateDescription?: string | null;
   taxPolicy?: string | null;
-  quoteId?: string | null;
+  taxMethod?: string;
+  roundingRule?: string;
   quoteReference?: string | null;
   quotedAtUtc?: string | null;
   quoteExpiresAtUtc?: string | null;

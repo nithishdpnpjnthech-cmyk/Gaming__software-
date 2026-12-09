@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { apiClient } from '../services/api';
 import { readApiError } from '../services/api-error';
 import { useAuth } from '../contexts/AuthContext';
@@ -11,6 +11,12 @@ import {
   resolveInvoiceRemainingBalance,
   toInvoiceReceipt,
 } from '../services/session-billing-api';
+import {
+  debitWalletForInvoice,
+  getCustomerWallet,
+  refundInvoiceToWallet,
+  type CustomerWalletStatus,
+} from '../services/wallet-api';
 import type { InvoiceDetail, PaymentHistoryRecord } from '../types';
 
 export const BillingPage: React.FC = () => {
@@ -49,12 +55,13 @@ export const BillingPage: React.FC = () => {
   const [offerCode, setOfferCode] = useState('');
   const [refundReason, setRefundReason] = useState('');
   const [voidReason, setVoidReason] = useState('');
+  const [customerWallet, setCustomerWallet] = useState<CustomerWalletStatus | null>(null);
   const keys = useRef<Record<string, string>>({});
   const inFlight = useRef(false);
   const canConfirm = user?.roles?.some(role => ['SUPER_ADMIN', 'ADMIN', 'STAFF'].includes(role)) ?? false;
   const canRefund = user?.roles?.some(role => ['SUPER_ADMIN', 'ADMIN'].includes(role)) ?? false;
 
-  const load = async () => {
+  const load = useCallback(async () => {
     setLoading(true); setError('');
     try {
       const response = await apiClient.get<InvoiceDetail[]>('/billing/invoices', {
@@ -64,10 +71,10 @@ export const BillingPage: React.FC = () => {
     }
     catch (err) { setError(readApiError(err).message || 'Could not load invoices. Please retry.'); }
     finally { setLoading(false); }
-  };
-  useEffect(() => { void load(); }, [offset, appliedFilters]);
+  }, [offset, appliedFilters]);
+  useEffect(() => { void load(); }, [load]);
 
-  const loadPayments = async () => {
+  const loadPayments = useCallback(async () => {
     setPaymentsLoading(true); setError('');
     try {
       const rows = await listPaymentHistory({
@@ -87,10 +94,10 @@ export const BillingPage: React.FC = () => {
     } finally {
       setPaymentsLoading(false);
     }
-  };
+  }, [paymentOffset, appliedFilters, paymentMethodFilter, paymentStatusFilter]);
   useEffect(() => {
     if (view === 'payments') { void loadPayments(); }
-  }, [view, paymentOffset, appliedFilters, paymentMethodFilter, paymentStatusFilter]);
+  }, [view, loadPayments]);
 
   // Reload the visible page when another screen or the server records a payment or refund.
   const loadRef = useRef(load);
@@ -111,11 +118,15 @@ export const BillingPage: React.FC = () => {
 
   const open = async (id: string) => {
     setError('');
+    setCustomerWallet(null);
     try {
       const response = await apiClient.get<InvoiceDetail>(`/billing/invoices/${id}`);
       setSelected(response.data);
       const rem = Math.round(resolveInvoiceRemainingBalance(response.data) * 100) / 100;
       setCashAmountInput(rem.toFixed(2));
+      if (response.data.customerId) {
+        getCustomerWallet(response.data.customerId).then(w => { if (w) setCustomerWallet(w); }).catch(() => {});
+      }
     }
     catch (err) { setError(readApiError(err).message || 'Could not load invoice details.'); }
   };
@@ -172,6 +183,42 @@ export const BillingPage: React.FC = () => {
     finally { inFlight.current = false; setSaving(false); }
   };
 
+  const confirmWalletDebit = async () => {
+    if (!selected || balance <= 0 || inFlight.current) return;
+    if (!selected.customerId) {
+      setError('Prepaid wallet payment is only available for registered customers.');
+      return;
+    }
+    const parsedAmount = Number(cashAmountInput);
+    const amountToPay = Number.isFinite(parsedAmount) && parsedAmount > 0 ? Math.round(parsedAmount * 100) / 100 : balance;
+    const isPartial = amountToPay < balance;
+    if (amountToPay <= 0 || amountToPay > balance) {
+      setError('Wallet debit amount must be positive and cannot exceed the remaining invoice balance.');
+      return;
+    }
+    if (!window.confirm(`Debit ${selected.currency} ${amountToPay.toFixed(2)} from customer prepaid wallet${isPartial ? ' (partial payment)' : ''}?`)) return;
+    inFlight.current = true;
+    setSaving(true); setError(''); setFeedback('');
+    const keyName = `wallet-pay:${selected.id}:${amountToPay}`;
+    const key = keys.current[keyName] ??= crypto.randomUUID();
+    const cleanRef = cashReference.trim() || undefined;
+    try {
+      const res = await debitWalletForInvoice(selected.id, {
+        amount: amountToPay,
+        idempotencyKey: key,
+        allowPartial: isPartial,
+        reference: cleanRef,
+      });
+      delete keys.current[keyName];
+      setCashReference('');
+      setCustomerWallet(res.wallet);
+      setFeedback(`Prepaid wallet payment recorded. Remaining wallet balance: ${res.wallet.currency} ${res.wallet.balance.toFixed(2)}.`);
+      await open(selected.id); await load();
+      if (view === 'payments') await loadPayments();
+    } catch (err) { setError(`${readApiError(err).message} Retry uses the same payment key.`); }
+    finally { inFlight.current = false; setSaving(false); }
+  };
+
   const recordFailure = async () => {
     if (!selected || balance <= 0 || inFlight.current) return;
     const reason = failureReason.trim() || window.prompt('Enter payment failure reason:');
@@ -215,6 +262,35 @@ export const BillingPage: React.FC = () => {
       delete keys.current[keyName];
       setRefundReason('');
       setFeedback('Cash refund recorded.');
+      await open(selected.id); await load();
+      if (view === 'payments') await loadPayments();
+    } catch (err) { setError(`${readApiError(err).message} Retry uses the same key.`); }
+    finally { inFlight.current = false; setSaving(false); }
+  };
+
+  const confirmWalletRefund = async () => {
+    if (!selected || inFlight.current) return;
+    const refundableWallet = (selected.payments ?? [])
+      .filter(p => (p.paymentStatus === 'PAID' || p.paymentStatus === 'REFUNDED') && p.paymentMethod === 'WALLET')
+      .reduce((acc, p) => acc + p.amount, 0);
+    if (refundableWallet <= 0) return;
+    const reason = refundReason.trim() || window.prompt('Enter wallet refund reason:');
+    if (!reason) return;
+    if (!window.confirm(`Refund ${selected.currency} ${refundableWallet.toFixed(2)} back to customer prepaid wallet?`)) return;
+    inFlight.current = true;
+    setSaving(true); setError(''); setFeedback('');
+    const keyName = `wallet-refund:${selected.id}:${refundableWallet}`;
+    const key = keys.current[keyName] ??= crypto.randomUUID();
+    try {
+      const res = await refundInvoiceToWallet(selected.id, {
+        amount: Math.round(refundableWallet * 100) / 100,
+        idempotencyKey: key,
+        reason,
+      });
+      delete keys.current[keyName];
+      setRefundReason('');
+      setCustomerWallet(res.wallet);
+      setFeedback(`Wallet refund credited. New balance: ${res.wallet.currency} ${res.wallet.balance.toFixed(2)}.`);
       await open(selected.id); await load();
       if (view === 'payments') await loadPayments();
     } catch (err) { setError(`${readApiError(err).message} Retry uses the same key.`); }
@@ -444,10 +520,15 @@ export const BillingPage: React.FC = () => {
               className="w-44 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-sm text-white"
             />
             <button disabled={saving || balance <= 0} onClick={() => void confirmCash()} className="px-4 py-2 bg-emerald-700 rounded-lg disabled:opacity-50">{saving ? 'Recording…' : 'Confirm cash received'}</button>
+            {selected.customerId && (
+              <button disabled={saving || balance <= 0} onClick={() => void confirmWalletDebit()} className="px-4 py-2 bg-indigo-700 hover:bg-indigo-600 rounded-lg disabled:opacity-50">
+                Pay with Prepaid Wallet{customerWallet?.provisioned ? ` (${customerWallet.currency} ${customerWallet.balance.toFixed(2)})` : ''}
+              </button>
+            )}
             <button disabled={saving || balance <= 0} onClick={() => void recordFailure()} className="px-4 py-2 bg-rose-800 rounded-lg disabled:opacity-50">Record payment failure</button>
           </div>
           <p className="text-xs text-slate-400">
-            {PREPAID_WALLET_STATUS.label}: {PREPAID_WALLET_STATUS.detail} UPI, Card & Split settlement are also disabled until backend settlement endpoints are implemented.
+            {PREPAID_WALLET_STATUS.label}: {selected.customerId ? (customerWallet?.provisioned ? `Wallet balance ${customerWallet.currency} ${customerWallet.balance.toFixed(2)}.` : PREPAID_WALLET_STATUS.detail) : 'Guest session (wallet unavailable without registered customer).'} UPI, Card &amp; Split settlement remain disabled until gateway endpoints are implemented.
           </p>
         </div>
       )}
@@ -462,6 +543,21 @@ export const BillingPage: React.FC = () => {
             className="w-60 rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-sm text-white"
           />
           <button disabled={saving || paid <= 0} onClick={() => void confirmRefund()} className="px-4 py-2 bg-amber-700 rounded-lg disabled:opacity-50">{saving ? 'Recording…' : 'Confirm cash returned'}</button>
+        </div>
+      )}
+      {canRefund && ['PAID', 'PARTIALLY_PAID'].includes(selected.invoiceStatus) && selected.payments?.some(p => p.paymentMethod === 'WALLET' && (p.paymentStatus === 'PAID' || p.paymentStatus === 'REFUNDED')) && (
+        <div className="flex flex-wrap items-center gap-3 pt-2">
+          <input
+            type="text"
+            aria-label="Wallet refund reason"
+            value={refundReason}
+            onChange={e => setRefundReason(e.target.value)}
+            placeholder="Wallet refund reason"
+            className="w-60 rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-sm text-white"
+          />
+          <button disabled={saving} onClick={() => void confirmWalletRefund()} className="px-4 py-2 bg-amber-700 rounded-lg disabled:opacity-50">
+            {saving ? 'Recording…' : 'Refund to Prepaid Wallet'}
+          </button>
         </div>
       )}
       {canRefund && selected.invoiceStatus === 'ISSUED' && paid <= 0 && (

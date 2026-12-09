@@ -2,6 +2,7 @@ using System.Text.Json;
 using GamingCafe.Api.Data;
 using GamingCafe.Api.Hubs;
 using GamingCafe.Api.Models;
+using GamingCafe.Api.Services;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
 
@@ -68,6 +69,7 @@ public sealed class NotificationOutboxDispatcher : BackgroundService
                 .OrderBy(o => o.CreatedAtUtc).ThenBy(o => o.Id).Take(25).ToListAsync(ct);
 
         int deliveredCount = 0;
+        var deliveredItems = new List<NotificationOutbox>();
         foreach (var item in pending)
         {
             try
@@ -77,6 +79,7 @@ public sealed class NotificationOutboxDispatcher : BackgroundService
                 item.Status = "DELIVERED";
                 item.DeliveredAtUtc = DateTime.UtcNow;
                 item.LastError = null;
+                deliveredItems.Add(item);
                 deliveredCount++;
             }
             catch (Exception ex) when (!ct.IsCancellationRequested)
@@ -95,6 +98,12 @@ public sealed class NotificationOutboxDispatcher : BackgroundService
                     _logger.LogWarning(ex, "Outbox notification {Id} delivery failed (attempt {Attempt}); retrying in {Sec}s.", item.Id, item.AttemptCount, backoffSeconds);
                 }
             }
+        }
+
+        if (deliveredItems.Count > 0)
+        {
+            var notificationService = scope.ServiceProvider.GetService<NotificationService>() ?? new NotificationService(db);
+            await notificationService.FanoutOutboxItemsAsync(deliveredItems, ct);
         }
 
         if (pending.Count > 0)

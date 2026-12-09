@@ -570,9 +570,20 @@ public class DeviceLogsController : ControllerBase
 
     [Authorize(Roles = "SUPER_ADMIN,ADMIN")]
     [HttpGet("audit")]
-    public async Task<IActionResult> GetAuditLogs([FromQuery] int limit = 100)
+    public async Task<IActionResult> GetAuditLogs(
+        [FromQuery] int limit = 100,
+        [FromQuery] int offset = 0,
+        [FromQuery] string? action = null,
+        [FromQuery] string? targetType = null,
+        [FromQuery] string? search = null,
+        [FromQuery] DateTime? fromUtc = null,
+        [FromQuery] DateTime? toUtc = null,
+        CancellationToken ct = default)
     {
-        var logs = await _logRepo.GetAuditLogsAsync(limit);
+        if (offset < 0 || limit < 1 || limit > 200)
+            return BadRequest(new { message = "Invalid pagination bounds (offset >= 0, 1 <= limit <= 200)." });
+
+        var logs = await _logRepo.QueryAuditLogsAsync(offset, limit, action, targetType, search, fromUtc, toUtc, ct);
         return Ok(logs.Select(l => new
         {
             l.Id,
@@ -668,10 +679,44 @@ public class SystemSettingsController : ControllerBase
             if (!int.TryParse(jsonValue.Trim('"', ' '), out var timeout) || timeout is < 10 or > 3600)
                 return BadRequest(new { message = "Heartbeat timeout must be an integer between 10 and 3600 seconds." });
         }
+        if (key == "heartbeat_interval_seconds")
+        {
+            if (!int.TryParse(jsonValue.Trim('"', ' '), out var interval) || interval is < 1 or > 60)
+                return BadRequest(new { message = "Heartbeat interval must be an integer between 1 and 60 seconds." });
+        }
+        if (key == "max_pending_devices")
+        {
+            if (!int.TryParse(jsonValue.Trim('"', ' '), out var maxPending) || maxPending is < 1 or > 1000)
+                return BadRequest(new { message = "max_pending_devices must be an integer between 1 and 1000." });
+        }
+        if (key == "token_expiry_minutes")
+        {
+            if (!int.TryParse(jsonValue.Trim('"', ' '), out var expiry) || expiry is < 5 or > 1440)
+                return BadRequest(new { message = "token_expiry_minutes must be an integer between 5 and 1440 minutes." });
+        }
+        if (key == "cafe_name")
+        {
+            var trimmedName = jsonValue.Trim('"', ' ');
+            if (string.IsNullOrWhiteSpace(trimmedName) || trimmedName.Length > 120)
+                return BadRequest(new { message = "cafe_name must be a non-empty JSON string (at most 120 characters)." });
+        }
         var adminIdStr = User.FindFirstValue(ClaimTypes.NameIdentifier) ?? User.FindFirstValue("sub");
         Guid.TryParse(adminIdStr, out var adminId);
 
         await _settingsRepo.SetSettingValueAsync(key, jsonValue, adminId);
+        var logRepo = HttpContext?.RequestServices?.GetService<ILogRepository>();
+        if (logRepo != null)
+        {
+            await logRepo.AddAuditLogAsync(new AuditLog
+            {
+                UserId = adminId == Guid.Empty ? null : adminId,
+                Action = "SYSTEM_SETTING_UPDATED",
+                TargetType = "SystemSetting",
+                TargetId = null,
+                Details = System.Text.Json.JsonSerializer.Serialize(new { key, value = jsonValue }),
+                OccurredAt = DateTime.UtcNow
+            });
+        }
         return Ok(new { key, value = jsonValue });
     }
 }

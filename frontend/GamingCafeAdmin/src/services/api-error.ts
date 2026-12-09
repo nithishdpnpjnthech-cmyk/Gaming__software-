@@ -9,19 +9,31 @@ type ApiErrorBody = {
 };
 
 export function readApiError(error: unknown) {
-  if (!isAxiosError<ApiErrorBody>(error)) {
+  const axiosError = isAxiosError<ApiErrorBody>(error);
+  const response = axiosError
+    ? error.response
+    : (typeof error === "object" && error !== null && "response" in error
+      ? (error as { response?: { status?: number; data?: ApiErrorBody } }).response
+      : undefined);
+  if (!axiosError && !response) {
     return { message: error instanceof Error ? error.message : "The request failed.", network: false };
   }
-  const response = error.response;
   // A proxy or gateway in front of the API answers 502/503/504 when the API itself is down.
-  const unreachable = !response || ([502, 503, 504].includes(response.status) && !response.data?.message);
+  const status = response?.status;
+  const unreachable = !response || (status !== undefined && [502, 503, 504].includes(status) && !response.data?.message);
   return {
-    message: unreachable ? "Can't reach the server" : response.status === 403
+    message: unreachable ? "Can't reach the server" : status === 403
       ? "You don't have permission for this action"
-      : response.data?.message || "The server returned an error.",
+      : response.data?.message || response.data?.title || response.data?.detail || "The server returned an error.",
     correlationId: response?.data?.correlationId,
     network: unreachable,
   };
+}
+
+/** The server's own message for a failed request, or the error's message, or the fallback. */
+export function apiMessage(error: unknown, fallback?: string) {
+  const server = isAxiosError<ApiErrorBody>(error) ? error.response?.data?.message : undefined;
+  return server || fallback || (error instanceof Error ? error.message : "The request failed.");
 }
 
 const sessionActions: [RegExp, string][] = [

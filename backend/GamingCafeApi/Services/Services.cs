@@ -1679,6 +1679,7 @@ public class GamingSessionService : IGamingSessionService
                 throw new InvalidOperationException("This quote has expired. Create a new quote.");
             bool matches = string.Equals(quote.PricingType, request.PricingType, StringComparison.OrdinalIgnoreCase)
                 && quote.PackageId == request.PackageId
+                && (!request.RateId.HasValue || quote.RateId == request.RateId)
                 && quote.DiscountAmount == request.DiscountAmount
                 && quote.CustomerId == request.CustomerId
                 && (!request.RateId.HasValue || quote.RateId == request.RateId)
@@ -2508,7 +2509,6 @@ public class GamingSessionService : IGamingSessionService
             PeakStartHour = r.PeakStartHour,
             PeakEndHour = r.PeakEndHour,
             IsActive = r.IsActive,
-            Description = r.Description,
             IsDefault = r.IsDefault,
             MinimumCharge = r.MinimumCharge
         }).ToList();

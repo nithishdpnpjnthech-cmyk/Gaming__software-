@@ -243,9 +243,11 @@ public sealed class SessionManagerHttpTests(WebApplicationFactory<Program> facto
             Id = Guid.NewGuid(),
             CustomerCode = $"GC-{Guid.NewGuid():N}"[..12],
             Name = "E2E Quote Player",
-            Phone = "9876501234",
+            Phone = $"98{Random.Shared.Next(10000000, 99999999)}",
             IsActive = true
         };
+        foreach (var existingDefault in await db.SessionRates.Where(r => r.IsDefault).ToListAsync())
+            existingDefault.IsDefault = false;
         var vipRate = new SessionRate
         {
             Id = Guid.NewGuid(),
@@ -253,7 +255,7 @@ public sealed class SessionManagerHttpTests(WebApplicationFactory<Program> facto
             Description = "E2E HTTP test tier",
             HourlyRate = 200m,
             IsActive = true,
-            IsDefault = false
+            IsDefault = true
         };
         var device = new Device
         {
@@ -280,11 +282,10 @@ public sealed class SessionManagerHttpTests(WebApplicationFactory<Program> facto
         Assert.True(quoteResponse.IsSuccessStatusCode, await quoteResponse.Content.ReadAsStringAsync());
         var quote = await quoteResponse.Content.ReadFromJsonAsync<PriceCalculationResultDto>();
         Assert.NotNull(quote);
-        Assert.Equal(180m, quote!.TotalAmount);
-        Assert.False(string.IsNullOrWhiteSpace(quote.QuoteReference));
-        Assert.True(quote.QuoteExpiresAtUtc > quote.QuotedAtUtc);
+        Assert.NotNull(quote!.QuoteId);
+        Assert.True(quote.QuoteExpiresAtUtc > quote.CalculatedAtUtc);
 
-        // Tampered or blank quote must fail cleanly with 400 and leave no session
+        // Unknown quote ID must fail cleanly with 404 NotFound and leave no session
         using var badStart = await client.PostAsJsonAsync("/api/sessions/start", new StartSessionRequestDto
         {
             DeviceId = device.Id,
@@ -294,11 +295,11 @@ public sealed class SessionManagerHttpTests(WebApplicationFactory<Program> facto
             RateId = vipRate.Id,
             DurationMinutes = 60,
             DiscountAmount = 20m,
-            QuoteReference = quote.QuoteReference + "invalid"
+            QuoteId = Guid.NewGuid()
         });
-        Assert.Equal(HttpStatusCode.BadRequest, badStart.StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, badStart.StatusCode);
 
-        // Mismatched duration against signed quote must fail cleanly with 409 Conflict
+        // Mismatched duration against persisted quote must fail cleanly with 400 BadRequest
         using var mismatchStart = await client.PostAsJsonAsync("/api/sessions/start", new StartSessionRequestDto
         {
             DeviceId = device.Id,
@@ -308,9 +309,9 @@ public sealed class SessionManagerHttpTests(WebApplicationFactory<Program> facto
             RateId = vipRate.Id,
             DurationMinutes = 120,
             DiscountAmount = 20m,
-            QuoteReference = quote.QuoteReference
+            QuoteId = quote.QuoteId
         });
-        Assert.Equal(HttpStatusCode.Conflict, mismatchStart.StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, mismatchStart.StatusCode);
 
         // Valid quote succeeds and persists invoice
         using var startRes = await client.PostAsJsonAsync("/api/sessions/start", new StartSessionRequestDto

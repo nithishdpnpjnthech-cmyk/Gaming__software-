@@ -19,9 +19,9 @@ export type QuoteValidationResult = {
 };
 
 export const PREPAID_WALLET_STATUS = {
-  available: false,
-  label: 'Prepaid Wallet (Unavailable)',
-  detail: 'Customer wallet balance and debit ledger (M01/M02) are not yet provisioned on the backend.',
+  available: true,
+  label: 'Prepaid Wallet',
+  detail: 'Prepaid customer wallets are persisted in PostgreSQL with idempotent cash top-ups, invoice debits, and refunds.',
 } as const;
 
 export function createIdempotencyKey(): string {
@@ -217,6 +217,13 @@ export async function startGamingSession(payload: StartSessionRequest): Promise<
   return data;
 }
 
+function parseTotalCountHeader(headers?: Record<string, unknown>): number | null {
+  const raw = headers?.['x-total-count'];
+  if (raw === undefined || raw === null || raw === '') return null;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+}
+
 export async function listInvoices(
   params?: {
     offset?: number;
@@ -229,9 +236,11 @@ export async function listInvoices(
     toUtc?: string;
   },
   signal?: AbortSignal,
+  onTotalCount?: (total: number | null) => void,
 ): Promise<InvoiceDetail[]> {
-  const { data } = await apiClient.get<InvoiceDetail[]>('/billing/invoices', { params, signal });
-  return Array.isArray(data) ? data : [];
+  const res = await apiClient.get<InvoiceDetail[]>('/billing/invoices', { params, signal });
+  onTotalCount?.(parseTotalCountHeader(res.headers as Record<string, unknown>));
+  return Array.isArray(res.data) ? res.data : [];
 }
 
 export async function listPaymentHistory(
@@ -248,9 +257,11 @@ export async function listPaymentHistory(
     toUtc?: string;
   },
   signal?: AbortSignal,
+  onTotalCount?: (total: number | null) => void,
 ): Promise<PaymentHistoryRecord[]> {
-  const { data } = await apiClient.get<PaymentHistoryRecord[]>('/billing/invoices/payments', { params, signal });
-  return Array.isArray(data) ? data : [];
+  const res = await apiClient.get<PaymentHistoryRecord[]>('/billing/invoices/payments', { params, signal });
+  onTotalCount?.(parseTotalCountHeader(res.headers as Record<string, unknown>));
+  return Array.isArray(res.data) ? res.data : [];
 }
 
 export async function getInvoice(invoiceId: string, signal?: AbortSignal): Promise<InvoiceDetail> {

@@ -1413,4 +1413,49 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
             directory.Delete(true);
         }
     }
+
+    [Fact]
+    public async Task UsersAndCustomers_EnforceRbacEscalationGuards_AndDuplicateValidation_OverHttp()
+    {
+        using var client = _factory.CreateClient();
+        using var scope = _factory.Services.CreateScope();
+        var jwt = scope.ServiceProvider.GetRequiredService<IJwtTokenService>();
+        var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+        var owner = await IntegrationTestUser.CreateAsync(db);
+        var manager = await IntegrationTestUser.CreateAsync(db);
+
+        // STAFF cannot list or create users
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", jwt.GenerateUserToken(manager, ["STAFF"], []));
+        (await client.GetAsync("/api/users")).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+
+        // ADMIN cannot create ADMIN/SUPER_ADMIN, but can create STAFF
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", jwt.GenerateUserToken(manager, ["ADMIN"], []));
+        var escalateResp = await client.PostAsJsonAsync("/api/users", new UsersController.CreateUserRequest($"esc_{Guid.NewGuid():N}"[..16], null, "StrongPass1!", ["ADMIN"]));
+        escalateResp.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+
+        var staffUsername = $"staff_{Guid.NewGuid():N}"[..16];
+        var createStaffResp = await client.PostAsJsonAsync("/api/users", new UsersController.CreateUserRequest(staffUsername, $"{staffUsername}@gcms.test", "StrongPass1!", ["STAFF"]));
+        createStaffResp.StatusCode.Should().Be(HttpStatusCode.Created);
+        var createdUser = await createStaffResp.Content.ReadFromJsonAsync<JsonElement>();
+        var staffId = createdUser.GetProperty("id").GetGuid();
+
+        // SUPER_ADMIN can filter/list users, update email+role (STAFF -> ADMIN), and toggle status
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", jwt.GenerateUserToken(owner, ["SUPER_ADMIN"], []));
+        var listed = await client.GetFromJsonAsync<List<JsonElement>>($"/api/users?search={Uri.EscapeDataString(staffUsername)}&role=STAFF&offset=0&limit=10");
+        listed.Should().ContainSingle(u => u.GetProperty("id").GetGuid() == staffId);
+
+        var promoteResp = await client.PutAsJsonAsync($"/api/users/{staffId}", new UsersController.UpdateUserRequest($"{staffUsername}.mgr@gcms.test", true, ["ADMIN"]));
+        promoteResp.StatusCode.Should().Be(HttpStatusCode.OK);
+        var promotedBody = await promoteResp.Content.ReadFromJsonAsync<JsonElement>();
+        promotedBody.GetProperty("roles").EnumerateArray().Select(r => r.GetString()).Should().Contain("ADMIN");
+
+        // Customer duplicate phone/email returns 409 Conflict
+        var uniqueSuffix = Guid.NewGuid().ToString("N")[..10];
+        var phone1 = $"+91 9{Random.Shared.Next(100000000, 999999999)}";
+        var phone2 = $"+91 8{Random.Shared.Next(100000000, 999999999)}";
+        var c1Resp = await client.PostAsJsonAsync("/api/customers", new SaveCustomerRequest($"Cust {uniqueSuffix}", phone1, $"{uniqueSuffix}@gcms.test"));
+        c1Resp.StatusCode.Should().Be(HttpStatusCode.Created);
+        var dupResp = await client.PostAsJsonAsync("/api/customers", new SaveCustomerRequest($"Dup {uniqueSuffix}", phone2, $"{uniqueSuffix}@gcms.test"));
+        dupResp.StatusCode.Should().Be(HttpStatusCode.Conflict);
+    }
 }

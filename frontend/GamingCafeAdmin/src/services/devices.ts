@@ -54,8 +54,33 @@ export const devices = {
       routes.renameDevice(id), JSON.stringify(displayName),
     )).data;
   },
-  async auditLog(limit: number) {
-    return (await apiClient.get<AuditLog[]>(routes.auditLog, { params: { limit } })).data;
+  async auditLog(
+    limitOrParams:
+      | number
+      | {
+          offset?: number;
+          limit?: number;
+          action?: string;
+          targetType?: string;
+          search?: string;
+          fromUtc?: string;
+          toUtc?: string;
+        } = 100,
+  ) {
+    const params =
+      typeof limitOrParams === 'number'
+        ? { limit: limitOrParams }
+        : {
+            offset: limitOrParams.offset ?? 0,
+            limit: limitOrParams.limit ?? 50,
+            action: limitOrParams.action || undefined,
+            targetType: limitOrParams.targetType || undefined,
+            search: limitOrParams.search || undefined,
+            fromUtc: limitOrParams.fromUtc || undefined,
+            toUtc: limitOrParams.toUtc || undefined,
+          };
+    const data = (await apiClient.get<AuditLog[]>(routes.auditLog, { params })).data;
+    return Array.isArray(data) ? data : [];
   },
   async securityEvents(limit: number) {
     return (await apiClient.get<SecurityEvent[]>(routes.securityEvents, { params: { limit } })).data;

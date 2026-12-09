@@ -1,4 +1,5 @@
 import { useAuth } from '../contexts/AuthContext';
+import { apiMessage } from '../services/api-error';
 import { NotImplementedError, routes } from '../services/routes';
 import React, { useEffect, useState } from 'react';
 import { devices as deviceService } from '../services/devices';
@@ -57,8 +58,8 @@ export const DevicesPage: React.FC = () => {
       });
       setMessage(`Command ${commandType} dispatched successfully.`);
       fetchDevices();
-    } catch (err: any) {
-      setMessage(`Failed to dispatch command: ${err.response?.data?.message || err.message}`);
+    } catch (err) {
+      setMessage(`Failed to dispatch command: ${apiMessage(err)}`);
     } finally {
       setIsActionLoading(false);
     }
@@ -74,8 +75,8 @@ export const DevicesPage: React.FC = () => {
       setMessage('Device credentials revoked successfully.');
       fetchDevices();
       setSelectedDevice(null);
-    } catch (err: any) {
-      setMessage(`Failed to revoke device: ${err.response?.data?.message || err.message}`);
+    } catch (err) {
+      setMessage(`Failed to revoke device: ${apiMessage(err)}`);
     } finally {
       setIsActionLoading(false);
     }
@@ -95,8 +96,8 @@ export const DevicesPage: React.FC = () => {
       });
       setMessage(`Maintenance mode ${nextState ? 'enabled' : 'disabled'} for ${device.deviceCode}.`);
       fetchDevices();
-    } catch (err: any) {
-      setMessage(`Failed to update maintenance mode: ${err.response?.data?.message || err.message}`);
+    } catch (err) {
+      setMessage(`Failed to update maintenance mode: ${apiMessage(err)}`);
     } finally {
       setIsActionLoading(false);
     }
@@ -123,8 +124,8 @@ export const DevicesPage: React.FC = () => {
       const updated = await deviceService.rename(device.id, displayName);
       setSelectedDevice(current => current?.id === updated.id ? { ...current, ...updated } : current);
       await fetchDevices();
-    } catch (err: any) {
-      setMessage(err.response?.data?.message || 'Could not rename device.');
+    } catch (err) {
+      setMessage(apiMessage(err, 'Could not rename device.'));
     } finally {
       setIsActionLoading(false);
     }

@@ -182,6 +182,7 @@ public class CreateQuoteRequestDto
 {
     public string PricingType { get; set; } = string.Empty; // HOURLY, PACKAGE
     public int DurationMinutes { get; set; }
+    public Guid? RateId { get; set; }
     public Guid? PackageId { get; set; }
     public Guid? RateId { get; set; }
     public Guid? DeviceId { get; set; }
@@ -278,7 +279,6 @@ public class SessionRateDto
     public int? PeakStartHour { get; set; }
     public int? PeakEndHour { get; set; }
     public bool IsActive { get; set; }
-    public string? Description { get; set; }
     public bool IsDefault { get; set; }
     public decimal? MinimumCharge { get; set; }
 }
