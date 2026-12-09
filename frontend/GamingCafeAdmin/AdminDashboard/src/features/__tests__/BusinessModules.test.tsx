@@ -1,7 +1,8 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
+import { useAuth } from "../../../../shared-ui/src/store";
 import { CashDrawer } from "../operations/CashDrawer";
 import { Expenses } from "../operations/Expenses";
 import { OffersPage } from "../settings/pages/OffersPage";
@@ -20,7 +21,7 @@ import {
 } from "../../services/modulesApi";
 
 vi.mock("../../services/modulesApi", () => ({
-  cashDrawerApi: { current: vi.fn(), shifts: vi.fn(), open: vi.fn(), move: vi.fn(), close: vi.fn() },
+  cashDrawerApi: { current: vi.fn(), shifts: vi.fn(), reconciliation: vi.fn().mockResolvedValue(null), open: vi.fn(), move: vi.fn(), close: vi.fn() },
   expensesApi: { categories: vi.fn(), createCategory: vi.fn(), list: vi.fn(), create: vi.fn(), reverse: vi.fn() },
   offersApi: { list: vi.fn(), create: vi.fn(), toggle: vi.fn(), applyToInvoice: vi.fn() },
   posApi: { categories: vi.fn(), createCategory: vi.fn(), products: vi.fn(), createProduct: vi.fn(), updateProduct: vi.fn(), orders: vi.fn(), movements: vi.fn(), createOrder: vi.fn(), cancelOrder: vi.fn() },
@@ -45,6 +46,11 @@ function wrap(ui: React.ReactElement) {
 describe("Server-backed business modules", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    useAuth.getState().signIn("manager", "Manager");
+  });
+
+  afterEach(() => {
+    useAuth.getState().signOut();
   });
 
   it("CashDrawer opens a shift via API", async () => {
@@ -103,5 +109,82 @@ describe("Server-backed business modules", () => {
 
     wrap(<Tournaments />);
     expect(await screen.findByText("Lan Cup")).toBeInTheDocument();
+  });
+
+  it("CashDrawer shows daily reconciliation totals and blocks duplicate close on cancel", async () => {
+    vi.spyOn(window, "confirm").mockReturnValue(false);
+    vi.mocked(cashDrawerApi.current).mockResolvedValue({
+      id: "shift-1",
+      openingBalance: 500,
+      expectedClosingCash: 750,
+      actualClosingCash: null,
+      discrepancy: null,
+      status: "OPEN",
+      notes: null,
+      openedAtUtc: new Date().toISOString(),
+      closedAtUtc: null,
+      openedByUser: { username: "cashier" },
+      movements: [],
+    });
+    vi.mocked(cashDrawerApi.shifts).mockResolvedValue([]);
+    vi.mocked(cashDrawerApi.reconciliation).mockResolvedValue({
+      dateUtc: new Date().toISOString(),
+      activeShift: {
+        shiftId: "shift-1",
+        status: "OPEN",
+        openedAtUtc: new Date().toISOString(),
+        closedAtUtc: null,
+        openingBalance: 500,
+        cashReceived: 300,
+        cashRefunded: 50,
+        additions: 0,
+        withdrawals: 0,
+        expectedClosingCash: 750,
+        actualClosingCash: null,
+        discrepancy: null,
+      },
+      shiftsCount: 1,
+      openShiftsCount: 1,
+      closedShiftsCount: 0,
+      totalOpeningCash: 500,
+      totalCashReceived: 300,
+      totalCashRefunded: 50,
+      totalAdditions: 0,
+      totalWithdrawals: 0,
+      expectedNetCash: 750,
+      totalActualClosingCash: 0,
+      totalDiscrepancy: 0,
+    });
+
+    wrap(<CashDrawer />);
+    expect(await screen.findByText("Today cash received")).toBeInTheDocument();
+    expect(screen.getAllByText(/750/).length).toBeGreaterThan(0);
+
+    fireEvent.change(screen.getByPlaceholderText("Actual counted cash"), { target: { value: "750" } });
+    fireEvent.click(screen.getByRole("button", { name: "Close shift" }));
+    expect(cashDrawerApi.close).not.toHaveBeenCalled();
+  });
+
+  it("CashDrawer hides movement adjustments for Cashier role", async () => {
+    useAuth.getState().signIn("cashier1", "Cashier");
+    vi.mocked(cashDrawerApi.current).mockResolvedValue({
+      id: "shift-2",
+      openingBalance: 500,
+      expectedClosingCash: 500,
+      actualClosingCash: null,
+      discrepancy: null,
+      status: "OPEN",
+      notes: null,
+      openedAtUtc: new Date().toISOString(),
+      closedAtUtc: null,
+      openedByUser: { username: "cashier1" },
+      movements: [],
+    });
+    vi.mocked(cashDrawerApi.shifts).mockResolvedValue([]);
+    vi.mocked(cashDrawerApi.reconciliation).mockResolvedValue(null as never);
+
+    wrap(<CashDrawer />);
+    expect(await screen.findByText(/Cash adjustments \(additions\/withdrawals\) require Manager or Owner authorization/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Record movement" })).not.toBeInTheDocument();
   });
 });
