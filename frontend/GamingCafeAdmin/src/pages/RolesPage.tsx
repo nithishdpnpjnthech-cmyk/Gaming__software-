@@ -30,11 +30,11 @@ const uiRoleTitles: Record<string, string> = {
 const fallbackK04Matrix: PermissionMatrixRow[] = [
   { area: 'Customer Read & History', operation: 'List, search customers & view history', backendEndpoint: 'GET /api/customers', superAdminAllowed: true, adminAllowed: true, staffAllowed: true, notes: 'All active roles.' },
   { area: 'Customer Create & Update', operation: 'Create & edit customer profiles', backendEndpoint: 'POST/PUT /api/customers', superAdminAllowed: true, adminAllowed: true, staffAllowed: false, notes: 'Restricted to ADMIN+.' },
-  { area: 'Staff Management', operation: 'List, create, edit & toggle staff', backendEndpoint: 'GET/POST/PUT/PATCH /api/users', superAdminAllowed: true, adminAllowed: true, staffAllowed: false, notes: 'ADMIN cannot modify SUPER_ADMIN.' },
-  { area: 'Role Assignment', operation: 'Assign roles & guard SUPER_ADMIN', backendEndpoint: 'PUT /api/users/{id}/roles', superAdminAllowed: true, adminAllowed: true, staffAllowed: false, notes: 'ADMIN cannot escalate to SUPER_ADMIN.' },
-  { area: 'Tax Settings', operation: 'Update GST % & inclusive/exclusive tax', backendEndpoint: 'PUT /api/pricing/settings', superAdminAllowed: true, adminAllowed: true, staffAllowed: false, notes: 'STAFF receives 403.' },
+  { area: 'Staff Management', operation: 'List, create, edit & toggle staff', backendEndpoint: 'GET/POST/PUT /api/users, /status', superAdminAllowed: true, adminAllowed: true, staffAllowed: false, notes: 'ADMIN manages STAFF only.' },
+  { area: 'Role Assignment', operation: 'Assign roles & guard SUPER_ADMIN', backendEndpoint: 'PUT /api/users/{id}/roles', superAdminAllowed: true, adminAllowed: true, staffAllowed: false, notes: 'ADMIN cannot assign ADMIN/SUPER_ADMIN; self-demotion blocked.' },
+  { area: 'Tax Settings', operation: 'Update GST % & inclusive/exclusive tax', backendEndpoint: 'PUT /api/settings/billing.*', superAdminAllowed: true, adminAllowed: false, staffAllowed: false, notes: 'Writes restricted strictly to SUPER_ADMIN.' },
   { area: 'Pricing Rates & Packages', operation: 'Manage rates & packages', backendEndpoint: 'POST/PUT /api/pricing/*', superAdminAllowed: true, adminAllowed: true, staffAllowed: false, notes: 'STAFF read-only.' },
-  { area: 'Business Policies', operation: 'Update cafe policies & offers', backendEndpoint: 'PUT /api/settings/policies, /api/offers', superAdminAllowed: true, adminAllowed: true, staffAllowed: false, notes: 'Offers admin requires SUPER_ADMIN.' },
+  { area: 'Business Policies', operation: 'Update cafe LAN/security policies', backendEndpoint: 'PUT /api/settings/{key}', superAdminAllowed: true, adminAllowed: false, staffAllowed: false, notes: 'Settings writes require SUPER_ADMIN; offers allow ADMIN+.' },
   { area: 'Audit Logs', operation: 'Inspect persisted audit logs', backendEndpoint: 'GET /api/devices/logs/audit', superAdminAllowed: true, adminAllowed: true, staffAllowed: false, notes: 'STAFF receives 403.' },
   { area: 'Notifications', operation: 'Personal inbox & mark read', backendEndpoint: 'GET/POST /api/notifications/*', superAdminAllowed: true, adminAllowed: true, staffAllowed: true, notes: 'Strict per-user isolation; outbox requires ADMIN+.' },
   { area: 'Financial Reports', operation: 'Revenue, branches & CSV export', backendEndpoint: 'GET /api/reports/summary,branches', superAdminAllowed: true, adminAllowed: true, staffAllowed: false, notes: 'STAFF receives 403.' },
@@ -135,8 +135,8 @@ export const RolesPage: React.FC = () => {
             </tr>
           </thead>
           <tbody>
-            {matrix.map(row => (
-              <tr key={row.area} className="border-t border-slate-800/70">
+            {matrix.map((row, idx) => (
+              <tr key={`${row.area}-${idx}`} className="border-t border-slate-800/70">
                 <td className="py-2 pr-3 font-semibold text-white">{row.area}</td>
                 <td className="py-2 pr-3 font-mono text-slate-400">{row.backendEndpoint}</td>
                 <td className="py-2 px-2 text-center">{row.superAdminAllowed ? <Check className="w-4 h-4 text-emerald-400 inline" /> : <X className="w-4 h-4 text-rose-400 inline" />}</td>

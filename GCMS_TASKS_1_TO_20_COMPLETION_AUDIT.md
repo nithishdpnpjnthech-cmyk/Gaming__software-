@@ -528,3 +528,18 @@ Remaining Blockers / Next Actions Before Ticket Closure:
 
 - **Recommendation:** **CONDITIONAL ACCEPTANCE FOR CASH & POSTPAID SCOPE ONLY — DO NOT CLOSE FULL 20-TASK ACCEPTANCE YET.**
 - **Answer to "Are all 20 tasks fully completed and accepted?":** **No.** `16` tasks are **COMPLETE**, `3` tasks are **PARTIALLY COMPLETE** (`Tasks 8, 17, 20`), and `1` task is **BLOCKED** (`Task 15`) due to missing M01/M02 Prepaid Wallet backend infrastructure, lack of non-cash (`UPI`/`CARD`/`SPLIT`) settlement endpoints, unexecuted live browser print/Windows Agent UAT, and pending external Jira update.
+
+---
+
+## 15. Addendum – Post-Commit `92b43e7` Update (2026-12-09, Customer/Staff/Settings & Wallet Tasks 11–20)
+
+Since the 2026-12-08 billing audit above, commits `c226887` and `92b43e7` plus the Tasks 15–20 verification pass implemented and verified the following updates on `Dev-amr`:
+
+1. **GCMS-Native Prepaid Wallet & Notifications Implemented (`92b43e7`):**
+   - Added EF migration `20261209140000_UserNotificationsAndCustomerWallets` creating `user_notifications`, `customer_wallets`, and `wallet_transactions`.
+   - Implemented `CustomerWalletService` + `WalletController` (`/api/customers/{id}/wallet*`, `/api/billing/invoices/{id}/wallet-debits`, `/api/billing/invoices/{id}/wallet-refunds`) using `IsolationLevel.Serializable` and idempotency keys, and enabled `PREPAID_WALLET_STATUS.available = true` across `customerPage.tsx`, `BillingPage.tsx`, and `SessionsPage.tsx`.
+   - Implemented `NotificationService` + `NotificationsController` (`/api/notifications*`) with per-user `RecipientUserId` isolation and persistent read/unread state.
+   - `UPI`, `CARD`, and `SPLIT` payment gateway settlement remain intentionally disabled until external payment gateway contracts are implemented.
+2. **Customer, Staff, Settings, Audit, M04 Reporting & K04 Security Completed (`c226887` -> `92b43e7` + Tasks 15–20):**
+   - Added `SUPER_ADMIN` self-demotion guard in `UsersController.Update`, aligned K04 matrix (`Tax Settings` / `Business Policies` `PUT /api/settings/*` = `SUPER_ADMIN` only), and verified `20/20` `SecurityTests`, `239/239` Frontend Vitest, `10/10` active PostgreSQL HTTP integration tests (`1` skipped by `BranchFoundationFact`), and dual-origin HTTP persistence checks against live PostgreSQL 16.
+   - Full Tasks 15–20 details, build outputs, Chrome DevTools `DevToolsActivePort` two-browser blocker, and external owner sign-off checklists (`GCMS-1103`, M01/M02/M04) are recorded in [GCMS_TASKS_15_TO_20_FINAL_ACCEPTANCE_REPORT.md](file:///D:/demo/Gaming__software-/GCMS_TASKS_15_TO_20_FINAL_ACCEPTANCE_REPORT.md).

@@ -234,5 +234,100 @@ public class Tasks11To14PostgreSqlTests : IClassFixture<WebApplicationFactory<Pr
         var ledger = await staffClient.GetFromJsonAsync<JsonElement>($"/api/customers/{customer.Id}/wallet/transactions");
         ledger.GetProperty("totalCount").GetInt32().Should().Be(3); // TOP_UP, DEBIT, REFUND
     }
+
+    [Fact]
+    public async Task Task15And16_PostgreSql_RestrictedUserBypass_AndPersistenceAcrossRequests()
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+        var jwt = scope.ServiceProvider.GetRequiredService<IJwtTokenService>();
+
+        var keys = new[] { BillingSettingKeys.TaxPercent, BillingSettingKeys.TaxMethod, BillingSettingKeys.ZeroTaxApproved, "cafe_name" };
+        var savedSettings = await db.SystemSettings.AsNoTracking().Where(s => keys.Contains(s.SettingKey)).ToListAsync();
+
+        var superRole = await db.Roles.FirstAsync(r => r.Code == "SUPER_ADMIN");
+        var adminRole = await db.Roles.FirstAsync(r => r.Code == "ADMIN");
+        var staffRole = await db.Roles.FirstAsync(r => r.Code == "STAFF");
+
+        var super1 = await IntegrationTestUser.CreateAsync(db);
+        var super2 = await IntegrationTestUser.CreateAsync(db);
+        var adminUser = await IntegrationTestUser.CreateAsync(db);
+        var staffUser = await IntegrationTestUser.CreateAsync(db);
+        db.UserRoles.AddRange(
+            new UserRole { UserId = super1.Id, RoleId = superRole.Id },
+            new UserRole { UserId = super2.Id, RoleId = superRole.Id },
+            new UserRole { UserId = adminUser.Id, RoleId = adminRole.Id },
+            new UserRole { UserId = staffUser.Id, RoleId = staffRole.Id });
+        await db.SaveChangesAsync();
+
+        var superClient = ClientFor(_factory, jwt, super1, "SUPER_ADMIN");
+        var adminClient = ClientFor(_factory, jwt, adminUser, "ADMIN");
+        var staffClient = ClientFor(_factory, jwt, staffUser, "STAFF");
+        var unauthClient = _factory.CreateClient();
+
+        try
+        {
+            // Task 15: Unauthenticated -> 401; STAFF -> 403 on all privileged APIs; ADMIN -> 403 on SUPER_ADMIN endpoints; self-demotion -> 409
+            (await unauthClient.GetAsync("/api/customers")).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+            (await staffClient.PostAsJsonAsync("/api/customers", new { name = "Blocked", phone = "1234567", isActive = true })).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+            (await staffClient.PutAsJsonAsync($"/api/customers/{Guid.NewGuid()}", new { name = "Blocked", phone = "1234567", isActive = true })).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+            (await staffClient.GetAsync("/api/users")).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+            (await staffClient.PostAsJsonAsync("/api/users", new { username = "x1", email = "x1@t.com", password = "Password123!", roles = new[] { "STAFF" } })).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+            (await staffClient.PutAsJsonAsync($"/api/users/{staffUser.Id}/roles", new { roles = new[] { "ADMIN" } })).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+            (await staffClient.PostAsJsonAsync("/api/pricing/rates", new { name = "X", hourlyRate = 100m, minimumCharge = 20m, isActive = true })).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+            (await staffClient.PutAsJsonAsync($"/api/settings/{BillingSettingKeys.TaxPercent}", "12")).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+            (await staffClient.GetAsync("/api/devices/logs/audit")).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+            (await staffClient.GetAsync("/api/reports/export/sessions.csv")).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+            (await staffClient.GetAsync("/api/reports/export/inventory.csv")).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+            (await staffClient.PostAsJsonAsync($"/api/customers/{Guid.NewGuid()}/wallet", new { currency = "INR" })).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+            (await staffClient.PostAsJsonAsync($"/api/billing/invoices/{Guid.NewGuid()}/cash-refunds", new { amount = 10m, idempotencyKey = "k", allowPartial = false })).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+            (await staffClient.PostAsJsonAsync($"/api/billing/invoices/{Guid.NewGuid()}/void", new { reason = "nope" })).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+
+            (await adminClient.PutAsJsonAsync($"/api/settings/{BillingSettingKeys.TaxPercent}", "12")).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+            (await adminClient.PutAsJsonAsync("/api/settings/max_pending_devices", "42")).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+            (await adminClient.PostAsJsonAsync("/api/users", new { username = $"adm-{Guid.NewGuid():N}"[..10], email = "adm@t.com", password = "Password123!", roles = new[] { "ADMIN" } })).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+            (await adminClient.PutAsJsonAsync($"/api/users/{staffUser.Id}/roles", new { roles = new[] { "SUPER_ADMIN" } })).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+            (await adminClient.PutAsJsonAsync($"/api/users/{super1.Id}/status", false)).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+            (await superClient.PutAsJsonAsync($"/api/users/{super1.Id}/roles", new { roles = new[] { "ADMIN" } })).StatusCode.Should().Be(HttpStatusCode.Conflict);
+
+            // Task 16: Real PostgreSQL persistence across fresh requests for customer, staff, settings, pricing, quote, wallet
+            var custRes = await adminClient.PostAsJsonAsync("/api/customers", new { name = "Persist Player", phone = $"+91{Random.Shared.Next(700000000, 999999999)}", email = $"persist-{Guid.NewGuid():N}@t.com", isActive = true });
+            custRes.StatusCode.Should().Be(HttpStatusCode.Created);
+            var createdCust = await custRes.Content.ReadFromJsonAsync<JsonElement>();
+            var custId = createdCust.GetProperty("id").GetGuid();
+
+            var updCust = await adminClient.PutAsJsonAsync($"/api/customers/{custId}", new { name = "Persist Player Edited", phone = createdCust.GetProperty("phone").GetString(), email = createdCust.GetProperty("email").GetString(), isActive = true });
+            updCust.StatusCode.Should().Be(HttpStatusCode.OK);
+            var searchRes = await staffClient.GetFromJsonAsync<JsonElement>("/api/customers?search=Persist%20Player%20Edited");
+            searchRes.GetArrayLength().Should().BeGreaterThanOrEqualTo(1);
+
+            var newStaffUsername = $"staff-{Guid.NewGuid():N}"[..12];
+            var createStaffRes = await adminClient.PostAsJsonAsync("/api/users", new { username = newStaffUsername, email = $"{newStaffUsername}@t.com", password = "Password123!", roles = new[] { "STAFF" } });
+            createStaffRes.StatusCode.Should().Be(HttpStatusCode.Created);
+            var listUsers = await adminClient.GetFromJsonAsync<JsonElement>($"/api/users?search={newStaffUsername}");
+            listUsers.EnumerateArray().Any(u => u.GetProperty("username").GetString() == newStaffUsername).Should().BeTrue();
+
+            (await superClient.PutAsJsonAsync($"/api/settings/{BillingSettingKeys.TaxPercent}", "10")).StatusCode.Should().Be(HttpStatusCode.OK);
+            (await superClient.PutAsJsonAsync($"/api/settings/{BillingSettingKeys.TaxMethod}", "\"EXCLUSIVE\"")).StatusCode.Should().Be(HttpStatusCode.OK);
+            var rateRes = await adminClient.PostAsJsonAsync("/api/pricing/rates", new { name = $"PG-Rate-{Guid.NewGuid():N}"[..16], hourlyRate = 200m, minimumCharge = 0m, isActive = true, isDefault = false });
+            rateRes.StatusCode.Should().Be(HttpStatusCode.OK);
+            var rateId = (await rateRes.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetGuid();
+
+            var persistedSettings = await staffClient.GetFromJsonAsync<JsonElement>("/api/settings");
+            persistedSettings.GetProperty(BillingSettingKeys.TaxPercent).GetString().Should().Be("10");
+
+            var quoteRes = await staffClient.GetFromJsonAsync<JsonElement>($"/api/sessions/calculate-price?pricingType=HOURLY&durationMinutes=60&rateId={rateId}");
+            quoteRes.GetProperty("baseAmount").GetDecimal().Should().Be(200m);
+            quoteRes.GetProperty("taxAmount").GetDecimal().Should().Be(20m);
+            quoteRes.GetProperty("totalAmount").GetDecimal().Should().Be(220m);
+        }
+        finally
+        {
+            db.ChangeTracker.Clear();
+            db.SystemSettings.RemoveRange(await db.SystemSettings.Where(s => keys.Contains(s.SettingKey)).ToListAsync());
+            db.SystemSettings.AddRange(savedSettings);
+            await db.SaveChangesAsync();
+        }
+    }
 }
 
