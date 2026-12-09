@@ -43,11 +43,16 @@ internal sealed class SessionCompletionLockDispatcher(
     {
         await using var scope = scopes.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
-        var now = DateTime.UtcNow;
+        var readiness = scope.ServiceProvider.GetRequiredService<DeviceConnectionTracker>();
         string? connectionId;
         DeviceCommand command;
+        long sessionRevision;
+        string? claimVersion = null;
+        string priorStatus = "PENDING";
+        DateTime? priorDispatchedAt = null;
         await using (var transaction = await db.Database.BeginTransactionAsync(ct))
         {
+            var now = DateTime.UtcNow;
             var candidates = await db.DeviceCommands.FromSqlInterpolated($"""
                 SELECT * FROM device_commands WHERE id = {id}
                 AND completion_session_id IS NOT NULL AND command_status IN ('PENDING','DISPATCHED')
@@ -57,15 +62,8 @@ internal sealed class SessionCompletionLockDispatcher(
             if (candidates.Count == 0) return;
             command = candidates[0];
             var device = await db.Devices.AsNoTracking().Include(d => d.Status).SingleAsync(d => d.Id == command.DeviceId, ct);
-            var revision = await db.Database.SqlQuery<long>($"""
-                SELECT revision AS "Value" FROM device_session_revisions WHERE device_id = {command.DeviceId}
-                """).SingleOrDefaultAsync(ct);
-            var occupied = await db.GamingSessions.AnyAsync(s => s.DeviceId == command.DeviceId &&
-                (s.SessionStatus == "ACTIVE" || s.SessionStatus == "PAUSED"), ct);
-            var sessionRevision = await db.Database.SqlQuery<long>($"""
-                SELECT session_revision AS "Value" FROM gaming_sessions WHERE id = {command.CompletionSessionId}
-                """).SingleOrDefaultAsync(ct);
-            if (revision != command.CompletionDeviceRevision || occupied)
+            sessionRevision = await SessionCompletionLockContext.ReadCurrentSessionRevisionAsync(db, command, ct);
+            if (sessionRevision <= 0)
                 Finish(db, command, "CANCELLED", "Superseded by a newer session or device assignment.", now);
             else if (device.RegistrationStatus != "APPROVED" || DeviceState.IsInMaintenance(device, now))
                 Finish(db, command, "REJECTED", "Device enrollment or maintenance state forbids delivery. Review after restoring eligibility.", now);
@@ -73,11 +71,15 @@ internal sealed class SessionCompletionLockDispatcher(
                 Finish(db, command, command.CompletionDispatchAttempts == 0 ? "EXPIRED" : "UNKNOWN",
                     $"Completion lock exhausted its delivery window or retry budget. {command.ErrorMessage}", now);
 
-            connectionId = command.CompletedAt is null ? connections.Find(command.DeviceId) : null;
+            connectionId = command.CompletedAt is null ? device.Status?.ObservationEpoch : null;
+            if (connectionId is not null && !IsReady(readiness, command.DeviceId, connectionId))
+                connectionId = null;
             if (command.CompletedAt is null && connectionId is null)
                 return; // Leave it due for a server that owns the Agent connection.
             if (connectionId is not null)
             {
+                priorStatus = command.CommandStatus;
+                priorDispatchedAt = command.DispatchedAt;
                 // Persist the attempt and the next retry before touching the transport.
                 // An acknowledgement can arrive as soon as the Agent has the message.
                 command.CompletionDispatchAttempts++;
@@ -85,39 +87,85 @@ internal sealed class SessionCompletionLockDispatcher(
                 command.CommandStatus = "DISPATCHED";
                 command.DispatchedAt = now;
                 command.ErrorMessage = "Awaiting Agent acknowledgement; physical lock state is unconfirmed.";
-                AddLog(db, command, "DISPATCHED", $"Starting delivery attempt {command.CompletionDispatchAttempts}.", now);
+                AddLog(db, command, "DISPATCHED", $"Claimed delivery attempt {command.CompletionDispatchAttempts}.", now);
             }
 
             await db.SaveChangesAsync(ct);
+            if (connectionId is not null)
+            {
+                claimVersion = await db.Database.SqlQuery<string>($"""
+                    SELECT xmin::text AS "Value" FROM device_commands WHERE id = {command.Id}
+                    """).SingleAsync(ct);
+            }
             await transaction.CommitAsync(ct);
+        }
 
-            if (connectionId is null) return;
-            try
+        if (connectionId is null || claimVersion is null) return;
+        try
+        {
+            var device = await db.Devices.AsNoTracking().Include(d => d.Status).SingleAsync(d => d.Id == command.DeviceId, ct);
+            var now = DateTime.UtcNow;
+            var currentSessionRevision = await SessionCompletionLockContext.ReadCurrentSessionRevisionAsync(db, command, ct);
+            if (command.ExpiresAt <= now || device.RegistrationStatus != "APPROVED" ||
+                DeviceState.IsInMaintenance(device, now) || device.Status?.ObservationEpoch != connectionId ||
+                currentSessionRevision != sessionRevision ||
+                !await db.DeviceCommands.AnyAsync(c => c.Id == command.Id && c.CommandStatus == "DISPATCHED" &&
+                    c.CompletionDispatchAttempts == command.CompletionDispatchAttempts, ct) ||
+                !IsReady(readiness, command.DeviceId, connectionId))
             {
-                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                timeout.CancelAfter(TimeSpan.FromSeconds(4));
-                await hub.Clients.Client(connectionId).SendAsync(MethodName, new SessionCompletionLockDto
-                {
-                    CommandId = command.Id, DeviceId = command.DeviceId, SessionId = command.CompletionSessionId!.Value,
-                    DeviceRevision = command.CompletionDeviceRevision!.Value, SessionRevision = sessionRevision,
-                    CommandType = command.CommandType, Reason = command.Reason, ExpiresAtUtc = command.ExpiresAt
-                }, timeout.Token);
+                if (currentSessionRevision == sessionRevision)
+                    await ReleaseUnsentClaimAsync(db, command, claimVersion, priorStatus, priorDispatchedAt, ct);
+                return;
             }
-            catch (Exception ex) when (!ct.IsCancellationRequested)
+
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(4));
+            await hub.Clients.Client(connectionId).SendAsync(MethodName, new SessionCompletionLockDto
             {
-                logger.LogWarning(ex, "Completion lock {CommandId} delivery attempt {Attempt} failed.",
-                    command.Id, command.CompletionDispatchAttempts);
-                command.ErrorMessage = $"Delivery attempt {command.CompletionDispatchAttempts} failed; retry is scheduled.";
-                AddLog(db, command, "DISPATCHED", command.ErrorMessage, DateTime.UtcNow);
-                try { await db.SaveChangesAsync(ct); }
-                catch (DbUpdateConcurrencyException)
-                {
-                    // A concurrent acknowledgement or newer attempt owns the outcome.
-                }
+                CommandId = command.Id, DeviceId = command.DeviceId, SessionId = command.CompletionSessionId!.Value,
+                DeviceRevision = command.CompletionDeviceRevision!.Value, SessionRevision = sessionRevision,
+                CommandType = command.CommandType, Reason = command.Reason, ExpiresAtUtc = command.ExpiresAt
+            }, timeout.Token);
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            logger.LogWarning(ex, "Completion lock {CommandId} delivery attempt {Attempt} failed.",
+                command.Id, command.CompletionDispatchAttempts);
+            command.ErrorMessage = $"Delivery attempt {command.CompletionDispatchAttempts} failed; retry is scheduled.";
+            AddLog(db, command, "DISPATCHED", command.ErrorMessage, DateTime.UtcNow);
+            try { await db.SaveChangesAsync(ct); }
+            catch (DbUpdateConcurrencyException)
+            {
+                // A concurrent acknowledgement or newer attempt owns the outcome.
             }
-            return;
         }
     }
+
+    private static Task<int> ReleaseUnsentClaimAsync(GamingCafeDbContext db, DeviceCommand command,
+        string claimVersion, string priorStatus, DateTime? priorDispatchedAt, CancellationToken ct)
+    {
+        // The tuple version identifies the exact committed claim. Keep its retry
+        // schedule and deadline, and leave newer writes and superseded intents alone.
+        return db.Database.ExecuteSqlInterpolatedAsync($"""
+            UPDATE device_commands AS c
+            SET completion_dispatch_attempts = c.completion_dispatch_attempts - 1,
+                command_status = {priorStatus}, dispatched_at = {priorDispatchedAt},
+                error_message = 'Delivery skipped before transport invocation; retry is scheduled.'
+            WHERE c.id = {command.Id} AND c.xmin::text = {claimVersion}
+              AND c.command_status = 'DISPATCHED' AND c.completed_at IS NULL
+              AND c.completion_dispatch_attempts = {command.CompletionDispatchAttempts}
+              AND c.completion_dispatch_attempts > 0
+              AND c.completion_session_id = {command.CompletionSessionId}
+              AND c.completion_device_revision = {command.CompletionDeviceRevision}
+              AND EXISTS (
+                  SELECT 1 FROM device_session_revisions r
+                  WHERE r.device_id = c.device_id AND r.revision = c.completion_device_revision
+              )
+            """, ct);
+    }
+
+    private static bool IsReady(DeviceConnectionTracker readiness, Guid deviceId, string connectionId) =>
+        readiness.GetConnectionIds(deviceId).Contains(connectionId, StringComparer.Ordinal);
 
     private void Finish(GamingCafeDbContext db, DeviceCommand command, string status, string error, DateTime now)
     {

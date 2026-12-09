@@ -30,6 +30,9 @@ using GamingCafe.Api.Middleware;
 using GamingCafe.Api.Repositories;
 using GamingCafe.Api.Services;
 using GamingCafe.Shared.Constants;
+using Scalar.AspNetCore;
+using Microsoft.OpenApi;
+using Microsoft.AspNetCore.Authorization;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -144,14 +147,19 @@ builder.Services.AddScoped<ISessionRepository, SessionRepository>();
 builder.Services.AddSingleton<IJwtTokenService, JwtTokenService>();
 builder.Services.AddScoped<IAuthService, AuthService>();
 builder.Services.AddScoped<IDeviceService, DeviceService>();
+builder.Services.AddSingleton<IWakeOnLanSender, UdpWakeOnLanSender>();
 builder.Services.AddScoped<LayoutRepository>();
 builder.Services.AddScoped<LayoutService>();
 builder.Services.AddScoped<IDeviceCommandService, DeviceCommandService>();
 builder.Services.AddScoped<IDashboardService, DashboardService>();
-builder.Services.AddScoped<IPricingEngine, PricingEngine>();
+builder.Services.AddScoped<ITaxConfigurationProvider, TaxConfigurationProvider>();
+builder.Services.AddScoped<IPricingEngine>(sp => new PricingEngine(
+    sp.GetRequiredService<ISessionRepository>(), sp.GetRequiredService<ITaxConfigurationProvider>()));
+builder.Services.AddScoped<PricingAdminService>();
 builder.Services.AddScoped<IGamingSessionService, GamingSessionService>();
 builder.Services.AddScoped<SessionPostCommitActions>();
 builder.Services.AddScoped<BillingService>();
+builder.Services.AddScoped<InvoiceFinalizationService>();
 builder.Services.AddScoped<CustomerService>();
 builder.Services.AddScoped<CashDrawerService>();
 builder.Services.AddScoped<ExpenseService>();
@@ -195,6 +203,9 @@ if (string.IsNullOrWhiteSpace(jwtSecret) || jwtSecret.Contains("ReplaceInProduct
         return;
     }
     jwtSecret = "GamingCafeTestOnlySecretKey_DoNotUseInProduction_32Bytes!";
+    // JwtTokenService reads Jwt:SecretKey as well; share the in-memory fallback so the tokens it issues
+    // (staff and device) validate against the bearer handler configured below.
+    builder.Configuration["Jwt:SecretKey"] = jwtSecret;
 }
 if (builder.Environment.IsProduction() && Encoding.UTF8.GetByteCount(jwtSecret) < 32)
     throw new InvalidOperationException("Production JWT signing key must be at least 32 bytes.");
@@ -320,7 +331,64 @@ if (builder.Configuration["DataProtection:KeyRingPath"] is { Length: > 0 } keyRi
 builder.Services.AddControllers()
     .AddJsonOptions(o => o.JsonSerializerOptions.ReferenceHandler = System.Text.Json.Serialization.ReferenceHandler.IgnoreCycles);
 builder.Services.AddEndpointsApiExplorer();
-builder.Services.AddOpenApi();
+builder.Services.AddOpenApi(options =>
+{
+    options.AddDocumentTransformer(
+        async (document, context, cancellationToken) =>
+    {
+        var schemeProvider = context.ApplicationServices
+            .GetRequiredService<IAuthenticationSchemeProvider>();
+
+        var schemes = await schemeProvider.GetAllSchemesAsync();
+
+        if (!schemes.Any(s => s.Name == JwtBearerDefaults.AuthenticationScheme))
+        {
+            return;
+        }
+
+        document.Components ??= new OpenApiComponents();
+
+        document.Components.SecuritySchemes ??=
+            new Dictionary<string, IOpenApiSecurityScheme>();
+
+        document.Components.SecuritySchemes[JwtBearerDefaults.AuthenticationScheme] =
+            new OpenApiSecurityScheme
+            {
+                Type = SecuritySchemeType.Http,
+                Scheme = "bearer",
+                BearerFormat = "JWT",
+                Description = "Enter your JWT access token."
+            };
+    });
+
+    options.AddOperationTransformer(
+        (operation, context, cancellationToken) =>
+    {
+        var metadata = context.Description
+            .ActionDescriptor.EndpointMetadata;
+
+        var allowAnonymous = metadata
+            .OfType<IAllowAnonymous>().Any();
+
+        var requiresAuthorization = metadata
+            .OfType<IAuthorizeData>().Any();
+
+        if (!allowAnonymous && requiresAuthorization)
+        {
+            operation.Security ??= [];
+
+            operation.Security.Add(
+                new OpenApiSecurityRequirement
+                {
+                    [new OpenApiSecuritySchemeReference(
+                        JwtBearerDefaults.AuthenticationScheme,
+                        context.Document)] = []
+                });
+        }
+
+        return Task.CompletedTask;
+    });
+});
 
 try
 {
@@ -333,6 +401,14 @@ catch (InvalidOperationException ex)
     return;
 }
 var app = builder.Build();
+
+if (useInMemory)
+{
+    // Development-only: the in-memory database has no SQL seed, so mirror Database/Seeds/02_seeds.sql
+    // (roles, permissions, default admin). Production rejects in-memory mode at startup.
+    using var scope = app.Services.CreateScope();
+    InMemoryDevSeeder.Seed(scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>());
+}
 
 app.UseMiddleware<ExceptionHandlingMiddleware>();
 
@@ -356,7 +432,10 @@ if (System.IO.Directory.Exists(app.Environment.WebRootPath))
     app.UseStaticFiles();
     app.MapFallback(async context =>
     {
-        if (context.Request.Path.StartsWithSegments("/api") || context.Request.Path.StartsWithSegments("/hubs"))
+        if (context.Request.Path.StartsWithSegments("/api") ||
+            context.Request.Path.StartsWithSegments("/hubs") ||
+            context.Request.Path.StartsWithSegments("/openapi") ||
+            context.Request.Path.StartsWithSegments("/scalar"))
         {
             context.Response.StatusCode = StatusCodes.Status404NotFound;
             return;
@@ -370,6 +449,11 @@ if (System.IO.Directory.Exists(app.Environment.WebRootPath))
 if (app.Environment.IsDevelopment())
 {
     app.MapOpenApi();
+
+    app.MapScalarApiReference(options =>
+    {
+        options.WithTitle("Gaming Cafe Management API");
+    });
 }
 
 app.UseRouting();

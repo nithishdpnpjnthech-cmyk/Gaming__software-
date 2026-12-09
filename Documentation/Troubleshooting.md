@@ -3,11 +3,11 @@
 ## 1. Client Agent Issues
 
 ### Symptom: Client Agent shows OFFLINE in Dashboard
-- **Check 1**: Verify the `GamingCafeAgent` Windows Service is running:
+- **Check 1**: Verify the `GamingCafeClientAgent` Windows Service is running:
   ```powershell
-  Get-Service -Name "GamingCafeAgent"
+  Get-Service -Name "GamingCafeClientAgent"
   ```
-- **Check 2**: Inspect Agent logs in `C:\ProgramData\GamingCafeAgent\Logs\agent-*.log`.
+- **Check 2**: Inspect Agent logs in `C:\ProgramData\GamingCafe\logs\agent-*.log` (elevated prompt; the folder is restricted to SYSTEM and Administrators).
 - **Check 3**: Test LAN connectivity to server:
   ```powershell
   Test-NetConnection -ComputerName 192.168.1.100 -Port 5001
@@ -42,7 +42,9 @@
 
 | Action | Command |
 |---|---|
-| Restart Agent Service | `Restart-Service -Name "GamingCafeAgent"` |
-| Query Service Status | `sc.exe query "GamingCafeAgent"` |
-| Tail Agent Logs | `Get-Content C:\ProgramData\GamingCafeAgent\Logs\agent-*.log -Wait -Tail 20` |
-| Server Health Check | `Invoke-RestMethod http://localhost:5000/api/health` |
+| Restart Agent Service | `Restart-Service -Name "GamingCafeClientAgent"` |
+| Query Service Status | `sc.exe query "GamingCafeClientAgent"` |
+| Query Service Recovery | `sc.exe qfailure "GamingCafeClientAgent"` |
+| Tail Agent Logs (elevated) | `Get-Content C:\ProgramData\GamingCafe\logs\agent-*.log -Wait -Tail 20` |
+| Server Health Check (LAN) | `Invoke-RestMethod https://<server LAN IP>:5022/api/health` |
+| Server Health Check (development) | `Invoke-RestMethod http://localhost:5268/api/health` |

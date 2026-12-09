@@ -1,0 +1,66 @@
+﻿  Determining projects to restore...
+  Restored C:\Company_Projects\Gaming__software-\client\GamingCafeClientShared\GamingCafe.Shared.csproj (in 258 ms).
+  Restored C:\Company_Projects\Gaming__software-\backend\GamingCafeApi\GamingCafe.Api.csproj (in 391 ms).
+  GamingCafe.Shared -> C:\Company_Projects\Gaming__software-\client\GamingCafeClientShared\bin\Release\net10.0\GamingCafe.Shared.dll
+  GamingCafe.Api -> C:\Company_Projects\Gaming__software-\backend\GamingCafeApi\bin\Release\net10.0\win-x64\GamingCafe.Api.dll
+  GamingCafe.Api -> <temp-output>\release\Server\
+  Determining projects to restore...
+  Restored C:\Company_Projects\Gaming__software-\client\GamingCafeClientShared\GamingCafe.Shared.csproj (in 333 ms).
+  1 of 2 projects are up-to-date for restore.
+  GamingCafe.Shared -> C:\Company_Projects\Gaming__software-\client\GamingCafeClientShared\bin\Release\net10.0\GamingCafe.Shared.dll
+  GamingCafe.ClientAgent -> C:\Company_Projects\Gaming__software-\client\GamingCafeClientAgent\bin\Release\net10.0-windows\win-x64\GamingCafe.ClientAgent.dll
+  GamingCafe.ClientAgent -> <temp-output>\release\Agent\
+  Determining projects to restore...
+  Restored C:\Company_Projects\Gaming__software-\client\GamingCafeLockScreen\GamingCafe.LockScreen.csproj (in 588 ms).
+  Restored C:\Company_Projects\Gaming__software-\client\GamingCafeClientShared\GamingCafe.Shared.csproj (in 581 ms).
+  GamingCafe.Shared -> C:\Company_Projects\Gaming__software-\client\GamingCafeClientShared\bin\Release\net10.0\GamingCafe.Shared.dll
+  GamingCafe.LockScreen -> C:\Company_Projects\Gaming__software-\client\GamingCafeLockScreen\bin\Release\net10.0-windows\win-x64\GamingCafe.LockScreen.dll
+  GamingCafe.LockScreen -> <temp-output>\release\LockScreen\
+  Determining projects to restore...
+  Restored C:\Company_Projects\Gaming__software-\client\GamingCafeAgentSetup\GamingCafe.AgentSetup.csproj (in 332 ms).
+  1 of 2 projects are up-to-date for restore.
+  GamingCafe.Shared -> C:\Company_Projects\Gaming__software-\client\GamingCafeClientShared\bin\Release\net10.0\GamingCafe.Shared.dll
+  GamingCafe.AgentSetup -> C:\Company_Projects\Gaming__software-\client\GamingCafeAgentSetup\bin\Release\net10.0-windows\win-x64\GamingCafeAgentSetup-x64.dll
+  GamingCafe.AgentSetup -> <temp-output>\release\Setup\
+
+> gamingcafe-admin@1.0.0 build
+> tsc && vite build
+
+vite v6.4.6 building for production...
+transforming...
+powershell : node_modules/@microsoft/signalr/dist/esm/Utils.js (189:0): A comment
+At line:1 char:486
++ ... lyContinue; powershell -NoProfile -ExecutionPolicy RemoteSigned -File ...
++                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (node_modules/@m...9:0): A comment:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+
+"/*#__PURE__*/"
+
+in "node_modules/@microsoft/signalr/dist/esm/Utils.js" contains an annotation that Rollup cannot interpret due to the 
+position of the comment. The comment will be removed to avoid issues.
+node_modules/@microsoft/signalr/dist/esm/Utils.js (207:0): A comment
+
+"/*#__PURE__*/"
+
+in "node_modules/@microsoft/signalr/dist/esm/Utils.js" contains an annotation that Rollup cannot interpret due to the 
+position of the comment. The comment will be removed to avoid issues.
+✓ 3587 modules transformed.
+rendering chunks...
+computing gzip size...
+dist/index.html                                 0.50 kB │ gzip:   0.33 kB
+dist/operations.html                            0.67 kB │ gzip:   0.42 kB
+dist/assets/operations-Ct3SbvqI.css            24.02 kB │ gzip:   5.07 kB
+dist/assets/index-DDHuMv1K.css                 66.75 kB │ gzip:  14.56 kB
+dist/assets/operations-yVPk4MK5.js             95.58 kB │ gzip:  19.08 kB
+dist/assets/HubConnectionBuilder-CkjMDSIQ.js  289.78 kB │ gzip:  92.46 kB
+dist/assets/index-CAqtW5qp.js                 971.41 kB │ gzip: 284.87 kB
+
+(!) Some chunks are larger than 500 kB after minification. Consider:
+- Using dynamic import() to code-split the application
+- Use build.rollupOptions.output.manualChunks to improve chunking: 
+https://rollupjs.org/configuration-options/#output-manualchunks
+- Adjust chunk size limit for this warning via build.chunkSizeWarningLimit.
+✓ built in 15.63s
+Release files published to <temp-output>\release

@@ -83,7 +83,18 @@ npm run build
 ### 4. Configuration
 Use `.env.example` as a reference for the backend PostgreSQL and JWT settings. Set those values in the API process environment or use `dotnet user-secrets`. For the dashboard API URL, copy `frontend/GamingCafeAdmin/.env.example` to `frontend/GamingCafeAdmin/.env.local`. See `Deployment/README.md` for server and client deployment scripts.
 
-Start the API with `dotnet run --project backend/GamingCafeApi` and the dashboard with `npm run dev` from `frontend/GamingCafeAdmin`. Use the dashboard URL printed by Vite and check `http://localhost:5268/api/health` when using the default API port.
+Start the API with `dotnet run --project backend/GamingCafeApi` and the dashboard with `npm run dev` from `frontend/GamingCafeAdmin`. In development the API listens on `http://localhost:5268` (check `http://localhost:5268/api/health`); the Vite dev server on `http://localhost:5173` proxies `/api` and `/hubs` to it.
+
+#### Network ports and URLs
+
+| Environment | API / SignalR | Configured in |
+|---|---|---|
+| Development (`dotnet run`, `http` profile) | `http://localhost:5268`, hub `/hubs/agent` | `backend/GamingCafeApi/Properties/launchSettings.json`, Vite proxy (`VITE_DEV_PROXY_TARGET`) |
+| Development with HTTPS (`dotnet run --launch-profile https`) | `https://localhost:7071` | `launchSettings.json` |
+| Production / café LAN | `https://<server LAN IP>:5022` (HTTPS only) | `Install-Server.ps1 -ServerPort`, `Deployment/Templates/appsettings.template.json`, firewall rule from `Configure-Firewall.ps1 -Port 5022` |
+| Client Agent | `https://<ServerHost>:<ServerPort>` and `/hubs/agent` | `C:ProgramDataGamingCafeagent_config.json` (written by the setup wizard; default port 5022) |
+
+The Client Agent only connects over HTTPS and validates the server certificate, so it cannot use the development HTTP port 5268. To test an agent against a development API, run the API with the `https` profile on a machine whose certificate the agent PC trusts, and set `ServerPort` to 7071. The agent must run as the `GamingCafeClientAgent` Windows Service (LocalSystem) or from an elevated prompt, because its identity store in `C:ProgramDataGamingCafe` is restricted to SYSTEM and Administrators.
 
 ### Publish the Windows setup wizard
 

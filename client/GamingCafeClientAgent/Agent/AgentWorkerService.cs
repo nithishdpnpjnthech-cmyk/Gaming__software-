@@ -107,6 +107,25 @@ public class AgentWorkerService : BackgroundService
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        try
+        {
+            await RunAgentAsync(stoppingToken);
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex)
+        {
+            // The host stops after a worker failure. Exit non-zero so Windows service recovery restarts the agent;
+            // otherwise the process ends with code 0 and the Service Control Manager treats it as a clean stop.
+            _logger.LogCritical(ex, "Client Agent worker failed and the service will stop for recovery.");
+            Environment.ExitCode = 1;
+            throw;
+        }
+    }
+
+    private async Task RunAgentAsync(CancellationToken stoppingToken)
+    {
         _logger.LogInformation("Gaming Cafe Client Agent Service starting (v{Version})...", AgentVersion);
 
         await _configStore.LoadAsync();

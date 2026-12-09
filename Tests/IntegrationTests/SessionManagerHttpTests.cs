@@ -35,6 +35,7 @@ public sealed class SessionManagerHttpTests(WebApplicationFactory<Program> facto
         db.Devices.Add(device);
         await db.SaveChangesAsync();
         await new SystemSettingsRepository(db).SetSettingValueAsync("billing.tax_percent", "18");
+        await new SystemSettingsRepository(db).SetSettingValueAsync("billing.tax_method", "\"INCLUSIVE\"");
 
         var tokens = scope.ServiceProvider.GetRequiredService<IJwtTokenService>();
         var request = new StartSessionRequestDto
@@ -135,6 +136,7 @@ public sealed class SessionManagerHttpTests(WebApplicationFactory<Program> facto
         db.Devices.Add(device);
         await db.SaveChangesAsync();
         await new SystemSettingsRepository(db).SetSettingValueAsync("billing.tax_percent", "18");
+        await new SystemSettingsRepository(db).SetSettingValueAsync("billing.tax_method", "\"INCLUSIVE\"");
 
         var tokens = scope.ServiceProvider.GetRequiredService<IJwtTokenService>();
         adminClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer",

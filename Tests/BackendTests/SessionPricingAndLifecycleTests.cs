@@ -21,11 +21,13 @@ public class SessionPricingAndLifecycleTests
             .UseInMemoryDatabase(Guid.NewGuid().ToString())
             .Options;
         var db = new GamingCafeDbContext(options);
+        // Test fixture values only (not approved business values). The original engine was tax-inclusive.
         db.SystemSettings.Add(new SystemSetting { SettingKey = "billing.tax_percent", SettingValue = "18" });
+        db.SystemSettings.Add(new SystemSetting { SettingKey = "billing.tax_method", SettingValue = "\"INCLUSIVE\"" });
         db.SaveChanges();
         if (seedRate)
         {
-            db.SessionRates.Add(new SessionRate { Id = Guid.NewGuid(), Name = "Test rate", HourlyRate = 60m, IsActive = true });
+            db.SessionRates.Add(new SessionRate { Id = Guid.NewGuid(), Name = "Test rate", HourlyRate = 60m, IsActive = true, IsDefault = true });
             db.SaveChanges();
         }
 
@@ -75,7 +77,8 @@ public class SessionPricingAndLifecycleTests
             Id = Guid.NewGuid(),
             Name = "Standard",
             HourlyRate = 60.00m,
-            IsActive = true
+            IsActive = true,
+            IsDefault = true
         });
         await db.SaveChangesAsync();
 
@@ -99,7 +102,8 @@ public class SessionPricingAndLifecycleTests
             Name = "Standard",
             HourlyRate = 60.00m,
             WeekendRate = 80.00m,
-            IsActive = true
+            IsActive = true,
+            IsDefault = true
         });
         await db.SaveChangesAsync();
 

@@ -15,13 +15,14 @@
 
 ## 2. Directory Layout & Storage
 
-The Agent maintains its runtime state in `C:\ProgramData\GamingCafe`.
+The Agent keeps its runtime state in `C:\ProgramData\GamingCafe` (access restricted to SYSTEM and Administrators):
 ```
 C:\ProgramData\GamingCafe\
-├── agent_config.json
-├── identity.bin
+├── identity.bin             <- DPAPI (LocalMachine) protected device identity and RSA key
+├── agent_config.json        <- Server host/port written by the Setup Wizard
 ├── logs\
-└── maintenance\
+│   └── agent-YYYYMMDD.log   <- Daily Serilog rolling file log (14 days)
+└── maintenance\             <- Maintenance audit outbox
 ```
 
 ---
@@ -39,7 +40,14 @@ The `HardwareMonitor` subsystem extracts real-time station metrics:
 
 ## 4. Windows Service Registration
 
-The Client Suite installer registers `GamingCafeClientAgent` for automatic startup and installs the interactive lock screen companion.
+The Client Suite installer registers `GamingCafeClientAgent` for automatic startup and installs the interactive lock screen companion. To register the service manually, run in an elevated console (a non-zero exit makes the Service Control Manager restart it):
+
+```powershell
+sc.exe create "GamingCafeClientAgent" binPath= "\"C:\Program Files\GamingCafe\Agent\GamingCafe.ClientAgent.exe\"" start= auto DisplayName= "Gaming Cafe Client Agent"
+sc.exe failure "GamingCafeClientAgent" reset= 86400 actions= restart/5000/restart/10000/restart/30000
+sc.exe failureflag "GamingCafeClientAgent" 1
+sc.exe start "GamingCafeClientAgent"
+```
 
 ## Emergency maintenance access
 

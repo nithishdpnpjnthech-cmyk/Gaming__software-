@@ -214,7 +214,9 @@ public class BusinessModulesTests
         public Task<List<SessionPackageDto>> GetPackagesAsync(CancellationToken ct = default) => throw new NotImplementedException();
         public Task<List<SessionRateDto>> GetRatesAsync(CancellationToken ct = default) => throw new NotImplementedException();
         public Task<List<SessionEventDto>> GetSessionEventsAsync(Guid sessionId, CancellationToken ct = default) => throw new NotImplementedException();
-        public Task<PriceCalculationResultDto> CalculatePriceAsync(string pricingType, int durationMinutes, Guid? packageId = null, decimal discountAmount = 0, CancellationToken ct = default, Guid? rateId = null) => throw new NotImplementedException();
+        public Task<PriceCalculationResultDto> CalculatePriceAsync(string pricingType, int durationMinutes, Guid? packageId = null, decimal discountAmount = 0, CancellationToken ct = default) => throw new NotImplementedException();
+        public Task<PriceCalculationResultDto> CreateQuoteAsync(CreateQuoteRequestDto request, Guid adminUserId, CancellationToken ct = default) => throw new NotImplementedException();
+        public Task<PriceCalculationResultDto?> GetQuoteAsync(Guid quoteId, CancellationToken ct = default) => throw new NotImplementedException();
         public Task<SessionExtensionRequestDto> RequestExtensionAsync(Guid deviceId, int additionalMinutes, CancellationToken ct = default) => throw new NotImplementedException();
         public Task<List<SessionExtensionRequestDto>> GetPendingExtensionRequestsAsync(CancellationToken ct = default) => throw new NotImplementedException();
         public Task<SessionExtensionRequestDto> ReviewExtensionRequestAsync(Guid requestId, ReviewExtensionRequestDto request, Guid adminUserId, CancellationToken ct = default) => throw new NotImplementedException();

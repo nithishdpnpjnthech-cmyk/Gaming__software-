@@ -24,6 +24,7 @@
     <EmbeddedResource Include="..\..\Database\Scripts\07_invoice_tax_snapshot.sql" Link="Database\Migrations\07_invoice_tax_snapshot.sql" />
     <EmbeddedResource Include="..\..\Database\Scripts\07_stations.sql" Link="Database\Migrations\07_stations.sql" />
     <EmbeddedResource Include="..\..\Database\Scripts\08_notification_outbox_and_maintenance.sql" Link="Database\Migrations\08_notification_outbox_and_maintenance.sql" />
+    <EmbeddedResource Include="..\..\Database\Scripts\09_pricing_snapshot_and_quotes.sql" Link="Database\Migrations\09_pricing_snapshot_and_quotes.sql" />
     <EmbeddedResource Include="..\..\Database\Scripts\09_enrollment_revision.sql" Link="Database\Migrations\09_enrollment_revision.sql" />
     <EmbeddedResource Include="..\..\Database\Scripts\11_command_lifecycle.sql" Link="Database\Migrations\11_command_lifecycle.sql" />
     <EmbeddedResource Include="..\..\Database\Scripts\12_command_observation.sql" Link="Database\Migrations\12_command_observation.sql" />
@@ -42,6 +43,7 @@
       <PrivateAssets>all</PrivateAssets>
     </PackageReference>
     <PackageReference Include="Microsoft.EntityFrameworkCore.InMemory" Version="10.0.0" />
+    <PackageReference Include="Scalar.AspNetCore" Version="3.4.3" />
     <!-- EF design tooling brings PKCS 9.0.0 transitively; use its patched 9.0 servicing release. -->
     <PackageReference Include="System.Security.Cryptography.Pkcs" Version="9.0.21" PrivateAssets="all" />
     <PackageReference Include="BCrypt.Net-Next" Version="4.0.3" />

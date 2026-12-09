@@ -1,0 +1,29 @@
+## login
+{"token":"<redacted>
+## bad password -> 401
+## unauth devices -> 401
+GET /api/auth/me -> 200
+GET /api/devices -> 200
+GET /api/dashboard -> 200
+GET /api/users -> 200
+GET /api/roles -> 200
+GET /api/customers -> 200
+POST /api/customers -> 400
+POST /api/devices/register -> 400
+POST /api/auth/device/challenge -> 401
+## persisted customers:
+     1
+
+## swagger -> 404  openapi -> 200
+## POST /api/customers (correct shape)
+{"id":"dd7b065f-c674-4832-8d7c-e2e3f391b282","customerCode":"CUST-6e43a70f7323432e93b26045c7f80fc1","name":"Audit Persistence Check","phone":"9000000001","email":null,"isActive":true,"notes":null,"createdAtUtc":"2026-12-02T07:32:49.564278Z"} -> 201
+## row in PostgreSQL:
+ERROR:  column "created_at" does not exist
+LINE 1: ...ct name, phone, is_active from customers order by created_at...
+                                                             ^
+             customer_code             |                   name                    |     phone      | is_active 
+---------------------------------------+-------------------------------------------+----------------+-----------
+ CUST-ad624943809d4b1ba04fb14e19a355c6 | Customer 154e555ec87b4e03a3e7b080e06e40a4 | +91 9876543210 | f
+ CUST-6e43a70f7323432e93b26045c7f80fc1 | Audit Persistence Check                   | 9000000001     | t
+(2 rows)
+

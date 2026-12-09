@@ -120,6 +120,9 @@ public class TenAgentConcurrencyTests(WebApplicationFactory<Program> factory)
             {
                 taxSetting.SettingValue = "18";
             }
+            var methodSetting = await rateDb.SystemSettings.FirstOrDefaultAsync(s => s.SettingKey == "billing.tax_method", ct);
+            if (methodSetting == null) rateDb.SystemSettings.Add(new SystemSetting { SettingKey = "billing.tax_method", SettingValue = "\"INCLUSIVE\"" });
+            else methodSetting.SettingValue = "\"INCLUSIVE\"";
             await rateDb.SaveChangesAsync(ct);
             if (!await rateDb.SessionRates.AnyAsync(r => r.IsActive, ct))
             {

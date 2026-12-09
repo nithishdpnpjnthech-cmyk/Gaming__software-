@@ -268,6 +268,8 @@ public class SessionRate
     public int? PeakEndHour { get; set; }
     public bool IsActive { get; set; } = true;
     public bool IsDefault { get; set; } = false;
+    /// <summary>Optional minimum charge for an HOURLY session on this rate. Null means no minimum.</summary>
+    public decimal? MinimumCharge { get; set; }
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
     public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
 }
@@ -341,6 +343,16 @@ public class GamingSession
     public decimal GstPercentageSnapshot { get; set; }
     public decimal TaxAmount { get; set; }
     public decimal TotalAmount { get; set; }
+
+    // Immutable pricing snapshot (agreed at start; later admin changes must not alter it)
+    public string? TaxMethodSnapshot { get; set; }
+    public string? RateTypeSnapshot { get; set; }
+    public string? RoundingRuleSnapshot { get; set; }
+    public decimal? MinimumChargeSnapshot { get; set; }
+    public decimal? ExtensionHourlyRateSnapshot { get; set; }
+    public string? CustomerTypeSnapshot { get; set; }
+    public DateTime? PricingCalculatedAtUtc { get; set; }
+    public Guid? QuoteId { get; set; }
     
     public string PaymentStatus { get; set; } = "PENDING"; // PENDING, PAID, PARTIALLY_PAID, REFUNDED
     public string PaymentMethod { get; set; } = "CASH"; // CASH, UPI, CARD, WALLET, SPLIT
@@ -368,6 +380,7 @@ public class SessionInvoice
     public decimal DiscountAmount { get; set; }
     public decimal TaxAmount { get; set; }
     public decimal? TaxPercentageSnapshot { get; set; }
+    public string? TaxMethodSnapshot { get; set; }
     public decimal TotalAmount { get; set; }
     public string Currency { get; set; } = "INR";
     public string InvoiceStatus { get; set; } = "ISSUED"; // DRAFT, ISSUED, PAID, PARTIALLY_PAID, CANCELLED, REFUNDED
@@ -463,4 +476,37 @@ public class NotificationOutbox
     public string? LastError { get; set; }
     public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
     public DateTime? DeliveredAtUtc { get; set; }
+}
+
+/// <summary>A persisted, immutable price quote. Session start can consume it so the agreed price is charged.</summary>
+public class PricingQuote
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public string QuoteStatus { get; set; } = "ISSUED"; // ISSUED, CONSUMED
+    public string PricingType { get; set; } = "HOURLY";
+    public int DurationMinutes { get; set; }
+    public Guid? RateId { get; set; }
+    public Guid? PackageId { get; set; }
+    public string? PackageNameSnapshot { get; set; }
+    public string AppliedRateName { get; set; } = string.Empty;
+    public decimal AppliedHourlyRate { get; set; }
+    public string RateTypeApplied { get; set; } = string.Empty;
+    public decimal? MinimumCharge { get; set; }
+    public bool MinimumChargeApplied { get; set; }
+    public decimal? ExtensionHourlyRate { get; set; }
+    public decimal BaseAmount { get; set; }
+    public decimal DiscountAmount { get; set; }
+    public decimal TaxPercent { get; set; }
+    public string TaxMethod { get; set; } = string.Empty;
+    public decimal TaxAmount { get; set; }
+    public decimal TotalAmount { get; set; }
+    public string Currency { get; set; } = "INR";
+    public string RoundingRule { get; set; } = string.Empty;
+    public Guid? CustomerId { get; set; }
+    public string CustomerType { get; set; } = "GUEST";
+    public DateTime CalculatedAtUtc { get; set; }
+    public DateTime ExpiresAtUtc { get; set; }
+    public Guid? CreatedByUserId { get; set; }
+    public Guid? ConsumedBySessionId { get; set; }
+    public DateTime? ConsumedAtUtc { get; set; }
 }
