@@ -107,6 +107,25 @@ public class AgentWorkerService : BackgroundService
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        try
+        {
+            await RunAgentAsync(stoppingToken);
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex)
+        {
+            // The host stops after a worker failure. Exit non-zero so Windows service recovery restarts the agent;
+            // otherwise the process ends with code 0 and the Service Control Manager treats it as a clean stop.
+            _logger.LogCritical(ex, "Client Agent worker failed and the service will stop for recovery.");
+            Environment.ExitCode = 1;
+            throw;
+        }
+    }
+
+    private async Task RunAgentAsync(CancellationToken stoppingToken)
+    {
         _logger.LogInformation("Gaming Cafe Client Agent Service starting (v{Version})...", AgentVersion);
 
         await _configStore.LoadAsync();
@@ -398,9 +417,18 @@ public class AgentWorkerService : BackgroundService
             {
                 if (activeConnection.State == HubConnectionState.Connected)
                 {
-                    await activeConnection.InvokeAsync("AcknowledgeCommand", ack, ct);
-                    await _commandJournal.MarkAcknowledgedAsync(ack.CommandId);
-                    return true;
+                    var accepted = await activeConnection.InvokeAsync<bool?>("AcknowledgeCommand", ack, ct);
+                    if (accepted.HasValue)
+                    {
+                        if (ack.Status != "ACKNOWLEDGED")
+                        {
+                            if (accepted.Value)
+                                await _commandJournal.MarkAcknowledgedAsync(ack.CommandId);
+                            else
+                                await _commandJournal.MarkRejectedAsync(ack.CommandId);
+                        }
+                        return accepted.Value;
+                    }
                 }
             }
             catch (Exception ex)
@@ -412,7 +440,8 @@ public class AgentWorkerService : BackgroundService
             {
                 if (_currentJwtToken is { } token && await _apiClient.AcknowledgeCommandAsync(ack, token, ct))
                 {
-                    await _commandJournal.MarkAcknowledgedAsync(ack.CommandId);
+                    if (ack.Status != "ACKNOWLEDGED")
+                        await _commandJournal.MarkAcknowledgedAsync(ack.CommandId);
                     return true;
                 }
             }
@@ -428,13 +457,30 @@ public class AgentWorkerService : BackgroundService
         // Register handlers for server-dispatched commands
         async Task HandleCommandAsync(DeviceCommandDto cmd, Func<Task<CommandAckDto>> execute)
         {
+            _logger.LogInformation("Received server command: {CommandType} (ID: {CommandId})", cmd.CommandType, cmd.CommandId);
+            if (cmd.CommandId == Guid.Empty || cmd.DeviceId != _configStore.Config.BackendDeviceId)
+            {
+                _logger.LogWarning("Rejecting invalid, expired or misdirected command {CommandId}.", cmd.CommandId);
+                return;
+            }
+            CommandAckDto ack;
             try
             {
-                ack = await _commandJournal.ExecuteOnceAsync(cmd, execute);
+                ack = await _commandJournal.ExecuteOnceAsync(cmd, async () =>
+                {
+                    await DeliverAckAsync(connection, new CommandAckDto
+                    {
+                        CommandId = cmd.CommandId,
+                        DeviceId = cmd.DeviceId,
+                        Status = "ACKNOWLEDGED"
+                    });
+                    return await execute();
+                });
             }
             catch (Exception ex)
             {
-                _logger.LogDebug(ex, "SignalR acknowledgement failed for {CommandId}", acknowledgement.CommandId);
+                _logger.LogError(ex, "Command journal failed; command {CommandId} will not be executed or acknowledged.", cmd.CommandId);
+                return;
             }
             ack.ObservationEpoch ??= connection.ConnectionId;
             await DeliverAckAsync(connection, ack);
@@ -646,8 +692,13 @@ public class AgentWorkerService : BackgroundService
                 ack.ObservationEpoch ??= connection.ConnectionId;
                 try
                 {
-                    await connection.InvokeAsync("AcknowledgeCommand", ack, ct);
-                    await _commandJournal.MarkAcknowledgedAsync(ack.CommandId);
+                    var accepted = await connection.InvokeAsync<bool?>("AcknowledgeCommand", ack, ct);
+                    if (accepted == true ||
+                        (accepted == null && _currentJwtToken is { } fallbackToken &&
+                         await _apiClient.AcknowledgeCommandAsync(ack, fallbackToken, ct)))
+                        await _commandJournal.MarkAcknowledgedAsync(ack.CommandId);
+                    else if (accepted == false)
+                        await _commandJournal.MarkRejectedAsync(ack.CommandId);
                 }
                 catch (Exception ex) when (!ct.IsCancellationRequested)
                 {

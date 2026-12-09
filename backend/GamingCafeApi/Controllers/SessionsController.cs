@@ -39,6 +39,14 @@ public class SessionsController : ControllerBase
             var session = await _sessionService.StartSessionAsync(request, adminId);
             return Ok(session);
         }
+        catch (PricingConfigurationException ex)
+        {
+            return Conflict(ex.ToResponse());
+        }
+        catch (KeyNotFoundException ex)
+        {
+            return NotFound(new { message = ex.Message });
+        }
         catch (SessionConflictException ex)
         {
             return Conflict(new { message = ex.Message });
@@ -140,6 +148,10 @@ public class SessionsController : ControllerBase
             var adminId = GetCurrentUserId();
             var session = await _sessionService.ExtendSessionAsync(id, request, adminId);
             return Ok(session);
+        }
+        catch (PricingConfigurationException ex)
+        {
+            return Conflict(ex.ToResponse());
         }
         catch (KeyNotFoundException ex)
         {
@@ -254,15 +266,55 @@ public class SessionsController : ControllerBase
         [FromQuery] string pricingType,
         [FromQuery] int durationMinutes,
         [FromQuery] Guid? packageId = null,
-        [FromQuery] decimal discount = 0)
+        [FromQuery] decimal discount = 0,
+        [FromQuery] Guid? rateId = null,
+        [FromQuery] Guid? deviceId = null,
+        [FromQuery] Guid? customerId = null)
     {
         try
         {
-            var price = await _sessionService.CalculatePriceAsync(pricingType, durationMinutes, packageId, discount);
-            return Ok(price);
+            var ct = HttpContext?.RequestAborted ?? default;
+            if (User?.IsInRole("SUPER_ADMIN") == true || User?.IsInRole("ADMIN") == true)
+            {
+                Response.Headers.CacheControl = "no-store";
+                return Ok(await _sessionService.CreateQuoteAsync(new CreateQuoteRequestDto
+                {
+                    PricingType = pricingType,
+                    DurationMinutes = durationMinutes,
+                    PackageId = packageId,
+                    DiscountAmount = discount,
+                    RateId = rateId,
+                    DeviceId = deviceId,
+                    CustomerId = customerId
+                }, GetCurrentUserId(), ct));
+            }
+            return Ok(await _sessionService.CalculatePriceAsync(pricingType, durationMinutes, packageId, discount, ct, rateId));
         }
+        catch (PricingConfigurationException ex) { return Conflict(ex.ToResponse()); }
         catch (ArgumentException ex) { return BadRequest(new { message = ex.Message }); }
         catch (InvalidOperationException ex) { return Conflict(new { message = ex.Message }); }
+    }
+
+    /// <summary>Creates a binding, persisted quote. Pass its id as quoteId when starting the session.</summary>
+    [Authorize(Roles = "SUPER_ADMIN,ADMIN")]
+    [HttpPost("quotes")]
+    public async Task<ActionResult<PriceCalculationResultDto>> CreateQuote([FromBody] CreateQuoteRequestDto request)
+    {
+        try
+        {
+            var quote = await _sessionService.CreateQuoteAsync(request, GetCurrentUserId());
+            return Ok(quote);
+        }
+        catch (PricingConfigurationException ex) { return Conflict(ex.ToResponse()); }
+        catch (ArgumentException ex) { return BadRequest(new { message = ex.Message }); }
+        catch (InvalidOperationException ex) { return Conflict(new { message = ex.Message }); }
+    }
+
+    [HttpGet("quotes/{quoteId:guid}")]
+    public async Task<ActionResult<PriceCalculationResultDto>> GetQuote(Guid quoteId)
+    {
+        var quote = await _sessionService.GetQuoteAsync(quoteId);
+        return quote == null ? NotFound(new { message = "Quote not found." }) : Ok(quote);
     }
 
     // -------------------------------------------------------------
@@ -276,6 +328,10 @@ public class SessionsController : ControllerBase
         {
             var result = await _sessionService.RequestExtensionAsync(id, request.AdditionalMinutes);
             return Ok(result);
+        }
+        catch (PricingConfigurationException ex)
+        {
+            return Conflict(ex.ToResponse());
         }
         catch (KeyNotFoundException ex)
         {
@@ -311,6 +367,10 @@ public class SessionsController : ControllerBase
             var adminId = GetCurrentUserId();
             var result = await _sessionService.ReviewExtensionRequestAsync(requestId, review, adminId);
             return Ok(result);
+        }
+        catch (PricingConfigurationException ex)
+        {
+            return Conflict(ex.ToResponse());
         }
         catch (KeyNotFoundException ex)
         {

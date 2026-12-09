@@ -58,7 +58,7 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
         var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
         var jwt = scope.ServiceProvider.GetRequiredService<IJwtTokenService>();
         var deviceId = Guid.NewGuid(); var firstId = Guid.NewGuid(); var secondId = Guid.NewGuid(); var thirdId = Guid.NewGuid();
-        var adminId = Guid.Parse("00000000-0000-0000-0000-000000000100");
+        var adminId = (await IntegrationTestUser.CreateAsync(db, ct)).Id;
         var localId = Guid.NewGuid(); var thumb = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
         var device = new Device { Id = deviceId, DeviceCode = $"ORDER-{deviceId:N}"[..15], DisplayName = "Ordering test", RegistrationStatus = "APPROVED",
             Credentials = [new DeviceCredential { CertificateThumbprint = thumb, CredentialStatus = "ACTIVE" }] };
@@ -647,13 +647,14 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
         using var seed = _factory.Services.CreateScope();
         var db = seed.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
         var deviceId = Guid.NewGuid();
-        var adminId = Guid.Parse("00000000-0000-0000-0000-000000000100");
+        var adminId = (await IntegrationTestUser.CreateAsync(db)).Id;
         db.Devices.Add(new Device { Id = deviceId, DeviceCode = $"RACE-{deviceId:N}"[..15],
             DisplayName = "Lifecycle race", RegistrationStatus = "APPROVED" });
         await db.SaveChangesAsync();
         var settings = seed.ServiceProvider.GetRequiredService<ISystemSettingsRepository>();
         var previousTax = await settings.GetSettingValueAsync("billing.tax_percent");
         await settings.SetSettingValueAsync("billing.tax_percent", "18");
+        await settings.SetSettingValueAsync("billing.tax_method", "\"INCLUSIVE\"");
         try
         {
         var session = await seed.ServiceProvider.GetRequiredService<IGamingSessionService>().StartSessionAsync(
@@ -705,6 +706,7 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
         var sessions = scope.ServiceProvider.GetRequiredService<IGamingSessionService>();
         var settings = new SystemSettingsRepository(db);
         await settings.SetSettingValueAsync("billing.tax_percent", "18");
+        await settings.SetSettingValueAsync("billing.tax_method", "\"INCLUSIVE\"");
         var adminId = (await IntegrationTestUser.CreateAsync(db)).Id;
         var deviceId = Guid.NewGuid();
         db.Devices.Add(new Device
@@ -808,6 +810,8 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
         var logRepo = new LogRepository(db);
         var settingsRepo = new SystemSettingsRepository(db);
         await settingsRepo.SetSettingValueAsync("billing.tax_percent", "18");
+        await settingsRepo.SetSettingValueAsync("billing.tax_method", "\"INCLUSIVE\"");
+        await settingsRepo.SetSettingValueAsync("billing.tax_method", "\"INCLUSIVE\"");
         var pricing = new PricingEngine(sessionRepo, settingsRepo);
         var cmdService = new DeviceCommandService(cmdRepo, deviceRepo, logRepo);
         var sessionService = new GamingSessionService(sessionRepo, deviceRepo, pricing, logRepo, cmdService);
@@ -1196,7 +1200,8 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
         var settings = scope.ServiceProvider.GetRequiredService<ISystemSettingsRepository>();
         var previousTax = await settings.GetSettingValueAsync("billing.tax_percent");
         await settings.SetSettingValueAsync("billing.tax_percent", "18");
-        var adminId = Guid.Parse("00000000-0000-0000-0000-000000000100");
+        await settings.SetSettingValueAsync("billing.tax_method", "\"INCLUSIVE\"");
+        var adminId = (await IntegrationTestUser.CreateAsync(db, ct)).Id;
         var deviceId = Guid.NewGuid();
         var localId = Guid.NewGuid();
         var thumb = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
@@ -1313,7 +1318,8 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
         var settings = scope.ServiceProvider.GetRequiredService<ISystemSettingsRepository>();
         var previousTax2 = await settings.GetSettingValueAsync("billing.tax_percent");
         await settings.SetSettingValueAsync("billing.tax_percent", "18");
-        var adminId = Guid.Parse("00000000-0000-0000-0000-000000000100");
+        await settings.SetSettingValueAsync("billing.tax_method", "\"INCLUSIVE\"");
+        var adminId = (await IntegrationTestUser.CreateAsync(db, ct)).Id;
         var deviceId = Guid.NewGuid();
         var thumb = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
 

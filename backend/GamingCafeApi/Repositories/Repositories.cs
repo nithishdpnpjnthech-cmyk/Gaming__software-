@@ -347,7 +347,10 @@ public class CommandRepository : ICommandRepository
     public async Task<List<DeviceCommand>> GetUnresolvedCommandsForDeviceAsync(Guid deviceId, CancellationToken ct = default)
         => await _db.DeviceCommands
             .Where(c => c.DeviceId == deviceId && c.CompletionSessionId == null && c.CommandType != "WAKE" &&
-                (c.CommandStatus == "PENDING" || c.CommandStatus == "DISPATCHED") && c.ExpiresAt > DateTime.UtcNow)
+                (c.CommandStatus == "PENDING" || c.CommandStatus == "DISPATCHED" ||
+                 (c.CommandStatus == "ACKNOWLEDGED" && c.CompletedAt == null &&
+                  c.CommandLogs.Any(log => log.EventType == "ACKNOWLEDGED" && log.Details == DeviceCommandLog.AgentReceipt))) &&
+                c.ExpiresAt > DateTime.UtcNow)
             .OrderBy(c => c.RequestedAt)
             .ToListAsync(ct);
 
@@ -387,7 +390,7 @@ public class CommandRepository : ICommandRepository
     private async Task ExpireReservationsAsync(Guid deviceId, DateTime now, CancellationToken ct)
     {
         var reservations = await _db.DeviceCommands.Where(command => command.DeviceId == deviceId &&
-            command.ExpiresAt <= now && (command.CommandStatus == "PENDING" || command.CommandStatus == "DISPATCHED" || command.CommandStatus == "ACKNOWLEDGED" || command.CommandStatus == "SCHEDULED"))
+            command.ExpiresAt <= now && command.CompletedAt == null && (command.CommandStatus == "PENDING" || command.CommandStatus == "DISPATCHED" || command.CommandStatus == "ACKNOWLEDGED" || command.CommandStatus == "SCHEDULED"))
             .ToListAsync(ct);
         foreach (var reservation in reservations)
         {
@@ -501,21 +504,30 @@ public class SystemSettingsRepository : ISystemSettingsRepository
         var existing = await _db.SystemSettings.FindAsync([key], ct);
         if (existing == null)
         {
-            await _db.SystemSettings.AddAsync(new SystemSetting
+            var added = await _db.SystemSettings.AddAsync(new SystemSetting
             {
                 SettingKey = key,
                 SettingValue = jsonValue,
                 UpdatedBy = updatedBy,
                 UpdatedAt = DateTime.UtcNow
             }, ct);
+            try
+            {
+                await _db.SaveChangesAsync(ct);
+                return;
+            }
+            catch (DbUpdateException ex) when (ex.InnerException is PostgresException { SqlState: PostgresErrorCodes.UniqueViolation })
+            {
+                // Another writer inserted the same key first: drop our insert and update the row it created.
+                added.State = EntityState.Detached;
+                existing = await _db.SystemSettings.FindAsync([key], ct)
+                    ?? throw new InvalidOperationException($"Setting '{key}' could not be saved.", ex);
+            }
         }
-        else
-        {
-            existing.SettingValue = jsonValue;
-            existing.UpdatedBy = updatedBy;
-            existing.UpdatedAt = DateTime.UtcNow;
-            _db.SystemSettings.Update(existing);
-        }
+        existing.SettingValue = jsonValue;
+        existing.UpdatedBy = updatedBy;
+        existing.UpdatedAt = DateTime.UtcNow;
+        _db.SystemSettings.Update(existing);
         await _db.SaveChangesAsync(ct);
     }
 
@@ -590,7 +602,8 @@ public class SessionRepository : ISessionRepository
         var reservation = await _db.DeviceCommands.AnyAsync(command => command.DeviceId == session.DeviceId &&
             command.ExpiresAt > now &&
             (command.CommandType == "SHUTDOWN" || command.CommandType == "RESTART" || command.CommandType == "SLEEP" || command.CommandType == "HIBERNATE") &&
-            (command.CommandStatus == "PENDING" || command.CommandStatus == "DISPATCHED" || command.CommandStatus == "SCHEDULED" || command.CommandStatus == "UNKNOWN"), ct);
+            (command.CommandStatus == "PENDING" || command.CommandStatus == "DISPATCHED" || command.CommandStatus == "ACKNOWLEDGED" ||
+             command.CommandStatus == "SCHEDULED" || command.CommandStatus == "UNKNOWN"), ct);
         if (reservation)
             throw new InvalidOperationException("A disruptive power command is reserved for this PC; wait for its terminal outcome before starting a session.");
         await SaveSessionAsync(session, auditLog, ct);
@@ -604,6 +617,10 @@ public class SessionRepository : ISessionRepository
         try
         {
             await _db.SaveChangesAsync(ct);
+        }
+        catch (DbUpdateConcurrencyException ex)
+        {
+            throw new InvalidOperationException("The quote was used by another session at the same time. Create a new quote.", ex);
         }
         catch (DbUpdateException ex) when (ex.InnerException is PostgresException
         {
@@ -622,6 +639,25 @@ public class SessionRepository : ISessionRepository
             throw new InvalidOperationException("Select an active station with the approved device assigned.", ex);
         }
     }
+
+    public async Task SaveDiscountAsync(GamingSession session, SessionInvoice invoice, SessionEvent sessionEvent, AuditLog audit, CancellationToken ct = default)
+    {
+        _db.Entry(session).State = EntityState.Modified;
+        _db.Entry(invoice).State = EntityState.Modified;
+        _db.SessionEvents.Add(sessionEvent);
+        _db.AuditLogs.Add(audit);
+        try { await _db.SaveChangesAsync(ct); }
+        catch (DbUpdateConcurrencyException ex) { throw new InvalidOperationException("The session or invoice changed (for example a payment was recorded); refresh and retry the discount.", ex); }
+    }
+
+    public async Task AddQuoteAsync(PricingQuote quote, CancellationToken ct = default)
+    {
+        _db.PricingQuotes.Add(quote);
+        await _db.SaveChangesAsync(ct);
+    }
+
+    public async Task<PricingQuote?> GetQuoteByIdAsync(Guid id, CancellationToken ct = default)
+        => await _db.PricingQuotes.FirstOrDefaultAsync(q => q.Id == id, ct);
 
     public async Task UpdateSessionAsync(GamingSession session, CancellationToken ct = default)
     {
@@ -665,6 +701,33 @@ public class SessionRepository : ISessionRepository
         _db.AuditLogs.Add(audit);
         try { await SaveLifecycleChangesAsync(session, sessionEvent, ct); }
         catch (DbUpdateConcurrencyException ex) { throw new SessionConflictException("Session or billing changed; refresh and retry cancellation.", ex); }
+    }
+
+    /// <summary>
+    /// M02: composes the session's single final invoice in the completion transaction, so the completion
+    /// record, the final invoice and its lines commit or roll back together. A session that fails a
+    /// billing validation still completes; the reasons are audited and the final invoice can be created
+    /// later through the finalization API once the data is corrected.
+    /// </summary>
+    private async Task AddFinalInvoiceAsync(GamingSession session, SessionInvoiceFinalization finalization, DateTime now, CancellationToken ct)
+    {
+        var invoices = await _db.SessionInvoices.AsNoTracking().Where(i => i.SessionId == session.Id).ToListAsync(ct);
+        var composition = GamingCafe.Api.Services.FinalInvoiceComposer.Compose(
+            session, finalization, invoices, now, finalization.ActorUserId, SessionFinalInvoice.SourceSessionCompletion);
+        if (composition.Invoice is { } finalInvoice)
+        {
+            _db.SessionFinalInvoices.Add(finalInvoice);
+            return;
+        }
+        // System action: the actor goes into the details, so the audit row can never block completion.
+        _db.AuditLogs.Add(new AuditLog
+        {
+            Action = "FINAL_INVOICE_DEFERRED",
+            TargetType = "GamingSession",
+            TargetId = session.Id,
+            Details = JsonSerializer.Serialize(new { actorUserId = finalization.ActorUserId, reasons = composition.Errors }),
+            OccurredAt = now
+        });
     }
 
     private async Task SaveLifecycleChangesAsync(GamingSession session, SessionEvent sessionEvent, CancellationToken ct)
@@ -726,7 +789,7 @@ public class SessionRepository : ISessionRepository
             if (details.RootElement.TryGetProperty("reason", out var value) && value.ValueKind == JsonValueKind.String)
                 completionReason = value.GetString() ?? reason;
         }
-        _db.Set<SessionInvoiceFinalization>().Add(new SessionInvoiceFinalization
+        var finalization = new SessionInvoiceFinalization
         {
             SessionId = session.Id,
             SessionEventId = sessionEvent.Id,
@@ -737,7 +800,10 @@ public class SessionRepository : ISessionRepository
             InvoiceIds = invoiceIds,
             ActorUserId = sessionEvent.TriggeredByUserId,
             CorrelationId = command.Id
-        });
+        };
+        _db.Set<SessionInvoiceFinalization>().Add(finalization);
+        if (session.SessionStatus == SessionStatuses.Completed)
+            await AddFinalInvoiceAsync(session, finalization, now, ct);
         await _db.SaveChangesAsync(ct);
         if (transaction is not null)
             await transaction.CommitAsync(ct);
@@ -749,9 +815,9 @@ public class SessionRepository : ISessionRepository
     public async Task<SessionPackage?> GetPackageByIdAsync(Guid id, CancellationToken ct = default)
         => await _db.SessionPackages.FirstOrDefaultAsync(p => p.Id == id, ct);
 
+    /// <summary>Only the rate explicitly marked as default is used; there is no fallback to another rate.</summary>
     public async Task<SessionRate?> GetDefaultRateAsync(CancellationToken ct = default)
-        => await _db.SessionRates.FirstOrDefaultAsync(r => r.IsDefault && r.IsActive, ct)
-           ?? await _db.SessionRates.FirstOrDefaultAsync(r => r.IsActive, ct);
+        => await _db.SessionRates.FirstOrDefaultAsync(r => r.IsDefault && r.IsActive, ct);
 
     public async Task<SessionRate?> GetRateByIdAsync(Guid id, CancellationToken ct = default)
         => await _db.SessionRates.FirstOrDefaultAsync(r => r.Id == id, ct);
@@ -851,6 +917,7 @@ public class SessionRepository : ISessionRepository
         => await _db.SessionEvents
             .Where(e => e.SessionId == sessionId)
             .OrderBy(e => e.OccurredAt)
+            .ThenBy(e => e.Id)
             .ToListAsync(ct);
 
     public async Task<SessionInvoice> CreateInvoiceAsync(SessionInvoice invoice, CancellationToken ct = default)

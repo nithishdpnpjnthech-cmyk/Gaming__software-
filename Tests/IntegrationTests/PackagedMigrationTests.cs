@@ -21,10 +21,14 @@ public sealed class PackagedMigrationTests
 {
     private sealed class BarrierPricing(IPricingEngine inner, TaskCompletionSource entered, TaskCompletionSource release) : IPricingEngine
     {
-        public async Task<PriceCalculationResultDto> CalculateSessionPriceAsync(string pricingType, int durationMinutes,
-            Guid? packageId = null, decimal discountAmount = 0, DateTime? calculationTimeUtc = null, CancellationToken ct = default)
+        public Task<PriceCalculationResultDto> CalculateSessionPriceAsync(string pricingType, int durationMinutes,
+            Guid? packageId = null, decimal discountAmount = 0, DateTime? calculationTimeUtc = null, CancellationToken ct = default, Guid? rateId = null) =>
+            inner.CalculateSessionPriceAsync(pricingType, durationMinutes, packageId, discountAmount, calculationTimeUtc, ct, rateId);
+
+        public async Task<PriceCalculationResultDto> CalculateExtensionPriceAsync(GamingSession session, int additionalMinutes,
+            DateTime? calculationTimeUtc = null, CancellationToken ct = default)
         {
-            var result = await inner.CalculateSessionPriceAsync(pricingType, durationMinutes, packageId, discountAmount, calculationTimeUtc, ct);
+            var result = await inner.CalculateExtensionPriceAsync(session, additionalMinutes, calculationTimeUtc, ct);
             entered.TrySetResult();
             await release.Task.WaitAsync(ct);
             return result;
@@ -44,6 +48,9 @@ public sealed class PackagedMigrationTests
     private const string SessionOperationIdempotency = "20261207120000_SessionOperationIdempotency";
     private const string DurableSessionCompletionLock = "20261207130000_DurableSessionCompletionLock";
     private const string SessionInvoiceFinalization = "20261207140000_SessionInvoiceFinalization";
+    private const string PricingSnapshotAndQuotes = "20261203120000_PricingSnapshotAndQuotes";
+    private const string SessionEventTypesUnion = "20261208100000_SessionEventTypesUnion";
+    private const string SessionFinalInvoices = "20261208120000_SessionFinalInvoices";
     private const string HumanSecurityRevision = "20261209180000_HumanSecurityRevision";
 
     [BranchFoundationFact]
@@ -122,6 +129,7 @@ public sealed class PackagedMigrationTests
                 {deadline.AddHours(-1)}, {deadline});
             """);
         await new SystemSettingsRepository(db).SetSettingValueAsync("billing.tax_percent", "18");
+        await new SystemSettingsRepository(db).SetSettingValueAsync("billing.tax_method", "\"INCLUSIVE\"");
         if (!await db.SessionRates.AnyAsync(x => x.IsActive))
         {
             db.SessionRates.Add(new SessionRate { Name = "Race rate", HourlyRate = 60, IsActive = true, IsDefault = true });
@@ -375,7 +383,7 @@ public sealed class PackagedMigrationTests
     public Task FreshInstall_UsesPackagedSchemaAndApprovalTrigger() => InScratchSchemaAsync(async db =>
     {
         await db.Database.MigrateAsync();
-        Assert.Equal(new[] { Initial, Branch, Station, Revision, K01, BusinessModules, CommandLifecycle, CommandObservation, SessionRevision, DeviceSessionRevision, SessionTransferEvent, SessionOperationIdempotency, DurableSessionCompletionLock, SessionInvoiceFinalization, HumanSecurityRevision }, await db.Database.GetAppliedMigrationsAsync());
+        Assert.Equal(new[] { Initial, Branch, PricingSnapshotAndQuotes, Station, Revision, K01, BusinessModules, CommandLifecycle, CommandObservation, SessionRevision, DeviceSessionRevision, SessionTransferEvent, SessionOperationIdempotency, DurableSessionCompletionLock, SessionInvoiceFinalization, SessionEventTypesUnion, SessionFinalInvoices, HumanSecurityRevision }, await db.Database.GetAppliedMigrationsAsync());
         await using (var command = db.Database.GetDbConnection().CreateCommand())
         {
             command.CommandText = "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'device_commands'::regclass AND conname = 'device_commands_command_status_check'";
@@ -481,7 +489,7 @@ public sealed class PackagedMigrationTests
         await db.Database.ExecuteSqlRawAsync("CREATE TABLE stations (id uuid PRIMARY KEY);");
         var error = await Assert.ThrowsAsync<PostgresException>(() => db.Database.MigrateAsync());
         Assert.Contains("Incomplete existing schema", error.MessageText);
-        Assert.Equal(new[] { Initial, Branch }, await db.Database.GetAppliedMigrationsAsync());
+        Assert.Equal(new[] { Initial, Branch, PricingSnapshotAndQuotes }, await db.Database.GetAppliedMigrationsAsync());
     });
 
     private static Task VerifyUpgradeAsync(bool adoptManualStages, bool hasInitialHistory = true) => InScratchSchemaAsync(async db =>
@@ -519,7 +527,7 @@ public sealed class PackagedMigrationTests
         await db.Database.MigrateAsync();
         await db.Database.MigrateAsync();
 
-        Assert.Equal(new[] { Initial, Branch, Station, Revision, K01, BusinessModules, CommandLifecycle, CommandObservation, SessionRevision, DeviceSessionRevision, SessionTransferEvent, SessionOperationIdempotency, DurableSessionCompletionLock, SessionInvoiceFinalization, HumanSecurityRevision }, await db.Database.GetAppliedMigrationsAsync());
+        Assert.Equal(new[] { Initial, Branch, PricingSnapshotAndQuotes, Station, Revision, K01, BusinessModules, CommandLifecycle, CommandObservation, SessionRevision, DeviceSessionRevision, SessionTransferEvent, SessionOperationIdempotency, DurableSessionCompletionLock, SessionInvoiceFinalization, SessionEventTypesUnion, SessionFinalInvoices, HumanSecurityRevision }, await db.Database.GetAppliedMigrationsAsync());
         var session = await db.GamingSessions.SingleAsync(row => row.DeviceId == historical);
         Assert.Equal(42.50m, session.TotalAmount);
         Assert.Equal(historical, session.StationId);

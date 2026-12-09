@@ -36,8 +36,14 @@ vi.mock('../../services/signalr', () => ({
 describe('BillingPage', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    roles = ['ADMIN'];
     vi.spyOn(window, 'confirm').mockReturnValue(true);
     vi.spyOn(window, 'prompt').mockReturnValue('Customer short on cash');
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
   });
 
   it('BillingPage reloads invoices when a payment event arrives', async () => {
@@ -95,6 +101,212 @@ describe('BillingPage', () => {
     });
   });
 
+  it('BillingPage filters invoices, loads payment history tab, and restricts void/refund to ADMIN/SUPER_ADMIN', async () => {
+    const issuedInv = {
+      id: 'inv-issued',
+      invoiceNumber: 'INV-2026-200',
+      sessionId: 'sess-200',
+      customerName: 'Kiran Nair',
+      deviceCode: 'PC-09',
+      createdAtUtc: '2026-12-08T08:00:00Z',
+      currency: 'INR',
+      subtotal: 120,
+      discountAmount: 0,
+      taxAmount: 18.31,
+      taxPercentageSnapshot: 18,
+      totalAmount: 120,
+      paidAmount: 0,
+      remainingBalance: 120,
+      invoiceStatus: 'ISSUED',
+      payments: [],
+    };
+    const paymentRow = {
+      id: 'pay-200',
+      invoiceId: issuedInv.id,
+      invoiceNumber: 'INV-2026-200',
+      sessionId: 'sess-200',
+      customerName: 'Kiran Nair',
+      deviceCode: 'PC-09',
+      paymentType: 'ADJUSTMENT',
+      paymentMethod: 'CASH',
+      paymentReference: 'RCPT-200',
+      amount: 120,
+      currency: 'INR',
+      paymentStatus: 'PAID',
+      recordedByUsername: 'admin',
+      paidAt: '2026-12-08T08:05:00Z',
+      createdAt: '2026-12-08T08:05:00Z',
+    };
+
+    (apiClient.get as any).mockImplementation((url: string) => {
+      if (url === '/billing/invoices/payments') return Promise.resolve({ data: [paymentRow] });
+      if (url === `/billing/invoices/${issuedInv.id}`) return Promise.resolve({ data: issuedInv });
+      return Promise.resolve({ data: [issuedInv] });
+    });
+    (apiClient.post as any).mockResolvedValue({ data: { ...issuedInv, invoiceStatus: 'CANCELLED' } });
+
+    roles = ['STAFF'];
+    const { unmount } = render(<BillingPage />);
+    expect(await screen.findByText('INV-2026-200')).toBeInTheDocument();
+    fireEvent.click(screen.getByText('Details'));
+    await waitFor(() => expect(screen.getByText(/Total: INR 120.00/)).toBeInTheDocument());
+    expect(screen.queryByRole('button', { name: 'Void invoice' })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Payment history' }));
+    expect(await screen.findByText('RCPT-200')).toBeInTheDocument();
+    expect(apiClient.get).toHaveBeenCalledWith('/billing/invoices/payments', expect.any(Object));
+    unmount();
+
+    roles = ['ADMIN'];
+    render(<BillingPage />);
+    expect(await screen.findByText('INV-2026-200')).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('Invoice status'), { target: { value: 'ISSUED' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Apply filters' }));
+    await waitFor(() => expect(apiClient.get).toHaveBeenCalledWith(
+      '/billing/invoices',
+      expect.objectContaining({ params: expect.objectContaining({ status: 'ISSUED' }) }),
+    ));
+
+    fireEvent.click(screen.getByText('Details'));
+    const voidInput = await screen.findByLabelText('Void reason');
+    fireEvent.change(voidInput, { target: { value: 'Duplicate booking' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Void invoice' }));
+    await waitFor(() => expect(apiClient.post).toHaveBeenCalledWith(
+      `/billing/invoices/${issuedInv.id}/void`,
+      { reason: 'Duplicate booking' },
+    ));
+  });
+
+  it('BillingPage opens persisted partial/full receipt dialog and triggers browser print', async () => {
+    const printSpy = vi.spyOn(window, 'print').mockImplementation(() => {});
+    const partialInv = {
+      id: 'inv-rcpt',
+      invoiceNumber: 'INV-2026-305',
+      sessionId: 'sess-305',
+      customerName: 'Vikram Singh',
+      customerPhone: '9876509999',
+      deviceCode: 'PC-11',
+      deviceDisplayName: 'Station 11',
+      appliedRateName: 'Pro Hourly',
+      allocatedDurationMinutes: 60,
+      createdAtUtc: '2026-12-08T09:00:00Z',
+      currency: 'INR',
+      subtotal: 150,
+      discountAmount: 10,
+      taxAmount: 21.36,
+      taxPercentageSnapshot: 18,
+      totalAmount: 140,
+      paidAmount: 60,
+      remainingBalance: 80,
+      invoiceStatus: 'PARTIALLY_PAID',
+      payments: [
+        { id: 'p-1', paymentType: 'ADJUSTMENT', paymentMethod: 'CASH', paymentStatus: 'PAID', paymentReference: 'CASH-305-A', amount: 60, paidAt: '2026-12-08T09:05:00Z' },
+      ],
+    };
+    const paidInv = {
+      ...partialInv,
+      paidAmount: 140,
+      remainingBalance: 0,
+      invoiceStatus: 'PAID',
+      payments: [
+        { id: 'p-2', paymentType: 'ADJUSTMENT', paymentMethod: 'CASH', paymentStatus: 'PAID', paymentReference: 'CASH-305-B', amount: 80, paidAt: '2026-12-08T09:20:00Z' },
+        ...partialInv.payments,
+      ],
+    };
+
+    let currentInv = partialInv;
+    (apiClient.get as any).mockImplementation((url: string) => {
+      if (url === `/billing/invoices/${partialInv.id}`) return Promise.resolve({ data: currentInv });
+      return Promise.resolve({ data: [currentInv] });
+    });
+
+    render(<BillingPage />);
+    expect(await screen.findByText('INV-2026-305')).toBeInTheDocument();
+    fireEvent.click(screen.getByText('Details'));
+    fireEvent.click(await screen.findByRole('button', { name: 'View / Print Receipt' }));
+
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByRole('heading', { name: /INV-2026-305/ })).toBeVisible();
+    expect(within(dialog).getByText(/Vikram Singh · 9876509999 · Station 11/)).toBeVisible();
+    expect(within(dialog).getByText(/Session: sess-305/)).toBeVisible();
+    expect(within(dialog).getByText(/Tax \(Tax inclusive \(18%\)\)/)).toBeVisible();
+    expect(within(dialog).getByText('Amount Paid')).toBeVisible();
+    expect(within(dialog).getByText(/CASH \(PAID · Ref: CASH-305-A\)/)).toBeVisible();
+    expect(within(dialog).getByText(/Remaining Balance Due/)).toBeVisible();
+
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Print' }));
+    expect(printSpy).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Skip' }));
+    currentInv = paidInv;
+    fireEvent.click(screen.getByText('Details'));
+    await waitFor(() => expect(screen.getByText(/Paid: 140\.00 · Balance: 0\.00/)).toBeVisible());
+    fireEvent.click(screen.getByRole('button', { name: 'View / Print Receipt' }));
+
+    const paidDialog = await screen.findByRole('dialog');
+    expect(within(paidDialog).getByText('Outstanding Balance')).toBeVisible();
+    expect(within(paidDialog).getByText(/CASH \(PAID · Ref: CASH-305-B\)/)).toBeVisible();
+  });
+
+  it('BillingPage persists cash reference, distinguishes network/auth/conflict errors, and skips fake success on failure', async () => {
+    const inv = {
+      id: 'inv-err',
+      invoiceNumber: 'INV-2026-409',
+      sessionId: 'sess-409',
+      customerName: 'Neha Rao',
+      createdAtUtc: '2026-12-08T10:00:00Z',
+      currency: 'INR',
+      subtotal: 100,
+      discountAmount: 0,
+      taxAmount: 15.25,
+      taxPercentageSnapshot: 18,
+      totalAmount: 100,
+      paidAmount: 0,
+      remainingBalance: 100,
+      invoiceStatus: 'ISSUED',
+      payments: [],
+    };
+    const paidInv = {
+      ...inv,
+      paidAmount: 100,
+      remainingBalance: 0,
+      invoiceStatus: 'PAID',
+      payments: [{ id: 'p-409', paymentType: 'ADJUSTMENT', paymentMethod: 'CASH', paymentStatus: 'PAID', paymentReference: 'RCPT-409', amount: 100, paidAt: '2026-12-08T10:05:00Z' }],
+    };
+
+    let settled = false;
+    (apiClient.get as any).mockImplementation((url: string) => {
+      if (url === `/billing/invoices/${inv.id}`) return Promise.resolve({ data: settled ? paidInv : inv });
+      return Promise.resolve({ data: [settled ? paidInv : inv] });
+    });
+
+    const netErr = new AxiosError('Network Error');
+    (apiClient.post as any).mockRejectedValueOnce(netErr);
+
+    render(<BillingPage />);
+    expect(await screen.findByText('INV-2026-409')).toBeInTheDocument();
+    fireEvent.click(screen.getByText('Details'));
+
+    const refInput = await screen.findByLabelText('Cash payment reference');
+    fireEvent.change(refInput, { target: { value: 'RCPT-409' } });
+    fireEvent.click(screen.getByText('Confirm cash received'));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent("Can't reach the server");
+    expect(screen.queryByText('Cash payment confirmed.')).not.toBeInTheDocument();
+
+    // Retry reuses the same idempotency key and forwards reference
+    const firstKey = (apiClient.post as any).mock.calls[0][1].idempotencyKey;
+    settled = true;
+    (apiClient.post as any).mockResolvedValueOnce({ data: { id: 'p-409' } });
+    fireEvent.click(screen.getByText('Confirm cash received'));
+
+    await waitFor(() => expect(apiClient.post).toHaveBeenLastCalledWith(
+      `/billing/invoices/${inv.id}/cash-confirmations`,
+      { amount: 100, idempotencyKey: firstKey, allowPartial: false, reference: 'RCPT-409' },
+    ));
+    expect(await screen.findByRole('status')).toHaveTextContent('Cash payment confirmed.');
+  });
+
 });
 
 const station = { id: 'dev-1', deviceCode: 'PC-01', displayName: 'Station 1', registrationStatus: 'APPROVED', isOnline: true, isMaintenance: false };
@@ -131,7 +343,7 @@ describe('Session Manager', () => {
     responses = {
       '/devices': [station, spare], '/sessions/active': [activeSession], '/sessions/packages': [],
       [`/devices/${spare.id}`]: spare, [`/devices/${station.id}`]: station,
-      '/sessions/extension-requests/pending': [extension], '/sessions/calculate-price': { totalAmount: 50 },
+      '/sessions/extension-requests/pending': [extension], '/sessions/calculate-price': { totalAmount: 50, quoteReference: 'GCMS-Q.fixture' },
     };
     vi.mocked(apiClient.get).mockImplementation(async (path: string) => {
       const current = Array.isArray(responses['/sessions/active']) ? responses['/sessions/active'] as Array<typeof activeSession> : [];
@@ -654,7 +866,8 @@ describe('Session Manager', () => {
   it('disables expired time changes in legacy Sessions while leaving End available', async () => {
     localStorage.setItem('gcms_token', 'test-token');
     useShellAuth.getState().signIn('admin', 'Manager');
-    responses['/sessions/active'] = [{ ...activeSession, endTimeUtc: new Date(Date.now() - 1000).toISOString() }];
+    // An expired session from the server has no time left; the admin counts down from remainingSeconds.
+    responses['/sessions/active'] = [{ ...activeSession, remainingSeconds: 0, endTimeUtc: new Date(Date.now() - 1000).toISOString() }];
     renderSessions({ app: true, path: '/sessions' });
     expect(await screen.findByRole('button', { name: 'Pause' })).toBeDisabled();
     for (const button of screen.getAllByRole('button', { name: 'Extend' })) expect(button).toBeDisabled();
@@ -897,5 +1110,300 @@ describe('Session Manager', () => {
     fireEvent.change(screen.getByRole('searchbox', { name: 'Find session or device' }), { target: { value: 'pc-01' } });
     expect(screen.getByText('sess-alpha')).toBeInTheDocument();
     expect(screen.queryByText('sess-beta')).not.toBeInTheDocument();
+  });
+
+  it('supports customer search, hourly rate selection, full server quote breakdown, and quote validation', async () => {
+    const goldRate = { id: 'rate-gold', name: 'VIP RTX 4090', description: 'Flagship GPU rig', hourlyRate: 120, isActive: true, isDefault: false };
+    const stdRate = { id: 'rate-std', name: 'Standard PC', hourlyRate: 60, isActive: true, isDefault: true };
+    const activeCust = { id: 'cust-9', customerCode: 'GC-009', name: 'Riya Patel', phone: '9988776655', email: null, isActive: true };
+    const inactiveCust = { id: 'cust-10', customerCode: 'GC-010', name: 'Suspended User', phone: null, email: null, isActive: false };
+
+    responses['/sessions/rates'] = [stdRate, goldRate];
+    responses['/customers'] = [activeCust, inactiveCust];
+    responses['/sessions/calculate-price'] = {
+      pricingType: 'HOURLY',
+      durationMinutes: 120,
+      baseAmount: 240,
+      discountAmount: 0,
+      taxAmount: 36.61,
+      taxPercentage: 18,
+      totalAmount: 240,
+      appliedRateName: 'VIP RTX 4090',
+      rateDescription: 'Flagship GPU rig',
+      taxPolicy: 'GST 18% included',
+      quoteReference: 'quote-hmac-12345',
+      quotedAtUtc: new Date().toISOString(),
+      quoteExpiresAtUtc: new Date(Date.now() + 180_000).toISOString(),
+    };
+    vi.mocked(apiClient.post).mockResolvedValueOnce({
+      data: {
+        ...activeSession,
+        id: 'sess-new',
+        deviceId: spare.id,
+        deviceCode: spare.deviceCode,
+        customerName: 'Riya Patel',
+        totalAmount: 240,
+        paymentStatus: 'PENDING',
+      },
+    } as never);
+
+    renderSessions();
+    fireEvent.click(await screen.findByRole('button', { name: 'Start Session' }));
+
+    // Search customer & verify inactive profile cannot be selected
+    fireEvent.change(screen.getByPlaceholderText('Search customer name, code, or phone'), { target: { value: 'Riya' } });
+    expect(await screen.findByRole('button', { name: /Suspended User/ })).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: /Riya Patel/ }));
+    expect(screen.getByText(/Customer profile · Riya Patel/)).toBeVisible();
+
+    // Select gold rate and 120m preset
+    const rateSelect = await screen.findByDisplayValue(/Standard PC/);
+    fireEvent.change(rateSelect, { target: { value: goldRate.id } });
+    fireEvent.click(screen.getByRole('button', { name: '120m' }));
+
+    // Verify full server breakdown and disabled Prepaid Wallet status
+    expect(await screen.findAllByText('₹240.00')).not.toHaveLength(0);
+    expect(screen.getAllByText('VIP RTX 4090').length).toBeGreaterThan(0);
+    expect(screen.getByText('GST 18% included')).toBeVisible();
+    expect(screen.getByRole('option', { name: /Prepaid Wallet \(Unavailable\)/ })).toBeDisabled();
+
+    // Invalid duration (0) blocks submit & shows client validation
+    const durationInput = screen.getByDisplayValue('120');
+    fireEvent.change(durationInput, { target: { value: '0' } });
+    expect(await screen.findByText('Duration must be between 1 and 720 minutes.')).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Confirm & Start Session' })).toBeDisabled();
+
+    // Restore valid duration & submit with selected rateId + quoteReference
+    fireEvent.change(durationInput, { target: { value: '120' } });
+    const confirmStart = screen.getByRole('button', { name: 'Confirm & Start Session' });
+    await waitFor(() => expect(confirmStart).toBeEnabled());
+    fireEvent.click(confirmStart);
+
+    await waitFor(() => expect(apiClient.post).toHaveBeenCalledWith('/sessions/start', expect.objectContaining({
+      deviceId: spare.id,
+      customerId: 'cust-9',
+      rateId: 'rate-gold',
+      durationMinutes: 120,
+      quoteReference: 'quote-hmac-12345',
+    })));
+    expect(await screen.findByText(/Session started:/)).toBeVisible();
+  });
+
+  it('blocks session start when server quote is expired and lets operator refresh quote', async () => {
+    const expiredQuote = {
+      pricingType: 'HOURLY',
+      durationMinutes: 60,
+      baseAmount: 60,
+      discountAmount: 0,
+      taxAmount: 9.15,
+      taxPercentage: 18,
+      totalAmount: 60,
+      quoteReference: 'expired-ref',
+      quoteExpiresAtUtc: new Date(Date.now() - 30_000).toISOString(),
+    };
+    const freshQuote = {
+      ...expiredQuote,
+      quoteReference: 'fresh-ref',
+      quoteExpiresAtUtc: new Date(Date.now() + 180_000).toISOString(),
+    };
+    responses['/sessions/calculate-price'] = expiredQuote;
+
+    renderSessions({ customer: true });
+    fireEvent.click(await screen.findByRole('button', { name: 'Start Session' }));
+
+    expect(await screen.findByText(/Quote expired\. Refresh the quote before starting the session\./)).toBeVisible();
+    const confirmStart = screen.getByRole('button', { name: 'Confirm & Start Session' });
+    expect(confirmStart).toBeDisabled();
+    expect(apiClient.post).not.toHaveBeenCalled();
+
+    responses['/sessions/calculate-price'] = freshQuote;
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh quote' }));
+    await waitFor(() => expect(confirmStart).toBeEnabled());
+  });
+
+  it('opens persisted session invoice and records offer application and cash settlement from Session Manager', async () => {
+    const issuedInvoice = {
+      id: 'inv-sess-1',
+      invoiceNumber: 'INV-2026-100',
+      sessionId: activeSession.id,
+      subtotal: 100,
+      discountAmount: 0,
+      taxAmount: 15.25,
+      taxPercentageSnapshot: 18,
+      totalAmount: 100,
+      paidAmount: 0,
+      remainingBalance: 100,
+      currency: 'INR',
+      invoiceStatus: 'ISSUED',
+      createdAtUtc: '2026-12-08T10:00:00Z',
+      payments: [],
+    };
+    const discountedInvoice = {
+      ...issuedInvoice,
+      discountAmount: 20,
+      totalAmount: 80,
+      remainingBalance: 80,
+    };
+    const paidInvoice = {
+      ...discountedInvoice,
+      paidAmount: 80,
+      remainingBalance: 0,
+      invoiceStatus: 'PAID',
+      payments: [{ id: 'pay-1', amount: 80, paymentMethod: 'CASH', paymentStatus: 'PAID', paidAt: '2026-12-08T10:05:00Z' }],
+    };
+
+    responses['/billing/invoices'] = [issuedInvoice];
+    vi.mocked(apiClient.post).mockImplementation(async (path: string) => {
+      if (path === `/billing/invoices/${issuedInvoice.id}/apply-offer`) return { data: discountedInvoice } as never;
+      if (path === `/billing/invoices/${issuedInvoice.id}/cash-confirmations`) return { data: paidInvoice } as never;
+      return { data: {} } as never;
+    });
+
+    renderSessions();
+    fireEvent.click(await screen.findByRole('button', { name: 'Invoice & Collect Cash' }));
+
+    expect(await screen.findByText('INV-2026-100')).toBeVisible();
+    fireEvent.change(screen.getByPlaceholderText('Offer code'), { target: { value: 'GAMER20' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
+
+    await waitFor(() => expect(apiClient.post).toHaveBeenCalledWith(
+      `/billing/invoices/${issuedInvoice.id}/apply-offer`,
+      { code: 'GAMER20' },
+    ));
+    expect(await screen.findByText('Offer applied to invoice.')).toBeVisible();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm Cash Received' }));
+    await waitFor(() => expect(apiClient.post).toHaveBeenCalledWith(
+      `/billing/invoices/${issuedInvoice.id}/cash-confirmations`,
+      expect.objectContaining({ amount: 80, allowPartial: false }),
+    ));
+    expect(await screen.findByText('Cash payment recorded.')).toBeVisible();
+  });
+
+  it('hides Invoice & Collect Cash button from STAFF role in Session Manager', async () => {
+    roles = ['STAFF'];
+    renderSessions();
+    expect(await screen.findByText('Station 1')).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Invoice & Collect Cash' })).not.toBeInTheDocument();
+  });
+
+  it('allows switching from a selected customer to Walk-in Guest and submits without customerId', async () => {
+    vi.mocked(apiClient.post).mockResolvedValueOnce({ data: { ...activeSession, id: 'sess-guest', customerName: 'Walk-in Guest' } } as never);
+    renderSessions({ customer: true });
+    fireEvent.click(await screen.findByRole('button', { name: 'Start Session' }));
+    expect(screen.getByText(/Customer profile.*Anika Rao/)).toBeVisible();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Use a guest' }));
+    fireEvent.change(screen.getByPlaceholderText(/Walk-in Guest/), { target: { value: 'Walk-in Guest' } });
+    const confirmStart = screen.getByRole('button', { name: 'Confirm & Start Session' });
+    await waitFor(() => expect(confirmStart).toBeEnabled());
+    fireEvent.click(confirmStart);
+
+    await waitFor(() => expect(apiClient.post).toHaveBeenCalledWith('/sessions/start', expect.objectContaining({
+      deviceId: spare.id,
+      customerId: undefined,
+      customerName: 'Walk-in Guest',
+    })));
+  });
+
+  it('shows customer search loading, empty, and error states and blocks blank guest name', async () => {
+    let resolveSearch!: (val: { data: unknown[] }) => void;
+    const origGet = vi.mocked(apiClient.get).getMockImplementation()!;
+    vi.mocked(apiClient.get).mockImplementation((path, options) => {
+      if (path === '/customers') return new Promise(resolve => { resolveSearch = resolve; });
+      return origGet(path, options);
+    });
+
+    renderSessions();
+    fireEvent.click(await screen.findByRole('button', { name: 'Start Session' }));
+
+    fireEvent.change(screen.getByPlaceholderText('Search customer name, code, or phone'), { target: { value: 'Nobody' } });
+    expect(await screen.findByText('Searching customers…')).toBeVisible();
+    await act(async () => { resolveSearch({ data: [] }); });
+    expect(await screen.findByText(/No registered customers found/)).toBeVisible();
+
+    // API error fallback still allows guest session, but blank/whitespace guest name stays disabled
+    vi.mocked(apiClient.get).mockImplementation(origGet);
+    responses['/customers'] = new Error('Customers offline');
+    fireEvent.change(screen.getByPlaceholderText('Search customer name, code, or phone'), { target: { value: 'Err' } });
+    expect(await screen.findByText('Customer search unavailable.')).toBeVisible();
+
+    const guestInput = screen.getByPlaceholderText(/Walk-in Guest/);
+    fireEvent.change(guestInput, { target: { value: '   ' } });
+    expect(screen.getByRole('button', { name: 'Confirm & Start Session' })).toBeDisabled();
+  });
+
+  it('excludes inactive rates, renders server tax/discount breakdown, and blocks start on quote API failure', async () => {
+    const activeRate = { id: 'rate-act', name: 'Active Pro', hourlyRate: 150, isActive: true, isDefault: true };
+    const inactiveRate = { id: 'rate-off', name: 'Retired Plan', hourlyRate: 90, isActive: false, isDefault: false };
+    responses['/sessions/rates'] = [inactiveRate, activeRate];
+    responses['/sessions/calculate-price'] = {
+      pricingType: 'HOURLY',
+      rateTypeApplied: 'STANDARD',
+      rateId: 'rate-act',
+      durationMinutes: 60,
+      baseAmount: 150,
+      discountAmount: 20,
+      taxAmount: 19.83,
+      gstPercentage: 18,
+      totalAmount: 130,
+      appliedRateName: 'Active Pro',
+      taxPolicy: 'Tax inclusive (18%)',
+      quoteReference: 'quote-tax-ref',
+      quoteExpiresAtUtc: new Date(Date.now() + 180_000).toISOString(),
+    };
+
+    renderSessions({ customer: true });
+    fireEvent.click(await screen.findByRole('button', { name: 'Start Session' }));
+
+    expect(await screen.findByRole('option', { name: /Active Pro/ })).toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: /Retired Plan/ })).not.toBeInTheDocument();
+    expect(await screen.findByText('₹130.00')).toBeVisible();
+    expect(screen.getByText('-₹20.00')).toBeVisible();
+    expect(screen.getByText('₹19.83')).toBeVisible();
+    expect(screen.getByText('Tax inclusive (18%)')).toBeVisible();
+
+    // Switching duration while quote fails blocks Start cleanly with Retry option
+    responses['/sessions/calculate-price'] = new Error('GST setting missing');
+    fireEvent.click(screen.getByRole('button', { name: '120m' }));
+    expect(await screen.findByText('Price unavailable')).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Retry quote' })).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Confirm & Start Session' })).toBeDisabled();
+    expect(apiClient.post).not.toHaveBeenCalled();
+  });
+
+  it('blocks session start when quoteReference is missing or quote rate/duration mismatches selection', async () => {
+    const rateA = { id: 'rate-a', name: 'Standard', hourlyRate: 100, isActive: true, isDefault: true };
+    const rateB = { id: 'rate-b', name: 'VIP', hourlyRate: 200, isActive: true, isDefault: false };
+    responses['/sessions/rates'] = [rateA, rateB];
+    responses['/sessions/calculate-price'] = {
+      pricingType: 'HOURLY',
+      durationMinutes: 60,
+      rateId: 'rate-a',
+      totalAmount: 100,
+      quoteReference: null,
+      quoteExpiresAtUtc: new Date(Date.now() + 180_000).toISOString(),
+    };
+
+    renderSessions({ customer: true });
+    fireEvent.click(await screen.findByRole('button', { name: 'Start Session' }));
+
+    expect(await screen.findByText(/Quote reference is missing/)).toBeVisible();
+    const submitBtn = screen.getByRole('button', { name: 'Confirm & Start Session' });
+    expect(submitBtn).toBeDisabled();
+
+    // Now return a quote belonging to rate-b while rate-a is selected -> mismatch blocks Start
+    responses['/sessions/calculate-price'] = {
+      pricingType: 'HOURLY',
+      durationMinutes: 60,
+      rateId: 'rate-b',
+      totalAmount: 200,
+      quoteReference: 'GCMS-Q.wrong-rate',
+      quoteExpiresAtUtc: new Date(Date.now() + 180_000).toISOString(),
+    };
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh quote' }));
+    expect(await screen.findByText(/Selected hourly rate no longer matches the quote/)).toBeVisible();
+    expect(submitBtn).toBeDisabled();
+    expect(apiClient.post).not.toHaveBeenCalled();
   });
 });

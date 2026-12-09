@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { apiClient } from '../services/api';
-import { Shield, Key, Check } from 'lucide-react';
+import { Shield, Check } from 'lucide-react';
 
 interface Role {
   id: string;

@@ -22,7 +22,15 @@ if (args is ["--check-identity"])
 
 var logDir = Path.Combine(
     Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "GamingCafe", "logs");
-Directory.CreateDirectory(logDir);
+try
+{
+    Directory.CreateDirectory(logDir);
+}
+catch (UnauthorizedAccessException)
+{
+    Console.Error.WriteLine($"The Client Agent must run as the GamingCafeClientAgent Windows Service (LocalSystem) or from an elevated administrator prompt; it cannot write {logDir}.");
+    Environment.Exit(1);
+}
 
 Log.Logger = new LoggerConfiguration()
     .MinimumLevel.Information()
@@ -65,6 +73,8 @@ try
 catch (Exception ex)
 {
     Log.Fatal(ex, "Client Agent terminated unexpectedly.");
+    // A non-zero exit code makes the Service Control Manager apply the configured failure recovery
+    // (sc.exe failure ... actions= restart/... and failureflag 1).
     return 1;
 }
 finally

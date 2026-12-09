@@ -605,7 +605,7 @@ public class AgentHub : Hub, IAgentHubServer
     }
 
     [Authorize(Roles = "Device")]
-    public async Task AcknowledgeCommand(CommandAckDto ack)
+    public async Task<bool> AcknowledgeCommand(CommandAckDto ack)
     {
         if (ack == null || ack.CommandId == Guid.Empty)
             throw new HubException("Command acknowledgement was not accepted.");
@@ -626,7 +626,7 @@ public class AgentHub : Hub, IAgentHubServer
         if (await GetAuthorizedDeviceAsync(deviceId) is null)
         {
             Context.Abort();
-            return;
+            return false;
         }
         ack.ObservationEpoch = Context.ConnectionId;
         if (!await _commandService.AcknowledgeCommandAsync(ack, Context.ConnectionAborted))
@@ -634,9 +634,10 @@ public class AgentHub : Hub, IAgentHubServer
             _logger.LogWarning("Rejected invalid command acknowledgement for {CommandId}.", ack.CommandId);
             await _logRepo.AddSecurityEventAsync(new SecurityEvent { DeviceId = deviceId,
                 EventType = "COMMAND_ACK_REJECTED", Outcome = "DENIED", Details = $"Command {ack.CommandId} acknowledgement rejected." });
-            return;
+            return false;
         }
 
+        return true;
     }
 
     [Authorize(Roles = "Device")]

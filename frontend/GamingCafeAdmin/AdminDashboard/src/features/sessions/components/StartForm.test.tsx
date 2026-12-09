@@ -30,7 +30,7 @@ describe("session start pricing", () => {
     vi.mocked(apiClient.get).mockImplementation(async (path: string) => {
       if (path === "/devices/pc-1") return { data: { id: "pc-1", registrationStatus: "APPROVED", isOnline: true, isMaintenance: false } };
       if (path === "/devices/commands/pc-1") return { data: [{ deviceId: "pc-1", commandType: "SHUTDOWN", commandStatus: "SCHEDULED" }] };
-      if (path === "/sessions/calculate-price") return { data: { totalAmount: 100 } };
+      if (path === "/sessions/calculate-price") return { data: { totalAmount: 100, quoteReference: "GCMS-Q.fixture" } };
       return { data: [] };
     });
     const cafe = seed();
@@ -38,6 +38,40 @@ describe("session start pricing", () => {
     cafe.sessions = [];
     render(<QueryClientProvider client={new QueryClient()}><MemoryRouter><StartForm data={cafe} close={() => {}} /></MemoryRouter></QueryClientProvider>);
     expect(await screen.findByText(/SHUTDOWN command is SCHEDULED/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Start session" })).toBeDisabled();
+  });
+
+  it("blocks StartForm when quoteReference is missing or quote rate mismatches and displays tax policy", async () => {
+    vi.mocked(apiClient.get).mockImplementation(async (path: string) => {
+      if (path === "/devices/pc-1") return { data: { id: "pc-1", registrationStatus: "APPROVED", isOnline: true, isMaintenance: false } };
+      if (path === "/devices/commands/pc-1") return { data: [] };
+      if (path === "/sessions/rates") return { data: [{ id: "r1", name: "Standard", hourlyRate: 100, isActive: true, isDefault: true }] };
+      if (path === "/sessions/calculate-price") {
+        return {
+          data: {
+            pricingType: "HOURLY",
+            rateId: "r-other",
+            durationMinutes: 60,
+            baseAmount: 100,
+            discountAmount: 10,
+            taxAmount: 13.73,
+            gstPercentage: 18,
+            taxPolicy: "Tax inclusive (18%)",
+            totalAmount: 90,
+            quoteReference: "GCMS-Q.mismatch",
+          },
+        };
+      }
+      return { data: [] };
+    });
+    const cafe = seed();
+    cafe.stations = [{ id: "pc-1", name: "PC 1", type: "PC", status: "Available" }];
+    cafe.sessions = [];
+    render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><MemoryRouter><StartForm data={cafe} close={() => {}} /></MemoryRouter></QueryClientProvider>);
+    await waitFor(() => {
+      expect(screen.getByText(/Tax inclusive \(18%\)/)).toBeVisible();
+      expect(screen.getByText(/Selected hourly rate no longer matches the quote/)).toBeVisible();
+    });
     expect(screen.getByRole("button", { name: "Start session" })).toBeDisabled();
   });
 });

@@ -140,15 +140,36 @@ function Test-ReleaseMigrationSql {
     $required = @(
         '20261202120000_InitialPostgreSqlSchema'
         '20261203120000_BranchFoundation'
+        '20261203120000_PricingSnapshotAndQuotes'
         '20261203121000_StationFoundation'
         '20261203122000_EnrollmentRevision'
+        '20261203170000_K01LayoutsAndTelemetry'
+        '20261203202951_BusinessModulesAndArenaActions'
+        '20261204190000_CommandLifecycle'
+        '20261204200000_CommandObservation'
+        '20261206160000_SessionRevision'
+        '20261206170000_DeviceSessionRevision'
+        '20261206180000_SessionTransferEvent'
+        '20261207120000_SessionOperationIdempotency'
+        '20261207130000_DurableSessionCompletionLock'
+        '20261207140000_SessionInvoiceFinalization'
+        '20261208100000_SessionEventTypesUnion'
+        '20261208120000_SessionFinalInvoices'
+        '20261209180000_HumanSecurityRevision'
     )
-    $pattern = '(?is)INSERT\s+INTO\s+"__EFMigrationsHistory"\s*\([^)]+\)\s*VALUES\s*\(\s*''([^'']+)'''
+    $pattern = '(?is)INSERT\s+INTO\s+"__EFMigrationsHistory"\s*\(\s*"MigrationId"\s*,\s*"ProductVersion"\s*\)\s*VALUES\s*\(\s*''([^'']+)''\s*,\s*''[^'']+''\s*\)\s*;'
     $entries = @([regex]::Matches($sql, $pattern))
-    if ($entries.Count -lt $required.Count) { throw "Offline EF SQL omits required migration history entries." }
+    if ($entries.Count -ne $required.Count) {
+        throw "Offline EF SQL must contain exactly $($required.Count) migration history entries. Found $($entries.Count)."
+    }
+    $last = $entries[-1]
+    if ($sql.Substring($last.Index + $last.Length) -cnotmatch '^\s*COMMIT;\s*$') {
+        throw "Offline EF SQL is missing the final migration commit or contains unexpected trailing content."
+    }
     $checks = @(
         @('CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+notification_outbox', 'ADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\s+desired_kiosk_state'),
         @('CREATE\s+TABLE\s+branches'),
+        @('CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+pricing_quotes'),
         @('CREATE\s+TABLE\s+stations', 'ADD\s+COLUMN\s+station_id', 'CREATE\s+TRIGGER\s+trg_devices_sync_station'),
         @('ADD\s+COLUMN\s+enrollment_revision')
     )
@@ -158,8 +179,10 @@ function Test-ReleaseMigrationSql {
             throw "Offline EF SQL migration order differs at position $($i + 1). Expected '$($required[$i])'."
         }
         $body = $sql.Substring($start, $entries[$i].Index - $start)
-        foreach ($check in $checks[$i]) {
-            if ($body -notmatch $check) { throw "Offline EF SQL for '$($required[$i])' is missing required DDL matching '$check'." }
+        if ($i -lt $checks.Count) {
+            foreach ($check in $checks[$i]) {
+                if ($body -notmatch $check) { throw "Offline EF SQL for '$($required[$i])' is missing required DDL matching '$check'." }
+            }
         }
         $start = $entries[$i].Index + $entries[$i].Length
     }
@@ -217,7 +240,7 @@ foreach (var handle in metadata.ManifestResources)
             $hashes.Add($Matches[1], $Matches[2])
         }
     }
-    foreach ($script in @("06_branch_foundation.sql", "07_stations.sql", "08_notification_outbox_and_maintenance.sql", "09_enrollment_revision.sql", "11_command_lifecycle.sql", "12_command_observation.sql", "13_session_revision.sql", "14_device_session_revision.sql", "15_session_transfer_event.sql")) {
+    foreach ($script in @("06_branch_foundation.sql", "07_stations.sql", "08_notification_outbox_and_maintenance.sql", "09_enrollment_revision.sql", "09_pricing_snapshot_and_quotes.sql", "11_command_lifecycle.sql", "12_command_observation.sql", "13_session_revision.sql", "14_device_session_revision.sql", "15_session_transfer_event.sql")) {
         $packaged = Join-Path $ServerDirectory "Database/Scripts/$script"
         $name = "GamingCafe.Api.Database.Migrations.$script"
         if (!(Test-Path -LiteralPath $packaged -PathType Leaf) -or !$hashes.ContainsKey($name)) {

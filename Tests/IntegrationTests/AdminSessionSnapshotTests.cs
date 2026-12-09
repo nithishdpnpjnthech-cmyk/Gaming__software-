@@ -85,7 +85,9 @@ public sealed class AdminSessionSnapshotTests
                 db.Devices.AddRange(devices);
                 await db.SaveChangesAsync(ct);
                 await IntegrationTestUser.AttachRoleAsync(db, admin, "ADMIN", ct);
-                await seed.ServiceProvider.GetRequiredService<ISystemSettingsRepository>().SetSettingValueAsync("billing.tax_percent", "18", ct: ct);
+                var systemSettings = seed.ServiceProvider.GetRequiredService<ISystemSettingsRepository>();
+                await systemSettings.SetSettingValueAsync("billing.tax_percent", "18", ct: ct);
+                await systemSettings.SetSettingValueAsync("billing.tax_method", "\"INCLUSIVE\"", ct: ct);
             }
 
             var jwt = factory.Services.GetRequiredService<IJwtTokenService>();

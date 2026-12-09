@@ -4,8 +4,8 @@ import { apiClient } from '../services/api';
 import { commands as commandService } from '../services/commands';
 import { Device, SecurityEvent } from '../types';
 import { 
-  ShieldCheck, ShieldAlert, Lock, Unlock, Usb, RefreshCw, 
-  Terminal, AlertTriangle, CheckCircle2, XCircle, HardDrive, Cpu
+  ShieldCheck, ShieldAlert, Lock, Usb, RefreshCw,
+  CheckCircle2, HardDrive
 } from 'lucide-react';
 
 export const SecurityPoliciesPage: React.FC = () => {

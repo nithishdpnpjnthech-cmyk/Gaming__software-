@@ -39,7 +39,6 @@ import { GroupBooking, floorStatus } from "../components/GroupBooking";
 
 import { useToasts } from "../../../../../shared-ui/src/store";
 import { ArenaPlan } from "../components/ArenaPlan";
-import { ArenaSlot } from "../components/ArenaSlot";
 import { ArenaDetails } from "../components/ArenaDetails";
 import { ArenaViews } from "../components/ArenaViews";
 import { StartForm } from "../../sessions/components/StartForm";
@@ -72,7 +71,6 @@ export function Floor({ data }: { data: Cafe }) {
   const [slot, setSlot] = useState("");
   const [hours, setHours] = useState(1);
   const [extra, setExtra] = useState<string[]>([]);
-  const [groupMode, setGroupMode] = useState(false);
   const notify = useToasts((s) => s.notify);
   const role = useAuth((s) => s.user?.role);
   const canStart = mayStartSession(role);
@@ -192,7 +190,7 @@ export function Floor({ data }: { data: Cafe }) {
     if (
       !(
         event &&
-        (groupMode || event.shiftKey || event.ctrlKey || event.metaKey)
+        (event.shiftKey || event.ctrlKey || event.metaKey)
       ) ||
       !id
     ) {
@@ -398,8 +396,7 @@ export function Floor({ data }: { data: Cafe }) {
                 />
               )}
               <small>
-                Use Group select or Shift- or Ctrl-click available stations to
-                create a group.
+                Shift- or Ctrl-click available stations to create a group.
               </small>
             </div>
             <ArenaDetails

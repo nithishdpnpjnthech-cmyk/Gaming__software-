@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { apiClient } from '../services/api';
 import { User } from '../types';
-import { Users, UserPlus, Check, X, Shield, Lock } from 'lucide-react';
+import { UserPlus, Shield } from 'lucide-react';
 import { ListPager, ListToolbar, useList } from '../components/ListControls';
 
 export const UsersPage: React.FC = () => {

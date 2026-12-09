@@ -58,6 +58,11 @@ public class DeviceIdentityManager : IDeviceIdentityManager
     {
         if (_machineStorage)
         {
+            // The protected store is restricted to SYSTEM and Administrators. A process without those rights
+            // would lock its own user out of the folder and then misread "access denied" as "no identity".
+            if (!HasMachineStoreRights())
+                throw new UnauthorizedAccessException(
+                    $"The Client Agent must run as the GamingCafeClientAgent Windows Service (LocalSystem) or from an elevated administrator prompt; it cannot use the protected identity store at {_storageDirectory}.");
             var directory = new DirectoryInfo(_storageDirectory);
             var acl = new DirectorySecurity();
             acl.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
@@ -77,7 +82,20 @@ public class DeviceIdentityManager : IDeviceIdentityManager
             Directory.CreateDirectory(_storageDirectory);
         }
 
-        if (File.Exists(_identityPath))
+        byte[]? encryptedBytes;
+        try
+        {
+            encryptedBytes = await File.ReadAllBytesAsync(_identityPath);
+        }
+        catch (FileNotFoundException) { encryptedBytes = null; }
+        catch (DirectoryNotFoundException) { encryptedBytes = null; }
+        catch (UnauthorizedAccessException ex)
+        {
+            throw new UnauthorizedAccessException(
+                $"The device identity at {_identityPath} exists but cannot be read by this account. Run the agent as LocalSystem or an administrator; do not delete the identity.", ex);
+        }
+
+        if (encryptedBytes != null)
         {
             var stored = await ReadExistingAsync();
             Validate(stored);
@@ -173,6 +191,13 @@ public class DeviceIdentityManager : IDeviceIdentityManager
         {
             if (key != null) CryptographicOperations.ZeroMemory(key);
         }
+    }
+
+    private static bool HasMachineStoreRights()
+    {
+        if (!OperatingSystem.IsWindows()) return true;
+        using var current = WindowsIdentity.GetCurrent();
+        return current.IsSystem || new WindowsPrincipal(current).IsInRole(WindowsBuiltInRole.Administrator);
     }
 
     private static DeviceIdentityData GenerateNewIdentity()

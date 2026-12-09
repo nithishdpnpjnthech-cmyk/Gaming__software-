@@ -73,6 +73,7 @@ public sealed class SessionCompletionLockTests : IAsyncLifetime
         await db.SaveChangesAsync();
         await IntegrationTestUser.AttachRoleAsync(db, _admin, "ADMIN");
         await scope.ServiceProvider.GetRequiredService<ISystemSettingsRepository>().SetSettingValueAsync("billing.tax_percent", "18");
+        await scope.ServiceProvider.GetRequiredService<ISystemSettingsRepository>().SetSettingValueAsync("billing.tax_method", "\"INCLUSIVE\"");
     }
 
     [Fact]

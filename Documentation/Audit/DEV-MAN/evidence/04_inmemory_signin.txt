@@ -1,0 +1,7 @@
+## in-memory API (no Jwt:SecretKey configured), local fixes applied
+login token length: 749
+GET /api/auth/me -> 200
+GET /api/devices -> 200
+GET /api/dashboard -> 200
+GET /api/sessions/active -> 200
+GET /api/customers -> 200

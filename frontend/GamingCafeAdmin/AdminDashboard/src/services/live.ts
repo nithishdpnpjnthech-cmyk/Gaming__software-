@@ -274,12 +274,13 @@ export async function loadLiveCafe(data: Cafe): Promise<Cafe> {
       .filter(station => station.isActive && station.deviceId)
       .map(station => [station.deviceId as string, station]),
   );
-  const all = new Map([...sessions.data, ...active.data].map(session => [session.id, session]));
+  // Only /sessions/active decides membership; terminal history stays terminal.
+  const all = mergeSessionReads(sessions.data, active.data);
   // Count down from the server's remainingSeconds, not endTimeUtc: the browser clock may differ from the server and the PC.
   const receivedAt = Date.now();
   const shownById = new Map(data.sessions.map(session => [session.id, session]));
   const maintenanceStations = new Set((summary.data.devices ?? []).filter(device => device.isInMaintenance).map(device => device.id));
-  const records: Session[] = [...all.values()].map(session => {
+  const records: Session[] = all.map(session => {
     const state = session.sessionStatus === "ACTIVE" ? "Active" : session.sessionStatus === "PAUSED" ? "Paused" : "Ended";
     const deadline = state === "Ended" ? NaN : deadlineFrom(session.remainingSeconds, receivedAt);
     const shown = shownById.get(session.id);
