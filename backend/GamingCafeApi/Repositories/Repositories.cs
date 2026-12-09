@@ -26,6 +26,7 @@ public class UserRepository : IUserRepository
 
     public async Task<User?> GetByUsernameAsync(string username, CancellationToken ct = default)
         => await _db.Users
+            .AsNoTracking()
             .Include(u => u.UserRoles)
             .ThenInclude(ur => ur.Role)
             .FirstOrDefaultAsync(u => u.Username.ToLower() == username.ToLower(), ct);
@@ -45,6 +46,16 @@ public class UserRepository : IUserRepository
 
     public async Task UpdateAsync(User user, CancellationToken ct = default)
     {
+        if (!_db.Database.IsNpgsql())
+        {
+            var wasActive = await _db.Users.AsNoTracking()
+                .Where(u => u.Id == user.Id)
+                .Select(u => (bool?)u.IsActive)
+                .FirstOrDefaultAsync(ct);
+            if (wasActive.HasValue && wasActive.Value != user.IsActive)
+                user.SecurityRevision++;
+        }
+
         user.UpdatedAt = DateTime.UtcNow;
         _db.Users.Update(user);
         await _db.SaveChangesAsync(ct);

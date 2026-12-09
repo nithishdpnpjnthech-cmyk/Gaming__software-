@@ -885,3 +885,106 @@ Suggested Jira comment: K04 Phase 4A verified K04-F05 on Dev-kar. The original m
 
 Manual review pending: Backend Logging/Security and Project Head review of this evidence and the three-file diff. No Git staging, commit, push, or Jira update occurred.
 
+
+---
+
+## Phase 4B — Human JWT Invalidation and SignalR Authorization Verification (`K04-F01`)
+
+- **Branch / HEAD:** `Dev-kar` @ `51bdf8bc90adc1b53b1024ae230680d3d90cbf45` (`51bdf8b`).
+- **Authorized Scope:** Plan-approved Phase 4B implementation (`implementation_plan.md` approved `2026-12-09T12:40:15+05:30`), strictly scoped to `K04-F01` human JWT invalidation and SignalR authorization across the approved allowlist (`26` modified/added repository files total; `Services/Services.cs` and un-allowlisted `PackagedMigrationTests.cs` unmodified).
+- **Isolated Verification Environment:** Dedicated disposable PostgreSQL `17.11` daemon on `127.0.0.1:59509` with separate owner (`gcms_p4b_owner`) and restricted runtime application role (`gcms_p4b_app`, `NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION`). `gaming_cafe_db` was never accessed.
+
+### Implementation Summary
+
+1. **Durable Human Security Revision & PostgreSQL Triggers:** Added `users.security_revision` (`bigint NOT NULL DEFAULT 1`) via EF Core migration `20261209180000_HumanSecurityRevision`, with PostgreSQL triggers advancing `security_revision` atomically on `users.is_active` changes (`BEFORE UPDATE`, rejecting external non-trigger bumps), `user_roles` (`INSERT`/`UPDATE`/`DELETE`), `role_permissions` (`INSERT`/`UPDATE`/`DELETE`), and `roles.code` updates. `JwtTokenService.GenerateUserToken` emits the `"security_revision"` claim and `UserRepository` preserves AsNoTracking reads / non-Npgsql fallback behavior.
+2. **Authoritative Human JWT Validation (`HumanAuthorization` + `Program.cs`):** `OnTokenValidated` validates human principals (`token_type == "user"` and non-device) against current PostgreSQL `users` (`IsActive`, `SecurityRevision`) and projects authoritative DB `Roles` and `Permissions` onto `ClaimsPrincipal`. Invalid/stale human JWTs and unavailable database lookups fail closed (`401`); valid current identities lacking endpoint permissions receive `403`. No legacy-token compatibility bypass exists.
+3. **SignalR Connection, Invocation, Outbound Delivery & Idle Revalidation:** `AgentHub.InitializeConnectionAsync`, `HumanAccessHubFilter`, `HumanDashboardLifetimeManager` (`HubLifetimeManager<AgentHub>` wrapper), and `HumanConnectionRevalidationService` (`5`-second `PeriodicTimer` sweep) enforce authoritative human state at connection setup, protected hub method invocation, outbound `"AdminDashboard"` / `SendAll*` / `SendConnection*` / `SendUser*` deliveries, and idle connections without disrupting Device groups or Agent authentication.
+
+### Test-First Red-to-Green & Focused Verification Evidence
+
+| Check | Pre-Fix Red Baseline (`51bdf8b`) | Post-Fix Green Evidence |
+|---|---|---|
+| `HumanAuthorizationTests.GenerateUserToken_EmitsHumanSecurityRevisionClaim` | **FAIL** — `"security_revision"` claim `<null>` (`gcms_p4b_red` / unit test). | **PASS** — Verified claim emitted as integer `>= 1`; expanded `HumanAuthorizationTests` (`5/5` passed) covers malformed/missing/device claims, authoritative role/permission claim replacement, reactivation permanent invalidation, DB-failure fail-closed `401`/dashboard lookup, hub filter abort, and idle revalidation service lifecycle. |
+| `HumanJwtRevocationTests` (restricted runtime role `gcms_p4b_app` on `gcms_p4b_verify`) | **FAIL** — `CommittedDeactivationAndDowngradeRevokeHumanHttpAndDashboardAccess` observed `(OK, NotFound, 0, OK, True, True, True)` instead of `(Unauthorized, Unauthorized, 0, Unauthorized, False, False, False)`. | **PASS (`5/5` passed, `42.08s`)** — Verified multi-host (`hostA`/`hostB`) revocation, permanent invalidation across reactivation/role restoration/`role_permissions` add-remove (`401` pre/post restore, fresh login `200`, lacking role `403`, `/api/health/ready` `200`, active Device SignalR unaffected), idle SignalR 5s sweep closure + hub invocation rejection + host restart rejection (`7s` total test runtime), 6 concurrent trigger updates with zero lost increments + rollback preservation (`3s`), and scratch-schema `HumanSecurityRevision` `Up()`/`Down()`/re-`Up()` preservation (`395ms`). |
+
+### Regression Suites & Smoke Checks
+
+| Suite / Check | Scope / Command | Observed Result |
+|---|---|---|
+| API Debug & Release builds | `dotnet build backend/GamingCafeApi/GamingCafe.Api.csproj -c Debug` and `-c Release` | **PASS** (`0` warnings, `0` errors; `5.43s` Debug, `37.37s` Release). |
+| Backend unit tests | `dotnet test Tests/BackendTests/GamingCafe.Api.Tests.csproj` | **141 Passed, 2 Failed, 0 Skipped (`143` total, `19s`)** — `+5` new passing `HumanAuthorizationTests`; same 2 pre-existing K03 `ACKNOWLEDGED` failures (`JwtAndAuthTests` L382, `SessionPricingAndLifecycleTests` L729). |
+| Security tests | `dotnet test Tests/SecurityTests/GamingCafe.SecurityTests.csproj` | **16 Passed, 0 Failed, 0 Skipped (`16` total, `14s`)**. |
+| PostgreSQL integration (parallel default, `gcms_p4b_int_full`, overlay `integration_no_agent.targets`) | `dotnet test Tests/IntegrationTests/GamingCafe.IntegrationTests.csproj` | **59 Passed, 9 Failed, 0 Skipped (`68` total)** — before isolating `HumanJwtRevocationTests` shared `"ADMIN"` role mutation onto a test-specific role (`K04P_*`/`K04C_*`) and before serializing collection runs (`system_settings_pkey` / shared timeout concurrency races + 1 pre-existing `StationMigrationTests` L307 + 4 un-allowlisted `PackagedMigrationTests`). |
+| PostgreSQL integration (sequential `-- xUnit.ParallelizeTestCollections=false`, `gcms_p4b_int_seq`, isolated role fix) | `dotnet test Tests/IntegrationTests/GamingCafe.IntegrationTests.csproj -- xUnit.ParallelizeTestCollections=false` | **63 Passed, 5 Failed, 0 Skipped (`68` total, `4m52s`)** — All `HumanJwtRevocationTests` (`5/5`) and all `12` conditional fixture updates passed (`63/63` excluding pre-existing/un-allowlisted blockers). The 5 failures are: (1) pre-existing `StationMigrationTests.LegacyAndStationStart_UseSameRoute_AndAdminCanReviewAndAssign` L317 (`InternalServerError` on unmigrated `device_session_revisions`), and (2–5) 4 un-allowlisted `PackagedMigrationTests` (`Upgrade_AdoptsPreviouslyAppliedSqlWithoutChangingStationAssignments`, `Upgrade_PreservesInitialHistoryAndBackfillsExistingRows`, `FreshInstall_UsesPackagedSchemaAndApprovalTrigger`, `Upgrade_AdoptsScriptOnlyDatabaseWithoutCreatingDuplicateRows`) failing ONLY on expected hardcoded 14-migration array equality (`pos 14` now contains `"20261209180000_HumanSecurityRevision"`). `Tests/IntegrationTests/PackagedMigrationTests.cs` was preserved unmodified per allowlist rules and requires owner/allowlist approval to update its expected migration list. |
+| Development OpenAPI & Scalar smoke | Live Kestrel on `127.0.0.1:59519` against `gcms_p4b_verify` as `gcms_p4b_app` | **PASS** — `/api/health/live` `200`, `/openapi/v1.json` `200` (`155,379` bytes), `/scalar/v1` `200` (`630` bytes), anonymous `/api/auth/me` `401`, zero background-service DB errors. |
+| Full solution Debug build | `dotnet build GamingCafe.slnx -c Debug` | **FAIL (pre-existing R01 only)** — `4` pre-existing CS0103 errors in `AgentWorkerService.cs` (`433`, `437`, `439`, `440`), `0` warnings. |
+
+### K04 Scenario Reconciliation (`K04-001`–`K04-060`)
+
+- `K04-011`, `K04-013`, and `K04-055` moved from **FAIL -> PASS** based on multi-host HTTP + SignalR revocation, reactivation/restoration/permission permanent invalidation, and 5-second idle revalidation evidence.
+- Updated 60-scenario totals: **50 PASS (`83.33%`)**, **3 FAIL** (`K04-009`, `K04-050`, `K04-060`), **5 BLOCKED** (`K04-010`, `K04-014–016`, `K04-056`), **2 NOT RUN** (`K04-039`, `K04-051`).
+
+### Integrity, Changed Files & Manual Review
+
+- **Protected File Integrity:** `223/223` protected paths from the opening SHA-256 manifest (`591` total indexed entries) had **0** modifications; exact opening `147,596`-byte prefix of `Documentation/Verification/Task_1103_K04_Security_Verification.md` preserved (`SHA-256: B629DE6E989635A1CD98651608D402C01ED39F39DDE4883076AAD3A8FAF20928`).
+- **Scoped Change Inventory (`26` repository files total):**
+  - Existing production (`6`): `backend/GamingCafeApi/Models/Entities.cs`, `backend/GamingCafeApi/Data/GamingCafeDbContext.cs`, `backend/GamingCafeApi/Authentication/JwtTokenService.cs`, `backend/GamingCafeApi/Repositories/Repositories.cs`, `backend/GamingCafeApi/Hubs/AgentHub.cs`, `backend/GamingCafeApi/Program.cs`.
+  - New production & migration (`5`): `backend/GamingCafeApi/Authentication/HumanAuthorization.cs`, `backend/GamingCafeApi/Hubs/HumanAccessHubFilter.cs`, `backend/GamingCafeApi/Hubs/HumanDashboardLifetimeManager.cs`, `backend/GamingCafeApi/Hubs/HumanConnectionRevalidationService.cs`, `backend/GamingCafeApi/Data/Migrations/20261209180000_HumanSecurityRevision.cs`.
+  - Tests (`14`): `Tests/BackendTests/HumanAuthorizationTests.cs`, `Tests/IntegrationTests/HumanJwtRevocationTests.cs`, and `12` allowlisted conditional fixtures (`IntegrationTestUser.cs`, `AdminSessionSnapshotTests.cs`, `DeviceFlowHttpTests.cs`, `K01DeviceLifecycleTests.cs`, `K01LayoutTests.cs`, `ObservedLockRecoveryTests.cs`, `PostgreSqlIntegrationTests.cs`, `SessionCompletionLockTests.cs`, `SessionManagerHttpTests.cs`, `SessionOperationIdempotencyTests.cs`, `StationMigrationTests.cs`, `TenAgentConcurrencyTests.cs`).
+  - Verification report (`1`): `Documentation/Verification/Task_1103_K04_Security_Verification.md`.
+- **Remaining Blockers / Next Manual Actions:**
+  1. Approval to update un-allowlisted `Tests/IntegrationTests/PackagedMigrationTests.cs` (`14 -> 15` expected migration IDs to include `"20261209180000_HumanSecurityRevision"`).
+  2. Stakeholder/Database Owner review of `20261209180000_HumanSecurityRevision.cs` and manual commit review (no `git add`, `git commit`, `git push`, or Jira transition executed).
+
+---
+
+## Phase 4B.1 — Packaged Migration Inventory Regression Correction & Final Verification
+
+- **Branch / HEAD:** `Dev-kar` @ `51bdf8bc90adc1b53b1024ae230680d3d90cbf45` (`51bdf8b`).
+- **Approved Scope Expansion:** User-approved `implementation_plan.md` Section 8 authorizing updates ONLY to `Tests/IntegrationTests/PackagedMigrationTests.cs` (`HumanSecurityRevision` constant and ordered migration arrays at lines `377` and `521`) and append-only evidence in `Documentation/Verification/Task_1103_K04_Security_Verification.md`. All `26` uncommitted Phase 4B baseline files remained untouched relative to the Phase 4B.1 opening manifest.
+- **Isolated Verification Environment:** Dedicated disposable PostgreSQL `17.11` cluster on `127.0.0.1:59529` with SCRAM authentication, owner role `gcms_p4b1_owner`, restricted application role `gcms_p4b1_app` (`NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION`), isolated databases (`gcms_p4b1_template`, `gcms_branch_stage1_test_p4b1`, `gcms_p4b1_sec`, `gcms_p4b1_focused`, `gcms_p4b1_int_par`, `gcms_p4b1_int_seq`), and zero access to `gaming_cafe_db`.
+
+### Root Cause & Migration Inventory Correction (`Tests/IntegrationTests/PackagedMigrationTests.cs`)
+
+- **Reproduced Pre-Fix Failures (`task-2121`):** On unmodified `PackagedMigrationTests.cs`, all four migration inventory checks failed at index `14` because EF Core discovered and applied the valid 15th migration `20261209180000_HumanSecurityRevision` (`6,721` bytes) after `20261207140000_SessionInvoiceFinalization`, whereas lines `377` and `521` compared `GetAppliedMigrationsAsync()` against the hardcoded 14-migration constant array (`33–46`):
+  1. `PackagedMigrationTests.FreshInstall_UsesPackagedSchemaAndApprovalTrigger` (`PackagedMigrationTests.cs:377`)
+  2. `PackagedMigrationTests.Upgrade_PreservesInitialHistoryAndBackfillsExistingRows` (`PackagedMigrationTests.cs:467` → `521`)
+  3. `PackagedMigrationTests.Upgrade_AdoptsPreviouslyAppliedSqlWithoutChangingStationAssignments` (`PackagedMigrationTests.cs:470` → `521`)
+  4. `PackagedMigrationTests.Upgrade_AdoptsScriptOnlyDatabaseWithoutCreatingDuplicateRows` (`PackagedMigrationTests.cs:473–474` → `521`)
+  - Note: Under SCRAM-SHA-256 authentication, test connection strings that clone `db.Database.GetDbConnection().ConnectionString` (`ExtensionCrossingExpiry_UsesLifecycleServicesAndPreservesPaidLedger`, `DeviceRevision_ConcurrentTransactionsSerializeUntilCommit`) also require `Persist Security Info=true` in test environment variables so Npgsql retains credentials across secondary connections.
+- **Before-and-After Update:** Added `private const string HumanSecurityRevision = "20261209180000_HumanSecurityRevision";` and appended `HumanSecurityRevision` at the end of both ordered expectation arrays (`14` → `15` chronological identifiers) on lines `377` and `521`, preserving all schema constraints, trigger checks, data checks, and `GetPendingMigrationsAsync()` assertions.
+- **Migration Discovery, Column Metadata & Rollback (`task-2114`, `task-2138`):** `dotnet ef database update` applied all `15` migrations in exact chronological order (`20261202120000_InitialPostgreSqlSchema` through `20261209180000_HumanSecurityRevision`), creating `users.security_revision bigint NOT NULL DEFAULT 1` and all `4` triggers (`trg_users_advance_security_revision`, `trg_user_roles_advance_security_revision`, `trg_role_permissions_advance_security_revision`, `trg_roles_advance_security_revision`). Isolated `dotnet ef database update 20261207140000_SessionInvoiceFinalization` followed by reapplication preserved seeded `users` and `user_roles` rows (`users_preserved = 2`, `sec_col_after_down = 0`, restored cleanly on re-`Up`).
+
+### Additional Trigger & Shared-Role Security Verification (Restricted `gcms_p4b1_app`, `task-2138` / `task-2143`)
+
+- **Trigger Tamper-Resistance:** Direct SQL `UPDATE users SET security_revision = 1` and `SET security_revision = security_revision - 1` executed as restricted role `gcms_p4b1_app` left `security_revision` unchanged (`1` stayed `1`, and `2` stayed `2` on `p4b1-user-b`), confirming external reset/reuse attempts fail cleanly.
+- **Shared-Role Permission Bump & Activation Monotonicity:** Executing `INSERT INTO role_permissions` on shared role `P4B1_SHARED` as restricted role `gcms_p4b1_app` atomically incremented `security_revision` from `1` → `2` for both `p4b1-user-a` and `p4b1-user-b`, and `is_active` toggle (`false` → `true`) advanced `p4b1-user-a` monotonically (`2` → `4`).
+
+### Focused, Regression & Smoke Verification Results
+
+| Check / Suite | Execution Parameters | Observed Result |
+|---|---|---|
+| `PackagedMigrationTests` (post-fix) | `integration_no_agent.targets`, `Persist Security Info=true` | **13 Passed, 0 Failed (`13` total, `1m50s`)** |
+| Focused Phase 4A + 4B Unit (`HumanAuthorizationTests` + `ExceptionHandlingMiddlewareLoggingTests`) | `--no-build --filter "FullyQualifiedName~HumanAuthorizationTests\|ExceptionHandlingMiddlewareLoggingTests"` | **17 Passed, 0 Failed (`17` total: `5` Phase 4B + `12` Phase 4A, `10.44s`)** |
+| Focused Phase 4B Integration (`HumanJwtRevocationTests`) | Restricted role `gcms_p4b1_app` on `gcms_p4b1_focused` | **5 Passed, 0 Failed (`5` total, `58s`)** |
+| API Debug & Release Builds | `dotnet build backend/GamingCafeApi/GamingCafe.Api.csproj -c Debug` / `-c Release` | **PASS** (`0` warnings, `0` errors; `4.72s` Debug, `4.75s` Release) |
+| Backend Unit (`GamingCafe.Api.Tests`) | Full suite | **141 Passed, 2 Failed (`143` total, `14s`)** — historical K03 failures only (`JwtAndAuthTests:382`, `SessionPricingAndLifecycleTests:729`) |
+| Security Suite (`GamingCafe.SecurityTests`) | Full suite | **16 Passed, 0 Failed (`16` total, `13s`)** |
+| PostgreSQL Integration — Normal Parallel (`GamingCafe.IntegrationTests`) | `integration_no_agent.targets`, `gcms_p4b1_int_par` | **65 Passed, 3 Failed (`68` total, `3m18s`)** — historical `StationMigrationTests:317`, plus `2` cross-collection concurrency races on shared DB (`SessionOperationIdempotencyTests.ConflictingConcurrentStartsHaveOneWinner` `system_settings_pkey`, `K01DeviceLifecycleTests.RegistrationHeartbeatTimeoutAndRevocationUsePersistedState` 40s wait timeout). `PackagedMigrationTests` (`13/13`) and `HumanJwtRevocationTests` (`5/5`) passed in parallel mode. |
+| PostgreSQL Integration — Sequential Collections (`GamingCafe.IntegrationTests`) | `integration_no_agent.targets`, `-- xUnit.ParallelizeTestCollections=false`, `gcms_p4b1_int_seq` | **67 Passed, 1 Failed (`68` total, `5m12s`)** — sole failure is historical `StationMigrationTests.LegacyAndStationStart_UseSameRoute_AndAdminCanReviewAndAssign:317` (`InternalServerError`). |
+| Combined Independent Regression (`Api.Tests` + `SecurityTests` + Sequential `IntegrationTests`) | Non-overlapping counts (`143 + 16 + 68`) | **224 Passed, 3 Historical Failures (`227` total, `98.68%` pass rate)** |
+| Development Health / OpenAPI / Scalar Smoke | Live Kestrel `127.0.0.1:59531` on `gcms_p4b1_sec` as `gcms_p4b1_app` | **PASS** — `/api/health/ready` `200`, `/openapi/v1.json` `200` (`155,379` bytes), `/scalar/v1` `200` (`630` bytes), anonymous `/api/auth/me` `401`. |
+| Full Solution Debug (`GamingCafe.slnx`) | `dotnet build GamingCafe.slnx -c Debug` | **FAIL (historical R01 only)** — `4` CS0103 errors in `AgentWorkerService.cs` (`433`, `437`, `439`, `440`), `0` warnings. |
+
+### Limitations, Exclusions & Remaining Blockers
+
+- **Temporary Agent Overlay Disclosure:** `integration_no_agent.targets` excluded `GamingCafe.ClientAgent.csproj` and `87` Agent-dependent integration tests (`DeviceFlowHttpTests.cs`, `IntegrationWorkflowTests.cs`, `ObservedLockRecoveryTests.cs`, `PostgreSqlIntegrationTests.cs`) due to pre-existing R01 `AgentWorkerService.cs` compilation errors. Excluded tests are omitted from executed counts.
+- **Parallel vs Serial Integration Execution:** Normal parallel collection mode hit `2` pre-existing cross-collection contention failures on shared settings/timeout fixtures (`65/68` vs `67/68` sequential); `xUnit.ParallelizeTestCollections` remains unchanged in repository configuration.
+- **Production HTTPS/WSS & OpenAPI Check:** Not re-executed in Phase 4B.1 (Production `/openapi/v1.json` `404` / `/scalar/v1` `404` and TLS `VerifyFull` were last verified in Phase 4A, where Npgsql Windows Schannel `0x8009030E` remained documented).
+- **Remaining Security Findings (Unchanged from Phase 4B):** Original K04 60-scenario matrix stands at **50 PASS (`83.33%`)**, **3 FAIL** (`K04-009` role hierarchy, `K04-050` user-admin audit, `K04-060` broader gate), **5 BLOCKED** (`K04-010`, `K04-014–016`, `K04-056`), **2 NOT RUN** (`K04-039`, `K04-051`). Historical unit/integration/Agent failures (`JwtAndAuthTests:382`, `SessionPricingAndLifecycleTests:729`, `StationMigrationTests:317`, `AgentWorkerService.cs` CS0103) remain untouched per protected scope.
+
+### Integrity, Cleanup & Review Readiness
+
+- **Phase 4B.1 Manifest Verification:** All `597` paths in the Phase 4B.1 opening SHA-256 manifest remained intact except `Tests/IntegrationTests/PackagedMigrationTests.cs` and append-only `Documentation/Verification/Task_1103_K04_Security_Verification.md` (with the `157,374`-byte prefix verified exact).
+- **Review Requirements:** Database Owner review of `20261209180000_HumanSecurityRevision.cs` and `PackagedMigrationTests.cs` (`14` → `15`), plus Project Head / stakeholder sign-off for manual commit. No Git staging, commit, push, or Jira update was performed.
+- **Recommended Combined Phase 4B Manual Commit Message:** `fix(auth): enforce human security revision and SignalR revocation`

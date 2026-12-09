@@ -189,7 +189,8 @@ public sealed class DeviceFlowHttpTests(WebApplicationFactory<Program> factory)
         var (id, admin) = await SeedAsync(RegistrationStatuses.Pending);
         var route = $"/api/devices/approvals/{id}";
         using var anonymous = factory.CreateClient();
-        using var staff = Client(UserToken(admin, "STAFF"));
+        var staffUser = await SeedUserAsync("STAFF");
+        using var staff = Client(UserToken(staffUser, "STAFF"));
         Assert.Equal(HttpStatusCode.Unauthorized, (await anonymous.GetAsync("/api/devices/approvals/pending")).StatusCode);
         Assert.Equal(HttpStatusCode.OK, (await staff.GetAsync("/api/devices/approvals/pending")).StatusCode);
         foreach (var action in new[] { "approve", "reject" })
@@ -199,7 +200,7 @@ public sealed class DeviceFlowHttpTests(WebApplicationFactory<Program> factory)
         }
 
         using var approver = Client(UserToken(admin));
-        var (_, secondAdmin) = await SeedAsync(RegistrationStatuses.Pending);
+        var (_, secondAdmin) = await SeedAsync(RegistrationStatuses.Pending, "SUPER_ADMIN");
         using var rejector = Client(UserToken(secondAdmin, "SUPER_ADMIN"));
         var results = await Task.WhenAll(approver.PostAsync($"{route}/approve", null), rejector.PostAsync($"{route}/reject", null));
         Assert.Single(results, result => result.StatusCode == HttpStatusCode.OK);
@@ -464,9 +465,10 @@ public sealed class DeviceFlowHttpTests(WebApplicationFactory<Program> factory)
     [Fact]
     public async Task Dispatch_OfflineDevice_Behaviour_AndBulkAuthorization()
     {
-        var (offline, admin) = await SeedAsync(RegistrationStatuses.Approved);
+        var (offline, _) = await SeedAsync(RegistrationStatuses.Approved);
         var (pending, _) = await SeedAsync(RegistrationStatuses.Pending);
-        using var client = Client(UserToken(admin, "SUPER_ADMIN"));
+        var superAdmin = await SeedUserAsync("SUPER_ADMIN");
+        using var client = Client(UserToken(superAdmin, "SUPER_ADMIN"));
         var response = await client.PostAsJsonAsync("/api/devices/commands/dispatch-bulk",
             new { deviceIds = new[] { offline, pending, offline }, commandType = CommandTypes.GetStatus });
         response.EnsureSuccessStatusCode();
@@ -479,7 +481,8 @@ public sealed class DeviceFlowHttpTests(WebApplicationFactory<Program> factory)
         Assert.Equal(HttpStatusCode.BadRequest, (await client.PostAsJsonAsync("/api/devices/commands/dispatch-bulk",
             new { deviceIds = Enumerable.Repeat(offline, 51), commandType = CommandTypes.GetStatus })).StatusCode);
 
-        using var staff = Client(UserToken(admin, "STAFF"));
+        var staffUser = await SeedUserAsync("STAFF");
+        using var staff = Client(UserToken(staffUser, "STAFF"));
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
         var commandsBefore = await db.DeviceCommands.CountAsync(row => row.DeviceId == offline);
@@ -974,8 +977,10 @@ public sealed class DeviceFlowHttpTests(WebApplicationFactory<Program> factory)
         await new GamingCafe.Api.Repositories.SystemSettingsRepository(db).SetSettingValueAsync("billing.tax_percent", "18");
 
         using var anonymous = factory.CreateClient();
-        using var superAdmin = Client(UserToken(admin, "SUPER_ADMIN"));
-        using var staff = Client(UserToken(admin, "STAFF"));
+        var superAdminUser = await SeedUserAsync("SUPER_ADMIN");
+        var staffUser = await SeedUserAsync("STAFF");
+        using var superAdmin = Client(UserToken(superAdminUser, "SUPER_ADMIN"));
+        using var staff = Client(UserToken(staffUser, "STAFF"));
         using var agentHttp = Client(DeviceToken(deviceId));
 
         // K04 / Task 11: Unauthorized (401) & Forbidden (403) enforcement on API routes
@@ -1075,8 +1080,9 @@ public sealed class DeviceFlowHttpTests(WebApplicationFactory<Program> factory)
     public async Task Task25_FailingCommandEndToEndAcceptance_AgentExecutorJournalToPostgresAndDistinctTerminalStatuses()
     {
         var (deviceId, admin) = await SeedAsync(RegistrationStatuses.Approved);
+        var staffUser = await SeedUserAsync("STAFF");
         using var adminClient = Client(UserToken(admin, "ADMIN"));
-        using var staffClient = Client(UserToken(admin, "STAFF"));
+        using var staffClient = Client(UserToken(staffUser, "STAFF"));
         var journalDir = Directory.CreateTempSubdirectory("gcms-t25-journal-");
         try
         {
@@ -1245,7 +1251,14 @@ public sealed class DeviceFlowHttpTests(WebApplicationFactory<Program> factory)
     private string UserToken(User user, string role = "ADMIN") => Tokens.GenerateUserToken(user, [role], []);
     private string DeviceToken(Guid id) => Tokens.GenerateDeviceToken(new Device { Id = id, DeviceCode = id.ToString("N") }, Thumbprint(id));
 
-    private async Task<(Guid Id, User Admin)> SeedAsync(string status)
+    private async Task<User> SeedUserAsync(string role)
+    {
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+        return await IntegrationTestUser.CreateAsync(db, role);
+    }
+
+    private async Task<(Guid Id, User Admin)> SeedAsync(string status, string adminRole = "ADMIN")
     {
         var id = Guid.NewGuid();
         using var scope = factory.Services.CreateScope();
@@ -1266,6 +1279,7 @@ public sealed class DeviceFlowHttpTests(WebApplicationFactory<Program> factory)
             CredentialStatus = status == RegistrationStatuses.Approved ? CredentialStatuses.Active : CredentialStatuses.Pending
         });
         await db.SaveChangesAsync();
+        await IntegrationTestUser.AttachRoleAsync(db, admin, adminRole);
         return (id, admin);
     }
 }

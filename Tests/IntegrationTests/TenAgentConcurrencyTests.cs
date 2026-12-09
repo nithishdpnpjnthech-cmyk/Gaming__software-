@@ -25,13 +25,12 @@ public class TenAgentConcurrencyTests(WebApplicationFactory<Program> factory)
         using var anonymous = factory.CreateClient();
         var jwt = factory.Services.GetRequiredService<IJwtTokenService>();
 
-        var user = new User { Username = $"tenagent-{Guid.NewGuid():N}", PasswordHash = "test-token-only" };
+        User user;
         using (var scope = factory.Services.CreateScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
             Assert.True(db.Database.IsNpgsql());
-            db.Users.Add(user);
-            await db.SaveChangesAsync(ct);
+            user = await IntegrationTestUser.CreateAsync(db, "ADMIN", ct);
         }
         var adminToken = jwt.GenerateUserToken(user, ["ADMIN"], []);
         admin.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", adminToken);

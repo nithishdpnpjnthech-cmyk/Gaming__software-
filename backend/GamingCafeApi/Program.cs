@@ -176,9 +176,14 @@ builder.Services.AddHostedService<NotificationOutboxDispatcher>();
 
 // SignalR Hardened for Production WSS
 builder.Services.AddSingleton<AgentConnections>();
+builder.Services.AddSingleton<HumanDashboardLifetimeManager>();
+builder.Services.AddSingleton<HubLifetimeManager<AgentHub>>(sp =>
+    sp.GetRequiredService<HumanDashboardLifetimeManager>());
+builder.Services.AddHostedService<HumanConnectionRevalidationService>();
 builder.Services.AddSignalR(options =>
 {
     options.AddFilter<DeviceEnrollmentHubFilter>();
+    options.AddFilter<HumanAccessHubFilter>();
     options.EnableDetailedErrors = builder.Environment.IsDevelopment();
     options.KeepAliveInterval = TimeSpan.FromSeconds(5);
     options.ClientTimeoutInterval = TimeSpan.FromSeconds(15);
@@ -252,7 +257,19 @@ builder.Services.AddAuthentication(options =>
             }
             if (principal == null || (principal.FindFirst("token_type")?.Value != "device" &&
                 !principal.IsInRole("Device")))
+            {
+                var authDb = context.HttpContext.RequestServices.GetRequiredService<GamingCafeDbContext>();
+                var validation = await HumanAuthorization.AuthorizePrincipalAsync(
+                    authDb, principal, context.HttpContext.RequestAborted);
+                if (!validation.Succeeded || validation.Authority == null)
+                {
+                    context.Fail(validation.FailureReason ?? "Human token is no longer valid.");
+                    return;
+                }
+
+                HumanAuthorization.ApplyAuthoritativeClaims(principal!, validation.Authority);
                 return;
+            }
 
             var thumbprint = principal.FindFirst("thumbprint")?.Value;
             if (!principal.IsInRole("Device") || !Guid.TryParse(principal.FindFirst("device_id")?.Value, out var deviceId) ||

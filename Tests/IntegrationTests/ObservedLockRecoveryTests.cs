@@ -41,6 +41,7 @@ public sealed class ObservedLockRecoveryTests : IAsyncLifetime
 {
     private WebApplicationFactory<Program> _factory = null!;
     private User _admin = null!;
+    private User _staff = null!;
     private Device _device = null!;
     private string _thumbprint = null!;
 
@@ -60,6 +61,7 @@ public sealed class ObservedLockRecoveryTests : IAsyncLifetime
         await DatabaseTargetGuard.AssertConnectedDatabaseAsync(db, expected!, target.Host, target.Port, target.Username);
 
         _admin = new User { Username = $"obs-{Guid.NewGuid():N}", PasswordHash = "unused" };
+        _staff = new User { Username = $"obs-staff-{Guid.NewGuid():N}", PasswordHash = "unused" };
         _thumbprint = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
         _device = new Device
         {
@@ -73,8 +75,10 @@ public sealed class ObservedLockRecoveryTests : IAsyncLifetime
             CertificateThumbprint = _thumbprint,
             CredentialStatus = CredentialStatuses.Active
         });
-        db.AddRange(_admin, _device);
+        db.AddRange(_admin, _staff, _device);
         await db.SaveChangesAsync();
+        await IntegrationTestUser.AttachRoleAsync(db, _admin, "ADMIN");
+        await IntegrationTestUser.AttachRoleAsync(db, _staff, "STAFF");
         await scope.ServiceProvider.GetRequiredService<ISystemSettingsRepository>().SetSettingValueAsync("billing.tax_percent", "18");
     }
 
@@ -131,7 +135,7 @@ public sealed class ObservedLockRecoveryTests : IAsyncLifetime
 
         // Admin sees LOCK_PENDING before dispatch
         using var adminHttp = CreateUserClient(_admin, "ADMIN");
-        using var staffHttp = CreateUserClient(_admin, "STAFF");
+        using var staffHttp = CreateUserClient(_staff, "STAFF");
         using var deviceHttp = CreateDeviceClient(_device, _thumbprint);
         using var anonHttp = _factory.CreateClient();
 

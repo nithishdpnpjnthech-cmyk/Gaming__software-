@@ -25,7 +25,7 @@ public sealed class SessionManagerHttpTests(WebApplicationFactory<Program> facto
         using var client = factory.CreateClient();
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
-        var user = await IntegrationTestUser.CreateAsync(db);
+        var user = await IntegrationTestUser.CreateAsync(db, role);
         var device = new Device
         {
             DeviceCode = $"A02-{Guid.NewGuid():N}",
@@ -49,7 +49,7 @@ public sealed class SessionManagerHttpTests(WebApplicationFactory<Program> facto
         {
             using var forbidden = await client.PostAsJsonAsync(sessions + "/start", request);
             Assert.Equal(HttpStatusCode.Forbidden, forbidden.StatusCode);
-            var manager = await IntegrationTestUser.CreateAsync(db);
+            var manager = await IntegrationTestUser.CreateAsync(db, "ADMIN");
             client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer",
                 tokens.GenerateUserToken(manager, ["ADMIN"], []));
         }
@@ -124,8 +124,8 @@ public sealed class SessionManagerHttpTests(WebApplicationFactory<Program> facto
         using var staffClient = factory.CreateClient();
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
-        var admin = await IntegrationTestUser.CreateAsync(db);
-        var staff = await IntegrationTestUser.CreateAsync(db);
+        var admin = await IntegrationTestUser.CreateAsync(db, "ADMIN");
+        var staff = await IntegrationTestUser.CreateAsync(db, "STAFF");
         var device = new Device
         {
             DeviceCode = $"A02-EDGE-{Guid.NewGuid():N}"[..20],

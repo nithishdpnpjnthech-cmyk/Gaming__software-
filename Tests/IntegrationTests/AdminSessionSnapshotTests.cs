@@ -84,6 +84,7 @@ public sealed class AdminSessionSnapshotTests
                 db.Users.Add(admin);
                 db.Devices.AddRange(devices);
                 await db.SaveChangesAsync(ct);
+                await IntegrationTestUser.AttachRoleAsync(db, admin, "ADMIN", ct);
                 await seed.ServiceProvider.GetRequiredService<ISystemSettingsRepository>().SetSettingValueAsync("billing.tax_percent", "18", ct: ct);
             }
 

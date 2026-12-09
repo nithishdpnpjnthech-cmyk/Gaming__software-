@@ -41,6 +41,7 @@ public class AgentHub : Hub, IAgentHubServer
     private readonly DeviceConnectionTracker _connections;
     private readonly GamingCafeDbContext? _db;
     private readonly IGamingSessionService? _sessions;
+    private readonly HumanDashboardLifetimeManager? _humanLifetime;
 
     public AgentHub(
         IDeviceRepository deviceRepo,
@@ -51,7 +52,8 @@ public class AgentHub : Hub, IAgentHubServer
         DeviceConnectionTracker? connections = null,
         AgentConnections? agentConnections = null,
         GamingCafeDbContext? db = null,
-        IGamingSessionService? sessions = null)
+        IGamingSessionService? sessions = null,
+        HumanDashboardLifetimeManager? humanLifetime = null)
     {
         _deviceRepo = deviceRepo;
         _commandRepo = commandRepo;
@@ -62,6 +64,7 @@ public class AgentHub : Hub, IAgentHubServer
         _agentConnections = agentConnections ?? new AgentConnections();
         _db = db;
         _sessions = sessions;
+        _humanLifetime = humanLifetime;
     }
 
     public override async Task OnConnectedAsync()
@@ -207,10 +210,35 @@ public class AgentHub : Hub, IAgentHubServer
                 timestamp = DateTime.UtcNow
             });
         }
-        else if (user?.IsInRole("SUPER_ADMIN") == true || user?.IsInRole("ADMIN") == true ||
-                 user?.IsInRole("STAFF") == true)
+        else if (_db != null && HumanAuthorization.IsHumanPrincipal(user))
         {
-            // Admin connection
+            var validation = await HumanAuthorization.AuthorizePrincipalAsync(_db, user, Context.ConnectionAborted);
+            if (!validation.Succeeded || validation.Authority == null ||
+                !HumanAuthorization.HasDashboardRole(validation.Authority.Roles))
+            {
+                _humanLifetime?.Unregister(Context.ConnectionId);
+                Context.Abort();
+                return;
+            }
+
+            if (user != null)
+                HumanAuthorization.ApplyAuthoritativeClaims(user, validation.Authority);
+
+            await Groups.AddToGroupAsync(Context.ConnectionId, HumanDashboardLifetimeManager.DashboardGroupName);
+            if (_sessions is not null)
+            {
+                var ct = Context.ConnectionAborted;
+                var active = await _sessions.GetActiveSessionsAsync(ct);
+                await Clients.Caller.SendAsync(ActiveSessionsUpdated, active, ct);
+            }
+            AdminConnections.TryAdd(Context.ConnectionId, 0);
+            _logger.LogInformation("Admin user {User} joined AdminDashboard group.", Context.User?.Identity?.Name);
+        }
+        else if (_db == null &&
+                 (user?.IsInRole("SUPER_ADMIN") == true || user?.IsInRole("ADMIN") == true ||
+                  user?.IsInRole("STAFF") == true))
+        {
+            // Unit-test path without a backing DbContext.
             await Groups.AddToGroupAsync(Context.ConnectionId, "AdminDashboard");
             if (_sessions is not null)
             {
@@ -233,6 +261,7 @@ public class AgentHub : Hub, IAgentHubServer
     public override async Task OnDisconnectedAsync(Exception? exception)
     {
         AdminConnections.TryRemove(Context.ConnectionId, out _);
+        _humanLifetime?.Unregister(Context.ConnectionId);
         _agentConnections.Remove(Context.ConnectionId);
         var registered = _connections.Remove(Context.ConnectionId, out var trackedDeviceId);
         var user = Context.User;

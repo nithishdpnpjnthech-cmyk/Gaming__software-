@@ -561,7 +561,7 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
 
         try
         {
-            var adminUser = new User { Id = Guid.NewGuid(), Username = "maintenance-test" };
+            var adminUser = await IntegrationTestUser.CreateAsync(db, "ADMIN", timeout.Token);
             await using var admin = Connect(jwt.GenerateUserToken(adminUser, ["ADMIN"], []));
             await using var agent = Connect(jwt.GenerateDeviceToken(device, thumbprint));
             await admin.StartAsync(timeout.Token);
@@ -982,13 +982,14 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
     {
         using var client = _factory.CreateClient();
         using var scope = _factory.Services.CreateScope();
-        var jwt = scope.ServiceProvider.GetRequiredService<IJwtTokenService>();
         var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
-        var admin = await IntegrationTestUser.CreateAsync(db);
+        var jwt = scope.ServiceProvider.GetRequiredService<IJwtTokenService>();
+        var admin = await IntegrationTestUser.CreateAsync(db, "SUPER_ADMIN");
+        var staff = await IntegrationTestUser.CreateAsync(db, "STAFF");
         var request = new SaveCustomerRequest($"Customer {Guid.NewGuid():N}", "+91 9876543210", "customer@example.test");
 
         (await client.GetAsync("/api/customers")).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
-        client.DefaultRequestHeaders.Authorization = new("Bearer", jwt.GenerateUserToken(admin, ["STAFF"], []));
+        client.DefaultRequestHeaders.Authorization = new("Bearer", jwt.GenerateUserToken(staff, ["STAFF"], []));
         (await client.PostAsJsonAsync("/api/customers", request)).StatusCode.Should().Be(HttpStatusCode.Forbidden);
 
         client.DefaultRequestHeaders.Authorization = new("Bearer", jwt.GenerateUserToken(admin, ["SUPER_ADMIN"], []));
@@ -998,7 +999,7 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
 
         var updated = await client.PutAsJsonAsync($"/api/customers/{customer.Id}", request with { IsActive = false });
         updated.StatusCode.Should().Be(HttpStatusCode.OK);
-        client.DefaultRequestHeaders.Authorization = new("Bearer", jwt.GenerateUserToken(admin, ["STAFF"], []));
+        client.DefaultRequestHeaders.Authorization = new("Bearer", jwt.GenerateUserToken(staff, ["STAFF"], []));
         var matches = await client.GetFromJsonAsync<List<CustomerDto>>($"/api/customers?search={Uri.EscapeDataString(customer.CustomerCode)}");
         matches.Should().ContainSingle(c => c.Id == customer.Id && !c.IsActive);
         var sessions = await client.GetFromJsonAsync<List<CustomerSessionDto>>($"/api/customers/{customer.Id}/sessions");

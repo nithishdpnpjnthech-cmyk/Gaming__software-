@@ -55,6 +55,13 @@ public sealed class StationMigrationTests : IAsyncLifetime
         foreach (var operation in new K01LayoutsAndTelemetry().UpOperations.OfType<SqlOperation>())
             await ExecuteAsync(_db, operation.Sql);
         await ExecuteAsync(_db, PostgreSqlMigrationSql.Load("GamingCafe.Api.Database.Migrations.16_auth_refresh_and_branch_scope.sql"));
+        await ExecuteAsync(_db, """
+            ALTER TABLE users ADD COLUMN IF NOT EXISTS security_revision bigint NOT NULL DEFAULT 1;
+            INSERT INTO roles (id, code, name, is_system_role)
+            VALUES (gen_random_uuid(), 'ADMIN', 'ADMIN', true),
+                   (gen_random_uuid(), 'STAFF', 'STAFF', true)
+            ON CONFLICT (code) DO NOTHING;
+            """);
     }
 
     public async Task DisposeAsync()
@@ -156,6 +163,7 @@ public sealed class StationMigrationTests : IAsyncLifetime
         var pending = Guid.NewGuid();
         await ExecuteAsync(_db, $"""
             INSERT INTO users (id, username, password_hash) VALUES ('{Admin}', 'enrollment-test-admin', 'unused');
+            INSERT INTO user_roles (user_id, role_id) SELECT '{Admin}', id FROM roles WHERE code = 'ADMIN';
             INSERT INTO devices (id, device_code, display_name, registration_status)
             VALUES ('{pending}', 'PENDING-REVIEW', 'Pending review', 'PENDING');
             INSERT INTO device_credentials
@@ -210,6 +218,7 @@ public sealed class StationMigrationTests : IAsyncLifetime
         var pending = Guid.NewGuid();
         await ExecuteAsync(_db, $"""
             INSERT INTO users (id, username, password_hash) VALUES ('{Admin}', 'atomic-review-admin', 'unused');
+            INSERT INTO user_roles (user_id, role_id) SELECT '{Admin}', id FROM roles WHERE code = 'ADMIN';
             INSERT INTO devices (id, device_code, display_name, registration_status)
             VALUES ('{pending}', 'ATOMIC-REVIEW', 'Atomic review', 'PENDING');
             INSERT INTO device_credentials (device_id, certificate_thumbprint, credential_status)
@@ -269,6 +278,7 @@ public sealed class StationMigrationTests : IAsyncLifetime
         await ApplyAsync("07_stations.sql");
         await ExecuteAsync(_db, $"""
             INSERT INTO users (id, username, password_hash) VALUES ('{Admin}', 'station-test-admin', 'unused');
+            INSERT INTO user_roles (user_id, role_id) SELECT '{Admin}', id FROM roles WHERE code = 'ADMIN';
             INSERT INTO system_settings (setting_key, setting_value) VALUES ('billing.tax_percent', '18');
             """);
         using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(host =>
@@ -351,8 +361,14 @@ public sealed class StationMigrationTests : IAsyncLifetime
             SELECT count(*) FROM gaming_sessions WHERE station_id = '{spareStationId}' AND device_id = '{newlyApproved}'
             """));
 
+        var staffId = Guid.NewGuid();
+        await ExecuteAsync(_db, $"""
+            INSERT INTO users (id, username, password_hash) VALUES ('{staffId}', 'station-test-staff', 'unused');
+            INSERT INTO user_roles (user_id, role_id) SELECT '{staffId}', id FROM roles WHERE code = 'STAFF';
+            """);
+        var staffUser = new User { Id = staffId, Username = "station-test-staff" };
         client.DefaultRequestHeaders.Authorization =
-            new AuthenticationHeaderValue("Bearer", tokens.GenerateUserToken(user, ["STAFF"], []));
+            new AuthenticationHeaderValue("Bearer", tokens.GenerateUserToken(staffUser, ["STAFF"], []));
         using var list = await client.GetAsync("/api/stations");
         Assert.Equal(HttpStatusCode.OK, list.StatusCode);
         using var deniedReview = await client.PatchAsJsonAsync($"/api/stations/{Idle}/type", new { stationType = "XBOX" });
