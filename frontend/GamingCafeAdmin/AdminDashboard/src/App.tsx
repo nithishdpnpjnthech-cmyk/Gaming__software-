@@ -493,7 +493,9 @@ function Dashboard() {
             {modules.map(({ Screen, ...module }) => (
               <Route
                 key={module.path}
-                path={module.path}
+                // One route for the floor and a selected station, so opening a
+                // station keeps the page (and keyboard focus) instead of remounting it.
+                path={module.path === "/floor" ? "/floor/:stationId?" : module.path}
                 element={
                   permitted({ ...module, Screen }) ? (
                     unavailableDemoPaths.has(module.path) ? (
@@ -511,7 +513,6 @@ function Dashboard() {
             <Route path="/dashboard" element={<Overview data={data} />} />
             <Route path="/login" element={<Navigate to="/" replace />} />
             <Route path="/members/:id" element={<Navigate to="/customers" replace />} />
-            <Route path="/floor/:stationId" element={<Floor data={data} />} />
             <Route path="*" element={<EmptyState title="Page not found" detail="Choose a page from the navigation." />} />
           </>
         ) : (

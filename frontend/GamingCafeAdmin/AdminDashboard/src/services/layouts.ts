@@ -1,8 +1,29 @@
 import { apiClient } from "../../../src/services/api";
 import type { FloorZone } from "../../../shared-ui/src/floor";
 
+type HttpFailure = { isAxiosError?: boolean; response?: { status?: number; data?: unknown } };
+
+/**
+ * Explains why the server rejected a layout write. 409 responses carry a
+ * specific reason (stale revision, duplicate name, overlap, PC already mapped).
+ */
+export function layoutSaveError(error: unknown): { message: string; conflict: boolean } {
+  const response = (error as HttpFailure | null)?.response;
+  const status = response?.status;
+  const data = response?.data as { message?: unknown } | undefined;
+  const serverMessage = typeof data?.message === "string" && data.message.trim() ? data.message.trim() : "";
+  if (status === 409) return {
+    conflict: true,
+    message: `${serverMessage || "The layout changed on the server."} The latest saved layout has been reloaded; review it before retrying.`,
+  };
+  if (status === 401 || status === 403) return { conflict: false, message: "You are not allowed to change the floor layout. Nothing was saved." };
+  if (status === 404) return { conflict: true, message: "This layout or station no longer exists on the server. The latest saved layout has been reloaded." };
+  if (status === 400) return { conflict: false, message: "The server rejected these values. Check the name, position and size, then retry." };
+  return { conflict: false, message: "The server could not save this change. Nothing was saved; check the connection and retry." };
+}
+
 export type LayoutSummary = { id: string; name: string; revision: number };
-export type LayoutStation = { id: string; name: string; x: number; y: number; width: number; height: number; deviceId: string | null };
+export type LayoutStation = { id: string; name: string; x: number; y: number; width: number; height: number; deviceId: string | null; deviceCode?: string | null };
 export type LayoutDetails = LayoutSummary & { stations: LayoutStation[] };
 export type AvailableDevice = { id: string; displayName: string; deviceCode: string; isOnline: boolean };
 export type StationWrite = { name: string; x: number; y: number; width: number; height: number; revision: number };

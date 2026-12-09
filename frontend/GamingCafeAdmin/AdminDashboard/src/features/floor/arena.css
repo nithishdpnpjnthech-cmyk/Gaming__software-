@@ -3,6 +3,8 @@
 }
 .arena-page {
   gap: 18px;
+  /* Room to scroll the station panel's last button clear of the floating + button. */
+  padding-bottom: 72px;
 }
 .arena-page .heading {
   margin: 0;

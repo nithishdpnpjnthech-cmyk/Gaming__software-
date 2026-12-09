@@ -111,18 +111,31 @@ td {
   .data-table tbody {
     display: block;
   }
-  .data-table thead {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    clip-path: inset(50%);
-    overflow: hidden;
+  /* In card mode the column headers become a wrapping row of sort chips, so sorting
+     stays reachable by touch and keyboard without widening the page. */
+  .data-table thead,
+  .data-table thead tr {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
   }
-  .data-table thead:focus-within {
-    position: static;
-    width: auto;
-    height: auto;
-    clip-path: none;
+  .data-table thead {
+    margin-bottom: 8px;
+  }
+  .data-table thead th {
+    display: block;
+    padding: 0;
+    border: 0;
+  }
+  .data-table thead th button {
+    min-height: 32px;
+    padding: 4px 10px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    font-size: 0.78rem;
+  }
+  .data-table thead th:not(:has(button)) {
+    display: none;
   }
   .data-table tbody {
     display: grid;

@@ -54,7 +54,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const logout = () => {
     localStorage.removeItem('gcms_token');
     localStorage.removeItem('gcms_user');
-    void stopSignalR().catch(error => console.error('Failed to stop the live connection:', error));
+    // Signing out must not fail or log details because the live connection was already gone.
+    void stopSignalR().catch(() => undefined);
     setToken(null);
     setUser(null);
   };

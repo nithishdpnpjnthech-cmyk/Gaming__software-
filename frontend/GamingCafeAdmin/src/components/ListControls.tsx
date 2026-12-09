@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { ChevronLeft, ChevronRight, Search } from 'lucide-react';
 
 /** A dropdown filter: `get` reads the value to match; options come from the rows. */
@@ -51,9 +51,9 @@ export function useList<T>(rows: T[], options: ListOptions<T>) {
   };
 }
 
-type List = ReturnType<typeof useList<any>>;
+type List<T> = ReturnType<typeof useList<T>>;
 
-export const ListToolbar: React.FC<{ list: List; placeholder: string }> = ({ list, placeholder }) => (
+export const ListToolbar = <T,>({ list, placeholder }: { list: List<T>; placeholder: string }) => (
   <div className="flex flex-wrap items-center gap-3">
     <label className="relative flex-1 min-w-[220px]">
       <span className="sr-only">Search</span>
@@ -85,7 +85,7 @@ export const ListToolbar: React.FC<{ list: List; placeholder: string }> = ({ lis
   </div>
 );
 
-export const ListPager: React.FC<{ list: List }> = ({ list }) =>
+export const ListPager = <T,>({ list }: { list: List<T> }) =>
   list.pageCount > 1 ? (
     <nav className="flex items-center justify-between text-xs text-slate-400" aria-label="Pagination">
       <button
