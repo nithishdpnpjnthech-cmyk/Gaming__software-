@@ -1,4 +1,6 @@
 import React, { useEffect, useState } from 'react';
+import { ModalFrame } from '../components/ModalFrame';
+import { readApiError, apiMessage } from '../services/api-error';
 import { apiClient } from '../services/api';
 import { readApiError } from '../services/api-error';
 import { useAuth } from '../contexts/AuthContext';
@@ -25,17 +27,14 @@ export const UsersPage: React.FC = () => {
   const isSuperAdmin = currentUser?.roles?.includes('SUPER_ADMIN') ?? false;
   const canManageUsers = isSuperAdmin || (currentUser?.roles?.includes('ADMIN') ?? false);
   const [users, setUsers] = useState<User[]>([]);
-  const [totalUsers, setTotalUsers] = useState<number | null>(null);
-  const [searchQuery, setSearchQuery] = useState('');
-  const [roleFilter, setRoleFilter] = useState('');
-  const [statusFilter, setStatusFilter] = useState<'ALL' | 'ACTIVE' | 'INACTIVE'>('ALL');
-  const [sortOption, setSortOption] = useState<'username:asc' | 'username:desc' | 'created:desc' | 'email:asc'>('username:asc');
-  const [offset, setOffset] = useState(0);
-  const [pageSize, setPageSize] = useState(25);
-  const [loading, setLoading] = useState(true);
-  const [saving, setSaving] = useState(false);
   const [loadError, setLoadError] = useState('');
-  const [feedback, setFeedback] = useState('');
+  const list = useList(users, {
+    text: u => [u.username, u.email, ...(u.roles ?? [])],
+    filters: [
+      { label: 'Role', get: u => u.roles?.join(', ') || 'STAFF' },
+      { label: 'Status', get: u => (u.isActive ? 'ACTIVE' : 'DEACTIVATED') },
+    ],
+  });
   const [showAddModal, setShowAddModal] = useState(false);
   const [newUsername, setNewUsername] = useState('');
   const [newEmail, setNewEmail] = useState('');
@@ -52,29 +51,11 @@ export const UsersPage: React.FC = () => {
     setLoading(true);
     setLoadError('');
     try {
-      const [sortBy, sortDir] = sortOption.split(':');
-      const params: Record<string, string | number | boolean> = {
-        offset,
-        limit: pageSize,
-      };
-      if (searchQuery.trim()) params.search = searchQuery.trim();
-      if (roleFilter) params.role = roleFilter;
-      if (statusFilter !== 'ALL') params.isActive = statusFilter === 'ACTIVE';
-      if (sortOption !== 'username:asc') {
-        params.sortBy = sortBy;
-        params.sortDir = sortDir;
-      }
-      const res = await apiClient.get<User[]>('/users', { params, signal });
-      setUsers(Array.isArray(res.data) ? res.data : []);
-      setTotalUsers(readTotalCountHeader(res.headers));
+      const res = await apiClient.get<User[]>('/users');
+      setLoadError('');
+      setUsers(res.data);
     } catch (err) {
-      if (!signal?.aborted) {
-        setLoadError(readApiError(err).message || 'Could not load staff users.');
-      }
-    } finally {
-      if (!signal?.aborted) {
-        setLoading(false);
-      }
+      setLoadError(`Users could not be loaded. ${readApiError(err).message.replace(/\.$/, "")}.`);
     }
   };
 
@@ -118,13 +99,9 @@ export const UsersPage: React.FC = () => {
       setNewUsername('');
       setNewEmail('');
       setNewPassword('');
-      setNewRole('STAFF');
-      setFeedback(`User ${username} created.`);
-      await fetchUsers();
+      fetchUsers();
     } catch (err) {
-      setError(readApiError(err).message || 'Failed to create user');
-    } finally {
-      setSaving(false);
+      setError(apiMessage(err, 'Failed to create user'));
     }
   };
 
@@ -160,29 +137,17 @@ export const UsersPage: React.FC = () => {
       setFeedback(`Updated ${updatedUsername}.`);
       await fetchUsers();
     } catch (err) {
-      setEditError(readApiError(err).message || 'Failed to update user.');
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const handleToggleActive = async (target: User) => {
-    setLoadError('');
-    setFeedback('');
-    setSaving(true);
-    try {
-      await apiClient.put(`/users/${target.id}/status`, !target.isActive);
-      setFeedback(`${target.username} ${!target.isActive ? 'activated' : 'deactivated'}.`);
-      await fetchUsers();
-    } catch (err) {
-      setLoadError(readApiError(err).message || 'Could not update account status.');
-    } finally {
-      setSaving(false);
+      setLoadError(`The user's status was not changed. ${readApiError(err).message.replace(/\.$/, "")}.`);
     }
   };
 
   return (
     <div className="space-y-6">
+      {loadError && (
+        <div role="alert" className="rounded-xl border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm text-red-200">
+          {loadError}
+        </div>
+      )}
       <div className="flex items-center justify-between">
         <div>
           <h1 className="text-2xl font-bold text-white tracking-tight">Staff &amp; Admin User Management</h1>
@@ -277,10 +242,22 @@ export const UsersPage: React.FC = () => {
         </span>
       </div>
 
-      {loading ? <p role="status" className="text-xs text-slate-400">Loading staff accounts…</p> : (
-        <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden">
-          <table className="w-full text-left text-xs">
-            <thead className="bg-slate-950/50 text-slate-400 border-b border-slate-800 uppercase font-semibold">
+      <ListToolbar list={list} placeholder="Search username, email or role" />
+
+      <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-x-auto">
+        <table className="w-full text-left text-xs">
+          <thead className="bg-slate-950/50 text-slate-400 border-b border-slate-800 uppercase font-semibold">
+            <tr>
+              <th className="px-5 py-3.5">Username</th>
+              <th className="px-5 py-3.5">Email</th>
+              <th className="px-5 py-3.5">Role</th>
+              <th className="px-5 py-3.5">Status</th>
+              <th className="px-5 py-3.5">Created At</th>
+              <th className="px-5 py-3.5 text-right">Actions</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-slate-800/60 text-slate-300">
+            {list.rows.length === 0 && (
               <tr>
                 <th className="px-5 py-3.5">Username</th>
                 <th className="px-5 py-3.5">Email</th>
@@ -373,15 +350,13 @@ export const UsersPage: React.FC = () => {
 
       {/* Add User Modal */}
       {showAddModal && (
-        <div className="fixed inset-0 bg-slate-950/80 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-md w-full p-6 space-y-4 shadow-2xl">
-            <h3 className="text-base font-bold text-white">Create Staff / Admin User</h3>
+        <ModalFrame titleId="add-user-title" onClose={() => setShowAddModal(false)} className="bg-slate-900 border border-slate-800 rounded-2xl max-w-md w-full p-6 space-y-4 shadow-2xl">
+            <h3 className="text-base font-bold text-white" id="add-user-title">Create New Admin User</h3>
             {error && <div role="alert" className="p-3 bg-rose-500/10 text-rose-400 text-xs rounded">{error}</div>}
             <form onSubmit={handleCreateUser} className="space-y-4 text-xs">
               <div>
-                <label className="block text-slate-400 mb-1">Username</label>
-                <input
-                  aria-label="New username"
+                <label className="block text-slate-400 mb-1" htmlFor="add-user-title-field-1">Username</label>
+                <input id="add-user-title-field-1"
                   type="text"
                   required
                   value={newUsername}
@@ -390,9 +365,8 @@ export const UsersPage: React.FC = () => {
                 />
               </div>
               <div>
-                <label className="block text-slate-400 mb-1">Email</label>
-                <input
-                  aria-label="New email"
+                <label className="block text-slate-400 mb-1" htmlFor="add-user-title-field-2">Email</label>
+                <input id="add-user-title-field-2"
                   type="email"
                   value={newEmail}
                   onChange={(e) => setNewEmail(e.target.value)}
@@ -400,9 +374,8 @@ export const UsersPage: React.FC = () => {
                 />
               </div>
               <div>
-                <label className="block text-slate-400 mb-1">Password</label>
-                <input
-                  aria-label="New password"
+                <label className="block text-slate-400 mb-1" htmlFor="add-user-title-field-3">Password</label>
+                <input id="add-user-title-field-3"
                   type="password"
                   required
                   value={newPassword}
@@ -411,9 +384,8 @@ export const UsersPage: React.FC = () => {
                 />
               </div>
               <div>
-                <label className="block text-slate-400 mb-1">Role</label>
-                <select
-                  aria-label="New user role"
+                <label className="block text-slate-400 mb-1" htmlFor="add-user-title-field-4">Role</label>
+                <select id="add-user-title-field-4"
                   value={newRole}
                   onChange={(e) => setNewRole(e.target.value)}
                   className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded text-white"
@@ -489,8 +461,7 @@ export const UsersPage: React.FC = () => {
                 </button>
               </div>
             </form>
-          </div>
-        </div>
+        </ModalFrame>
       )}
     </div>
   );

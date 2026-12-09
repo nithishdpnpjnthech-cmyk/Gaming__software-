@@ -1,6 +1,6 @@
 import { hasLiveSessionTime } from "../../../services/sessions";
 import { hourly, usage, minute } from "../../../services/session-billing";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
 import { Activity, CalendarDays, Wifi, WifiLow, WifiOff, X } from "lucide-react";
 import {
@@ -146,7 +146,7 @@ function Duration({
   onChange: (n: number) => void;
 }) {
   return (
-    <div className="row arena-chips" aria-label="Session duration">
+    <div className="row arena-chips" role="group" aria-label="Session duration">
       {durations.map((d) => (
         <button
           type="button"
@@ -228,7 +228,7 @@ function Available({
                     setQuery("");
                   }}
                 >
-                  {m.name} · {m.id}
+                  {m.phone ? `${m.name} · ${m.phone}` : m.name}
                 </button>
               ))}
             {query && !matches.length && <small>No matching members.</small>}
@@ -238,7 +238,7 @@ function Available({
               </small>
             )}
           </div>
-          <div className="row arena-chips" aria-label="Billing mode">
+          <div className="row arena-chips" role="group" aria-label="Billing mode">
             {(["Prepaid", "Postpaid"] as const).map((value) => (
               <button
                 className="secondary"
@@ -395,11 +395,38 @@ function Live({ item, props }: { item: ArenaStation; props: Props }) {
 export function ArenaDetails(props: Props) {
   const { selected, data, stations, now } = props;
   const item = selected[0];
+  const panel = useRef<HTMLElement>(null);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const itemId = item?.id;
+  const shown = useRef(itemId);
+  // Keyboard users land in the panel when a station opens (on phones it is a
+  // bottom sheet after every station in the tab order), and go back to the
+  // station button that opened it when it closes.
+  useEffect(() => {
+    const previous = shown.current;
+    shown.current = itemId;
+    if (previous === itemId) return;
+    if (itemId) {
+      heading.current?.focus();
+      return;
+    }
+    const lost = document.activeElement === document.body || !document.activeElement?.isConnected || panel.current?.contains(document.activeElement);
+    if (previous && lost) {
+      document.querySelector<HTMLElement>(`[data-station-opener="${CSS.escape(previous)}"], [data-arena-station="${CSS.escape(previous)}"]`)?.focus();
+    }
+  }, [itemId]);
   return (
     <aside
+      ref={panel}
       className="arena-inspector"
       data-selected={!!item}
       aria-label="Station details"
+      onKeyDown={(event) => {
+        if (event.key === "Escape" && item && !event.defaultPrevented) {
+          event.preventDefault();
+          props.onClose();
+        }
+      }}
     >
       <motion.div
         key={selected.map((s) => s.id).join() || "summary"}
@@ -426,7 +453,7 @@ export function ArenaDetails(props: Props) {
           <Summary data={data} stations={stations} now={now} />
         ) : selected.length > 1 ? (
           <>
-            <h2>Group checkout</h2>
+            <h2 ref={heading} tabIndex={-1}>Group checkout</h2>
             <div className="row arena-chips">
               {selected.map((s) => (
                 <button
@@ -464,7 +491,7 @@ export function ArenaDetails(props: Props) {
                 <StationIcon station={item} size={28} />
               </span>
               <div>
-                <h2>{stationLabel(item)}</h2>
+                <h2 ref={heading} tabIndex={-1}>{stationLabel(item)}</h2>
                 <span className="muted">Windows PC</span>
               </div>
             </div>
@@ -538,10 +565,15 @@ export function ArenaDetails(props: Props) {
                     : "This station is currently offline."}
                 </p>
                 <small>{item.notes ?? "No staff notes recorded."}</small>
+                {item.status === "Offline" && (
+                  <small id={"offline-reason-" + item.id}>
+                    An offline PC can't be marked available by hand.
+                  </small>
+                )}
                 <button
                   className="primary"
                   disabled={props.busy || item.status === "Offline"}
-                  title={item.status === "Offline" ? "Offline devices cannot be marked available manually." : undefined}
+                  aria-describedby={item.status === "Offline" ? "offline-reason-" + item.id : undefined}
                   onClick={props.onStatus}
                 >
                   Mark as available

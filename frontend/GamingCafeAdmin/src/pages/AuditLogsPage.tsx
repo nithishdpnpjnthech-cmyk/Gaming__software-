@@ -41,8 +41,9 @@ export const AuditLogsPage: React.FC = () => {
         toUtc: toDate ? `${toDate}T23:59:59Z` : undefined,
       });
       setLogs(res);
-    } catch (err) {
-      setErrorMessage(readApiError(err).message || 'Unable to load audit logs.');
+      setLoadError(false);
+    } catch {
+      setLoadError(true);
     } finally {
       setIsLoading(false);
     }
@@ -150,7 +151,7 @@ export const AuditLogsPage: React.FC = () => {
 
       <ListToolbar list={list} placeholder="Quick filter within current page" />
 
-      <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden shadow-sm">
+      <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-x-auto shadow-sm">
         <table className="w-full text-left text-xs">
           <thead className="bg-slate-950/50 text-slate-400 border-b border-slate-800 uppercase font-semibold">
             <tr>

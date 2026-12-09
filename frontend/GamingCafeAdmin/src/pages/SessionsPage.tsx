@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { ModalFrame } from '../components/ModalFrame';
 import { useLocation } from 'react-router-dom';
 import { useIsFetching, useMutation, useMutationState, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useAuth } from '../contexts/AuthContext';
@@ -698,9 +699,8 @@ export const SessionsPage: React.FC = () => {
 
       {/* Start Session Modal */}
       {isStartModalOpen && canStartOrReview && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-lg w-full p-6 shadow-2xl">
-            <h2 className="text-xl font-bold text-white mb-1 flex items-center gap-2">
+        <ModalFrame titleId="start-session-title" onClose={() => setIsStartModalOpen(false)} className="bg-slate-900 border border-slate-800 rounded-2xl max-w-lg w-full p-6 shadow-2xl">
+            <h2 className="text-xl font-bold text-white mb-1 flex items-center gap-2" id="start-session-title">
               <Play className="w-5 h-5 text-indigo-400" /> Start Gaming Session
             </h2>
             <p className="text-sm text-slate-400 mb-5">
@@ -759,9 +759,9 @@ export const SessionsPage: React.FC = () => {
               )}
 
               {!customer && <div>
-                <label className="block text-xs font-bold text-slate-300 mb-1">Customer Name *</label>
-                <input
-                  type="text"
+                <label className="block text-xs font-bold text-slate-300 mb-1" htmlFor="start-session-title-field-1">Customer Name *</label>
+                <input id="start-session-title-field-1" 
+                  type="text" 
                   required
                   value={customerName}
                   onChange={e => setCustomerName(e.target.value)}
@@ -771,9 +771,9 @@ export const SessionsPage: React.FC = () => {
               </div>}
 
               {!customer && <div>
-                <label className="block text-xs font-bold text-slate-300 mb-1">Customer Phone (Optional)</label>
-                <input
-                  type="text"
+                <label className="block text-xs font-bold text-slate-300 mb-1" htmlFor="start-session-title-field-2">Customer Phone (Optional)</label>
+                <input id="start-session-title-field-2" 
+                  type="text" 
                   value={customerPhone}
                   onChange={e => setCustomerPhone(e.target.value)}
                   placeholder="e.g. +91 9876543210"
@@ -789,8 +789,8 @@ export const SessionsPage: React.FC = () => {
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-bold text-slate-300 mb-1">Pricing Scheme</label>
-                  <select
+                  <label className="block text-xs font-bold text-slate-300 mb-1" htmlFor="start-session-title-field-3">Pricing Scheme</label>
+                  <select id="start-session-title-field-3" 
                     value={pricingType}
                     onChange={e => setPricingType(e.target.value as 'HOURLY' | 'PACKAGE')}
                     className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-white text-sm focus:outline-none focus:border-indigo-500"
@@ -802,8 +802,8 @@ export const SessionsPage: React.FC = () => {
 
                 {pricingType === 'PACKAGE' ? (
                   <div>
-                    <label className="block text-xs font-bold text-slate-300 mb-1">Select Package</label>
-                    <select
+                    <label className="block text-xs font-bold text-slate-300 mb-1" htmlFor="start-session-title-field-4">Select Package</label>
+                    <select id="start-session-title-field-4" 
                       value={selectedPackageId}
                       onChange={e => setSelectedPackageId(e.target.value)}
                       className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-white text-sm focus:outline-none focus:border-indigo-500"
@@ -816,8 +816,8 @@ export const SessionsPage: React.FC = () => {
                   </div>
                 ) : (
                   <div>
-                    <label className="block text-xs font-bold text-slate-300 mb-1">Duration (Minutes)</label>
-                    <input
+                    <label className="block text-xs font-bold text-slate-300 mb-1" htmlFor="start-session-title-field-5">Duration (Minutes)</label>
+                    <input id="start-session-title-field-5" 
                       type="number"
                       min="1"
                       max="720"
@@ -869,8 +869,8 @@ export const SessionsPage: React.FC = () => {
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-bold text-slate-300 mb-1">Discount (₹)</label>
-                  <input
+                  <label className="block text-xs font-bold text-slate-300 mb-1" htmlFor="start-session-title-field-6">Discount (₹)</label>
+                  <input id="start-session-title-field-6" 
                     type="number"
                     min="0"
                     value={discountAmount}
@@ -967,15 +967,13 @@ export const SessionsPage: React.FC = () => {
                 </button>
               </div>
             </form>
-          </div>
-        </div>
+        </ModalFrame>
       )}
 
       {/* Manual Extend Modal */}
       {isExtendModalOpen && extendSessionTarget && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-sm w-full p-6 shadow-2xl">
-            <h2 className="text-xl font-bold text-white mb-2 flex items-center gap-2">
+        <ModalFrame titleId="extend-session-title" onClose={() => setIsExtendModalOpen(false)} className="bg-slate-900 border border-slate-800 rounded-2xl max-w-sm w-full p-6 shadow-2xl">
+            <h2 className="text-xl font-bold text-white mb-2 flex items-center gap-2" id="extend-session-title">
               <PlusCircle className="w-5 h-5 text-indigo-400" /> Extend Session
             </h2>
             <p className="text-sm text-slate-400 mb-4">
@@ -985,8 +983,8 @@ export const SessionsPage: React.FC = () => {
             <form onSubmit={handleManualExtend} className="space-y-4">
               {actionError && <p role="alert">{actionError}</p>}
               <div>
-                <label className="block text-xs font-bold text-slate-300 mb-1">Additional Minutes</label>
-                <select
+                <label className="block text-xs font-bold text-slate-300 mb-1" htmlFor="extend-session-title-field-1">Additional Minutes</label>
+                <select id="extend-session-title-field-1" 
                   value={extendMinutes}
                   onChange={e => setExtendMinutes(Number(e.target.value))}
                   className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-white text-sm focus:outline-none focus:border-indigo-500"
@@ -1022,8 +1020,7 @@ export const SessionsPage: React.FC = () => {
                 </button>
               </div>
             </form>
-          </div>
-        </div>
+        </ModalFrame>
       )}
 
       {/* Session Invoice & Cash Settlement Modal */}

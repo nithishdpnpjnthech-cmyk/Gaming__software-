@@ -201,6 +201,7 @@ input::placeholder {
 }
 .field {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 6px;
   font-size: 0.9rem;
   font-weight: 600;
@@ -395,8 +396,21 @@ kbd {
   border-radius: 16px;
   padding: 22px;
   display: grid;
+  /* One column that never grows past the dialog: a long <option> must not widen the form. */
+  grid-template-columns: minmax(0, 1fr);
   gap: 16px;
   box-shadow: 0 20px 80px #0006;
+}
+.dialog :is(form, .field, .row) {
+  min-width: 0;
+}
+.dialog :is(input, select, textarea) {
+  min-width: 0;
+  width: 100%;
+}
+.dialog input[type="checkbox"],
+.dialog input[type="radio"] {
+  width: auto;
 }
 .drawer {
   left: auto;

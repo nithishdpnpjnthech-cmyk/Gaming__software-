@@ -57,7 +57,7 @@ describe('SettingsPage tax settings', () => {
   });
 
   it('shows the server message when saving fails', async () => {
-    (apiClient.put as any).mockRejectedValue({ response: { data: { message: 'billing.tax_percent must have at most 2 decimal places.' } } });
+    (apiClient.put as any).mockRejectedValue({ isAxiosError: true, response: { data: { message: 'billing.tax_percent must have at most 2 decimal places.' } } });
     render(<SettingsPage />);
     fireEvent.change(await screen.findByLabelText('Tax percentage'), { target: { value: '5' } });
     fireEvent.change(screen.getByLabelText('How tax is applied'), { target: { value: 'INCLUSIVE' } });
@@ -65,12 +65,14 @@ describe('SettingsPage tax settings', () => {
     await waitFor(() => expect(screen.getByRole('status').textContent).toContain('at most 2 decimal places'));
   });
   it('saves general settings in the format the settings API accepts', async () => {
+    (apiClient.get as any).mockResolvedValue({ data: { cafe_name: '"Test Cafe"', heartbeat_interval_seconds: '5', heartbeat_timeout_seconds: '15' } });
     render(<SettingsPage />);
-    fireEvent.click(await screen.findByText('Save Settings'));
+    await screen.findByDisplayValue('Test Cafe');
+    fireEvent.click(screen.getByText('Save Settings'));
     await waitFor(() => expect(screen.getByText('System settings saved successfully!')).toBeTruthy());
     expect(apiClient.put).toHaveBeenCalledWith('/settings/heartbeat_interval_seconds', JSON.stringify('5'));
     expect(apiClient.put).toHaveBeenCalledWith('/settings/heartbeat_timeout_seconds', JSON.stringify('15'));
-    expect(apiClient.put).toHaveBeenCalledWith('/settings/cafe_name', JSON.stringify('"Elite Gaming Lounge"'));
+    expect(apiClient.put).toHaveBeenCalledWith('/settings/cafe_name', JSON.stringify('"Test Cafe"'));
   });
   it('saves quote validity only when entered and rejects invalid minutes', async () => {
     render(<SettingsPage />);

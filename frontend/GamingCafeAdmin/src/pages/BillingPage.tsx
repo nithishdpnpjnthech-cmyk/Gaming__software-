@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { apiClient } from '../services/api';
 import { readApiError } from '../services/api-error';
 import { useAuth } from '../contexts/AuthContext';
@@ -61,7 +61,7 @@ export const BillingPage: React.FC = () => {
   const canConfirm = user?.roles?.some(role => ['SUPER_ADMIN', 'ADMIN', 'STAFF'].includes(role)) ?? false;
   const canRefund = user?.roles?.some(role => ['SUPER_ADMIN', 'ADMIN'].includes(role)) ?? false;
 
-  const load = async () => {
+  const load = useCallback(async () => {
     setLoading(true); setError('');
     try {
       const response = await apiClient.get<InvoiceDetail[]>('/billing/invoices', {
@@ -71,10 +71,10 @@ export const BillingPage: React.FC = () => {
     }
     catch (err) { setError(readApiError(err).message || 'Could not load invoices. Please retry.'); }
     finally { setLoading(false); }
-  };
-  useEffect(() => { void load(); }, [offset, appliedFilters]);
+  }, [offset, appliedFilters]);
+  useEffect(() => { void load(); }, [load]);
 
-  const loadPayments = async () => {
+  const loadPayments = useCallback(async () => {
     setPaymentsLoading(true); setError('');
     try {
       const rows = await listPaymentHistory({
@@ -94,10 +94,10 @@ export const BillingPage: React.FC = () => {
     } finally {
       setPaymentsLoading(false);
     }
-  };
+  }, [paymentOffset, appliedFilters, paymentMethodFilter, paymentStatusFilter]);
   useEffect(() => {
     if (view === 'payments') { void loadPayments(); }
-  }, [view, paymentOffset, appliedFilters, paymentMethodFilter, paymentStatusFilter]);
+  }, [view, loadPayments]);
 
   // Reload the visible page when another screen or the server records a payment or refund.
   const loadRef = useRef(load);

@@ -30,6 +30,12 @@ export function readApiError(error: unknown) {
   };
 }
 
+/** The server's own message for a failed request, or the error's message, or the fallback. */
+export function apiMessage(error: unknown, fallback?: string) {
+  const server = isAxiosError<ApiErrorBody>(error) ? error.response?.data?.message : undefined;
+  return server || fallback || (error instanceof Error ? error.message : "The request failed.");
+}
+
 const sessionActions: [RegExp, string][] = [
   [/\/pause$/, "pause the session"],
   [/\/resume$/, "resume the session"],

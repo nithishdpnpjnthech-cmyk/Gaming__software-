@@ -50,9 +50,15 @@ public sealed class K01LayoutTests(WebApplicationFactory<Program> factory) : ICl
         var overlap = await admin.PostAsJsonAsync($"{path}/{first}/stations",
             new { name = "Overlap", x = 2, y = 3, width = 10, height = 10, revision = 2 }, ct);
         Assert.Equal(HttpStatusCode.Conflict, overlap.StatusCode);
+        Assert.Equal("STATION_OVERLAP", (await overlap.Content.ReadFromJsonAsync<JsonElement>(ct)).GetProperty("code").GetString());
         var duplicate = await admin.PostAsJsonAsync($"{path}/{first}/stations",
             new { name = "PC-1", x = 1, y = 2, width = 10, height = 10, revision = 2 }, ct);
         Assert.Equal(HttpStatusCode.Conflict, duplicate.StatusCode);
+        Assert.Equal("DUPLICATE_STATION_NAME", (await duplicate.Content.ReadFromJsonAsync<JsonElement>(ct)).GetProperty("code").GetString());
+        var stale = await admin.PostAsJsonAsync($"{path}/{first}/stations",
+            new { name = "Stale", x = 50, y = 50, width = 10, height = 10, revision = 1 }, ct);
+        Assert.Equal(HttpStatusCode.Conflict, stale.StatusCode);
+        Assert.Equal("REVISION_CHANGED", (await stale.Content.ReadFromJsonAsync<JsonElement>(ct)).GetProperty("code").GetString());
 
         var firstPath = $"{path}/{first}/stations/{a}/device";
         var secondPath = $"{path}/{second}/stations/{b}/device";

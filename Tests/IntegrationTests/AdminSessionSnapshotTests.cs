@@ -42,7 +42,7 @@ public sealed class AdminSessionSnapshotTests
             FROM pg_database WHERE datname = current_database()
             """, provisioning))
         {
-            identity.Parameters.AddWithValue("database", settings.Database!);
+            identity.Parameters.AddWithValue("database", expected!);
             identity.Parameters.AddWithValue("username", settings.Username!);
             identity.Parameters.AddWithValue("port", settings.Port);
             Assert.Equal(true, await identity.ExecuteScalarAsync(setupToken));
@@ -85,6 +85,7 @@ public sealed class AdminSessionSnapshotTests
                 db.Devices.AddRange(devices);
                 await db.SaveChangesAsync(ct);
                 await seed.ServiceProvider.GetRequiredService<ISystemSettingsRepository>().SetSettingValueAsync("billing.tax_percent", "18", ct: ct);
+                await seed.ServiceProvider.GetRequiredService<ISystemSettingsRepository>().SetSettingValueAsync("billing.tax_method", "\"INCLUSIVE\"", ct: ct);
             }
 
             var jwt = factory.Services.GetRequiredService<IJwtTokenService>();

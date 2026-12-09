@@ -13,7 +13,23 @@ public sealed record StationState(Guid Id, string Name, decimal X, decimal Y, de
     string? DesiredKioskState, string? ObservedKioskState, string? SessionStatus, bool Available);
 public sealed record LayoutDetails(Guid Id, string Name, long Revision, DateTime UpdatedAtUtc, List<StationState> Stations);
 public sealed record AvailableLayoutDevice(Guid Id, string DeviceCode, string DisplayName, bool IsOnline);
-public sealed record LayoutMutationResult(int Status, Guid? Id = null);
+public sealed record LayoutMutationResult(int Status, Guid? Id = null, string? Code = null)
+{
+    public static LayoutMutationResult Conflict(string code) => new(409, null, code);
+}
+
+/// <summary>Machine-readable reasons a layout write was rejected, so the editor can explain the conflict.</summary>
+public static class LayoutConflictCodes
+{
+    public const string RevisionChanged = "REVISION_CHANGED";
+    public const string DuplicateStationName = "DUPLICATE_STATION_NAME";
+    public const string StationOverlap = "STATION_OVERLAP";
+    public const string StationHasDevice = "STATION_HAS_DEVICE";
+    public const string StationAlreadyMapped = "STATION_ALREADY_MAPPED";
+    public const string DeviceNotApproved = "DEVICE_NOT_APPROVED";
+    public const string DeviceMappedElsewhere = "DEVICE_MAPPED_ELSEWHERE";
+    public const string DuplicateMapping = "DUPLICATE_MAPPING";
+}
 
 public sealed class LayoutService(GamingCafeDbContext db, LayoutRepository repository)
 {
@@ -90,9 +106,12 @@ public sealed class LayoutService(GamingCafeDbContext db, LayoutRepository repos
         MutateAsync(layoutId, revision, actor, "STATION_SAVED", stationId, null, (layout, station, _) =>
         {
             if (layout.Stations.Any(other => other.Id != stationId &&
+                string.Equals(other.Name.Trim(), name, StringComparison.OrdinalIgnoreCase)))
+                return Task.FromResult(LayoutMutationResult.Conflict(LayoutConflictCodes.DuplicateStationName));
+            if (layout.Stations.Any(other => other.Id != stationId &&
                 other.X < x + width && x < other.X + other.Width &&
                 other.Y < y + height && y < other.Y + other.Height))
-                return Task.FromResult(new LayoutMutationResult(409));
+                return Task.FromResult(LayoutMutationResult.Conflict(LayoutConflictCodes.StationOverlap));
             if (station == null)
             {
                 station = new PcStation { LayoutId = layoutId };
@@ -111,7 +130,7 @@ public sealed class LayoutService(GamingCafeDbContext db, LayoutRepository repos
     public Task<LayoutMutationResult> DeleteStationAsync(Guid layoutId, Guid stationId, long revision, Guid actor, CancellationToken ct) =>
         MutateAsync(layoutId, revision, actor, "STATION_DELETED", stationId, null, (_, station, _) =>
         {
-            if (station!.DeviceId != null) return Task.FromResult(new LayoutMutationResult(409));
+            if (station!.DeviceId != null) return Task.FromResult(LayoutMutationResult.Conflict(LayoutConflictCodes.StationHasDevice));
             repository.Remove(station!);
             return Task.FromResult(new LayoutMutationResult(204));
         }, ct);
@@ -131,11 +150,12 @@ public sealed class LayoutService(GamingCafeDbContext db, LayoutRepository repos
             var registration = await db.Devices.Where(d => d.Id == deviceId)
                 .Select(d => d.RegistrationStatus).SingleOrDefaultAsync(token);
             if (registration == null) return new(404);
-            if (registration != RegistrationStatuses.Approved || station.DeviceId != null) return new(409);
+            if (registration != RegistrationStatuses.Approved) return LayoutMutationResult.Conflict(LayoutConflictCodes.DeviceNotApproved);
+            if (station.DeviceId != null) return LayoutMutationResult.Conflict(LayoutConflictCodes.StationAlreadyMapped);
 
             var source = await repository.Stations.Include(s => s.Device)
                 .SingleOrDefaultAsync(s => s.DeviceId == deviceId, token);
-            if (source?.Id != sourceStationId) return new(409);
+            if (source?.Id != sourceStationId) return LayoutMutationResult.Conflict(LayoutConflictCodes.DeviceMappedElsewhere);
             if (source != null)
             {
                 source.DeviceId = null;
@@ -161,7 +181,7 @@ public sealed class LayoutService(GamingCafeDbContext db, LayoutRepository repos
         await using var transaction = await DeviceWriteTransaction.BeginAsync(db, "pc-layout-writes", ct);
         var layout = await repository.Layouts.Include(l => l.Stations).SingleOrDefaultAsync(l => l.Id == layoutId, ct);
         if (layout == null) return new(404);
-        if (layout.Revision != revision) return new(409);
+        if (layout.Revision != revision) return LayoutMutationResult.Conflict(LayoutConflictCodes.RevisionChanged);
         var station = layout.Stations.SingleOrDefault(s => s.Id == stationId);
         if (stationId.HasValue && station == null) return new(404);
 
@@ -176,9 +196,14 @@ public sealed class LayoutService(GamingCafeDbContext db, LayoutRepository repos
             if (transaction != null) await transaction.CommitAsync(ct);
             return result;
         }
-        catch (DbUpdateException ex) when (ex.InnerException is PostgresException { SqlState: PostgresErrorCodes.UniqueViolation })
+        catch (DbUpdateException ex) when (ex.InnerException is PostgresException { SqlState: PostgresErrorCodes.UniqueViolation } pg)
         {
-            return new(409);
+            // The unique indexes are the final guard when two writers race past the checks above.
+            return LayoutMutationResult.Conflict(pg.ConstraintName?.Contains("device", StringComparison.OrdinalIgnoreCase) == true
+                ? LayoutConflictCodes.DuplicateMapping
+                : pg.ConstraintName?.Contains("name", StringComparison.OrdinalIgnoreCase) == true
+                    ? LayoutConflictCodes.DuplicateStationName
+                    : LayoutConflictCodes.RevisionChanged);
         }
     }
 
