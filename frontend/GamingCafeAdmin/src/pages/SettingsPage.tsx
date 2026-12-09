@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { readApiError } from '../services/api-error';
+import { readApiError, apiMessage } from '../services/api-error';
 import { apiClient } from '../services/api';
 import { Settings, Save } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
@@ -61,9 +61,9 @@ export const SettingsPage: React.FC = () => {
       await apiClient.put('/settings/cafe_name', JSON.stringify(JSON.stringify(cafeName)));
 
       setMessage('System settings saved successfully!');
-    } catch (err: any) {
+    } catch (err) {
       setSaveFailed(true);
-      setMessage(`Save failed: ${err.response?.data?.message || err.message}`);
+      setMessage(`Save failed: ${apiMessage(err)}`);
     } finally {
       setIsSaving(false);
     }
@@ -93,8 +93,8 @@ export const SettingsPage: React.FC = () => {
       await apiClient.put('/settings/billing.tax_method', JSON.stringify(JSON.stringify(taxMethod)));
       if (validity !== '') await apiClient.put('/settings/billing.quote_validity_minutes', JSON.stringify(validity));
       setTaxMessage('Tax settings saved. Existing invoices are unchanged.');
-    } catch (err: any) {
-      setTaxMessage(`Tax settings could not be saved: ${err.response?.data?.message || err.message}`);
+    } catch (err) {
+      setTaxMessage(`Tax settings could not be saved: ${apiMessage(err)}`);
     }
   };
 

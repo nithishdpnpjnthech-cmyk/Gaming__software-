@@ -549,7 +549,7 @@ export const SessionsPage: React.FC = () => {
                   <label className="block text-xs font-bold text-slate-300 mb-1" htmlFor="start-session-title-field-3">Pricing Scheme</label>
                   <select id="start-session-title-field-3" 
                     value={pricingType}
-                    onChange={e => setPricingType(e.target.value as any)}
+                    onChange={e => setPricingType(e.target.value as 'HOURLY' | 'PACKAGE')}
                     className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-white text-sm focus:outline-none focus:border-indigo-500"
                   >
                     <option value="HOURLY">Hourly Billing</option>

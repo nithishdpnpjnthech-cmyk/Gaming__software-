@@ -22,7 +22,7 @@ export const AuditLogsPage: React.FC = () => {
       const res = await deviceService.auditLog(100);
       setLogs(res);
       setLoadError(false);
-    } catch (err) {
+    } catch {
       setLoadError(true);
     } finally {
       setIsLoading(false);

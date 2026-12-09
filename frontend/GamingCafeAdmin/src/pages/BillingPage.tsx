@@ -1,4 +1,5 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { apiMessage } from '../services/api-error';
 import { apiClient } from '../services/api';
 import { useAuth } from '../contexts/AuthContext';
 import { getSignalRConnection, paymentEvents } from '../services/signalr';
@@ -20,13 +21,13 @@ export const BillingPage: React.FC = () => {
   const canConfirm = user?.roles?.some(role => ['SUPER_ADMIN', 'ADMIN', 'STAFF'].includes(role)) ?? false;
   const canRefund = user?.roles?.some(role => ['SUPER_ADMIN', 'ADMIN'].includes(role)) ?? false;
 
-  const load = async () => {
+  const load = useCallback(async () => {
     setLoading(true); setError('');
     try { const response = await apiClient.get<Invoice[]>('/billing/invoices', { params: { offset, limit: 50 } }); setInvoices(response.data); }
     catch { setError('Could not load invoices. Please retry.'); }
     finally { setLoading(false); }
-  };
-  useEffect(() => { void load(); }, [offset]);
+  }, [offset]);
+  useEffect(() => { void load(); }, [load]);
 
   // Reload the visible page when another screen or the server records a payment or refund.
   const loadRef = useRef(load);
@@ -81,7 +82,7 @@ export const BillingPage: React.FC = () => {
       });
       delete keys.current[keyName];
       await open(selected.id); await load();
-    } catch (err: any) { setError(err.response?.data?.message || 'Cash confirmation failed. Retry uses the same payment key.'); }
+    } catch (err) { setError(apiMessage(err, 'Cash confirmation failed. Retry uses the same payment key.')); }
     finally { setSaving(false); }
   };
 
@@ -99,8 +100,8 @@ export const BillingPage: React.FC = () => {
       });
       setFailureReason('');
       await open(selected.id);
-    } catch (err: any) {
-      setError(err.response?.data?.message || 'Could not record payment failure.');
+    } catch (err) {
+      setError(apiMessage(err, 'Could not record payment failure.'));
     } finally {
       setSaving(false);
     }
@@ -115,7 +116,7 @@ export const BillingPage: React.FC = () => {
       await apiClient.post(`/billing/invoices/${selected.id}/cash-refunds`, { amount: paid, idempotencyKey: key });
       delete keys.current[keyName];
       await open(selected.id); await load();
-    } catch (err: any) { setError(err.response?.data?.message || 'Cash refund confirmation failed. Retry uses the same key.'); }
+    } catch (err) { setError(apiMessage(err, 'Cash refund confirmation failed. Retry uses the same key.')); }
     finally { setSaving(false); }
   };
 

@@ -95,6 +95,8 @@ Keyboard: skip link to `#main`, no positive `tabindex`, every focusable element 
 
 ## SignalR reconnect (K04)
 
+> **Correction (9 Dec, later run):** this check polled the label every 0.5 s and missed quick drop-and-reconnect cycles. The 9 Dec integrated regression found that the server dropped the browser connection every 15–60 s (client ping 15 s against server `ClientTimeoutInterval` 15 s). The problem is fixed and retested; see `J04_Integrated_Admin_Frontend_Regression_9Dec.md`.
+
 The backend (`GamingCafe.Api.exe`) was stopped at 12:49:05 and started again with `dotnet run` (listening at 12:49:26). The SignalR status label in the open admin page, sampled every 0.5 s:
 
 | Time | Label |

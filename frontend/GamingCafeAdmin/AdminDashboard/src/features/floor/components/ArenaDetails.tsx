@@ -397,15 +397,16 @@ export function ArenaDetails(props: Props) {
   const item = selected[0];
   const panel = useRef<HTMLElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
-  const shown = useRef(item?.id);
+  const itemId = item?.id;
+  const shown = useRef(itemId);
   // Keyboard users land in the panel when a station opens (on phones it is a
   // bottom sheet after every station in the tab order), and go back to the
   // station button that opened it when it closes.
   useEffect(() => {
     const previous = shown.current;
-    shown.current = item?.id;
-    if (previous === item?.id) return;
-    if (item) {
+    shown.current = itemId;
+    if (previous === itemId) return;
+    if (itemId) {
       heading.current?.focus();
       return;
     }
@@ -413,7 +414,7 @@ export function ArenaDetails(props: Props) {
     if (previous && lost) {
       document.querySelector<HTMLElement>(`[data-station-opener="${CSS.escape(previous)}"], [data-arena-station="${CSS.escape(previous)}"]`)?.focus();
     }
-  }, [item?.id]);
+  }, [itemId]);
   return (
     <aside
       ref={panel}

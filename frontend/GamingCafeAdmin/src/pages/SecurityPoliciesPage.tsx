@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { readApiError } from '../services/api-error';
+import { readApiError, apiMessage } from '../services/api-error';
 import { devices as deviceService } from '../services/devices';
 import { apiClient } from '../services/api';
 import { commands as commandService } from '../services/commands';
@@ -55,8 +55,8 @@ export const SecurityPoliciesPage: React.FC = () => {
       setActionSuccess(`Command '${commandType}' (${action}) dispatched to device.`);
       setTimeout(() => setActionSuccess(null), 4000);
       await fetchSecurityData();
-    } catch (err: any) {
-      alert(`Failed to dispatch policy action: ${err.response?.data?.message || err.message}`);
+    } catch (err) {
+      alert(`Failed to dispatch policy action: ${apiMessage(err)}`);
     }
   };
 

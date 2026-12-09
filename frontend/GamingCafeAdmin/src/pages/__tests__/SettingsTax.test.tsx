@@ -52,7 +52,7 @@ describe('SettingsPage tax settings', () => {
   });
 
   it('shows the server message when saving fails', async () => {
-    (apiClient.put as any).mockRejectedValue({ response: { data: { message: 'billing.tax_percent must have at most 2 decimal places.' } } });
+    (apiClient.put as any).mockRejectedValue({ isAxiosError: true, response: { data: { message: 'billing.tax_percent must have at most 2 decimal places.' } } });
     render(<SettingsPage />);
     fireEvent.change(await screen.findByLabelText('Tax percentage'), { target: { value: '5' } });
     fireEvent.change(screen.getByLabelText('How tax is applied'), { target: { value: 'INCLUSIVE' } });

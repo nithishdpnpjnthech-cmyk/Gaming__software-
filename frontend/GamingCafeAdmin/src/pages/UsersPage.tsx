@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { ModalFrame } from '../components/ModalFrame';
-import { readApiError } from '../services/api-error';
+import { readApiError, apiMessage } from '../services/api-error';
 import { apiClient } from '../services/api';
 import { User } from '../types';
 import { UserPlus, Shield } from 'lucide-react';
@@ -53,8 +53,8 @@ export const UsersPage: React.FC = () => {
       setNewEmail('');
       setNewPassword('');
       fetchUsers();
-    } catch (err: any) {
-      setError(err.response?.data?.message || 'Failed to create user');
+    } catch (err) {
+      setError(apiMessage(err, 'Failed to create user'));
     }
   };
 
