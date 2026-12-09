@@ -16,6 +16,8 @@ export const AuditLogsPage: React.FC = () => {
   const [targetType, setTargetType] = useState('');
   const [actionFilter, setActionFilter] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
+  const [fromDate, setFromDate] = useState('');
+  const [toDate, setToDate] = useState('');
 
   const list = useList(logs, {
     text: log => [log.username, log.action, log.targetType, log.targetId, log.details],
@@ -35,6 +37,8 @@ export const AuditLogsPage: React.FC = () => {
         targetType: targetType || undefined,
         action: actionFilter.trim() || undefined,
         search: searchQuery.trim() || undefined,
+        fromUtc: fromDate ? `${fromDate}T00:00:00Z` : undefined,
+        toUtc: toDate ? `${toDate}T23:59:59Z` : undefined,
       });
       setLogs(res);
     } catch (err) {
@@ -46,7 +50,7 @@ export const AuditLogsPage: React.FC = () => {
 
   useEffect(() => {
     void fetchLogs();
-  }, [offset, pageSize, targetType, actionFilter, searchQuery]);
+  }, [offset, pageSize, targetType, actionFilter, searchQuery, fromDate, toDate]);
 
   const pageNumber = Math.floor(offset / pageSize) + 1;
 
@@ -75,7 +79,7 @@ export const AuditLogsPage: React.FC = () => {
         </p>
       )}
 
-      <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 bg-slate-900 border border-slate-800 rounded-xl p-4 text-xs">
+      <div className="grid grid-cols-1 sm:grid-cols-3 lg:grid-cols-6 gap-3 bg-slate-900 border border-slate-800 rounded-xl p-4 text-xs">
         <label className="block space-y-1">
           <span className="text-slate-400">Server Search</span>
           <input
@@ -106,6 +110,26 @@ export const AuditLogsPage: React.FC = () => {
             value={actionFilter}
             onChange={e => { setActionFilter(e.target.value); setOffset(0); }}
             placeholder="e.g. SESSION_RATE, USER_"
+            className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white"
+          />
+        </label>
+        <label className="block space-y-1">
+          <span className="text-slate-400">From Date</span>
+          <input
+            aria-label="Audit from date"
+            type="date"
+            value={fromDate}
+            onChange={e => { setFromDate(e.target.value); setOffset(0); }}
+            className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white"
+          />
+        </label>
+        <label className="block space-y-1">
+          <span className="text-slate-400">To Date</span>
+          <input
+            aria-label="Audit to date"
+            type="date"
+            value={toDate}
+            onChange={e => { setToDate(e.target.value); setOffset(0); }}
             className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white"
           />
         </label>
@@ -150,7 +174,7 @@ export const AuditLogsPage: React.FC = () => {
                     {log.targetType} {log.targetId ? `(${log.targetId.substring(0, 8)})` : ''}
                   </td>
                   <td className="px-5 py-3.5 text-slate-400 max-w-md truncate">{log.details || '—'}</td>
-                  <td className="px-5 py-3.5 text-right text-slate-500">
+                  <td className="px-5 py-3.5 text-right text-slate-500" title={log.occurredAt}>
                     {new Date(log.occurredAt).toLocaleString()}
                   </td>
                 </tr>

@@ -148,9 +148,17 @@ describe('Tasks 8-12 Settings Pricing, Policies, Audit, Notifications, Reports',
     expect((await screen.findAllByText('SESSION_RATE_CREATED')).length).toBeGreaterThanOrEqual(1);
 
     fireEvent.change(screen.getByLabelText('Audit target type'), { target: { value: 'SessionRate' } });
+    fireEvent.change(screen.getByLabelText('Audit from date'), { target: { value: '2026-12-01' } });
+    fireEvent.change(screen.getByLabelText('Audit to date'), { target: { value: '2026-12-09' } });
     await waitFor(() =>
       expect(apiClient.get).toHaveBeenCalledWith('/devices/logs/audit', expect.objectContaining({
-        params: expect.objectContaining({ targetType: 'SessionRate', offset: 0, limit: 50 }),
+        params: expect.objectContaining({
+          targetType: 'SessionRate',
+          offset: 0,
+          limit: 50,
+          fromUtc: '2026-12-01T00:00:00Z',
+          toUtc: '2026-12-09T23:59:59Z',
+        }),
       }))
     );
     unmount();
@@ -222,6 +230,13 @@ describe('Tasks 8-12 Settings Pricing, Policies, Audit, Notifications, Reports',
 
     fireEvent.click(screen.getByText('Mark read'));
     await waitFor(() => expect(apiClient.post).toHaveBeenCalledWith('/notifications/inb-1/read', {}));
+
+    fireEvent.change(screen.getByLabelText('Notification type filter'), { target: { value: 'WALLET_TOP_UP' } });
+    await waitFor(() =>
+      expect(apiClient.get).toHaveBeenCalledWith('/notifications', expect.objectContaining({
+        params: expect.objectContaining({ offset: 0, limit: 25, type: 'WALLET_TOP_UP' }),
+      }))
+    );
 
     fireEvent.click(screen.getByText('Mark all read'));
     await waitFor(() => expect(apiClient.post).toHaveBeenCalledWith('/notifications/read-all', {}));
@@ -348,6 +363,38 @@ describe('Tasks 8-12 Settings Pricing, Policies, Audit, Notifications, Reports',
       })
     );
     clickSpy.mockRestore();
+  });
+
+  it('SettingsPage rejects invalid heartbeat timeout policies and incomplete peak pricing fields before calling PUT/POST', async () => {
+    (apiClient.get as any).mockImplementation((url: string) => {
+      if (url === '/settings') {
+        return Promise.resolve({
+          data: {
+            cafe_name: '"Arena One"',
+            heartbeat_interval_seconds: '5',
+            heartbeat_timeout_seconds: '20',
+          },
+        });
+      }
+      if (url === '/pricing/rates' || url === '/pricing/packages') {
+        return Promise.resolve({ data: [] });
+      }
+      return Promise.resolve({ data: {} });
+    });
+
+    render(<SettingsPage />);
+    const timeoutInput = await screen.findByLabelText('Offline Detection Timeout (Seconds)');
+    fireEvent.change(timeoutInput, { target: { value: '5' } });
+    fireEvent.click(screen.getByText('Save Settings'));
+    expect(await screen.findByRole('alert')).toHaveTextContent('between 10 and 3600 seconds');
+    expect(apiClient.put).not.toHaveBeenCalled();
+
+    fireEvent.change(screen.getByLabelText('Rate name'), { target: { value: 'PeakTier' } });
+    fireEvent.change(screen.getByLabelText('Hourly rate'), { target: { value: '120' } });
+    fireEvent.change(screen.getByLabelText('Peak rate'), { target: { value: '160' } });
+    fireEvent.click(screen.getByText('Create Rate'));
+    expect(await screen.findByText(/peak rate, peak start hour, and peak end hour together/i)).toBeTruthy();
+    expect(apiClient.post).not.toHaveBeenCalled();
   });
 });
 

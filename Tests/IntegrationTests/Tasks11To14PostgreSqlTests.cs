@@ -282,6 +282,8 @@ public class Tasks11To14PostgreSqlTests : IClassFixture<WebApplicationFactory<Pr
             (await staffClient.PostAsJsonAsync($"/api/customers/{Guid.NewGuid()}/wallet", new { currency = "INR" })).StatusCode.Should().Be(HttpStatusCode.Forbidden);
             (await staffClient.PostAsJsonAsync($"/api/billing/invoices/{Guid.NewGuid()}/cash-refunds", new { amount = 10m, idempotencyKey = "k", allowPartial = false })).StatusCode.Should().Be(HttpStatusCode.Forbidden);
             (await staffClient.PostAsJsonAsync($"/api/billing/invoices/{Guid.NewGuid()}/void", new { reason = "nope" })).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+            (await staffClient.PostAsync($"/api/devices/approvals/{Guid.NewGuid()}/approve", null)).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+            (await staffClient.PostAsync($"/api/devices/approvals/{Guid.NewGuid()}/reject", null)).StatusCode.Should().Be(HttpStatusCode.Forbidden);
 
             (await adminClient.PutAsJsonAsync($"/api/settings/{BillingSettingKeys.TaxPercent}", "12")).StatusCode.Should().Be(HttpStatusCode.Forbidden);
             (await adminClient.PutAsJsonAsync("/api/settings/max_pending_devices", "42")).StatusCode.Should().Be(HttpStatusCode.Forbidden);

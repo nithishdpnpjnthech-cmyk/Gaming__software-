@@ -26,6 +26,7 @@ export const SettingsPage: React.FC = () => {
   const [maxPendingDevices, setMaxPendingDevices] = useState('');
   const [tokenExpiryMinutes, setTokenExpiryMinutes] = useState('');
   const [message, setMessage] = useState('');
+  const [policyError, setPolicyError] = useState('');
   const [loadError, setLoadError] = useState('');
   const [isSaving, setIsSaving] = useState(false);
   const [taxPercent, setTaxPercent] = useState('');
@@ -114,13 +115,44 @@ export const SettingsPage: React.FC = () => {
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    setIsSaving(true);
     setMessage('');
+    setPolicyError('');
 
+    const cleanCafeName = cafeName.trim();
+    if (!cleanCafeName || cleanCafeName.length > 120) {
+      setPolicyError('Gaming cafe name must be between 1 and 120 characters.');
+      return;
+    }
+    const interval = Number(heartbeatInterval);
+    if (!Number.isInteger(interval) || interval < 1 || interval > 60) {
+      setPolicyError('Heartbeat interval must be a whole number between 1 and 60 seconds.');
+      return;
+    }
+    const timeout = Number(heartbeatTimeout);
+    if (!Number.isInteger(timeout) || timeout < 10 || timeout > 3600) {
+      setPolicyError('Offline detection timeout must be a whole number between 10 and 3600 seconds.');
+      return;
+    }
+    if (maxPendingDevices.trim() !== '') {
+      const maxPending = Number(maxPendingDevices.trim());
+      if (!Number.isInteger(maxPending) || maxPending < 1 || maxPending > 1000) {
+        setPolicyError('Max pending device approvals must be a whole number between 1 and 1000.');
+        return;
+      }
+    }
+    if (tokenExpiryMinutes.trim() !== '') {
+      const tokenExpiry = Number(tokenExpiryMinutes.trim());
+      if (!Number.isInteger(tokenExpiry) || tokenExpiry < 5 || tokenExpiry > 1440) {
+        setPolicyError('Session token expiry policy must be a whole number between 5 and 1440 minutes.');
+        return;
+      }
+    }
+
+    setIsSaving(true);
     try {
-      await apiClient.put('/settings/heartbeat_interval_seconds', JSON.stringify(String(heartbeatInterval)));
-      await apiClient.put('/settings/heartbeat_timeout_seconds', JSON.stringify(String(heartbeatTimeout)));
-      await apiClient.put('/settings/cafe_name', JSON.stringify(JSON.stringify(cafeName)));
+      await apiClient.put('/settings/heartbeat_interval_seconds', JSON.stringify(String(interval)));
+      await apiClient.put('/settings/heartbeat_timeout_seconds', JSON.stringify(String(timeout)));
+      await apiClient.put('/settings/cafe_name', JSON.stringify(JSON.stringify(cleanCafeName)));
       if (maxPendingDevices.trim() !== '') {
         await apiClient.put('/settings/max_pending_devices', JSON.stringify(maxPendingDevices.trim()));
       }
@@ -131,7 +163,7 @@ export const SettingsPage: React.FC = () => {
       setMessage('System settings saved successfully!');
       await loadSettings();
     } catch (err) {
-      setMessage(`Save failed: ${readApiError(err).message}`);
+      setPolicyError(`Save failed: ${readApiError(err).message}`);
     } finally {
       setIsSaving(false);
     }
@@ -232,6 +264,36 @@ export const SettingsPage: React.FC = () => {
     if (rateDefault && !rateActive) {
       setPricingError('The default rate must be active.');
       return;
+    }
+    const weekendRate = rateWeekend.trim() ? Number(rateWeekend) : null;
+    if (weekendRate !== null && (!Number.isFinite(weekendRate) || weekendRate <= 0)) {
+      setPricingError('Weekend rate must be greater than zero.');
+      return;
+    }
+    const minCharge = rateMinCharge.trim() ? Number(rateMinCharge) : null;
+    if (minCharge !== null && (!Number.isFinite(minCharge) || minCharge < 0)) {
+      setPricingError('Minimum charge must be zero or more.');
+      return;
+    }
+    const hasPeakRate = ratePeak.trim() !== '';
+    const hasPeakStart = ratePeakStart.trim() !== '';
+    const hasPeakEnd = ratePeakEnd.trim() !== '';
+    if (hasPeakRate || hasPeakStart || hasPeakEnd) {
+      if (!hasPeakRate || !hasPeakStart || !hasPeakEnd) {
+        setPricingError('Peak pricing requires peak rate, peak start hour, and peak end hour together.');
+        return;
+      }
+      const peakVal = Number(ratePeak);
+      const startHr = Number(ratePeakStart);
+      const endHr = Number(ratePeakEnd);
+      if (!Number.isFinite(peakVal) || peakVal <= 0) {
+        setPricingError('Peak rate must be greater than zero.');
+        return;
+      }
+      if (!Number.isInteger(startHr) || !Number.isInteger(endHr) || startHr < 0 || startHr > 23 || endHr < 0 || endHr > 23 || startHr > endHr) {
+        setPricingError('Peak hours must be whole numbers between 0 and 23, with start hour <= end hour.');
+        return;
+      }
     }
     const payload = {
       name,
@@ -375,13 +437,19 @@ export const SettingsPage: React.FC = () => {
         </div>
       )}
 
+      {policyError && (
+        <div role="alert" className="p-3.5 rounded-lg bg-red-500/10 border border-red-500/30 text-red-400 text-xs">
+          {policyError}
+        </div>
+      )}
+
       {message && (
-        <div className="p-3.5 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-xs">
+        <div role="status" className="p-3.5 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-xs">
           {message}
         </div>
       )}
 
-      <form onSubmit={handleSave} className="bg-slate-900 border border-slate-800 rounded-xl p-6 space-y-5">
+      <form noValidate onSubmit={handleSave} className="bg-slate-900 border border-slate-800 rounded-xl p-6 space-y-5">
         <div className="flex items-center gap-2 pb-4 border-b border-slate-800 font-bold text-base text-white">
           <Settings className="w-5 h-5 text-emerald-400" />
           <span>General LAN &amp; Security Policy Configuration</span>
@@ -414,13 +482,14 @@ export const SettingsPage: React.FC = () => {
             </div>
 
             <div>
-              <label className="block text-slate-400 font-semibold uppercase mb-1">
+              <label htmlFor="heartbeat-timeout-seconds" className="block text-slate-400 font-semibold uppercase mb-1">
                 Offline Detection Timeout (Seconds)
               </label>
               <input
+                id="heartbeat-timeout-seconds"
                 type="number"
-                min="5"
-                max="300"
+                min="10"
+                max="3600"
                 value={heartbeatTimeout}
                 onChange={(e) => setHeartbeatTimeout(e.target.value)}
                 className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white"

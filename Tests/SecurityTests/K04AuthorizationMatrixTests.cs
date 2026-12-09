@@ -53,6 +53,11 @@ public class K04AuthorizationMatrixTests
         GetEffectiveRoles(typeof(ReportsController), nameof(ReportsController.ExportInventoryCsv)).Should().Be("SUPER_ADMIN,ADMIN");
         GetEffectiveRoles(typeof(BusinessModulesController), nameof(BusinessModulesController.CreateOffer)).Should().Be("SUPER_ADMIN,ADMIN");
         GetEffectiveRoles(typeof(BusinessModulesController), nameof(BusinessModulesController.ToggleOffer)).Should().Be("SUPER_ADMIN,ADMIN");
+        GetEffectiveRoles(typeof(DeviceApprovalController), nameof(DeviceApprovalController.Approve)).Should().Be("SUPER_ADMIN,ADMIN");
+        GetEffectiveRoles(typeof(DeviceApprovalController), nameof(DeviceApprovalController.Reject)).Should().Be("SUPER_ADMIN,ADMIN");
+        GetEffectiveRoles(typeof(DeviceApprovalController), nameof(DeviceApprovalController.Revoke)).Should().Be("SUPER_ADMIN,ADMIN");
+        GetEffectiveRoles(typeof(SessionsController), nameof(SessionsController.StartSession)).Should().Be("SUPER_ADMIN,ADMIN");
+        GetEffectiveRoles(typeof(SessionsController), nameof(SessionsController.CreateQuote)).Should().Be("SUPER_ADMIN,ADMIN");
 
         // Operational STAFF+ actions
         GetEffectiveRoles(typeof(NotificationsController), nameof(NotificationsController.List)).Should().Be("SUPER_ADMIN,ADMIN,STAFF");

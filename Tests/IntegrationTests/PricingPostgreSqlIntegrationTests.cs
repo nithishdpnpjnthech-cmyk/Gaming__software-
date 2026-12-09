@@ -261,4 +261,121 @@ public class PricingPostgreSqlIntegrationTests : IClassFixture<WebApplicationFac
             await db.SaveChangesAsync();
         }
     }
+
+    [Fact]
+    public async Task A04_Phase1_TaxPricingAndPolicies_ReflectInGeneratedInvoicesAndPresence_OverHttp()
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+        var jwt = scope.ServiceProvider.GetRequiredService<IJwtTokenService>();
+
+        var superRole = await db.Roles.FirstAsync(r => r.Code == "SUPER_ADMIN");
+        var staffRole = await db.Roles.FirstAsync(r => r.Code == "STAFF");
+        var owner = await IntegrationTestUser.CreateAsync(db);
+        var staff = await IntegrationTestUser.CreateAsync(db);
+        db.UserRoles.AddRange(
+            new UserRole { UserId = owner.Id, RoleId = superRole.Id },
+            new UserRole { UserId = staff.Id, RoleId = staffRole.Id });
+
+        var device = new Device
+        {
+            Id = Guid.NewGuid(),
+            DeviceCode = $"P1PC-{Guid.NewGuid():N}"[..12],
+            DisplayName = "Phase1 Station",
+            RegistrationStatus = "APPROVED"
+        };
+        var heartbeatTime = DateTime.UtcNow.AddSeconds(-25);
+        db.Devices.Add(device);
+        db.DeviceStatuses.Add(new DeviceStatus
+        {
+            DeviceId = device.Id,
+            LastSeenAt = heartbeatTime,
+            ReportedPowerState = "ON",
+            LastStatusChangeAt = heartbeatTime
+        });
+        await db.SaveChangesAsync();
+
+        var ownerClient = _factory.CreateClient();
+        ownerClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", jwt.GenerateUserToken(owner, ["SUPER_ADMIN"], []));
+        var staffClient = _factory.CreateClient();
+        staffClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", jwt.GenerateUserToken(staff, ["STAFF"], []));
+
+        var keys = new[]
+        {
+            BillingSettingKeys.TaxPercent,
+            BillingSettingKeys.TaxMethod,
+            BillingSettingKeys.QuoteValidityMinutes,
+            "heartbeat_timeout_seconds"
+        };
+        var savedSettings = await db.SystemSettings.AsNoTracking().Where(s => keys.Contains(s.SettingKey)).ToListAsync();
+
+        try
+        {
+            // Reject invalid policy bounds (< 10s timeout -> 400)
+            (await ownerClient.PutAsJsonAsync("/api/settings/heartbeat_timeout_seconds", "5")).StatusCode.Should().Be(HttpStatusCode.BadRequest);
+            (await staffClient.PutAsJsonAsync("/api/settings/heartbeat_timeout_seconds", "60")).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+
+            // Set 60s timeout -> device seen 25s ago is online; then set 10s -> same device is offline
+            (await ownerClient.PutAsJsonAsync("/api/settings/heartbeat_timeout_seconds", "60")).StatusCode.Should().Be(HttpStatusCode.OK);
+            var devWhen60 = await ownerClient.GetFromJsonAsync<JsonElement>($"/api/devices/{device.Id}");
+            devWhen60.GetProperty("isOnline").GetBoolean().Should().BeTrue();
+
+            (await ownerClient.PutAsJsonAsync("/api/settings/heartbeat_timeout_seconds", "10")).StatusCode.Should().Be(HttpStatusCode.OK);
+            var devWhen10 = await ownerClient.GetFromJsonAsync<JsonElement>($"/api/devices/{device.Id}");
+            devWhen10.GetProperty("isOnline").GetBoolean().Should().BeFalse();
+
+            // Update tax config (15% EXCLUSIVE) & create active rate (200/hr) -> quote & generated session invoice reflect exact saved tax/rate
+            (await ownerClient.PutAsJsonAsync($"/api/settings/{BillingSettingKeys.TaxPercent}", "15")).StatusCode.Should().Be(HttpStatusCode.OK);
+            (await ownerClient.PutAsJsonAsync($"/api/settings/{BillingSettingKeys.TaxMethod}", "\"EXCLUSIVE\"")).StatusCode.Should().Be(HttpStatusCode.OK);
+            (await ownerClient.PutAsJsonAsync($"/api/settings/{BillingSettingKeys.QuoteValidityMinutes}", "15")).StatusCode.Should().Be(HttpStatusCode.OK);
+
+            var rateName = $"Phase1-Rate-{Guid.NewGuid():N}"[..18];
+            var rateResp = await ownerClient.PostAsJsonAsync("/api/pricing/rates", new SaveSessionRateRequest(
+                rateName, "Phase1 rate", 200m, null, null, null, null, 0m, true, false));
+            rateResp.StatusCode.Should().Be(HttpStatusCode.OK);
+            var createdRate = (await rateResp.Content.ReadFromJsonAsync<SessionRateDto>())!;
+
+            // STAFF cannot read/mutate admin pricing catalog
+            (await staffClient.GetAsync("/api/pricing/rates")).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+
+            var quoteResp = await ownerClient.PostAsJsonAsync("/api/sessions/quotes", new CreateQuoteRequestDto
+            {
+                PricingType = "HOURLY",
+                DurationMinutes = 60,
+                RateId = createdRate.Id
+            });
+            quoteResp.StatusCode.Should().Be(HttpStatusCode.OK);
+            var quote = (await quoteResp.Content.ReadFromJsonAsync<PriceCalculationResultDto>())!;
+            quote.TaxAmount.Should().Be(30m);
+            quote.TotalAmount.Should().Be(230m);
+
+            var startResp = await ownerClient.PostAsJsonAsync("/api/sessions/start", new StartSessionRequestDto
+            {
+                DeviceId = device.Id,
+                CustomerName = "Phase1 Player",
+                PricingType = "HOURLY",
+                DurationMinutes = 60,
+                RateId = createdRate.Id,
+                QuoteId = quote.QuoteId
+            });
+            startResp.StatusCode.Should().Be(HttpStatusCode.OK);
+            var startedSession = await startResp.Content.ReadFromJsonAsync<JsonElement>();
+            var sessionId = startedSession.GetProperty("id").GetGuid();
+
+            var invoices = await staffClient.GetFromJsonAsync<List<JsonElement>>($"/api/billing/invoices?sessionId={sessionId}");
+            invoices.Should().ContainSingle();
+            var inv = invoices![0];
+            inv.GetProperty("taxPercentageSnapshot").GetDecimal().Should().Be(15m);
+            inv.GetProperty("subtotal").GetDecimal().Should().Be(200m);
+            inv.GetProperty("taxAmount").GetDecimal().Should().Be(30m);
+            inv.GetProperty("totalAmount").GetDecimal().Should().Be(230m);
+        }
+        finally
+        {
+            db.ChangeTracker.Clear();
+            db.SystemSettings.RemoveRange(await db.SystemSettings.Where(s => keys.Contains(s.SettingKey)).ToListAsync());
+            db.SystemSettings.AddRange(savedSettings);
+            await db.SaveChangesAsync();
+        }
+    }
 }

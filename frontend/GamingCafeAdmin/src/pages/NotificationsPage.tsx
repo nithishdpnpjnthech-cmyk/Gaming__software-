@@ -95,7 +95,7 @@ export const NotificationsPage: React.FC = () => {
     } else if (tab === 'outbox' && isAdmin) {
       void loadOutbox();
     }
-  }, [tab, inboxOffset, inboxStatusFilter, outboxStatusFilter, isAdmin]);
+  }, [tab, inboxOffset, inboxStatusFilter, inboxTypeFilter, outboxStatusFilter, isAdmin]);
 
   const handleMarkRead = async (id: string) => {
     setInboxBusy(true);
@@ -179,7 +179,10 @@ export const NotificationsPage: React.FC = () => {
                 aria-label="Notification type filter"
                 placeholder="Filter by event type..."
                 value={inboxTypeFilter}
-                onChange={e => setInboxTypeFilter(e.target.value)}
+                onChange={e => {
+                  setInboxOffset(0);
+                  setInboxTypeFilter(e.target.value);
+                }}
                 className="px-3 py-2 rounded-lg bg-slate-900 border border-slate-800 text-xs text-slate-200"
               />
               <button
