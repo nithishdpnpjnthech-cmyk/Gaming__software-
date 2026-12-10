@@ -232,6 +232,63 @@ public class NotificationsAndWalletTests
         ledger.TotalCount.Should().Be(4);
     }
 
+    // wallet_transactions.amount and customer_wallets.balance are numeric(10,2) in the database, so
+    // the largest value they can hold is 99,999,999.99. The service must refuse anything bigger with
+    // a normal validation error instead of letting PostgreSQL raise a numeric-overflow (22003) at SaveChanges.
+    private const decimal WalletColumnMax = 99_999_999.99m;
+
+    private static async Task<(GamingCafeDbContext Db, CustomerWalletService Svc, User Admin, Customer Customer)> CreateProvisionedWalletAsync()
+    {
+        var db = CreateDb();
+        var admin = new User { Id = Guid.NewGuid(), Username = "wallet-cap-admin", PasswordHash = "h", IsActive = true };
+        var customer = new Customer { Id = Guid.NewGuid(), CustomerCode = "C-CAP", Name = "Cap Customer", IsActive = true };
+        db.Users.Add(admin);
+        db.Customers.Add(customer);
+        await db.SaveChangesAsync();
+        var svc = new CustomerWalletService(db);
+        await svc.ProvisionWalletAsync(customer.Id, "INR", admin.Id);
+        return (db, svc, admin, customer);
+    }
+
+    [Fact]
+    public async Task CustomerWalletService_TopUp_RejectsAnAmountAboveTheColumnCap_AndAcceptsExactlyTheCap()
+    {
+        var (db, svc, admin, customer) = await CreateProvisionedWalletAsync();
+        using var _ = db;
+
+        // One cent over the cap is a validation error (HTTP 400 in the controller), and nothing is written.
+        await FluentActions.Invoking(() => svc.TopUpCashAsync(customer.Id, WalletColumnMax + 0.01m, "cap-over", admin.Id))
+            .Should().ThrowAsync<ArgumentException>().WithMessage("*at most 99999999.99*");
+        (await db.WalletTransactions.CountAsync()).Should().Be(0);
+        (await db.CustomerWallets.SingleAsync()).Balance.Should().Be(0m);
+
+        // Exactly the cap is the largest legal single top-up.
+        var atCap = await svc.TopUpCashAsync(customer.Id, WalletColumnMax, "cap-exact", admin.Id);
+        atCap.Wallet.Balance.Should().Be(WalletColumnMax);
+        atCap.Transaction.Amount.Should().Be(WalletColumnMax);
+    }
+
+    [Fact]
+    public async Task CustomerWalletService_TopUp_RejectsABalanceThatWouldPassTheColumnCap_AndLeavesTheWalletUnchanged()
+    {
+        var (db, svc, admin, customer) = await CreateProvisionedWalletAsync();
+        using var _ = db;
+
+        await svc.TopUpCashAsync(customer.Id, 99_999_999.00m, "cap-fill", admin.Id);
+
+        // Each amount is legal on its own, but 99,999,999.00 + 1.00 > 99,999,999.99 would overflow
+        // numeric(10,2): a conflict with the wallet's current state (HTTP 409), not a validation error.
+        await FluentActions.Invoking(() => svc.TopUpCashAsync(customer.Id, 1.00m, "cap-overflow", admin.Id))
+            .Should().ThrowAsync<InvalidOperationException>().WithMessage("*cannot exceed 99999999.99*");
+
+        (await db.CustomerWallets.SingleAsync()).Balance.Should().Be(99_999_999.00m);
+        (await db.WalletTransactions.CountAsync()).Should().Be(1, "the rejected top-up must not leave a ledger row behind");
+
+        // The remaining headroom (0.99) is still usable, so the cap is enforced exactly, not conservatively.
+        var last = await svc.TopUpCashAsync(customer.Id, 0.99m, "cap-last-cent", admin.Id);
+        last.Wallet.Balance.Should().Be(WalletColumnMax);
+    }
+
     [Fact]
     public async Task ReportsController_ReturnsBranches_FilteredSummary_InventoryRetailValuation_AndCsv()
     {
