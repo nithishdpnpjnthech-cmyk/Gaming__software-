@@ -82,3 +82,15 @@ it("keeps the loyalty leaderboard off the public display", () => {
   expect(screen.getByText("Live cafe display")).toBeInTheDocument();
   expect(screen.queryByText("Top players")).toBeNull();
 });
+
+it.each([
+  ["Owner", "/plans"],
+  ["Manager", "/membership"],
+  ["Cashier", "/memberships"],
+  ["Cashier", "/membership-plans"],
+] as const)("blocks direct membership URL %s -> %s with unavailable state for all roles", (role, path) => {
+  show(path, role);
+  expect(screen.getByText("Membership plans unavailable")).toBeInTheDocument();
+  expect(screen.getByText("Membership plans and subscriptions are not approved for production yet.")).toBeInTheDocument();
+  expect(screen.queryByText(/Bronze|Silver|Gold/)).toBeNull();
+});

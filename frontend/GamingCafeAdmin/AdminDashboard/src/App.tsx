@@ -288,6 +288,7 @@ const movedPaths: Record<string, string> = {
   "/approvals": "/devices",
   "/commands": "/remote-commands",
 };
+const unavailableMembershipPaths = ["/plans", "/membership", "/memberships", "/membership-plans"];
 function Moved({ to }: { to: string }) {
   const { search } = useLocation();
   return <Navigate to={{ pathname: to, search }} replace />;
@@ -498,6 +499,18 @@ function Dashboard() {
         ))}
         {Object.entries(movedPaths).map(([from, to]) => (
           <Route key={from} path={from} element={<Moved to={to} />} />
+        ))}
+        {unavailableMembershipPaths.map((path) => (
+          <Route
+            key={path}
+            path={path}
+            element={
+              <EmptyState
+                title="Membership plans unavailable"
+                detail="Membership plans and subscriptions are not approved for production yet."
+              />
+            }
+          />
         ))}
         {showDesignSystem && (
           <Route path="/design-system" element={<DesignSystem />} />
