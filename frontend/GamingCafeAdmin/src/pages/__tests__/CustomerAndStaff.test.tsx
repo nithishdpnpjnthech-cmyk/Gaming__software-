@@ -518,6 +518,22 @@ describe('UsersPage and RolesPage staff/RBAC integration', () => {
     );
   });
 
+  it('shows unavailable membership, loyalty and wallet history without a false empty ledger', async () => {
+    authState.user = { id: 'owner-1', username: 'owner', roles: ['SUPER_ADMIN'] };
+    vi.mocked(apiClient.get).mockImplementation(async (url: string) => {
+      if (url === '/customers') return { data: [{ id: 'cust-1', name: 'Alice Gamer', isActive: true }], headers: {} };
+      if (url.endsWith('/wallet')) return { data: { customerId: 'cust-1', provisioned: true, status: 'ACTIVE', currency: 'INR', balance: 137 }, headers: {} };
+      if (url.endsWith('/wallet/transactions')) return { data: null, headers: {} };
+      return { data: [], headers: {} };
+    });
+    render(<MemoryRouter><CustomerPage /></MemoryRouter>);
+    fireEvent.click(await screen.findByText('Alice Gamer'));
+    expect(screen.getByText(/Membership plans and loyalty balances are unavailable/)).toBeVisible();
+    expect(await screen.findByText(/Wallet ledger unavailable/)).toHaveAttribute('role', 'alert');
+    expect(screen.getByText('INR 137.00')).toBeVisible();
+    expect(screen.queryByText('No wallet transactions recorded yet.')).toBeNull();
+  });
+
   it('shows an unavailable wallet response without displaying a zero balance or offering provisioning', async () => {
     authState.user = { id: 'owner-1', username: 'owner', roles: ['SUPER_ADMIN'] };
     const alice = { id: 'cust-1', customerCode: 'CUST-0001', name: 'Alice Gamer', isActive: true };

@@ -64,6 +64,8 @@ export function CustomerPage() {
   const [walletTxOffset, setWalletTxOffset] = useState(0);
   const [walletTxType, setWalletTxType] = useState<string>('');
   const [walletError, setWalletError] = useState('');
+  const [walletLedgerError, setWalletLedgerError] = useState('');
+  const [walletLedgerLoading, setWalletLedgerLoading] = useState(true);
   const [walletFeedback, setWalletFeedback] = useState('');
   const [walletBusy, setWalletBusy] = useState(false);
   const [topUpAmount, setTopUpAmount] = useState('');
@@ -161,20 +163,24 @@ export function CustomerPage() {
     if (!customerId) return;
     const request = new AbortController();
 
+    setWalletLedgerLoading(true);
+    setWalletLedgerError('');
+    setWalletTransactions([]);
+    setWalletTxTotal(0);
     listWalletTransactions(
       customerId,
       { offset: walletTxOffset, limit: pageSize, ...(walletTxType ? { type: walletTxType } : {}) },
       request.signal,
     )
       .then(page => {
+        if (request.signal.aborted) return;
         setWalletTransactions(page.items);
         setWalletTxTotal(page.totalCount);
       })
       .catch(err => {
-        if (!request.signal.aborted && walletStatus?.provisioned) {
-          setWalletError(readApiError(err).message || 'Wallet transactions could not be loaded.');
-        }
-      });
+        if (!request.signal.aborted) setWalletLedgerError(readApiError(err).message);
+      })
+      .finally(() => { if (!request.signal.aborted) setWalletLedgerLoading(false); });
 
     return () => request.abort();
   }, [customerId, walletTxOffset, walletTxType, pageSize, historyRevision]);
@@ -410,6 +416,7 @@ export function CustomerPage() {
           )}
           {selected && (
             <div className="space-y-4 border-t border-slate-800 pt-3">
+              <p className="text-xs text-slate-400">Membership plans and loyalty balances are unavailable pending approval of those services.</p>
               <div className="flex flex-wrap items-center justify-between gap-2">
                 {canEdit && selected.isActive && (
                   <Link className="text-emerald-400 underline" to="/sessions/manage" state={{ customer: selected }}>Choose a PC for this customer</Link>
@@ -519,7 +526,7 @@ export function CustomerPage() {
                 {walletError && <p role="alert" className="text-xs text-rose-400">{walletError}</p>}
                 {walletFeedback && <p role="status" className="text-xs text-emerald-400">{walletFeedback}</p>}
 
-                {canEdit && selected.isActive && (
+                {canEdit && selected.isActive && walletStatus?.customerId === selected.id && (
                   <form onSubmit={e => void handleTopUpCash(e)} className="flex flex-wrap items-end gap-2 text-xs">
                     <label className="flex flex-col gap-1">
                       Top-up cash (INR)
@@ -578,7 +585,11 @@ export function CustomerPage() {
                       </select>
                     </label>
                   </div>
-                  {walletTransactions.length === 0 ? (
+                  {walletLedgerLoading ? (
+                    <p role="status">Loading wallet transactions…</p>
+                  ) : walletLedgerError ? (
+                    <p role="alert">Wallet ledger unavailable. {walletLedgerError}</p>
+                  ) : walletTransactions.length === 0 ? (
                     <p className="text-xs text-slate-500">No wallet transactions recorded yet.</p>
                   ) : (
                     <ul className="space-y-1 text-xs">
@@ -596,7 +607,7 @@ export function CustomerPage() {
                       ))}
                     </ul>
                   )}
-                  <div className="flex flex-wrap items-center gap-4 text-xs">
+                  {!walletLedgerLoading && !walletLedgerError && <div className="flex flex-wrap items-center gap-4 text-xs">
                     <button
                       type="button"
                       disabled={walletTxOffset === 0}
@@ -614,7 +625,7 @@ export function CustomerPage() {
                     >
                       Next wallet transactions
                     </button>
-                  </div>
+                  </div>}
                 </div>
               </div>
             </div>

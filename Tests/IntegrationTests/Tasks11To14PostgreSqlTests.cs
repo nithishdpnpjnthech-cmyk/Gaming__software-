@@ -134,6 +134,91 @@ public class Tasks11To14PostgreSqlTests : IClassFixture<WebApplicationFactory<Pr
         restocked.Name.Should().Be(product.Name);
         restocked.SellingPrice.Should().Be(product.SellingPrice);
         restocked.IsAvailable.Should().BeTrue();
+
+        var refreshedProducts = await reloadedClient.GetFromJsonAsync<JsonElement>("/api/pos/products");
+        refreshedProducts.EnumerateArray().Single(row => row.GetProperty("id").GetGuid() == product.Id)
+            .GetProperty("stockQuantity").GetInt32().Should().Be(3);
+        var refreshedMovements = await reloadedClient.GetFromJsonAsync<JsonElement>($"/api/pos/stock-movements?productId={product.Id}");
+        refreshedMovements.EnumerateArray().Should().ContainSingle(row =>
+            row.GetProperty("movementType").GetString() == "RESTOCK" && row.GetProperty("quantityDelta").GetInt32() == 3);
+    }
+
+    [Fact]
+    public async Task BookingConversion_PostgreSql_PersistsOneSessionWithInvoiceAcrossRetries()
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+        var staffRole = await db.Roles.SingleAsync(r => r.Code == "STAFF");
+        var staff = await IntegrationTestUser.CreateAsync(db);
+        var password = $"Fixture-{Guid.NewGuid():N}!";
+        staff.PasswordHash = BCrypt.Net.BCrypt.HashPassword(password);
+        db.UserRoles.Add(new UserRole { UserId = staff.Id, RoleId = staffRole.Id });
+        var device = new Device { DeviceCode = $"CV-{Guid.NewGuid():N}"[..12], DisplayName = "Conversion fixture", RegistrationStatus = "APPROVED" };
+        var customer = new Customer { CustomerCode = $"CV-{Guid.NewGuid():N}"[..12], Name = "Conversion customer", IsActive = true };
+        db.AddRange(device, customer);
+        var rate = new SessionRate { Name = $"Conversion {Guid.NewGuid():N}"[..22], HourlyRate = 60m, IsActive = true, IsDefault = true };
+        if (!await db.SessionRates.AnyAsync(r => r.IsActive && r.IsDefault)) db.SessionRates.Add(rate);
+        await db.SaveChangesAsync();
+
+        var keys = new[] { BillingSettingKeys.TaxPercent, BillingSettingKeys.TaxMethod };
+        var savedSettings = await db.SystemSettings.AsNoTracking().Where(s => keys.Contains(s.SettingKey)).ToListAsync();
+        var settings = new SystemSettingsRepository(db);
+        try
+        {
+            await settings.SetSettingValueAsync(BillingSettingKeys.TaxPercent, "18");
+            await settings.SetSettingValueAsync(BillingSettingKeys.TaxMethod, "\"EXCLUSIVE\"");
+
+            using var client = _factory.CreateClient();
+            var login = await client.PostAsJsonAsync("/api/auth/login", new { staff.Username, password });
+            login.StatusCode.Should().Be(HttpStatusCode.OK);
+            var token = (await login.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("token").GetString();
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+            var requestedBooking = new
+            {
+                customerId = customer.Id, deviceId = device.Id, startTimeUtc = DateTime.UtcNow.AddMinutes(1), durationMinutes = 721
+            };
+            var create = await client.PostAsJsonAsync("/api/bookings", requestedBooking);
+            create.StatusCode.Should().Be(HttpStatusCode.OK);
+            var bookingId = (await create.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetGuid();
+            var bookingPath = $"/api/bookings/{bookingId}";
+            var conversionPath = bookingPath + "/convert-session";
+            (await client.PostAsync(conversionPath, null)).StatusCode.Should().Be(HttpStatusCode.Conflict);
+            (await client.PostAsync(bookingPath + "/confirm", null)).StatusCode.Should().Be(HttpStatusCode.OK);
+            (await client.PostAsync(conversionPath, null)).StatusCode.Should().Be(HttpStatusCode.BadRequest);
+            (await db.GamingSessions.AsNoTracking().AnyAsync(s => s.DeviceId == device.Id)).Should().BeFalse();
+            (await db.StationBookings.AsNoTracking().SingleAsync(b => b.Id == bookingId)).Status.Should().Be("CONFIRMED");
+            (await client.PutAsJsonAsync(bookingPath, requestedBooking with { durationMinutes = 60 }))
+                .StatusCode.Should().Be(HttpStatusCode.OK);
+
+            var responses = await Task.WhenAll(client.PostAsync(conversionPath, null), client.PostAsync(conversionPath, null));
+            responses.Select(r => r.StatusCode).Should().BeEquivalentTo(new[] { HttpStatusCode.OK, HttpStatusCode.Conflict });
+            var conversion = await responses.Single(r => r.IsSuccessStatusCode).Content.ReadFromJsonAsync<JsonElement>();
+            var sessionId = conversion.GetProperty("session").GetProperty("id").GetGuid();
+            conversion.GetProperty("booking").GetProperty("convertedSessionId").GetGuid().Should().Be(sessionId);
+            (await client.PostAsync(conversionPath, null)).StatusCode.Should().Be(HttpStatusCode.Conflict);
+            (await client.PostAsJsonAsync(bookingPath + "/cancel", new { reason = "Already converted" }))
+                .StatusCode.Should().Be(HttpStatusCode.Conflict);
+
+            var booking = await db.StationBookings.AsNoTracking().SingleAsync(b => b.Id == bookingId);
+            booking.Status.Should().Be("CONVERTED");
+            booking.ConvertedSessionId.Should().Be(sessionId);
+            var session = await db.GamingSessions.AsNoTracking().SingleAsync(s => s.DeviceId == device.Id);
+            session.Id.Should().Be(sessionId);
+            session.CustomerId.Should().Be(customer.Id);
+            var invoice = await db.SessionInvoices.AsNoTracking().SingleAsync(i => i.SessionId == sessionId);
+            invoice.TaxPercentageSnapshot.Should().Be(18m);
+            invoice.TotalAmount.Should().Be(session.TotalAmount);
+            var refreshed = await client.GetFromJsonAsync<JsonElement>($"/api/bookings?deviceId={device.Id}&status=CONVERTED");
+            refreshed.EnumerateArray().Single().GetProperty("convertedSessionId").GetGuid().Should().Be(sessionId);
+        }
+        finally
+        {
+            db.ChangeTracker.Clear();
+            db.SystemSettings.RemoveRange(await db.SystemSettings.Where(s => keys.Contains(s.SettingKey)).ToListAsync());
+            await db.SaveChangesAsync();
+            db.SystemSettings.AddRange(savedSettings);
+            await db.SaveChangesAsync();
+        }
     }
 
     [Fact]
@@ -302,15 +387,24 @@ public class Tasks11To14PostgreSqlTests : IClassFixture<WebApplicationFactory<Pr
 
         // 1. Provision & Cash top-up INR 200
         (await adminClient.PostAsJsonAsync($"/api/customers/{customer.Id}/wallet", new { currency = "INR" })).StatusCode.Should().Be(HttpStatusCode.OK);
-        var topUpRes = await adminClient.PostAsJsonAsync($"/api/customers/{customer.Id}/wallet/top-ups", new
+        var topUpPath = $"/api/customers/{customer.Id}/wallet/top-ups";
+        var topUpRequest = new
         {
             amount = 200m,
             idempotencyKey = $"pg-topup-{Guid.NewGuid():N}",
             reference = "PG-RCPT-1",
             reason = "PG wallet test top-up"
-        });
+        };
+        var topUpRes = await adminClient.PostAsJsonAsync(topUpPath, topUpRequest);
         topUpRes.StatusCode.Should().Be(HttpStatusCode.OK);
-        (await topUpRes.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("wallet").GetProperty("balance").GetDecimal().Should().Be(200m);
+        var topUp = await topUpRes.Content.ReadFromJsonAsync<JsonElement>();
+        topUp.GetProperty("wallet").GetProperty("balance").GetDecimal().Should().Be(200m);
+        var topUpReplay = await adminClient.PostAsJsonAsync(topUpPath, topUpRequest);
+        topUpReplay.StatusCode.Should().Be(HttpStatusCode.OK);
+        var replayed = await topUpReplay.Content.ReadFromJsonAsync<JsonElement>();
+        replayed.GetProperty("idempotentReplay").GetBoolean().Should().BeTrue();
+        replayed.GetProperty("transaction").GetProperty("id").GetGuid()
+            .Should().Be(topUp.GetProperty("transaction").GetProperty("id").GetGuid());
 
         // 2. Two concurrent HTTP wallet debits of 180m with DISTINCT keys: exactly ONE succeeds, ONE fails (no overspend / double pay)
         var t1 = staffClient.PostAsJsonAsync($"/api/billing/invoices/{invoice.Id}/wallet-debits", new { amount = 180m, idempotencyKey = $"pg-d1-{Guid.NewGuid():N}", allowPartial = false });
@@ -333,6 +427,8 @@ public class Tasks11To14PostgreSqlTests : IClassFixture<WebApplicationFactory<Pr
         var refundJson = await refundRes.Content.ReadFromJsonAsync<JsonElement>();
         refundJson.GetProperty("wallet").GetProperty("balance").GetDecimal().Should().Be(200m);
         refundJson.GetProperty("invoiceStatus").GetString().Should().Be("REFUNDED");
+        (await db.CustomerWallets.AsNoTracking().SingleAsync(w => w.CustomerId == customer.Id)).Balance.Should().Be(200m);
+        (await db.WalletTransactions.AsNoTracking().CountAsync(t => t.CustomerId == customer.Id)).Should().Be(3);
 
         var ledger = await staffClient.GetFromJsonAsync<JsonElement>($"/api/customers/{customer.Id}/wallet/transactions");
         ledger.GetProperty("totalCount").GetInt32().Should().Be(3); // TOP_UP, DEBIT, REFUND
@@ -749,6 +845,7 @@ public class Tasks11To14PostgreSqlTests : IClassFixture<WebApplicationFactory<Pr
         var conflictResponse = raceResults.Single(r => r.StatusCode == HttpStatusCode.Conflict);
         var createdBooking = await okResponse.Content.ReadFromJsonAsync<JsonElement>();
         var bookingId = createdBooking.GetProperty("id").GetGuid();
+        (await db.StationBookings.AsNoTracking().CountAsync(b => b.DeviceId == devA.Id)).Should().Be(1);
         var conflictBody = await conflictResponse.Content.ReadFromJsonAsync<JsonElement>();
         conflictBody.GetProperty("conflicts").GetArrayLength().Should().BeGreaterThanOrEqualTo(1);
 
@@ -772,6 +869,10 @@ public class Tasks11To14PostgreSqlTests : IClassFixture<WebApplicationFactory<Pr
 
         var confirmRes = await client.PostAsync($"/api/bookings/{bookingId}/confirm", null);
         confirmRes.StatusCode.Should().Be(HttpStatusCode.OK);
+        var confirmed = await db.StationBookings.AsNoTracking().SingleAsync(b => b.Id == bookingId);
+        confirmed.Status.Should().Be("CONFIRMED");
+        confirmed.DeviceId.Should().Be(devB.Id);
+        confirmed.DurationMinutes.Should().Be(90);
 
         var listRes = await client.GetFromJsonAsync<List<JsonElement>>($"/api/bookings?deviceId={devB.Id}&customerId={customer.Id}&status=CONFIRMED");
         listRes.Should().ContainSingle(b => b.GetProperty("id").GetGuid() == bookingId && b.GetProperty("durationMinutes").GetInt32() == 90);
@@ -796,9 +897,45 @@ public class Tasks11To14PostgreSqlTests : IClassFixture<WebApplicationFactory<Pr
         // Cancel releases slot
         var cancelRes = await client.PostAsJsonAsync($"/api/bookings/{bookingId}/cancel", new { reason = "No show" });
         cancelRes.StatusCode.Should().Be(HttpStatusCode.OK);
+        (await db.StationBookings.AsNoTracking().SingleAsync(b => b.Id == bookingId)).Status.Should().Be("CANCELLED");
         var availAfterCancel = await client.GetFromJsonAsync<JsonElement>(
             $"/api/bookings/availability?startTimeUtc={Uri.EscapeDataString(startUtc.AddHours(1).ToString("O"))}&durationMinutes=90&deviceId={devB.Id}");
         availAfterCancel.GetProperty("stations").EnumerateArray().Single().GetProperty("available").GetBoolean().Should().BeTrue();
+
+        devB.IsMaintenance = true;
+        await db.SaveChangesAsync();
+        var maintenanceRequest = new { customerId = customer.Id, deviceId = devB.Id, startTimeUtc = startUtc, durationMinutes = 60 };
+        var maintenanceConflict = await client.PostAsJsonAsync("/api/bookings", maintenanceRequest);
+        maintenanceConflict.StatusCode.Should().Be(HttpStatusCode.Conflict);
+        (await maintenanceConflict.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("message").GetString()
+            .Should().Contain("maintenance");
+        (await db.StationBookings.AsNoTracking().CountAsync(b => b.DeviceId == devB.Id)).Should().Be(1);
+
+        devB.IsMaintenance = false;
+        var session = new GamingSession
+        {
+            DeviceId = devB.Id,
+            CustomerId = customer.Id,
+            CustomerName = customer.Name,
+            PricingType = "HOURLY",
+            SessionStatus = "ACTIVE",
+            AllocatedDurationMinutes = 60,
+            StartTimeUtc = startUtc,
+            EndTimeUtc = startUtc.AddHours(1)
+        };
+        db.GamingSessions.Add(session);
+        foreach (var status in new[] { "ACTIVE", "PAUSED" })
+        {
+            session.SessionStatus = status;
+            await db.SaveChangesAsync();
+            var conflict = await client.PostAsJsonAsync("/api/bookings", maintenanceRequest);
+            conflict.StatusCode.Should().Be(HttpStatusCode.Conflict);
+            var slot = (await conflict.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("conflicts")[0];
+            slot.GetProperty("source").GetString().Should().Be("ACTIVE_SESSION");
+            slot.GetProperty("status").GetString().Should().Be(status);
+            slot.GetProperty("referenceId").GetGuid().Should().Be(session.Id);
+        }
+        (await db.StationBookings.AsNoTracking().CountAsync(b => b.DeviceId == devB.Id)).Should().Be(1);
     }
 }
 

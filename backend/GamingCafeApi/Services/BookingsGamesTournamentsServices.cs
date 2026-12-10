@@ -37,7 +37,7 @@ public sealed class BookingConflictException(string message, IReadOnlyList<Booki
     public IReadOnlyList<BookingConflictSlotDto> Conflicts { get; } = conflicts;
 }
 
-public sealed class BookingService(GamingCafeDbContext db, IGamingSessionService sessionService)
+public sealed class BookingService(GamingCafeDbContext db, IGamingSessionService sessionService, SessionPostCommitActions? postCommit = null)
 {
     public async Task<List<StationBooking>> ListBookingsAsync(
         string? status,
@@ -177,8 +177,9 @@ public sealed class BookingService(GamingCafeDbContext db, IGamingSessionService
 
         return await ExecuteBookingWriteAsync([existingDeviceId, deviceId], async token =>
         {
-            var booking = await db.StationBookings.FirstOrDefaultAsync(b => b.Id == bookingId, token)
-                ?? throw new KeyNotFoundException("Booking not found.");
+            var booking = await LoadBookingForWriteAsync(bookingId, token);
+            if (booking.DeviceId != existingDeviceId)
+                throw new InvalidOperationException("Booking station changed. Refresh and retry.");
             if (booking.Status is not ("PENDING" or "CONFIRMED"))
                 throw new InvalidOperationException("Only pending or confirmed bookings can be modified.");
 
@@ -226,8 +227,9 @@ public sealed class BookingService(GamingCafeDbContext db, IGamingSessionService
 
         return await ExecuteBookingWriteAsync([targetDeviceId], async token =>
         {
-            var booking = await db.StationBookings.FirstOrDefaultAsync(b => b.Id == bookingId, token)
-                ?? throw new KeyNotFoundException("Booking not found.");
+            var booking = await LoadBookingForWriteAsync(bookingId, token);
+            if (booking.DeviceId != targetDeviceId)
+                throw new InvalidOperationException("Booking station changed. Refresh and retry.");
             if (booking.Status != "PENDING")
                 throw new InvalidOperationException("Only pending bookings can be confirmed.");
 
@@ -248,28 +250,43 @@ public sealed class BookingService(GamingCafeDbContext db, IGamingSessionService
         }, ct);
     }
 
-    public async Task<StationBooking> CancelBookingAsync(Guid bookingId, string? reason, Guid userId, CancellationToken ct = default)
-    {
-        var booking = await db.StationBookings.FirstOrDefaultAsync(b => b.Id == bookingId, ct)
-            ?? throw new KeyNotFoundException("Booking not found.");
-        if (booking.Status is "CANCELLED" or "CONVERTED")
-            throw new InvalidOperationException("Booking cannot be cancelled in its current state.");
+    public Task<StationBooking> CancelBookingAsync(Guid bookingId, string? reason, Guid userId, CancellationToken ct = default) =>
+        ExecuteBookingWriteAsync([], async token =>
+        {
+            var booking = await LoadBookingForWriteAsync(bookingId, token);
+            if (booking.Status is "CANCELLED" or "CONVERTED")
+                throw new InvalidOperationException("Booking cannot be cancelled in its current state.");
 
-        booking.Status = "CANCELLED";
-        booking.UpdatedAtUtc = DateTime.UtcNow;
-        if (!string.IsNullOrWhiteSpace(reason)) booking.Notes = TrimNotes($"{booking.Notes} [Cancelled: {reason.Trim()}]");
-        db.AuditLogs.Add(new AuditLog { UserId = userId, Action = "BOOKING_CANCELLED", TargetType = "StationBooking", TargetId = booking.Id, Details = JsonSerializer.Serialize(new { reason }), OccurredAt = booking.UpdatedAtUtc });
-        await db.SaveChangesAsync(ct);
-        return await LoadBookingAsync(booking.Id, ct);
-    }
+            booking.Status = "CANCELLED";
+            booking.UpdatedAtUtc = DateTime.UtcNow;
+            if (!string.IsNullOrWhiteSpace(reason)) booking.Notes = TrimNotes($"{booking.Notes} [Cancelled: {reason.Trim()}]");
+            db.AuditLogs.Add(new AuditLog { UserId = userId, Action = "BOOKING_CANCELLED", TargetType = "StationBooking", TargetId = booking.Id, Details = JsonSerializer.Serialize(new { reason }), OccurredAt = booking.UpdatedAtUtc });
+            await db.SaveChangesAsync(token);
+            return await LoadBookingAsync(booking.Id, token);
+        }, ct);
 
     public async Task<(StationBooking Booking, GamingSessionDto Session)> ConvertToSessionAsync(Guid bookingId, Guid userId, CancellationToken ct = default)
     {
-        var booking = await db.StationBookings.Include(b => b.Customer).FirstOrDefaultAsync(b => b.Id == bookingId, ct)
-            ?? throw new KeyNotFoundException("Booking not found.");
+        postCommit?.Begin();
+        try
+        {
+            var result = await ExecuteBookingWriteAsync([], token => ConvertBookingAsync(bookingId, userId, token), ct);
+            if (postCommit != null) await postCommit.RunAsync();
+            return result;
+        }
+        finally
+        {
+            postCommit?.Discard();
+        }
+    }
+
+    private async Task<(StationBooking Booking, GamingSessionDto Session)> ConvertBookingAsync(Guid bookingId, Guid userId, CancellationToken ct)
+    {
+        var booking = await LoadBookingForWriteAsync(bookingId, ct);
         if (booking.Status != "CONFIRMED")
             throw new InvalidOperationException("Only confirmed bookings can be converted into a gaming session.");
 
+        await db.Entry(booking).Reference(b => b.Customer).LoadAsync(ct);
         var session = await sessionService.StartSessionAsync(new StartSessionRequestDto
         {
             DeviceId = booking.DeviceId,
@@ -279,7 +296,7 @@ public sealed class BookingService(GamingCafeDbContext db, IGamingSessionService
             PricingType = "HOURLY",
             DurationMinutes = booking.DurationMinutes,
             Notes = $"Converted from booking {booking.Id}"
-        }, userId);
+        }, userId, ct);
 
         booking.Status = "CONVERTED";
         booking.ConvertedSessionId = session.Id;
@@ -287,6 +304,15 @@ public sealed class BookingService(GamingCafeDbContext db, IGamingSessionService
         db.AuditLogs.Add(new AuditLog { UserId = userId, Action = "BOOKING_CONVERTED_TO_SESSION", TargetType = "StationBooking", TargetId = booking.Id, Details = JsonSerializer.Serialize(new { sessionId = session.Id }), OccurredAt = booking.UpdatedAtUtc });
         await db.SaveChangesAsync(ct);
         return (await LoadBookingAsync(booking.Id, ct), session);
+    }
+
+    private async Task<StationBooking> LoadBookingForWriteAsync(Guid id, CancellationToken ct)
+    {
+        if (db.Database.IsNpgsql())
+            await db.Database.ExecuteSqlInterpolatedAsync($"SELECT id FROM station_bookings WHERE id = {id} FOR UPDATE", ct);
+
+        return await db.StationBookings.FirstOrDefaultAsync(b => b.Id == id, ct)
+            ?? throw new KeyNotFoundException("Booking not found.");
     }
 
     private async Task<StationBooking> LoadBookingAsync(Guid id, CancellationToken ct) =>

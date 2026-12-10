@@ -379,8 +379,11 @@ public class JwtAndAuthTests
         (await service.AcknowledgeCommandAsync(new CommandAckDto { CommandId = wakeCmd.Id, DeviceId = deviceId, Status = "SUCCEEDED" })).Should().BeFalse();
         (await service.AcknowledgeCommandAsync(new CommandAckDto { CommandId = lockCmd.Id, DeviceId = deviceId, Status = "SCHEDULED" })).Should().BeFalse();
 
-        (await service.AcknowledgeCommandAsync(new CommandAckDto { CommandId = lockCmd.Id, DeviceId = deviceId, Status = "ACKNOWLEDGED" })).Should().BeTrue();
-        (await db.DeviceCommands.FindAsync(lockCmd.Id))!.CompletedAt.Should().BeNull();
+        (await service.AcknowledgeCommandAsync(new CommandAckDto { CommandId = lockCmd.Id, DeviceId = deviceId, Status = "ACKNOWLEDGED" })).Should().BeFalse();
+        var dispatched = (await db.DeviceCommands.FindAsync(lockCmd.Id))!;
+        dispatched.CommandStatus.Should().Be("DISPATCHED");
+        dispatched.CompletedAt.Should().BeNull();
+        (await db.DeviceCommandLogs.AnyAsync(log => log.CommandId == lockCmd.Id)).Should().BeFalse();
         (await service.AcknowledgeCommandAsync(new CommandAckDto
         {
             CommandId = lockCmd.Id, DeviceId = deviceId, Status = "FAILED", ErrorMessage = "Lock IPC failed"

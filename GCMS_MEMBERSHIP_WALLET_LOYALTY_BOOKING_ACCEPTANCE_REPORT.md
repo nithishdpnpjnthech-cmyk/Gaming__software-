@@ -7,6 +7,8 @@
 
 ---
 
+See the [consolidated Tasks 1–14 acceptance report](GCMS_FINAL_TASKS_11_TO_14_ACCEPTANCE_REPORT.md) for current status and verification evidence.
+
 ## 1. Final Status of Tasks 1–5
 
 | Task | Module | Final Classification | Evidence Summary |

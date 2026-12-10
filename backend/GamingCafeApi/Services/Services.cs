@@ -1395,6 +1395,8 @@ public class PricingEngine : IPricingEngine
 
         if (!pricingType.Equals("HOURLY", StringComparison.OrdinalIgnoreCase))
             throw new ArgumentException("Pricing type must be HOURLY or PACKAGE.", nameof(pricingType));
+        if (durationMinutes > 720)
+            throw new ArgumentException("Hourly session duration cannot exceed 720 minutes.", nameof(durationMinutes));
 
         var rate = rateId.HasValue
             ? await _sessionRepo.GetRateByIdAsync(rateId.Value, ct)

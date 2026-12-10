@@ -320,13 +320,13 @@ function Live({ item, props }: { item: ArenaStation; props: Props }) {
         <span className="avatar">{initials(name)}</span>
         <div>
           <strong>{name}</strong>
-          <div>
-            {item.member && (
+          {item.member?.tier && (
+            <div>
               <span className="tier-badge" data-tier={item.member.tier}>
                 {item.member.tier}
               </span>
-            )}
-          </div>
+            </div>
+          )}
         </div>
       </div>
       <div className="arena-session-time">

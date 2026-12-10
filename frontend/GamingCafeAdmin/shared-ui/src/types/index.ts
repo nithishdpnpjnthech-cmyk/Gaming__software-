@@ -49,8 +49,8 @@ export interface Member {
   name: string;
   phone: string;
   wallet: number;
-  points: number;
-  tier: "Bronze" | "Silver" | "Gold";
+  points?: number;
+  tier?: "Bronze" | "Silver" | "Gold";
   banned: boolean;
   joined: number;
 }

@@ -7,6 +7,8 @@
 
 The initial pass began with a clean working tree. The follow-up started with those changes present and kept them in the working tree for review. Food & POS quotes carts against the live catalog, records orders with safe retries, and reloads persisted orders and stock. The follow-up fixed stale catalog updates during restocking, removed a misleading shell link, and stopped showing a wallet balance before the server responds. POS invoice issuance still requires the M06 contract.
 
+See the [consolidated Tasks 1–14 acceptance report](GCMS_FINAL_TASKS_11_TO_14_ACCEPTANCE_REPORT.md) for current status and verification evidence.
+
 ## Task status
 
 | Task | Status | Implementation and acceptance |

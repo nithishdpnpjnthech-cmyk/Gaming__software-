@@ -172,6 +172,7 @@ export function Food({ data }: { data?: Cafe }) {
   return (
     <div className="stack">
       <PageHeading title="Food & POS" description="Take orders, check stock, and view recorded sales." />
+      <p className="muted">Standalone POS invoices and linked payments are unavailable pending approval.</p>
       {message && <p role="status">{message}</p>}
       {error && <p role="alert">{error}</p>}
       {[categories, products, orders, movements].map((query, index) => {

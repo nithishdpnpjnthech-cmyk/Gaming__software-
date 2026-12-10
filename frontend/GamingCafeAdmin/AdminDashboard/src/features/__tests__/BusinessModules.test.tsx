@@ -53,6 +53,11 @@ describe("Server-backed business modules", () => {
     useAuth.getState().signOut();
   });
 
+  it("explains standalone POS invoicing and payment linkage are pending", () => {
+    wrap(<Food />);
+    expect(screen.getByText(/Standalone POS invoices and linked payments are unavailable pending approval/)).toBeVisible();
+  });
+
   it("CashDrawer opens a shift via API", async () => {
     vi.mocked(cashDrawerApi.current).mockResolvedValue(null);
     vi.mocked(cashDrawerApi.shifts).mockResolvedValue([]);

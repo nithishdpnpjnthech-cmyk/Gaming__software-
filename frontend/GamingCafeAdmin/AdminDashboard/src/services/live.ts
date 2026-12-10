@@ -365,8 +365,6 @@ export async function loadLiveCafe(data: Cafe): Promise<Cafe> {
       phone: customer.phone ?? "",
       banned: !customer.isActive,
       wallet: 0,
-      points: 0,
-      tier: "Bronze",
       joined: Date.parse(customer.createdAtUtc),
     })),
   };

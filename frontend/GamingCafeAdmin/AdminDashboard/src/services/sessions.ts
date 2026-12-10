@@ -117,7 +117,7 @@ export function endSession(
   if (member) {
     if (payload.payment === "Wallet")
       member.wallet = round(member.wallet - bill.balance);
-    member.points += Math.floor(bill.total / 10);
+    if (member.points !== undefined) member.points += Math.floor(bill.total / 10);
   }
   for (const order of data.orders)
     if (bill.food.some((o) => o.id === order.id)) {

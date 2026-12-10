@@ -125,6 +125,7 @@ export function Bookings() {
       cache.invalidateQueries({ queryKey: ["bookings"] }),
       cache.invalidateQueries({ queryKey: ["booking-availability"] }),
       cache.invalidateQueries({ queryKey: ["cafe"] }),
+      cache.invalidateQueries({ queryKey: ["session-manager"] }),
     ]);
   }
 
@@ -444,7 +445,7 @@ export function Bookings() {
                   className="primary"
                   disabled={busy}
                   onClick={() =>
-                    void runAction(() => bookingsApi.convertToSession(r.id), "Booking converted to active session.")
+                    void runAction(() => bookingsApi.convertToSession(r.id), "Booking converted to a session.")
                   }
                 >
                   Start session

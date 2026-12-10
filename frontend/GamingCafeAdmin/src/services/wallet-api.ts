@@ -78,7 +78,7 @@ export async function listWalletTransactions(
   const res = await apiClient.get<WalletTransactionPage>(`/customers/${customerId}/wallet/transactions`, { params, signal });
   const data = res?.data;
   if (!data || !Array.isArray(data.items)) {
-    return { totalCount: 0, offset: params?.offset ?? 0, limit: params?.limit ?? 25, items: [] };
+    throw new Error('Wallet transaction history is unavailable.');
   }
   return data;
 }

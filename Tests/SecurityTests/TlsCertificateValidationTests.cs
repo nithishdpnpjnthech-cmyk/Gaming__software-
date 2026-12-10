@@ -33,7 +33,8 @@ public class TlsCertificateValidationTests
         DateTimeOffset notAfter,
         string[] dnsNames,
         IPAddress[] ipAddresses,
-        string? ekuOid = "1.3.6.1.5.5.7.3.1")
+        string? ekuOid = "1.3.6.1.5.5.7.3.1",
+        X509KeyStorageFlags storage = X509KeyStorageFlags.EphemeralKeySet)
     {
         using var rsa = RSA.Create(2048);
         var req = new CertificateRequest($"CN={cn}", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
@@ -60,10 +61,8 @@ public class TlsCertificateValidationTests
             cert = signedPublic.CopyWithPrivateKey(rsa);
         }
 
-        // Export & re-import as EphemeralKeySet PFX so Schannel/Kestrel on Windows can use the private key cleanly.
-        var pfx = cert.Export(X509ContentType.Pfx);
-        cert.Dispose();
-        return X509CertificateLoader.LoadPkcs12(pfx, null, X509KeyStorageFlags.Exportable);
+        using (cert)
+            return X509CertificateLoader.LoadPkcs12(cert.Export(X509ContentType.Pfx), null, storage | X509KeyStorageFlags.Exportable);
     }
 
     private static async Task<HttpResponseMessage> ConnectWithStrictCaAsync(X509Certificate2 serverCert, X509Certificate2 trustedCa, Uri uri)
@@ -139,19 +138,21 @@ public class TlsCertificateValidationTests
     {
         using var trustedCa = CreateCaCertificate("GCMS-Trusted-CA");
         using var untrustedCa = CreateCaCertificate("GCMS-Untrusted-CA");
+        // Schannel requires a key container for server credentials.
+        const X509KeyStorageFlags tlsStorage = X509KeyStorageFlags.MachineKeySet;
 
         using var validLeaf = CreateLeafCertificate(trustedCa, "localhost", DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(30),
-            ["localhost"], [IPAddress.Loopback]);
+            ["localhost"], [IPAddress.Loopback], storage: tlsStorage);
         using var rotatedLeaf = CreateLeafCertificate(trustedCa, "localhost", DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(60),
-            ["localhost"], [IPAddress.Loopback]);
+            ["localhost"], [IPAddress.Loopback], storage: tlsStorage);
         using var untrustedLeaf = CreateLeafCertificate(untrustedCa, "localhost", DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(30),
-            ["localhost"], [IPAddress.Loopback]);
+            ["localhost"], [IPAddress.Loopback], storage: tlsStorage);
         using var expiredLeaf = CreateLeafCertificate(trustedCa, "localhost", DateTimeOffset.UtcNow.AddDays(-30), DateTimeOffset.UtcNow.AddDays(-1),
-            ["localhost"], [IPAddress.Loopback]);
+            ["localhost"], [IPAddress.Loopback], storage: tlsStorage);
         using var wrongHostLeaf = CreateLeafCertificate(trustedCa, "wrong-host.lan", DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(30),
-            ["wrong-host.lan"], []);
+            ["wrong-host.lan"], [], storage: tlsStorage);
         using var codeSignOnlyLeaf = CreateLeafCertificate(trustedCa, "localhost", DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(30),
-            ["localhost"], [IPAddress.Loopback], ekuOid: "1.3.6.1.5.5.7.3.3");
+            ["localhost"], [IPAddress.Loopback], ekuOid: "1.3.6.1.5.5.7.3.3", storage: tlsStorage);
 
         // 1. Trusted CA + DNS SAN + IP SAN + ServerAuth EKU succeed over real HTTPS
         (await ConnectWithStrictCaAsync(validLeaf, trustedCa, new Uri("https://localhost/health"))).StatusCode.Should().Be(HttpStatusCode.OK);
@@ -201,7 +202,7 @@ public class TlsCertificateValidationTests
             rules.Should().NotContain(r => r.IdentityReference.Equals(everyone) || r.IdentityReference.Equals(users));
             rules.Should().ContainSingle(r => r.IdentityReference.Equals(currentUser));
 
-            using var loaded = X509CertificateLoader.LoadPkcs12FromFile(pfxPath, "KeyAclTest!2026");
+            using var loaded = X509CertificateLoader.LoadPkcs12FromFile(pfxPath, "KeyAclTest!2026", X509KeyStorageFlags.EphemeralKeySet);
             loaded.HasPrivateKey.Should().BeTrue();
             loaded.GetRSAPrivateKey().Should().NotBeNull();
         }
