@@ -60,6 +60,7 @@ public sealed class PackagedMigrationTests
 #endif
     private const string ApprovedGameLaunchCatalog = "20261209100000_ApprovedGameLaunchCatalog";
     private const string GameCatalogArtwork = "20261209110000_GameCatalogArtwork";
+    private const string ReferentialIntegrityFollowUp = "20261210120000_ReferentialIntegrityFollowUp";
     private static readonly string[] ExpectedAllMigrations = [
         Initial, Branch, PricingSnapshotAndQuotes, Station, Revision, K01, BusinessModules,
         CommandLifecycle, CommandObservation, SessionRevision, DeviceSessionRevision,
@@ -70,7 +71,7 @@ public sealed class PackagedMigrationTests
         MembershipAndWalletsFoundation,
 #endif
         SessionFinalInvoices, ApprovedGameLaunchCatalog, GameCatalogArtwork,
-        UserNotificationsAndCustomerWallets, HumanSecurityRevision
+        UserNotificationsAndCustomerWallets, HumanSecurityRevision, ReferentialIntegrityFollowUp
     ];
 
 #if EXPERIMENTAL_MEMBERSHIP

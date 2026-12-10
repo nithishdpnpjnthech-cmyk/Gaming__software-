@@ -223,6 +223,8 @@ public static class BusinessModulesModelBuilderExtensions
             if (isNpgsql) entity.Property(e => e.OccurredAtUtc).HasColumnType("timestamptz");
             entity.HasOne(e => e.Product).WithMany().HasForeignKey(e => e.ProductId).OnDelete(DeleteBehavior.Restrict);
             entity.HasOne(e => e.RecordedByUser).WithMany().HasForeignKey(e => e.RecordedByUserId).OnDelete(DeleteBehavior.Restrict);
+            // Only SALE movements set reference_id, and it is always the POS order that sold the stock.
+            entity.HasOne<PosOrder>().WithMany().HasForeignKey(e => e.ReferenceId).OnDelete(DeleteBehavior.Restrict);
         });
 
         modelBuilder.Entity<StationBooking>(entity =>

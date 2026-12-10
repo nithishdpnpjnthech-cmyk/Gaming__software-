@@ -366,6 +366,9 @@ public sealed record WalletInvoiceSettlementResultDto(
 
 public sealed class CustomerWalletService(GamingCafeDbContext db)
 {
+    // customer_wallets / wallet_transactions money columns are numeric(10,2), like every other money column.
+    private const decimal MaxWalletAmount = 99_999_999.99m;
+
     public async Task<CustomerWalletStatusDto> GetWalletStatusAsync(Guid customerId, CancellationToken ct = default)
     {
         var customer = await db.Customers.AsNoTracking()
@@ -475,9 +478,9 @@ public sealed class CustomerWalletService(GamingCafeDbContext db)
         string? reason = null,
         CancellationToken ct = default)
     {
-        if (actorUserId == Guid.Empty || amount <= 0 || decimal.Round(amount, 2) != amount ||
+        if (actorUserId == Guid.Empty || amount <= 0 || amount > MaxWalletAmount || decimal.Round(amount, 2) != amount ||
             string.IsNullOrWhiteSpace(idempotencyKey) || idempotencyKey.Length > 120)
-            throw new ArgumentException("Valid actor, positive two-decimal amount, and idempotency key are required.");
+            throw new ArgumentException($"Valid actor, positive two-decimal amount of at most {MaxWalletAmount:F2}, and idempotency key are required.");
 
         var normalizedKey = idempotencyKey.Trim();
         return ExecuteSerializableAsync(async token =>
@@ -521,6 +524,8 @@ public sealed class CustomerWalletService(GamingCafeDbContext db)
             if (now <= wallet.UpdatedAtUtc) now = wallet.UpdatedAtUtc.AddTicks(10);
             var before = wallet.Balance;
             var after = decimal.Round(before + amount, 2);
+            if (after > MaxWalletAmount)
+                throw new InvalidOperationException($"Wallet balance cannot exceed {MaxWalletAmount:F2}.");
             wallet.Balance = after;
             wallet.UpdatedAtUtc = now;
             wallet.RowVersion++;

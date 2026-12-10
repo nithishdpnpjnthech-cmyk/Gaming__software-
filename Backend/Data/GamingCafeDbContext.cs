@@ -117,6 +117,7 @@ public class GamingCafeDbContext : DbContext
             entity.HasIndex(row => row.SessionId).IsUnique().HasDatabaseName("uq_session_invoice_finalizations_session");
             entity.HasOne<GamingSession>().WithMany().HasForeignKey(row => row.SessionId).OnDelete(DeleteBehavior.Restrict);
             entity.HasOne<SessionEvent>().WithMany().HasForeignKey(row => row.SessionEventId).OnDelete(DeleteBehavior.Restrict);
+            entity.HasOne<User>().WithMany().HasForeignKey(row => row.ActorUserId).OnDelete(DeleteBehavior.Restrict);
             entity.Property(row => row.Id).HasColumnName("id");
             entity.Property(row => row.SessionId).HasColumnName("session_id");
             entity.Property(row => row.SessionEventId).HasColumnName("session_event_id");
@@ -138,6 +139,7 @@ public class GamingCafeDbContext : DbContext
             entity.HasIndex(row => row.FinalInvoiceNumber).IsUnique().HasDatabaseName("uq_session_final_invoices_number");
             entity.HasOne<GamingSession>().WithMany().HasForeignKey(row => row.SessionId).OnDelete(DeleteBehavior.Restrict);
             entity.HasOne<SessionInvoiceFinalization>().WithMany().HasForeignKey(row => row.FinalizationId).OnDelete(DeleteBehavior.Restrict);
+            entity.HasOne<User>().WithMany().HasForeignKey(row => row.FinalizedByUserId).OnDelete(DeleteBehavior.Restrict);
             entity.HasMany(row => row.Lines).WithOne().HasForeignKey(line => line.FinalInvoiceId).OnDelete(DeleteBehavior.Restrict);
             entity.Property(row => row.Id).HasColumnName("id");
             entity.Property(row => row.SessionId).HasColumnName("session_id");
@@ -146,10 +148,10 @@ public class GamingCafeDbContext : DbContext
             entity.Property(row => row.Currency).HasColumnName("currency").HasMaxLength(3);
             entity.Property(row => row.BillingPolicy).HasColumnName("billing_policy").HasMaxLength(64);
             entity.Property(row => row.TaxMethod).HasColumnName("tax_method").HasMaxLength(20);
-            entity.Property(row => row.Subtotal).HasColumnName("subtotal").HasPrecision(12, 2);
-            entity.Property(row => row.DiscountAmount).HasColumnName("discount_amount").HasPrecision(12, 2);
-            entity.Property(row => row.TaxAmount).HasColumnName("tax_amount").HasPrecision(12, 2);
-            entity.Property(row => row.TotalAmount).HasColumnName("total_amount").HasPrecision(12, 2);
+            entity.Property(row => row.Subtotal).HasColumnName("subtotal").HasPrecision(10, 2);
+            entity.Property(row => row.DiscountAmount).HasColumnName("discount_amount").HasPrecision(10, 2);
+            entity.Property(row => row.TaxAmount).HasColumnName("tax_amount").HasPrecision(10, 2);
+            entity.Property(row => row.TotalAmount).HasColumnName("total_amount").HasPrecision(10, 2);
             entity.Property(row => row.LineCount).HasColumnName("line_count");
             entity.Property(row => row.SessionCompletedAtUtc).HasColumnName("session_completed_at_utc");
             entity.Property(row => row.FinalizedAtUtc).HasColumnName("finalized_at_utc");
@@ -171,13 +173,13 @@ public class GamingCafeDbContext : DbContext
             entity.Property(row => row.LineType).HasColumnName("line_type").HasMaxLength(20);
             entity.Property(row => row.Description).HasColumnName("description").HasMaxLength(200);
             entity.Property(row => row.Quantity).HasColumnName("quantity").HasPrecision(10, 2);
-            entity.Property(row => row.UnitPrice).HasColumnName("unit_price").HasPrecision(12, 2);
-            entity.Property(row => row.LineSubtotal).HasColumnName("line_subtotal").HasPrecision(12, 2);
-            entity.Property(row => row.DiscountAmount).HasColumnName("discount_amount").HasPrecision(12, 2);
-            entity.Property(row => row.LineTotal).HasColumnName("line_total").HasPrecision(12, 2);
+            entity.Property(row => row.UnitPrice).HasColumnName("unit_price").HasPrecision(10, 2);
+            entity.Property(row => row.LineSubtotal).HasColumnName("line_subtotal").HasPrecision(10, 2);
+            entity.Property(row => row.DiscountAmount).HasColumnName("discount_amount").HasPrecision(10, 2);
+            entity.Property(row => row.LineTotal).HasColumnName("line_total").HasPrecision(10, 2);
             entity.Property(row => row.TaxMethod).HasColumnName("tax_method").HasMaxLength(20);
             entity.Property(row => row.TaxPercentage).HasColumnName("tax_percentage").HasPrecision(5, 2);
-            entity.Property(row => row.TaxAmount).HasColumnName("tax_amount").HasPrecision(12, 2);
+            entity.Property(row => row.TaxAmount).HasColumnName("tax_amount").HasPrecision(10, 2);
         });
         modelBuilder.Entity<SessionOperation>(entity =>
         {
@@ -786,6 +788,11 @@ public class GamingCafeDbContext : DbContext
             entity.HasOne(e => e.Branch).WithMany().HasForeignKey(e => e.BranchId).OnDelete(DeleteBehavior.Restrict);
             entity.HasIndex(e => e.BranchId).HasDatabaseName("idx_gaming_sessions_branch");
             entity.Property(e => e.DeviceId).HasColumnName("device_id");
+            // NOT NULL in the database, yet nullable here on purpose: a session may be started by device only, and
+            // trg_gaming_sessions_resolve_station (BEFORE INSERT) then fills the column from the approved device's active
+            // station (and rejects the insert when it has none). EF must therefore leave the column out of the INSERT
+            // when it is null (store-generated), and must not treat the property as required: making the model NOT NULL
+            // breaks every device-only start.
             entity.Property(e => e.StationId).HasColumnName("station_id").ValueGeneratedOnAdd();
             entity.Property(e => e.CustomerId).HasColumnName("customer_id");
             entity.Property(e => e.CustomerName).HasColumnName("customer_name").HasMaxLength(100).IsRequired();
@@ -1221,7 +1228,7 @@ public class GamingCafeDbContext : DbContext
             entity.Property(e => e.CustomerId).HasColumnName("customer_id");
             entity.HasIndex(e => e.CustomerId).IsUnique().HasDatabaseName("uq_customer_wallets_customer");
             entity.Property(e => e.Currency).HasColumnName("currency").HasMaxLength(10).HasDefaultValue("INR").IsRequired();
-            entity.Property(e => e.Balance).HasColumnName("balance").HasPrecision(12, 2).HasDefaultValue(0.00m);
+            entity.Property(e => e.Balance).HasColumnName("balance").HasPrecision(10, 2).HasDefaultValue(0.00m);
             entity.Property(e => e.Status).HasColumnName("status").HasMaxLength(20).HasDefaultValue("ACTIVE").IsRequired();
             entity.Property(e => e.CreatedAtUtc).HasColumnName("created_at_utc");
             entity.Property(e => e.UpdatedAtUtc).HasColumnName("updated_at_utc");
@@ -1246,9 +1253,9 @@ public class GamingCafeDbContext : DbContext
             entity.Property(e => e.WalletId).HasColumnName("wallet_id");
             entity.Property(e => e.CustomerId).HasColumnName("customer_id");
             entity.Property(e => e.TransactionType).HasColumnName("transaction_type").HasMaxLength(24).IsRequired();
-            entity.Property(e => e.Amount).HasColumnName("amount").HasPrecision(12, 2);
-            entity.Property(e => e.BalanceBefore).HasColumnName("balance_before").HasPrecision(12, 2);
-            entity.Property(e => e.BalanceAfter).HasColumnName("balance_after").HasPrecision(12, 2);
+            entity.Property(e => e.Amount).HasColumnName("amount").HasPrecision(10, 2);
+            entity.Property(e => e.BalanceBefore).HasColumnName("balance_before").HasPrecision(10, 2);
+            entity.Property(e => e.BalanceAfter).HasColumnName("balance_after").HasPrecision(10, 2);
             entity.Property(e => e.Currency).HasColumnName("currency").HasMaxLength(10).HasDefaultValue("INR").IsRequired();
             entity.Property(e => e.PaymentMethod).HasColumnName("payment_method").HasMaxLength(20).HasDefaultValue("WALLET").IsRequired();
             entity.Property(e => e.ReferenceCode).HasColumnName("reference_code").HasMaxLength(100);

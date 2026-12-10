@@ -23,14 +23,14 @@ public sealed class SessionFinalInvoices : Migration
                 currency varchar(3) NOT NULL CHECK (currency ~ '^[A-Z]{3}$'),
                 billing_policy varchar(64) NOT NULL,
                 tax_method varchar(20) NOT NULL CHECK (tax_method IN ('INCLUSIVE', 'EXCLUSIVE', 'MIXED')),
-                subtotal numeric(12,2) NOT NULL CHECK (subtotal >= 0),
-                discount_amount numeric(12,2) NOT NULL CHECK (discount_amount >= 0),
-                tax_amount numeric(12,2) NOT NULL CHECK (tax_amount >= 0),
-                total_amount numeric(12,2) NOT NULL CHECK (total_amount >= 0),
+                subtotal numeric(10,2) NOT NULL CHECK (subtotal >= 0),
+                discount_amount numeric(10,2) NOT NULL CHECK (discount_amount >= 0),
+                tax_amount numeric(10,2) NOT NULL CHECK (tax_amount >= 0),
+                total_amount numeric(10,2) NOT NULL CHECK (total_amount >= 0),
                 line_count integer NOT NULL CHECK (line_count > 0),
                 session_completed_at_utc timestamptz NOT NULL,
                 finalized_at_utc timestamptz NOT NULL,
-                finalized_by_user_id uuid,
+                finalized_by_user_id uuid REFERENCES users(id) ON DELETE RESTRICT,
                 finalization_source varchar(32) NOT NULL CHECK (finalization_source IN ('SESSION_COMPLETION', 'API')),
                 CONSTRAINT uq_session_final_invoices_session UNIQUE (session_id),
                 CONSTRAINT uq_session_final_invoices_finalization UNIQUE (finalization_id),
@@ -52,13 +52,13 @@ public sealed class SessionFinalInvoices : Migration
                 line_type varchar(20) NOT NULL CHECK (line_type IN ('SESSION', 'EXTENSION')),
                 description varchar(200) NOT NULL CHECK (length(btrim(description)) > 0),
                 quantity numeric(10,2) NOT NULL CHECK (quantity > 0),
-                unit_price numeric(12,2) NOT NULL CHECK (unit_price >= 0),
-                line_subtotal numeric(12,2) NOT NULL CHECK (line_subtotal >= 0),
-                discount_amount numeric(12,2) NOT NULL CHECK (discount_amount >= 0),
-                line_total numeric(12,2) NOT NULL CHECK (line_total >= 0),
+                unit_price numeric(10,2) NOT NULL CHECK (unit_price >= 0),
+                line_subtotal numeric(10,2) NOT NULL CHECK (line_subtotal >= 0),
+                discount_amount numeric(10,2) NOT NULL CHECK (discount_amount >= 0),
+                line_total numeric(10,2) NOT NULL CHECK (line_total >= 0),
                 tax_method varchar(20) NOT NULL CHECK (tax_method IN ('INCLUSIVE', 'EXCLUSIVE')),
                 tax_percentage numeric(5,2) NOT NULL CHECK (tax_percentage BETWEEN 0 AND 100),
-                tax_amount numeric(12,2) NOT NULL CHECK (tax_amount >= 0),
+                tax_amount numeric(10,2) NOT NULL CHECK (tax_amount >= 0),
                 CONSTRAINT uq_session_final_invoice_lines_number UNIQUE (final_invoice_id, line_number),
                 CONSTRAINT uq_session_final_invoice_lines_source UNIQUE (source_invoice_id),
                 CONSTRAINT ck_session_final_invoice_lines_subtotal CHECK (line_subtotal = round(quantity * unit_price, 2)),
@@ -140,6 +140,10 @@ public sealed class SessionFinalInvoices : Migration
             $$;
             CREATE TRIGGER trg_session_invoices_finalized_snapshot BEFORE UPDATE ON session_invoices
                 FOR EACH ROW EXECUTE FUNCTION gcms_guard_finalized_source_invoice();
+
+            -- Settlement and reporting queries read payments by status over a time window.
+            CREATE INDEX IF NOT EXISTS idx_session_transactions_status_created
+                ON session_payments (payment_status, created_at DESC);
             """);
 
     protected override void Down(MigrationBuilder migrationBuilder) =>
@@ -152,6 +156,7 @@ public sealed class SessionFinalInvoices : Migration
                 END IF;
             END
             $$;
+            DROP INDEX IF EXISTS idx_session_transactions_status_created;
             DROP TRIGGER trg_session_invoices_finalized_snapshot ON session_invoices;
             DROP FUNCTION gcms_guard_finalized_source_invoice();
             DROP TABLE session_final_invoice_lines;

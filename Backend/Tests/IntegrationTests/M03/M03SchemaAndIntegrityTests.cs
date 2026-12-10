@@ -55,7 +55,33 @@ public sealed class M03SchemaAndIntegrityTests
         _out.WriteLine($"Defined migrations: {string.Join(", ", defined)}");
         _out.WriteLine($"Applied migrations (__EFMigrationsHistory): {string.Join(", ", applied)}");
 
-        defined.Should().Equal("20261202120000_InitialPostgreSqlSchema", "20261203120000_PricingSnapshotAndQuotes");
+        // Deliberately spelled out: renaming, removing or re-ordering an applied migration must fail here.
+        // (20261208102000_MembershipAndWalletsFoundation is compiled out unless EnableExperimentalMembership=true.)
+        defined.Should().Equal(
+            "20261202120000_InitialPostgreSqlSchema",
+            "20261203120000_BranchFoundation",
+            "20261203120000_PricingSnapshotAndQuotes",
+            "20261203121000_StationFoundation",
+            "20261203122000_EnrollmentRevision",
+            "20261203170000_K01LayoutsAndTelemetry",
+            "20261203202951_BusinessModulesAndArenaActions",
+            "20261204190000_CommandLifecycle",
+            "20261204200000_CommandObservation",
+            "20261206160000_SessionRevision",
+            "20261206170000_DeviceSessionRevision",
+            "20261206180000_SessionTransferEvent",
+            "20261207120000_SessionOperationIdempotency",
+            "20261207130000_DurableSessionCompletionLock",
+            "20261207140000_SessionInvoiceFinalization",
+            "20261208100000_AuthRefreshAndBranchScope",
+            "20261208100000_SessionEventTypesUnion",
+            "20261208101000_BranchScopeBusinessModules",
+            "20261208120000_SessionFinalInvoices",
+            "20261209100000_ApprovedGameLaunchCatalog",
+            "20261209110000_GameCatalogArtwork",
+            "20261209140000_UserNotificationsAndCustomerWallets",
+            "20261209180000_HumanSecurityRevision",
+            "20261210120000_ReferentialIntegrityFollowUp");
         applied.Should().Equal(defined, "history must list every migration in timestamp order");
         (await db.Database.GetPendingMigrationsAsync()).Should().BeEmpty();
     }
@@ -73,6 +99,11 @@ public sealed class M03SchemaAndIntegrityTests
                 Scale = r.IsDBNull(7) ? (int?)null : r.GetInt32(7), HasDefault = !r.IsDBNull(8)
             });
         var byKey = columns.ToDictionary(c => (c.Table, c.Column));
+        // Tables with a BEFORE INSERT trigger: they may fill a column the application leaves null.
+        var beforeInsertTriggerTables = (await QueryAsync(
+            "SELECT DISTINCT c.relname FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid " +
+            "WHERE NOT t.tgisinternal AND (t.tgtype & 2) = 2 AND (t.tgtype & 4) = 4 AND c.relnamespace = 'public'::regnamespace",
+            r => r.GetString(0))).ToHashSet();
         var dbFks = await QueryAsync(
             "SELECT c.conrelid::regclass::text, (SELECT string_agg(a.attname, ',' ORDER BY k.ord) FROM unnest(c.conkey) WITH ORDINALITY k(attnum, ord) " +
             "JOIN pg_attribute a ON a.attrelid=c.conrelid AND a.attnum=k.attnum), c.confrelid::regclass::text FROM pg_constraint c WHERE c.contype='f' AND c.connamespace='public'::regnamespace",
@@ -102,7 +133,11 @@ public sealed class M03SchemaAndIntegrityTests
                 if (p.GetMaxLength() is int ml && c.MaxLen is int dl && ml != dl) errors.Add($"LENGTH {table}.{col}: model {ml} vs database {dl}");
                 if (entity.GetTableName() != null)
                 {
-                    if (p.IsNullable && !c.Nullable && !c.HasDefault && !p.IsKey())
+                    // A property declared ValueGeneratedOnAdd is populated by the store when the application leaves it null; for a
+                    // NOT NULL column with no default that only works if a BEFORE INSERT trigger on the table does it
+                    // (gaming_sessions.station_id, filled by trg_gaming_sessions_resolve_station).
+                    var storeGeneratedByTrigger = p.ValueGenerated == ValueGenerated.OnAdd && beforeInsertTriggerTables.Contains(table!);
+                    if (p.IsNullable && !c.Nullable && !c.HasDefault && !p.IsKey() && !storeGeneratedByTrigger)
                         errors.Add($"NULLABILITY {table}.{col}: model allows NULL but database is NOT NULL without default");
                     else if (!p.IsNullable && c.Nullable && !p.IsKey())
                         warnings.Add($"nullability {table}.{col}: model NOT NULL, database allows NULL (stricter model, not a runtime fault)");
@@ -137,6 +172,33 @@ public sealed class M03SchemaAndIntegrityTests
     // ---------------- Phase 4: foreign keys ----------------
 
     [M03Fact]
+    public async Task ReferentialIntegrityFollowUp_ConstraintsExist_AreValidated_AndUseTheDocumentedDeleteRules()
+    {
+        // pg_constraint.confdeltype: a = no action, r = restrict, c = cascade, n = set null
+        var expected = new (string Table, string Column, string Parent, string DeleteRule)[]
+        {
+            ("session_invoice_finalizations", "actor_user_id", "users", "r"),
+            ("session_final_invoices", "finalized_by_user_id", "users", "r"),
+            ("maintenance_audit_events", "device_id", "devices", "c"),
+            ("tournaments", "winner_participant_id", "tournament_participants", "n"),
+            ("pos_stock_movements", "reference_id", "pos_orders", "r"),
+        };
+        var actual = await QueryAsync(
+            "SELECT c.conrelid::regclass::text, a.attname, c.confrelid::regclass::text, c.confdeltype::text, c.convalidated " +
+            "FROM pg_constraint c JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY(c.conkey) " +
+            "WHERE c.contype = 'f' AND array_length(c.conkey, 1) = 1",
+            r => (Table: r.GetString(0), Column: r.GetString(1), Parent: r.GetString(2), Rule: r.GetString(3), Validated: r.GetBoolean(4)));
+        foreach (var (table, column, parent, rule) in expected)
+        {
+            var match = actual.Where(a => a.Table == table && a.Column == column).ToList();
+            match.Should().ContainSingle($"{table}.{column} must have exactly one foreign key");
+            match[0].Parent.Should().Be(parent, $"{table}.{column}");
+            match[0].Rule.Should().Be(rule, $"{table}.{column} delete rule");
+            match[0].Validated.Should().BeTrue($"{table}.{column} must be validated, not NOT VALID");
+        }
+    }
+
+    [M03Fact]
     public async Task ForeignKeys_EveryReferenceColumnIsConstrained_AndInvalidReferencesAreRejected()
     {
         // Every uuid column named *_id (other than documented polymorphic/correlation ids) must carry a FK.
@@ -147,8 +209,21 @@ public sealed class M03SchemaAndIntegrityTests
             "  WHERE k.contype='f' AND k.conrelid=(quote_ident(c.table_name))::regclass AND a.attname=c.column_name) ORDER BY 1",
             r => r.GetString(0));
         _out.WriteLine("uuid *_id columns without FK: " + string.Join(", ", unconstrained));
-        unconstrained.Should().BeEquivalentTo(new[] { "agent_logs.correlation_id", "agent_logs.event_id", "audit_logs.target_id" },
-            "only correlation/event identifiers and the polymorphic audit target may be unconstrained");
+        // Every uuid *_id column without a foreign key is listed here WITH the reason there is no parent table to point at.
+        // Anything that does have a parent table must carry a real constraint instead (see ReferentialIntegrityFollowUp).
+        var intentionallyUnconstrained = new Dictionary<string, string>
+        {
+            ["agent_logs.correlation_id"] = "correlation id supplied by the Agent; groups log lines, identifies no row",
+            ["agent_logs.event_id"] = "event id generated by the Agent; identifies the event, not a row elsewhere",
+            ["audit_logs.target_id"] = "polymorphic: points at a row of whichever table target_type names",
+            ["maintenance_audit_events.event_id"] = "event id generated by the device; half of the (device_id, event_id) idempotency key",
+            ["session_invoice_finalizations.correlation_id"] = "id of the lock command queued by the same completion (device_commands.id); correlation only, so retention of old commands stays independent of the finalization ledger",
+            ["session_operations.caller_id"] = "idempotency scope taken from the JWT subject; replay protection must not depend on the user row still existing",
+            ["staff_refresh_tokens.family_id"] = "random id shared by one chain of rotated refresh tokens; no family table exists",
+            ["user_notifications.entity_id"] = "polymorphic: the row of whichever table entity_type names"
+        };
+        unconstrained.Should().BeEquivalentTo(intentionallyUnconstrained.Keys,
+            "only correlation ids, event ids, polymorphic references and idempotency scopes may be unconstrained; a column with a parent table needs a foreign key");
 
         var device = await _fx.CreateApprovedDeviceAsync("FK");
         var (sessionId, invoiceId, _) = await _fx.StartSessionAsync(device);
@@ -156,7 +231,7 @@ public sealed class M03SchemaAndIntegrityTests
         var missing = Guid.NewGuid();
         var cases = new (string Name, string Sql)[]
         {
-            ("gaming_sessions.device_id", $"INSERT INTO gaming_sessions (device_id, customer_name, applied_rate_name, applied_hourly_rate, allocated_duration_minutes, gst_percentage_snapshot) VALUES ('{missing}','x','r',1,60,18)"),
+            // gaming_sessions.device_id is exercised separately below: the station trigger answers first.
             ("gaming_sessions.customer_id", $"INSERT INTO gaming_sessions (device_id, customer_id, customer_name, applied_rate_name, applied_hourly_rate, allocated_duration_minutes, gst_percentage_snapshot, session_status) VALUES ('{otherDevice}','{missing}','x','r',1,60,18,'COMPLETED')"),
             ("gaming_sessions.quote_id", $"INSERT INTO gaming_sessions (device_id, quote_id, customer_name, applied_rate_name, applied_hourly_rate, allocated_duration_minutes, gst_percentage_snapshot, session_status) VALUES ('{otherDevice}','{missing}','x','r',1,60,18,'COMPLETED')"),
             ("session_invoices.session_id", $"INSERT INTO session_invoices (session_id, invoice_number, subtotal, total_amount) VALUES ('{missing}','INV-FK-{missing:N}',1,1)"),
@@ -168,15 +243,32 @@ public sealed class M03SchemaAndIntegrityTests
             ("pricing_quotes.consumed_by_session_id", $"INSERT INTO pricing_quotes (quote_status, pricing_type, duration_minutes, applied_rate_name, applied_hourly_rate, rate_type_applied, minimum_charge_applied, base_amount, discount_amount, tax_percent, tax_method, tax_amount, total_amount, currency, rounding_rule, customer_type, calculated_at_utc, expires_at_utc, consumed_by_session_id, consumed_at_utc) VALUES ('CONSUMED','HOURLY',60,'r',1,'STANDARD',false,1,0,18,'INCLUSIVE',0,1,'INR','R','GUEST',now(),now(),'{missing}',now())"),
             ("device_commands.requested_by", $"INSERT INTO device_commands (device_id, requested_by, command_type, expires_at) VALUES ('{device}','{missing}','LOCK', now() + interval '5 minutes')"),
             ("user_roles.role_id", $"INSERT INTO user_roles (user_id, role_id) VALUES ('{M03Database.AdminUserId}','{missing}')"),
+            ("maintenance_audit_events.device_id", $"INSERT INTO maintenance_audit_events (device_id, event_id, event_type, occurred_at, payload) VALUES ('{missing}', gen_random_uuid(), 'ENTER', now(), '{{}}')"),
             ("DELETE devices with sessions (ON DELETE RESTRICT)", $"DELETE FROM devices WHERE id='{device}'"),
             ("DELETE gaming_sessions with invoices (ON DELETE RESTRICT)", $"DELETE FROM gaming_sessions WHERE id='{sessionId}'"),
         };
+        // trg_gaming_sessions_resolve_station runs BEFORE INSERT and resolves the device's station, so a session for a device that
+        // does not exist is refused by the trigger (check_violation) before any foreign key is evaluated. Both layers are asserted:
+        // the trigger's refusal, and the foreign key behind it once the trigger is out of the way (rolled back with the transaction).
+        const string sessionColumns = "customer_name, applied_rate_name, applied_hourly_rate, allocated_duration_minutes, gst_percentage_snapshot";
+        var viaTrigger = await TryExecuteAsync($"INSERT INTO gaming_sessions (device_id, {sessionColumns}) VALUES ('{missing}','x','r',1,60,18)");
+        viaTrigger.Should().NotBeNull("a session for a missing device must be rejected");
+        viaTrigger!.SqlState.Should().Be(PostgresErrorCodes.CheckViolation);
+        viaTrigger.ConstraintName.Should().Be("ck_gaming_sessions_current_station");
+        var viaForeignKey = await TryExecuteAsync(
+            "ALTER TABLE gaming_sessions DISABLE TRIGGER trg_gaming_sessions_resolve_station; " +
+            $"INSERT INTO gaming_sessions (device_id, station_id, {sessionColumns}) VALUES ('{missing}', (SELECT id FROM stations ORDER BY id LIMIT 1), 'x','r',1,60,18)");
+        viaForeignKey.Should().NotBeNull("the foreign key on gaming_sessions.device_id must hold without the trigger");
+        viaForeignKey!.SqlState.Should().Be(PostgresErrorCodes.ForeignKeyViolation);
+
         foreach (var (name, sql) in cases)
         {
             var ex = await TryExecuteAsync(sql);
             _out.WriteLine($"{name,-62} -> {(ex == null ? "ACCEPTED" : $"REJECTED {ex.SqlState} {ex.ConstraintName}")}");
             ex.Should().NotBeNull($"{name} must be rejected");
-            ex!.SqlState.Should().Be(PostgresErrorCodes.ForeignKeyViolation, name);
+            // PostgreSQL reports ON DELETE RESTRICT as restrict_violation (23001); NO ACTION and inserts as foreign_key_violation (23503).
+            var expected = name.StartsWith("DELETE", StringComparison.Ordinal) ? PostgresErrorCodes.RestrictViolation : PostgresErrorCodes.ForeignKeyViolation;
+            ex!.SqlState.Should().Be(expected, name);
         }
 
         // Through EF Core as well: the application surfaces the violation as DbUpdateException.
@@ -406,9 +498,12 @@ public sealed class M03SchemaAndIntegrityTests
         await FluentActions.Invoking(() => engine.CalculateSessionPriceAsync("HOURLY", 60, null, 1.234m)).Should().ThrowAsync<ArgumentException>();
         await FluentActions.Invoking(() => engine.CalculateSessionPriceAsync("HOURLY", 60, null, -1m)).Should().ThrowAsync<ArgumentException>();
 
-        // Model precision for every money property is (10,2) and every percentage is (5,2).
+        // Model precision for every money property is (10,2) and every percentage is (5,2). The only other decimals are the
+        // layout canvas coordinates of pc_stations, which are plain numeric (not money) and cannot be retyped in place.
+        var notMoney = new HashSet<string> { "PcStation.X", "PcStation.Y", "PcStation.Width", "PcStation.Height" };
         var badPrecision = db.Model.GetEntityTypes().SelectMany(e => e.GetProperties())
             .Where(p => (Nullable.GetUnderlyingType(p.ClrType) ?? p.ClrType) == typeof(decimal))
+            .Where(p => !notMoney.Contains($"{p.DeclaringType.ClrType.Name}.{p.Name}"))
             .Where(p => !((p.GetPrecision(), p.GetScale()) is (10, 2) or (5, 2)))
             .Select(p => $"{p.DeclaringType.ClrType.Name}.{p.Name}").ToList();
         badPrecision.Should().BeEmpty();
