@@ -832,7 +832,6 @@ public class SessionPricingAndLifecycleTests
         db.SessionRates.Add(vipRate);
         db.Devices.Add(device);
         db.Users.Add(admin);
-        db.SystemSettings.Add(new SystemSetting { SettingKey = "billing.quote_validity_minutes", SettingValue = "15" });
         await db.SaveChangesAsync();
 
         var sessionService = CreateSigningService(db, pricingEngine, sessionRepo, deviceRepo, cmdRepo, logRepo);
@@ -862,14 +861,6 @@ public class SessionPricingAndLifecycleTests
             QuoteId = Guid.NewGuid(),
             QuoteReference = quote.QuoteReference
         }, admin.Id)).Should().ThrowAsync<GamingCafe.Api.Interfaces.SessionConflictException>().WithMessage("*Refresh the quote*");
-
-        var quote = await sessionService.CreateQuoteAsync(new Shared.DTOs.CreateQuoteRequestDto
-        {
-            PricingType = "HOURLY",
-            DurationMinutes = 60,
-            DiscountAmount = 0m
-        }, admin.Id);
-        quote.QuoteId.Should().NotBeNull();
 
         // Unknown quote id rejected
         await FluentActions.Invoking(() => sessionService.StartSessionAsync(new Shared.DTOs.StartSessionRequestDto
@@ -905,7 +896,7 @@ public class SessionPricingAndLifecycleTests
             PricingType = "HOURLY",
             RateId = vipRate.Id,
             DurationMinutes = 60,
-            QuoteId = expired.QuoteId
+            QuoteId = expiredQuote.QuoteId
         }, admin.Id)).Should().ThrowAsync<InvalidOperationException>().WithMessage("*expired*");
 
         // Valid quote succeeds with backend rate and persists invoice
