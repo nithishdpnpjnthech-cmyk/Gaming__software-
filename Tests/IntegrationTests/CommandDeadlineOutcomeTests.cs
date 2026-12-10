@@ -193,7 +193,7 @@ public sealed class CommandDeadlineOutcomeTests
             {
                 using var json = JsonDocument.Parse(row.PayloadJson);
                 if (json.RootElement.GetProperty("deviceId").GetGuid() != device.Id) continue;
-                Assert.Equal("AdminDashboard", row.TargetGroup);
+                Assert.Equal($"AdminBranch:{device.BranchId:D}", row.TargetGroup);
                 Assert.Equal("CommandAcknowledged", row.MethodName);
                 eventIds.Add(json.RootElement.GetProperty("commandId").GetGuid());
             }

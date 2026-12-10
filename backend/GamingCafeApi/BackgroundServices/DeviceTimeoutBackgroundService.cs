@@ -74,7 +74,7 @@ public class DeviceTimeoutBackgroundService : BackgroundService
                     });
                     var observedAt = DateTime.UtcNow;
                     if (MarkObservationUnknown(device, observedAt))
-                        DeviceNotifications.Enqueue(db, "KIOSK_STATE_UPDATED", "AdminDashboard", "KioskStateUpdated", new
+                        DeviceNotifications.EnqueueScoped(db, "KIOSK_STATE_UPDATED", device.BranchId, "KioskStateUpdated", new
                         {
                             deviceId = id, observedKioskState = "UNKNOWN",
                             desiredKioskState = device.DesiredKioskState, timestamp = observedAt
@@ -130,7 +130,7 @@ public class DeviceTimeoutBackgroundService : BackgroundService
             var payload = new { deviceId = id, isMaintenance = DeviceState.IsInMaintenance(device, now),
                 reason = device.MaintenanceReason, timestamp = now };
             db.AuditLogs.Add(new AuditLog { Action = "DEVICE_MAINTENANCE_EXPIRED", TargetType = "Device", TargetId = id });
-            DeviceNotifications.Enqueue(db, "DEVICE_MAINTENANCE_CHANGED", "AdminDashboard", "DeviceMaintenanceChanged", payload);
+            DeviceNotifications.EnqueueScoped(db, "DEVICE_MAINTENANCE_CHANGED", device.BranchId, "DeviceMaintenanceChanged", payload);
             DeviceNotifications.Enqueue(db, "DEVICE_MAINTENANCE_CHANGED", $"device_{id}", "DeviceMaintenanceChanged", payload);
             await db.SaveChangesAsync(ct);
             if (transaction != null) await transaction.CommitAsync(ct);

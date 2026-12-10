@@ -76,6 +76,8 @@ test('device adapters use the existing route, payload and response contracts', a
     { message: 'Device rejected.', deviceId: id });
   await check(() => devices.revoke(id), 'post', '/devices/approvals/' + id + '/revoke',
     { message: 'Device credentials revoked.', deviceId: id });
+  await check(() => devices.authorizeReenrollment(id), 'post', '/devices/approvals/' + id + '/authorize-reenroll',
+    { deviceId: id, deviceCode: device.deviceCode, registrationStatus: 'PENDING', enrollmentRevision: 2, message: 'Controlled re-enrollment unlocked.' });
   await check(() => devices.rename(id, 'Station "A"'), 'patch', '/devices/' + id + '/display-name',
     { id, displayName: 'Station "A"' }, { data: JSON.stringify('Station "A"') });
   await check(() => devices.auditLog(100), 'get', '/devices/logs/audit', [{
@@ -194,7 +196,7 @@ test('presence events refresh inventory after one debounce and recover on reconn
     callbacks.reconnecting();
     callbacks.reconnected();
     assert.deepEqual(states, ['Connected', 'Reconnecting', 'Connected']);
-    assert.deepEqual(invalidated.splice(0), ['device-operations/pending', 'device-operations/devices']);
+    assert.deepEqual(invalidated.splice(0), ['session-manager/active', 'device-operations/pending', 'device-operations/devices']);
     flush();
     assert.deepEqual(invalidated.splice(0), ['device-operations/history', 'cafe']);
 
@@ -208,7 +210,7 @@ test('presence events refresh inventory after one debounce and recover on reconn
     callbacks.retry();
     await Promise.resolve();
     assert.deepEqual(states.slice(-2), ['Offline', 'Connected']);
-    assert.deepEqual(invalidated.splice(0), ['device-operations/pending', 'device-operations/devices']);
+    assert.deepEqual(invalidated.splice(0), ['session-manager/active', 'device-operations/pending', 'device-operations/devices']);
     flush();
     assert.deepEqual(invalidated.splice(0), ['device-operations/history', 'cafe']);
   } finally {

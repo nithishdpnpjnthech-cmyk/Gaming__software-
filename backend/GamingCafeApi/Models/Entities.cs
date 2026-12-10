@@ -5,18 +5,56 @@ using System.ComponentModel.DataAnnotations.Schema;
 
 namespace GamingCafe.Api.Models;
 
+public static class BranchDefaults
+{
+    public static readonly Guid DefaultBranchId = Guid.Parse("8d96b9bb-59c0-4ec9-8516-8fd899b79f31");
+}
+
+public class Branch
+{
+    // Compatibility alias for callers created before BranchDefaults was extracted.
+    public static readonly Guid DefaultBranchId = BranchDefaults.DefaultBranchId;
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public string Code { get; set; } = string.Empty;
+    public string Name { get; set; } = string.Empty;
+    public string TimeZone { get; set; } = "Asia/Kolkata";
+    public decimal TaxPercent { get; set; } = 18.00m;
+    public bool TaxInclusive { get; set; } = true;
+    public bool IsActive { get; set; } = true;
+    public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
+    public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
+}
+
 public class User
 {
     public Guid Id { get; set; } = Guid.NewGuid();
+    public Guid BranchId { get; set; } = BranchDefaults.DefaultBranchId;
+    public Branch? Branch { get; set; }
     public string Username { get; set; } = string.Empty;
     public string? Email { get; set; }
     public string PasswordHash { get; set; } = string.Empty;
     public bool IsActive { get; set; } = true;
     public long SecurityRevision { get; set; } = 1;
+    public int TokenVersion { get; set; } = 1;
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
     public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
 
     public ICollection<UserRole> UserRoles { get; set; } = new List<UserRole>();
+    public ICollection<StaffRefreshToken> RefreshTokens { get; set; } = new List<StaffRefreshToken>();
+}
+
+public class StaffRefreshToken
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public Guid UserId { get; set; }
+    public User? User { get; set; }
+    public string TokenHash { get; set; } = string.Empty;
+    public Guid FamilyId { get; set; }
+    public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
+    public DateTime ExpiresAtUtc { get; set; }
+    public DateTime? RevokedAtUtc { get; set; }
+    public string? ReplacedByTokenHash { get; set; }
+    public string? RevokeReason { get; set; }
 }
 
 public class Role
@@ -83,6 +121,8 @@ public class SystemSetting
 public class Device
 {
     public Guid Id { get; set; } = Guid.NewGuid();
+    public Guid BranchId { get; set; } = BranchDefaults.DefaultBranchId;
+    public Branch? Branch { get; set; }
     public string DeviceCode { get; set; } = string.Empty;
     public string DisplayName { get; set; } = string.Empty;
     public string? Hostname { get; set; }
@@ -199,6 +239,7 @@ public class DeviceCommand
     public string CommandType { get; set; } = string.Empty; // WAKE, SHUTDOWN, RESTART, SLEEP, HIBERNATE, LOCK, GET_STATUS
     public string CommandStatus { get; set; } = "PENDING"; // PENDING, DISPATCHED, ACKNOWLEDGED, SUCCEEDED, FAILED, EXPIRED, CANCELLED
     public string? Reason { get; set; }
+    public string? PayloadJson { get; set; }
     public DateTime RequestedAt { get; set; } = DateTime.UtcNow;
     public DateTime ExpiresAt { get; set; }
     public DateTime? DispatchedAt { get; set; }
@@ -245,6 +286,8 @@ public class SecurityEvent
 public class Customer
 {
     public Guid Id { get; set; } = Guid.NewGuid();
+    public Guid BranchId { get; set; } = BranchDefaults.DefaultBranchId;
+    public Branch? Branch { get; set; }
     public string CustomerCode { get; set; } = string.Empty;
     public string Name { get; set; } = string.Empty;
     public string? Phone { get; set; }
@@ -260,6 +303,8 @@ public class Customer
 public class SessionRate
 {
     public Guid Id { get; set; } = Guid.NewGuid();
+    public Guid BranchId { get; set; } = BranchDefaults.DefaultBranchId;
+    public Branch? Branch { get; set; }
     public string Name { get; set; } = string.Empty;
     public string? Description { get; set; }
     public decimal HourlyRate { get; set; }
@@ -278,6 +323,8 @@ public class SessionRate
 public class SessionPackage
 {
     public Guid Id { get; set; } = Guid.NewGuid();
+    public Guid BranchId { get; set; } = BranchDefaults.DefaultBranchId;
+    public Branch? Branch { get; set; }
     public string Name { get; set; } = string.Empty;
     public string? Description { get; set; }
     public int DurationMinutes { get; set; }
@@ -305,6 +352,8 @@ public class Station
 public class GamingSession
 {
     public Guid? StationId { get; set; }
+    public Guid BranchId { get; set; } = BranchDefaults.DefaultBranchId;
+    public Branch? Branch { get; set; }
     public Guid Id { get; set; } = Guid.NewGuid();
     public Guid DeviceId { get; set; }
     public Device? Device { get; set; }
@@ -510,21 +559,6 @@ public class PricingQuote
     public Guid? CreatedByUserId { get; set; }
     public Guid? ConsumedBySessionId { get; set; }
     public DateTime? ConsumedAtUtc { get; set; }
-}
-
-public class Branch
-{
-    public static readonly Guid DefaultBranchId = Guid.Parse("8d96b9bb-59c0-4ec9-8516-8fd899b79f31");
-
-    public Guid Id { get; set; } = DefaultBranchId;
-    public string Code { get; set; } = "DEFAULT";
-    public string Name { get; set; } = "Default";
-    public string TimeZone { get; set; } = "Asia/Kolkata";
-    public decimal TaxPercent { get; set; } = 18.00m;
-    public bool TaxInclusive { get; set; } = true;
-    public bool IsActive { get; set; } = true;
-    public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
-    public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
 }
 
 public class UserNotification

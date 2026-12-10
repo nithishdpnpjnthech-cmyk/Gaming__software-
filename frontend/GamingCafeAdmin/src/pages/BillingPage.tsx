@@ -3,7 +3,7 @@ import { apiClient } from '../services/api';
 import { readApiError } from '../services/api-error';
 import { useAuth } from '../contexts/AuthContext';
 import { getSignalRConnection, paymentEvents } from '../services/signalr';
-import { ReceiptDialog } from '../../shared-ui/src/ReceiptDialog';
+import { ReceiptDialog, type Receipt } from '../../shared-ui/src/ReceiptDialog';
 import {
   listPaymentHistory,
   PREPAID_WALLET_STATUS,
@@ -18,6 +18,35 @@ import {
   type CustomerWalletStatus,
 } from '../services/wallet-api';
 import type { InvoiceDetail, PaymentHistoryRecord } from '../types';
+
+type BackendReceipt = {
+  receiptNumber: string;
+  businessName: string;
+  customerName: string;
+  stationCode?: string | null;
+  issuedAtUtc: string;
+  subtotal: number;
+  discountAmount: number;
+  taxAmount: number;
+  totalAmount: number;
+  lines: { label: string; quantity: number; lineTotal: number }[];
+  payments: { method: string; amount: number }[];
+};
+
+function mapReceipt(data: BackendReceipt): Receipt {
+  return {
+    id: data.receiptNumber,
+    name: data.customerName,
+    station: data.stationCode ?? undefined,
+    time: Date.parse(data.issuedAtUtc) || Date.now(),
+    subtotal: data.subtotal,
+    discount: data.discountAmount,
+    tax: data.taxAmount,
+    total: data.totalAmount,
+    lines: data.lines.map(l => ({ label: l.quantity > 1 ? `${l.label} x${l.quantity}` : l.label, amount: l.lineTotal })),
+    payments: data.payments.map(p => ({ method: p.method, amount: p.amount })),
+  };
+}
 
 export const BillingPage: React.FC = () => {
   const { user } = useAuth();
@@ -56,6 +85,7 @@ export const BillingPage: React.FC = () => {
   const [refundReason, setRefundReason] = useState('');
   const [voidReason, setVoidReason] = useState('');
   const [customerWallet, setCustomerWallet] = useState<CustomerWalletStatus | null>(null);
+  const [activeReceipt, setActiveReceipt] = useState<{ receipt: Receipt; business: string } | null>(null);
   const keys = useRef<Record<string, string>>({});
   const inFlight = useRef(false);
   const canConfirm = user?.roles?.some(role => ['SUPER_ADMIN', 'ADMIN', 'STAFF'].includes(role)) ?? false;
@@ -346,6 +376,33 @@ export const BillingPage: React.FC = () => {
     setAppliedFilters({});
   };
 
+  const openReceipt = async () => {
+    if (!selected) return;
+    setError('');
+    try {
+      const { data } = await apiClient.get<BackendReceipt>(`/billing/invoices/${selected.id}/receipt`);
+      setActiveReceipt({ receipt: mapReceipt(data), business: data.businessName });
+    } catch (err: any) {
+      setError(err.response?.data?.message || 'Could not load invoice receipt.');
+    }
+  };
+
+  const downloadPdf = async () => {
+    if (!selected) return;
+    setError('');
+    try {
+      const response = await apiClient.get<Blob>(`/billing/invoices/${selected.id}/receipt.pdf`, { responseType: 'blob' });
+      const url = URL.createObjectURL(response.data);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `${selected.invoiceNumber}.pdf`;
+      link.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err: any) {
+      setError(err.response?.data?.message || 'Could not download receipt PDF.');
+    }
+  };
+
   return <div className="space-y-6">
     <div className="flex flex-wrap items-center justify-between gap-3">
       <h1 className="text-2xl font-bold text-white">Billing and invoices</h1>
@@ -574,10 +631,12 @@ export const BillingPage: React.FC = () => {
         </div>
       )}
       {selected.payments?.some(p => p.paymentStatus === 'PAID' || p.paymentStatus === 'REFUNDED') && (
-        <div className="pt-2">
+        <div className="flex flex-wrap gap-3 pt-2">
           <button type="button" onClick={() => setReceiptInvoice(selected)} className="px-4 py-2 bg-indigo-700 hover:bg-indigo-600 rounded-lg text-sm font-semibold">
             View / Print Receipt
           </button>
+          <button type="button" onClick={() => void openReceipt()} className="px-3.5 py-1.5 bg-slate-800 hover:bg-slate-700 rounded-lg text-xs font-semibold">View server receipt</button>
+          <button type="button" onClick={() => void downloadPdf()} className="px-3.5 py-1.5 bg-sky-800 hover:bg-sky-700 rounded-lg text-xs font-semibold">Download PDF</button>
         </div>
       )}
     </section>}
@@ -589,5 +648,6 @@ export const BillingPage: React.FC = () => {
         close={() => setReceiptInvoice(null)}
       />
     )}
+    {activeReceipt && <ReceiptDialog business={activeReceipt.business} receipts={[activeReceipt.receipt]} close={() => setActiveReceipt(null)} />}
   </div>;
 };

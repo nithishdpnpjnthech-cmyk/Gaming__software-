@@ -3,6 +3,7 @@ namespace GamingCafe.Api.Models;
 public class CashDrawerShift
 {
     public Guid Id { get; set; } = Guid.NewGuid();
+    public Guid BranchId { get; set; } = BranchDefaults.DefaultBranchId;
     public Guid OpenedByUserId { get; set; }
     public User? OpenedByUser { get; set; }
     public Guid? ClosedByUserId { get; set; }
@@ -42,6 +43,7 @@ public class ExpenseCategory
 public class Expense
 {
     public Guid Id { get; set; } = Guid.NewGuid();
+    public Guid BranchId { get; set; } = BranchDefaults.DefaultBranchId;
     public Guid CategoryId { get; set; }
     public ExpenseCategory? Category { get; set; }
     public decimal Amount { get; set; }
@@ -97,6 +99,7 @@ public class PosCategory
 public class PosProduct
 {
     public Guid Id { get; set; } = Guid.NewGuid();
+    public Guid BranchId { get; set; } = BranchDefaults.DefaultBranchId;
     public Guid CategoryId { get; set; }
     public PosCategory? Category { get; set; }
     public string Name { get; set; } = string.Empty;
@@ -110,6 +113,7 @@ public class PosProduct
 public class PosOrder
 {
     public Guid Id { get; set; } = Guid.NewGuid();
+    public Guid BranchId { get; set; } = BranchDefaults.DefaultBranchId;
     public string OrderNumber { get; set; } = string.Empty;
     public Guid? CustomerId { get; set; }
     public Customer? Customer { get; set; }
@@ -158,6 +162,7 @@ public class PosStockMovement
 public class StationBooking
 {
     public Guid Id { get; set; } = Guid.NewGuid();
+    public Guid BranchId { get; set; } = BranchDefaults.DefaultBranchId;
     public Guid CustomerId { get; set; }
     public Customer? Customer { get; set; }
     public Guid DeviceId { get; set; }
@@ -181,6 +186,9 @@ public class Game
     public string Title { get; set; } = string.Empty;
     public string Category { get; set; } = string.Empty;
     public string? Publisher { get; set; }
+    // Restricted raster data URL (PNG/JPEG/WebP only). Keeping artwork with the
+    // catalog makes it available to disconnected station-library refreshes.
+    public string? ArtworkDataUri { get; set; }
     public bool IsAvailable { get; set; } = true;
     public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
     public DateTime UpdatedAtUtc { get; set; } = DateTime.UtcNow;
@@ -193,6 +201,11 @@ public class GameDevice
     public Game? Game { get; set; }
     public Guid DeviceId { get; set; }
     public Device? Device { get; set; }
+    // Paths are per station; a title can legitimately be installed in a
+    // different directory on each gaming PC.
+    public string? ExecutablePath { get; set; }
+    public string? WorkingDirectory { get; set; }
+    public string? LaunchArgumentsJson { get; set; }
 }
 
 public class Tournament

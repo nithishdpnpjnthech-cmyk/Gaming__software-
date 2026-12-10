@@ -75,7 +75,14 @@ public sealed class NotificationOutboxDispatcher : BackgroundService
             try
             {
                 using var doc = JsonDocument.Parse(item.PayloadJson);
-                await hub.Clients.Group(item.TargetGroup).SendAsync(item.MethodName, doc.RootElement.Clone(), ct);
+                var target = item.TargetGroup;
+                const string branchPrefix = "AdminBranch:";
+                if (target.StartsWith(branchPrefix, StringComparison.Ordinal) &&
+                    Guid.TryParseExact(target[branchPrefix.Length..], "D", out var branchId) && branchId != Guid.Empty)
+                    await hub.Clients.Groups([AdminRealtime.GlobalGroup, AdminRealtime.BranchGroup(branchId)])
+                        .SendAsync(item.MethodName, doc.RootElement.Clone(), ct);
+                else
+                    await hub.Clients.Group(target).SendAsync(item.MethodName, doc.RootElement.Clone(), ct);
                 item.Status = "DELIVERED";
                 item.DeliveredAtUtc = DateTime.UtcNow;
                 item.LastError = null;

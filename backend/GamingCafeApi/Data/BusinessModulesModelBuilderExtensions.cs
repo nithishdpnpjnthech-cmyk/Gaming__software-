@@ -12,6 +12,7 @@ public static class BusinessModulesModelBuilderExtensions
             entity.ToTable("cash_drawer_shifts");
             entity.HasKey(e => e.Id);
             entity.Property(e => e.Id).HasColumnName("id");
+            entity.Property(e => e.BranchId).HasColumnName("branch_id").HasDefaultValue(BranchDefaults.DefaultBranchId);
             entity.Property(e => e.OpenedByUserId).HasColumnName("opened_by_user_id");
             entity.Property(e => e.ClosedByUserId).HasColumnName("closed_by_user_id");
             entity.Property(e => e.OpeningBalance).HasColumnName("opening_balance").HasPrecision(10, 2);
@@ -26,7 +27,7 @@ public static class BusinessModulesModelBuilderExtensions
             {
                 entity.Property(e => e.OpenedAtUtc).HasColumnType("timestamptz");
                 entity.Property(e => e.ClosedAtUtc).HasColumnType("timestamptz");
-                entity.HasIndex(e => e.Status).HasFilter("status = 'OPEN'").IsUnique().HasDatabaseName("ux_cash_drawer_shifts_single_open");
+                entity.HasIndex(e => new { e.BranchId, e.Status }).HasFilter("status = 'OPEN'").IsUnique().HasDatabaseName("ux_cash_drawer_shifts_single_open");
             }
             entity.HasOne(e => e.OpenedByUser).WithMany().HasForeignKey(e => e.OpenedByUserId).OnDelete(DeleteBehavior.Restrict);
             entity.HasOne(e => e.ClosedByUser).WithMany().HasForeignKey(e => e.ClosedByUserId).OnDelete(DeleteBehavior.Restrict);
@@ -65,6 +66,7 @@ public static class BusinessModulesModelBuilderExtensions
             entity.ToTable("expenses");
             entity.HasKey(e => e.Id);
             entity.Property(e => e.Id).HasColumnName("id");
+            entity.Property(e => e.BranchId).HasColumnName("branch_id").HasDefaultValue(BranchDefaults.DefaultBranchId);
             entity.Property(e => e.CategoryId).HasColumnName("category_id");
             entity.Property(e => e.Amount).HasColumnName("amount").HasPrecision(10, 2);
             entity.Property(e => e.Description).HasColumnName("description").HasMaxLength(400).IsRequired();
@@ -146,6 +148,7 @@ public static class BusinessModulesModelBuilderExtensions
             entity.ToTable("pos_products");
             entity.HasKey(e => e.Id);
             entity.Property(e => e.Id).HasColumnName("id");
+            entity.Property(e => e.BranchId).HasColumnName("branch_id").HasDefaultValue(BranchDefaults.DefaultBranchId);
             entity.Property(e => e.CategoryId).HasColumnName("category_id");
             entity.Property(e => e.Name).HasColumnName("name").HasMaxLength(150).IsRequired();
             entity.Property(e => e.SellingPrice).HasColumnName("selling_price").HasPrecision(10, 2);
@@ -166,6 +169,7 @@ public static class BusinessModulesModelBuilderExtensions
             entity.ToTable("pos_orders");
             entity.HasKey(e => e.Id);
             entity.Property(e => e.Id).HasColumnName("id");
+            entity.Property(e => e.BranchId).HasColumnName("branch_id").HasDefaultValue(BranchDefaults.DefaultBranchId);
             entity.Property(e => e.OrderNumber).HasColumnName("order_number").HasMaxLength(40).IsRequired();
             entity.HasIndex(e => e.OrderNumber).IsUnique();
             entity.Property(e => e.CustomerId).HasColumnName("customer_id");
@@ -226,6 +230,7 @@ public static class BusinessModulesModelBuilderExtensions
             entity.ToTable("station_bookings");
             entity.HasKey(e => e.Id);
             entity.Property(e => e.Id).HasColumnName("id");
+            entity.Property(e => e.BranchId).HasColumnName("branch_id").HasDefaultValue(BranchDefaults.DefaultBranchId);
             entity.Property(e => e.CustomerId).HasColumnName("customer_id");
             entity.Property(e => e.DeviceId).HasColumnName("device_id");
             entity.Property(e => e.StartTimeUtc).HasColumnName("start_time_utc");
@@ -258,6 +263,7 @@ public static class BusinessModulesModelBuilderExtensions
             entity.Property(e => e.Title).HasColumnName("title").HasMaxLength(150).IsRequired();
             entity.Property(e => e.Category).HasColumnName("category").HasMaxLength(80).IsRequired();
             entity.Property(e => e.Publisher).HasColumnName("publisher").HasMaxLength(120);
+            entity.Property(e => e.ArtworkDataUri).HasColumnName("artwork_data_uri").HasMaxLength(1_400_000);
             entity.Property(e => e.IsAvailable).HasColumnName("is_available").HasDefaultValue(true);
             entity.Property(e => e.CreatedAtUtc).HasColumnName("created_at_utc");
             entity.Property(e => e.UpdatedAtUtc).HasColumnName("updated_at_utc");
@@ -274,6 +280,9 @@ public static class BusinessModulesModelBuilderExtensions
             entity.HasKey(e => new { e.GameId, e.DeviceId });
             entity.Property(e => e.GameId).HasColumnName("game_id");
             entity.Property(e => e.DeviceId).HasColumnName("device_id");
+            entity.Property(e => e.ExecutablePath).HasColumnName("executable_path").HasMaxLength(1024);
+            entity.Property(e => e.WorkingDirectory).HasColumnName("working_directory").HasMaxLength(1024);
+            entity.Property(e => e.LaunchArgumentsJson).HasColumnName("launch_arguments_json").HasMaxLength(4000);
             entity.HasOne(e => e.Game).WithMany(g => g.SupportedDevices).HasForeignKey(e => e.GameId).OnDelete(DeleteBehavior.Cascade);
             entity.HasOne(e => e.Device).WithMany().HasForeignKey(e => e.DeviceId).OnDelete(DeleteBehavior.Cascade);
         });

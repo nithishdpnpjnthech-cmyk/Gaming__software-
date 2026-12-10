@@ -3,7 +3,13 @@
     Builds a new, self-contained Windows x64 release. Existing release directories are never reused.
 #>
 [CmdletBinding()]
-param([string]$OutputDirectory)
+param(
+    [string]$OutputDirectory,
+    [string]$ServerPublicCertificatePath,
+    # Enforces a signed release only after organizational signing has been configured.
+    # Without it, the package is explicitly classified as an unsigned release candidate.
+    [switch]$RequireAuthenticode
+)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
@@ -21,6 +27,13 @@ $serverOut = Join-Path $releaseRoot "Server"
 $clientOut = Join-Path $releaseRoot "Client"
 $dotnet = "dotnet"
 $apiProject = Join-Path $repoRoot "backend\GamingCafeApi\GamingCafe.Api.csproj"
+if ($ServerPublicCertificatePath) {
+    $ServerPublicCertificatePath = [IO.Path]::GetFullPath($ServerPublicCertificatePath)
+    if (-not (Test-Path -LiteralPath $ServerPublicCertificatePath -PathType Leaf) -or
+        [IO.Path]::GetExtension($ServerPublicCertificatePath) -ine '.cer') {
+        throw 'ServerPublicCertificatePath must reference an existing public .cer file.'
+    }
+}
 
 $sdkInfo = & { $ErrorActionPreference = "Continue"; & $dotnet --list-sdks 2>$null }
 if ($LASTEXITCODE -ne 0 -or -not ($sdkInfo | Where-Object { $_ -match '^10\.' })) {
@@ -141,12 +154,33 @@ if ($LASTEXITCODE -ne 0) { throw "ClientAgent publish failed." }
 & $dotnet publish (Join-Path $repoRoot "client\GamingCafeLockScreen\GamingCafe.LockScreen.csproj") -c Release -r win-x64 --self-contained true -p:PublishSingleFile=false -p:DebugType=None -p:DebugSymbols=false -m:1 -o (Join-Path $clientOut "LockScreen")
 if ($LASTEXITCODE -ne 0) { throw "LockScreen publish failed." }
 
-& $dotnet publish (Join-Path $repoRoot "client\GamingCafeAgentSetup\GamingCafe.AgentSetup.csproj") -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:DebugType=None -p:DebugSymbols=false -p:AgentPayloadPath="$agentPublishDir\GamingCafe.ClientAgent.exe" -m:1 -o (Join-Path $clientOut "Setup")
-if ($LASTEXITCODE -ne 0) { throw "AgentSetup publish failed." }
-Copy-Item (Join-Path $repoRoot "Deployment\Scripts\Install-ClientSuite.ps1") (Join-Path $clientOut "Scripts\") -Force
-Copy-Item (Join-Path $repoRoot "Deployment\Scripts\Uninstall-ClientSuite.ps1") (Join-Path $clientOut "Scripts\") -Force
-Copy-Item (Join-Path $repoRoot "Deployment\Scripts\Apply-LockScreenHardening.ps1") (Join-Path $clientOut "Scripts\") -Force
+foreach ($script in @("Install-ClientSuite.ps1", "Uninstall-ClientSuite.ps1", "Apply-LockScreenHardening.ps1", "Apply-GamingPCPolicy.ps1", "Restore-GamingPCPolicy.ps1", "Set-AgentEndpoint.ps1", "Repair-AgentEnrollment.ps1")) {
+    Copy-Item (Join-Path $repoRoot "Deployment\Scripts\$script") (Join-Path $clientOut "Scripts\") -Force
+}
 Copy-Item (Join-Path $repoRoot "Deployment\Templates\agent_config.template.json") (Join-Path $clientOut "Configuration\agent_config.template.json") -Force
+
+$clientPayloadZip = Join-Path ([IO.Path]::GetTempPath()) ("gcms-client-payload-" + [Guid]::NewGuid().ToString("N") + ".zip")
+try {
+    $payloadStaging = Join-Path ([IO.Path]::GetTempPath()) ("gcms-client-stage-" + [Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $payloadStaging -Force | Out-Null
+    try {
+        Copy-Item -LiteralPath (Join-Path $clientOut "Agent") -Destination (Join-Path $payloadStaging "Agent") -Recurse -Force
+        Copy-Item -LiteralPath (Join-Path $clientOut "LockScreen") -Destination (Join-Path $payloadStaging "LockScreen") -Recurse -Force
+        Copy-Item -LiteralPath (Join-Path $clientOut "Scripts") -Destination (Join-Path $payloadStaging "Scripts") -Recurse -Force
+        Copy-Item -LiteralPath (Join-Path $clientOut "Configuration") -Destination (Join-Path $payloadStaging "Configuration") -Recurse -Force
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        if (Test-Path -LiteralPath $clientPayloadZip) { Remove-Item -LiteralPath $clientPayloadZip -Force }
+        [System.IO.Compression.ZipFile]::CreateFromDirectory($payloadStaging, $clientPayloadZip, [System.IO.Compression.CompressionLevel]::Optimal, $false)
+    } finally {
+        if (Test-Path -LiteralPath $payloadStaging) { Remove-Item -LiteralPath $payloadStaging -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+
+    & $dotnet publish (Join-Path $repoRoot "client\GamingCafeAgentSetup\GamingCafe.AgentSetup.csproj") -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:DebugType=None -p:DebugSymbols=false -p:AgentPayloadPath="$agentPublishDir\GamingCafe.ClientAgent.exe" -p:ClientPayloadZip="$clientPayloadZip" -p:ServerPublicCertificatePath="$ServerPublicCertificatePath" -m:1 -o (Join-Path $clientOut "Setup")
+    if ($LASTEXITCODE -ne 0) { throw "AgentSetup publish failed." }
+} finally {
+    if (Test-Path -LiteralPath $clientPayloadZip) { Remove-Item -LiteralPath $clientPayloadZip -Force -ErrorAction SilentlyContinue }
+}
+Copy-Item -LiteralPath (Join-Path $clientOut "Setup\GamingCafeAgentSetup-x64.exe") -Destination (Join-Path $clientOut "Setup\GCMS-Client-Setup.exe") -Force
 
 # The Agent must receive only its production configuration. Do not distribute a
 # development environment file even when it contains no credentials.
@@ -158,7 +192,8 @@ $requiredArtifacts = @(
     (Join-Path $serverOut "GamingCafe.Migrations.exe"),
     (Join-Path $clientOut "Agent\GamingCafe.ClientAgent.exe"),
     (Join-Path $clientOut "LockScreen\GamingCafe.LockScreen.exe"),
-    (Join-Path $clientOut "Setup\GamingCafeAgentSetup-x64.exe")
+    (Join-Path $clientOut "Setup\GamingCafeAgentSetup-x64.exe"),
+    (Join-Path $clientOut "Setup\GCMS-Client-Setup.exe")
 )
 $missingArtifacts = $requiredArtifacts | Where-Object { -not (Test-Path -LiteralPath $_) }
 if ($missingArtifacts) { throw "Release is incomplete. Missing: $($missingArtifacts -join ', ')" }
@@ -212,6 +247,35 @@ Copy this directory to the gaming PC. Trust the public server certificate first,
 This package is generated only after self-contained server, Agent, Lock Screen, Setup Wizard and migration bundle publishing succeeds. Consult the verification report for release-gate evidence; do not treat a package as production accepted until the physical two-PC acceptance checklist is complete.
 "@ | Set-Content -LiteralPath (Join-Path $releaseRoot "RELEASE_NOTES.md") -Encoding utf8
 Copy-Item -LiteralPath (Join-Path $documentationOut "TWO_PC_INSTALLATION_GUIDE.md") -Destination (Join-Path $releaseRoot "INSTALLATION_GUIDE.md") -Force
+
+# A checksum proves integrity, not publisher identity.  Never present an unsigned
+# build as commercially deployable: retain a machine-readable inspection report
+# and put a prominent operator-facing release classification in every package.
+$signatureResults = @(Test-ReleaseAuthenticodeSignature -Root $releaseRoot)
+$invalidSignatures = @($signatureResults | Where-Object { $_.Status -ne 'Valid' })
+$signatureReport = Join-Path $releaseRoot "AUTHENTICODE-VERIFICATION.json"
+$signatureResults | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $signatureReport -Encoding UTF8
+if ($RequireAuthenticode -and $invalidSignatures.Count -gt 0) {
+    $summary = ($invalidSignatures | Select-Object -First 10 | ForEach-Object { "$($_.RelativePath): $($_.Status)" }) -join "`n"
+    throw "Authenticode is required for this build, but $($invalidSignatures.Count) release artifact(s) are not validly signed:`n$summary"
+}
+
+if ($invalidSignatures.Count -gt 0) {
+@"
+# UNSIGNED RELEASE CANDIDATE — NOT APPROVED FOR UNRESTRICTED COMMERCIAL DISTRIBUTION
+
+Authenticode verification found $($invalidSignatures.Count) unsigned or invalid executable/script artifact(s).
+This package may be used only for controlled acceptance testing. Obtain an approved organizational code-signing certificate, sign all executable and PowerShell deployment artifacts, then rebuild with `-RequireAuthenticode` before commercial deployment.
+
+Physical two-PC acceptance remains a separate required release gate.
+"@ | Set-Content -LiteralPath (Join-Path $releaseRoot "RELEASE_STATUS.md") -Encoding UTF8
+} else {
+@"
+# SIGNATURES VERIFIED — PHYSICAL ACCEPTANCE STILL REQUIRED
+
+All executable and PowerShell deployment artifacts passed Authenticode validation during packaging. This does not replace the physical two-PC acceptance gate.
+"@ | Set-Content -LiteralPath (Join-Path $releaseRoot "RELEASE_STATUS.md") -Encoding UTF8
+}
 
 $finalSource = Get-ReleaseSource -Repository $repoRoot -OutputDirectory $releaseRoot
 if ($finalSource.baseCommit -ne $source.baseCommit -or $finalSource.workingTreeSha256 -ne $source.workingTreeSha256) {

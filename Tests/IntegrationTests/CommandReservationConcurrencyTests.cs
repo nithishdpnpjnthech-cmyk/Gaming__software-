@@ -54,6 +54,10 @@ public sealed class CommandReservationConcurrencyTests
         {
             Pooling = false
         };
+        // This connection is independent of the suite-wide application connection guard.
+        // Verify the scratch target before creating or dropping its test schema.
+        Assert.Contains(config.Host, new[] { "127.0.0.1", "localhost" });
+        Assert.StartsWith("gcms_branch_stage1_test_", config.Database, StringComparison.Ordinal);
         var schema = $"command_reservation_{Guid.NewGuid():N}";
         await using var admin = new NpgsqlConnection(config.ConnectionString);
         await admin.OpenAsync();

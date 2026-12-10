@@ -387,21 +387,176 @@ public class CommandRepository : ICommandRepository
         if (transaction != null) await transaction.CommitAsync(ct);
     }
 
-    private async Task ExpireReservationsAsync(Guid deviceId, DateTime now, CancellationToken ct)
+    public async Task<GamingCafe.Shared.DTOs.MaintenanceLeaseDto> AcquireMaintenanceLeaseAsync(
+        Guid deviceId, Guid adminUserId, string purpose, int durationMinutes, CancellationToken ct = default)
     {
-        var reservations = await _db.DeviceCommands.Where(command => command.DeviceId == deviceId &&
+        if (adminUserId == Guid.Empty)
+            throw new ArgumentException("A valid authenticated administrator is required.");
+        if (string.IsNullOrWhiteSpace(purpose) || purpose.Trim().Length > 200)
+            throw new ArgumentException("Maintenance lease purpose must be between 1 and 200 characters.");
+        if (durationMinutes is < 1 or > 240)
+            throw new ArgumentException("Maintenance lease duration must be between 1 and 240 minutes.");
+
+        await using var transaction = await DeviceWriteTransaction.BeginAsync(_db, $"session-power:{deviceId}", ct);
+        var now = DateTime.UtcNow;
+        await ExpireReservationsAsync(deviceId, now, ct);
+
+        var device = await _db.Devices.FirstOrDefaultAsync(d => d.Id == deviceId, ct)
+            ?? throw new KeyNotFoundException("Target device was not found.");
+        if (!string.Equals(device.RegistrationStatus, "APPROVED", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("Maintenance lease requires an approved device.");
+
+        var sessionExists = await _db.GamingSessions.AnyAsync(session => session.DeviceId == deviceId &&
+            (session.SessionStatus == "CREATED" || session.SessionStatus == "ACTIVE" || session.SessionStatus == "PAUSED"), ct);
+        if (sessionExists)
+            throw new InvalidOperationException("Maintenance lease blocked because a gaming session is active, paused, or reserved.");
+
+        var activePowerReservation = await _db.DeviceCommands.AnyAsync(existing => existing.DeviceId == deviceId &&
+            (existing.CommandType == "SHUTDOWN" || existing.CommandType == "RESTART" || existing.CommandType == "SLEEP" || existing.CommandType == "HIBERNATE") &&
+            existing.ExpiresAt > now &&
+            (existing.CommandStatus == "PENDING" || existing.CommandStatus == "DISPATCHED" || existing.CommandStatus == "ACKNOWLEDGED" || existing.CommandStatus == "SCHEDULED"), ct);
+        if (activePowerReservation)
+            throw new InvalidOperationException("Cannot acquire maintenance lease while a disruptive power command is pending.");
+
+        var trimmedPurpose = purpose.Trim();
+        var expiresAt = now.AddMinutes(durationMinutes);
+        var leaseId = Guid.NewGuid();
+
+        var existingLeases = await _db.DeviceCommands
+            .Where(c => c.DeviceId == deviceId && c.CommandType == "ENTER_MAINTENANCE" && c.CommandStatus == "SCHEDULED" && c.ExpiresAt > now)
+            .ToListAsync(ct);
+        foreach (var prev in existingLeases)
+        {
+            prev.CommandStatus = "CANCELLED";
+            prev.CompletedAt = now;
+            prev.ErrorMessage = "Superseded by renewed maintenance lease.";
+        }
+
+        var leaseCommand = new DeviceCommand
+        {
+            Id = leaseId,
+            DeviceId = deviceId,
+            RequestedBy = adminUserId,
+            CommandType = "ENTER_MAINTENANCE",
+            CommandStatus = "SCHEDULED",
+            Reason = trimmedPurpose,
+            RequestedAt = now,
+            DispatchedAt = now,
+            ExpiresAt = expiresAt,
+            PayloadJson = System.Text.Json.JsonSerializer.Serialize(new
+            {
+                leaseId,
+                purpose = trimmedPurpose,
+                expiresAtUtc = expiresAt
+            })
+        };
+
+        device.IsMaintenance = true;
+        device.MaintenanceReason = trimmedPurpose;
+        device.MaintenanceUntilUtc = expiresAt;
+        device.UpdatedAt = now;
+
+        _db.DeviceCommands.Add(leaseCommand);
+        _db.DeviceCommandLogs.Add(new DeviceCommandLog
+        {
+            CommandId = leaseId,
+            EventType = "SCHEDULED",
+            Details = $"Maintenance lease acquired: {trimmedPurpose}",
+            EventTime = now
+        });
+        _db.AuditLogs.Add(new AuditLog
+        {
+            UserId = adminUserId,
+            Action = "MAINTENANCE_LEASE_ACQUIRED",
+            TargetType = "Device",
+            TargetId = deviceId,
+            Details = System.Text.Json.JsonSerializer.Serialize(new { leaseId, purpose = trimmedPurpose, expiresAtUtc = expiresAt }),
+            OccurredAt = now
+        });
+
+        await _db.SaveChangesAsync(ct);
+        if (transaction != null) await transaction.CommitAsync(ct);
+        return new GamingCafe.Shared.DTOs.MaintenanceLeaseDto(leaseId, deviceId, trimmedPurpose, expiresAt);
+    }
+
+    public async Task<bool> ReleaseMaintenanceLeaseAsync(Guid deviceId, Guid? leaseId, Guid adminUserId, CancellationToken ct = default)
+    {
+        await using var transaction = await DeviceWriteTransaction.BeginAsync(_db, $"session-power:{deviceId}", ct);
+        var now = DateTime.UtcNow;
+        var device = await _db.Devices.FirstOrDefaultAsync(d => d.Id == deviceId, ct);
+        if (device == null) return false;
+
+        var query = _db.DeviceCommands.Where(c =>
+            c.DeviceId == deviceId &&
+            c.CommandType == "ENTER_MAINTENANCE" &&
+            c.CommandStatus == "SCHEDULED");
+        if (leaseId is Guid id && id != Guid.Empty)
+            query = query.Where(c => c.Id == id);
+
+        var leases = await query.ToListAsync(ct);
+        foreach (var lease in leases)
+        {
+            lease.CommandStatus = "SUCCEEDED";
+            lease.CompletedAt = now;
+            _db.DeviceCommandLogs.Add(new DeviceCommandLog
+            {
+                CommandId = lease.Id,
+                EventType = "SUCCEEDED",
+                Details = "Maintenance lease released cleanly.",
+                EventTime = now
+            });
+        }
+
+        device.IsMaintenance = false;
+        device.MaintenanceReason = null;
+        device.MaintenanceUntilUtc = null;
+        device.UpdatedAt = now;
+
+        _db.AuditLogs.Add(new AuditLog
+        {
+            UserId = adminUserId,
+            Action = "MAINTENANCE_LEASE_RELEASED",
+            TargetType = "Device",
+            TargetId = deviceId,
+            Details = System.Text.Json.JsonSerializer.Serialize(new { leaseId, releasedCount = leases.Count }),
+            OccurredAt = now
+        });
+
+        await _db.SaveChangesAsync(ct);
+        if (transaction != null) await transaction.CommitAsync(ct);
+        return true;
+    }
+
+    private Task ExpireReservationsAsync(Guid deviceId, DateTime now, CancellationToken ct) =>
+        ExpireDeviceReservationsAsync(_db, deviceId, now, ct);
+
+    internal static async Task ExpireDeviceReservationsAsync(GamingCafeDbContext db, Guid deviceId, DateTime now, CancellationToken ct)
+    {
+        var reservations = await db.DeviceCommands.Where(command => command.DeviceId == deviceId &&
             command.ExpiresAt <= now && command.CompletedAt == null && (command.CommandStatus == "PENDING" || command.CommandStatus == "DISPATCHED" || command.CommandStatus == "ACKNOWLEDGED" || command.CommandStatus == "SCHEDULED"))
             .ToListAsync(ct);
         foreach (var reservation in reservations)
         {
             var neverDispatched = reservation.CommandStatus == "PENDING";
-            reservation.CommandStatus = neverDispatched ? "EXPIRED" : "UNKNOWN";
+            var isLease = reservation.CommandType == "ENTER_MAINTENANCE" && reservation.CommandStatus == "SCHEDULED";
+            reservation.CommandStatus = neverDispatched || isLease ? "EXPIRED" : "UNKNOWN";
             reservation.CompletedAt = now;
-            reservation.ErrorMessage = neverDispatched
-                ? "Command expired before dispatch."
-                : "Command was dispatched but its execution outcome was not confirmed before the deadline.";
-            _db.DeviceCommandLogs.Add(new DeviceCommandLog { CommandId = reservation.Id, EventType = reservation.CommandStatus,
+            reservation.ErrorMessage = isLease
+                ? "Maintenance lease duration expired."
+                : neverDispatched
+                    ? "Command expired before dispatch."
+                    : "Command was dispatched but its execution outcome was not confirmed before the deadline.";
+            db.DeviceCommandLogs.Add(new DeviceCommandLog { CommandId = reservation.Id, EventType = reservation.CommandStatus,
                 Details = reservation.ErrorMessage, EventTime = now });
+        }
+
+        var device = await db.Devices.FirstOrDefaultAsync(d => d.Id == deviceId, ct);
+        if (device != null && device.IsMaintenance && device.MaintenanceUntilUtc <= now)
+        {
+            device.IsMaintenance = false;
+            device.MaintenanceReason = null;
+            device.MaintenanceUntilUtc = null;
+            device.UpdatedAt = now;
         }
     }
 
@@ -532,9 +687,10 @@ public class LogRepository : ILogRepository
         await _db.SaveChangesAsync(ct);
     }
 
-    public async Task<List<SecurityEvent>> GetSecurityEventsAsync(int limit = 100, CancellationToken ct = default)
+    public async Task<List<SecurityEvent>> GetSecurityEventsAsync(int limit = 100, CancellationToken ct = default, Guid? branchId = null)
         => await _db.SecurityEvents
             .Include(s => s.Device)
+            .Where(s => !branchId.HasValue || (s.Device != null && s.Device.BranchId == branchId.Value))
             .OrderByDescending(s => s.OccurredAt)
             .Take(limit)
             .ToListAsync(ct);
@@ -566,6 +722,29 @@ public class SystemSettingsRepository : ISystemSettingsRepository
 
     public async Task SetSettingValueAsync(string key, string jsonValue, Guid? updatedBy = null, CancellationToken ct = default)
     {
+        var now = DateTime.UtcNow;
+        if (_db.Database.IsNpgsql())
+        {
+            await _db.Database.ExecuteSqlRawAsync("""
+                INSERT INTO system_settings (setting_key, setting_value, updated_by, updated_at)
+                VALUES ({0}, CAST({1} AS jsonb), {2}, {3})
+                ON CONFLICT (setting_key) DO UPDATE SET
+                    setting_value = EXCLUDED.setting_value,
+                    updated_by = EXCLUDED.updated_by,
+                    updated_at = EXCLUDED.updated_at
+                """, [key, jsonValue, new NpgsqlParameter { NpgsqlDbType = NpgsqlTypes.NpgsqlDbType.Uuid, Value = (object?)updatedBy ?? DBNull.Value }, now], ct);
+            var tracked = _db.ChangeTracker.Entries<SystemSetting>()
+                .FirstOrDefault(e => e.Entity.SettingKey == key);
+            if (tracked != null)
+            {
+                tracked.Entity.SettingValue = jsonValue;
+                tracked.Entity.UpdatedBy = updatedBy;
+                tracked.Entity.UpdatedAt = now;
+                tracked.State = EntityState.Unchanged;
+            }
+            return;
+        }
+
         var existing = await _db.SystemSettings.FindAsync([key], ct);
         if (existing == null)
         {
@@ -574,7 +753,7 @@ public class SystemSettingsRepository : ISystemSettingsRepository
                 SettingKey = key,
                 SettingValue = jsonValue,
                 UpdatedBy = updatedBy,
-                UpdatedAt = DateTime.UtcNow
+                UpdatedAt = now
             }, ct);
             try
             {
@@ -591,7 +770,7 @@ public class SystemSettingsRepository : ISystemSettingsRepository
         }
         existing.SettingValue = jsonValue;
         existing.UpdatedBy = updatedBy;
-        existing.UpdatedAt = DateTime.UtcNow;
+        existing.UpdatedAt = now;
         _db.SystemSettings.Update(existing);
         await _db.SaveChangesAsync(ct);
     }
@@ -664,13 +843,15 @@ public class SessionRepository : ISessionRepository
     {
         await using var transaction = await DeviceWriteTransaction.BeginAsync(_db, $"session-power:{session.DeviceId}", ct);
         var now = DateTime.UtcNow;
+        await CommandRepository.ExpireDeviceReservationsAsync(_db, session.DeviceId, now, ct);
         var reservation = await _db.DeviceCommands.AnyAsync(command => command.DeviceId == session.DeviceId &&
             command.ExpiresAt > now &&
-            (command.CommandType == "SHUTDOWN" || command.CommandType == "RESTART" || command.CommandType == "SLEEP" || command.CommandType == "HIBERNATE") &&
-            (command.CommandStatus == "PENDING" || command.CommandStatus == "DISPATCHED" || command.CommandStatus == "ACKNOWLEDGED" ||
-             command.CommandStatus == "SCHEDULED" || command.CommandStatus == "UNKNOWN"), ct);
+            (((command.CommandType == "SHUTDOWN" || command.CommandType == "RESTART" || command.CommandType == "SLEEP" || command.CommandType == "HIBERNATE") &&
+              (command.CommandStatus == "PENDING" || command.CommandStatus == "DISPATCHED" || command.CommandStatus == "ACKNOWLEDGED" ||
+               command.CommandStatus == "SCHEDULED" || command.CommandStatus == "UNKNOWN")) ||
+             (command.CommandType == "ENTER_MAINTENANCE" && command.CommandStatus == "SCHEDULED")), ct);
         if (reservation)
-            throw new InvalidOperationException("A disruptive power command is reserved for this PC; wait for its terminal outcome before starting a session.");
+            throw new InvalidOperationException("A disruptive power command or active maintenance lease is reserved for this PC; wait for its completion before starting a session.");
         await SaveSessionAsync(session, auditLog, ct);
         if (transaction != null) await transaction.CommitAsync(ct);
     }

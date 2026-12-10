@@ -40,6 +40,8 @@ public static class CustomerTypes
 
 public static class PricingLimits
 {
+    // A station reservation must remain bounded; longer play should use an audited extension.
+    public const int MaxSessionDurationMinutes = 720;
     /// <summary>Technical limit from the database CHECK on tax_percentage_snapshot (0-100). Not a business rule.</summary>
     public const decimal MaxTaxPercent = 100m;
     /// <summary>Largest amount the NUMERIC(10,2) money columns can store.</summary>

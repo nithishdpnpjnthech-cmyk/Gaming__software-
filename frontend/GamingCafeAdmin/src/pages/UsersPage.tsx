@@ -1,10 +1,8 @@
 import React, { useEffect, useState } from 'react';
-import { ModalFrame } from '../components/ModalFrame';
-import { readApiError, apiMessage } from '../services/api-error';
 import { apiClient } from '../services/api';
 import { readApiError } from '../services/api-error';
 import { useAuth } from '../contexts/AuthContext';
-import { User } from '../types';
+import { BranchSummary, User } from '../types';
 import { ChevronLeft, ChevronRight, Search, UserPlus, Shield, Pencil } from 'lucide-react';
 
 const roleLabels: Record<string, string> = {
@@ -27,23 +25,29 @@ export const UsersPage: React.FC = () => {
   const isSuperAdmin = currentUser?.roles?.includes('SUPER_ADMIN') ?? false;
   const canManageUsers = isSuperAdmin || (currentUser?.roles?.includes('ADMIN') ?? false);
   const [users, setUsers] = useState<User[]>([]);
+  const [branches, setBranches] = useState<BranchSummary[]>([]);
+  const [totalUsers, setTotalUsers] = useState<number | null>(null);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [roleFilter, setRoleFilter] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'ALL' | 'ACTIVE' | 'INACTIVE'>('ALL');
+  const [sortOption, setSortOption] = useState<'username:asc' | 'username:desc' | 'created:desc' | 'email:asc'>('username:asc');
+  const [offset, setOffset] = useState(0);
+  const [pageSize, setPageSize] = useState(25);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
   const [loadError, setLoadError] = useState('');
-  const list = useList(users, {
-    text: u => [u.username, u.email, ...(u.roles ?? [])],
-    filters: [
-      { label: 'Role', get: u => u.roles?.join(', ') || 'STAFF' },
-      { label: 'Status', get: u => (u.isActive ? 'ACTIVE' : 'DEACTIVATED') },
-    ],
-  });
+  const [feedback, setFeedback] = useState('');
   const [showAddModal, setShowAddModal] = useState(false);
   const [newUsername, setNewUsername] = useState('');
   const [newEmail, setNewEmail] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [newRole, setNewRole] = useState('STAFF');
+  const [newBranchId, setNewBranchId] = useState('');
   const [error, setError] = useState('');
   const [editing, setEditing] = useState<User | null>(null);
   const [editEmail, setEditEmail] = useState('');
   const [editRole, setEditRole] = useState('STAFF');
+  const [editBranchId, setEditBranchId] = useState('');
   const [editActive, setEditActive] = useState(true);
   const [editError, setEditError] = useState('');
 
@@ -51,11 +55,34 @@ export const UsersPage: React.FC = () => {
     setLoading(true);
     setLoadError('');
     try {
-      const res = await apiClient.get<User[]>('/users');
-      setLoadError('');
-      setUsers(res.data);
+      const [sortBy, sortDir] = sortOption.split(':');
+      const params: Record<string, string | number | boolean> = {
+        offset,
+        limit: pageSize,
+      };
+      if (searchQuery.trim()) params.search = searchQuery.trim();
+      if (roleFilter) params.role = roleFilter;
+      if (statusFilter !== 'ALL') params.isActive = statusFilter === 'ACTIVE';
+      if (sortOption !== 'username:asc') {
+        params.sortBy = sortBy;
+        params.sortDir = sortDir;
+      }
+      const [res, branchResponse] = await Promise.all([
+        apiClient.get<User[]>('/users', { params, signal }),
+        apiClient.get<BranchSummary[]>('/branches', { signal }).catch(() => ({ data: [] as BranchSummary[] })),
+      ]);
+      setUsers(Array.isArray(res.data) ? res.data : []);
+      setBranches(branchResponse.data);
+      setNewBranchId(current => current || branchResponse.data[0]?.id || '');
+      setTotalUsers(readTotalCountHeader(res.headers));
     } catch (err) {
-      setLoadError(`Users could not be loaded. ${readApiError(err).message.replace(/\.$/, "")}.`);
+      if (!signal?.aborted) {
+        setLoadError(readApiError(err).message || 'Could not load staff users.');
+      }
+    } finally {
+      if (!signal?.aborted) {
+        setLoading(false);
+      }
     }
   };
 
@@ -94,14 +121,19 @@ export const UsersPage: React.FC = () => {
         email: email || null,
         password: newPassword,
         roles: [newRole],
+        branchId: newBranchId || undefined,
       });
       setShowAddModal(false);
       setNewUsername('');
       setNewEmail('');
       setNewPassword('');
-      fetchUsers();
+      setNewRole('STAFF');
+      setFeedback(`User ${username} created.`);
+      await fetchUsers();
     } catch (err) {
-      setError(apiMessage(err, 'Failed to create user'));
+      setError(readApiError(err).message || 'Failed to create user');
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -109,6 +141,7 @@ export const UsersPage: React.FC = () => {
     setEditing(target);
     setEditEmail(target.email ?? '');
     setEditRole(target.roles?.[0] || 'STAFF');
+    setEditBranchId(target.branchId || branches[0]?.id || '');
     setEditActive(target.isActive);
     setEditError('');
     setFeedback('');
@@ -131,23 +164,36 @@ export const UsersPage: React.FC = () => {
         email: email || '',
         isActive: editActive,
         roles: [editRole],
+        branchId: editBranchId || undefined,
       });
       const updatedUsername = editing.username;
       setEditing(null);
       setFeedback(`Updated ${updatedUsername}.`);
       await fetchUsers();
     } catch (err) {
-      setLoadError(`The user's status was not changed. ${readApiError(err).message.replace(/\.$/, "")}.`);
+      setEditError(readApiError(err).message || 'Failed to update user.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleToggleActive = async (target: User) => {
+    setLoadError('');
+    setFeedback('');
+    setSaving(true);
+    try {
+      await apiClient.put(`/users/${target.id}/status`, !target.isActive);
+      setFeedback(`${target.username} ${!target.isActive ? 'activated' : 'deactivated'}.`);
+      await fetchUsers();
+    } catch (err) {
+      setLoadError(readApiError(err).message || 'Could not update account status.');
+    } finally {
+      setSaving(false);
     }
   };
 
   return (
     <div className="space-y-6">
-      {loadError && (
-        <div role="alert" className="rounded-xl border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm text-red-200">
-          {loadError}
-        </div>
-      )}
       <div className="flex items-center justify-between">
         <div>
           <h1 className="text-2xl font-bold text-white tracking-tight">Staff &amp; Admin User Management</h1>
@@ -242,22 +288,10 @@ export const UsersPage: React.FC = () => {
         </span>
       </div>
 
-      <ListToolbar list={list} placeholder="Search username, email or role" />
-
-      <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-x-auto">
-        <table className="w-full text-left text-xs">
-          <thead className="bg-slate-950/50 text-slate-400 border-b border-slate-800 uppercase font-semibold">
-            <tr>
-              <th className="px-5 py-3.5">Username</th>
-              <th className="px-5 py-3.5">Email</th>
-              <th className="px-5 py-3.5">Role</th>
-              <th className="px-5 py-3.5">Status</th>
-              <th className="px-5 py-3.5">Created At</th>
-              <th className="px-5 py-3.5 text-right">Actions</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-slate-800/60 text-slate-300">
-            {list.rows.length === 0 && (
+      {loading ? <p role="status" className="text-xs text-slate-400">Loading staff accounts…</p> : (
+        <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden">
+          <table className="w-full text-left text-xs">
+            <thead className="bg-slate-950/50 text-slate-400 border-b border-slate-800 uppercase font-semibold">
               <tr>
                 <th className="px-5 py-3.5">Username</th>
                 <th className="px-5 py-3.5">Email</th>
@@ -350,13 +384,15 @@ export const UsersPage: React.FC = () => {
 
       {/* Add User Modal */}
       {showAddModal && (
-        <ModalFrame titleId="add-user-title" onClose={() => setShowAddModal(false)} className="bg-slate-900 border border-slate-800 rounded-2xl max-w-md w-full p-6 space-y-4 shadow-2xl">
-            <h3 className="text-base font-bold text-white" id="add-user-title">Create New Admin User</h3>
+        <div className="fixed inset-0 bg-slate-950/80 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-md w-full p-6 space-y-4 shadow-2xl">
+            <h3 className="text-base font-bold text-white">Create Staff / Admin User</h3>
             {error && <div role="alert" className="p-3 bg-rose-500/10 text-rose-400 text-xs rounded">{error}</div>}
             <form onSubmit={handleCreateUser} className="space-y-4 text-xs">
               <div>
-                <label className="block text-slate-400 mb-1" htmlFor="add-user-title-field-1">Username</label>
-                <input id="add-user-title-field-1"
+                <label className="block text-slate-400 mb-1">Username</label>
+                <input
+                  aria-label="New username"
                   type="text"
                   required
                   value={newUsername}
@@ -365,8 +401,9 @@ export const UsersPage: React.FC = () => {
                 />
               </div>
               <div>
-                <label className="block text-slate-400 mb-1" htmlFor="add-user-title-field-2">Email</label>
-                <input id="add-user-title-field-2"
+                <label className="block text-slate-400 mb-1">Email</label>
+                <input
+                  aria-label="New email"
                   type="email"
                   value={newEmail}
                   onChange={(e) => setNewEmail(e.target.value)}
@@ -374,8 +411,9 @@ export const UsersPage: React.FC = () => {
                 />
               </div>
               <div>
-                <label className="block text-slate-400 mb-1" htmlFor="add-user-title-field-3">Password</label>
-                <input id="add-user-title-field-3"
+                <label className="block text-slate-400 mb-1">Password</label>
+                <input
+                  aria-label="New password"
                   type="password"
                   required
                   value={newPassword}
@@ -384,8 +422,9 @@ export const UsersPage: React.FC = () => {
                 />
               </div>
               <div>
-                <label className="block text-slate-400 mb-1" htmlFor="add-user-title-field-4">Role</label>
-                <select id="add-user-title-field-4"
+                <label className="block text-slate-400 mb-1">Role</label>
+                <select
+                  aria-label="New user role"
                   value={newRole}
                   onChange={(e) => setNewRole(e.target.value)}
                   className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded text-white"
@@ -395,6 +434,15 @@ export const UsersPage: React.FC = () => {
                   <option value="STAFF">STAFF (Cashier)</option>
                 </select>
               </div>
+              {isSuperAdmin && branches.length > 0 && (
+                <div>
+                  <label className="block text-slate-400 mb-1">Branch assignment</label>
+                  <select aria-label="New user branch" value={newBranchId} onChange={e => setNewBranchId(e.target.value)} className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded text-white">
+                    <option value="">Default / unscoped</option>
+                    {branches.map(branch => <option key={branch.id} value={branch.id}>{branch.name} ({branch.code})</option>)}
+                  </select>
+                </div>
+              )}
               <div className="flex justify-end gap-3 pt-2">
                 <button
                   type="button"
@@ -443,6 +491,15 @@ export const UsersPage: React.FC = () => {
                   <option value="STAFF">STAFF (Cashier)</option>
                 </select>
               </div>
+              {isSuperAdmin && branches.length > 0 && (
+                <div>
+                  <label className="block text-slate-400 mb-1">Branch assignment</label>
+                  <select aria-label="Edit user branch" value={editBranchId} onChange={e => setEditBranchId(e.target.value)} className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded text-white">
+                    <option value="">Default / unscoped</option>
+                    {branches.map(branch => <option key={branch.id} value={branch.id}>{branch.name} ({branch.code})</option>)}
+                  </select>
+                </div>
+              )}
               <label className="flex items-center gap-2 text-slate-300">
                 <input type="checkbox" checked={editActive} onChange={(e) => setEditActive(e.target.checked)} />
                 Account active
@@ -461,7 +518,8 @@ export const UsersPage: React.FC = () => {
                 </button>
               </div>
             </form>
-        </ModalFrame>
+          </div>
+        </div>
       )}
     </div>
   );

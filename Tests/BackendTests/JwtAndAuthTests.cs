@@ -402,4 +402,126 @@ public class JwtAndAuthTests
         (await db.DeviceCommands.FindAsync(rejectCmd.Id))!.CommandStatus.Should().Be("REJECTED");
         (await db.DeviceCommands.FindAsync(unsupCmd.Id))!.CommandStatus.Should().Be("UNSUPPORTED");
     }
+
+    [Fact]
+    public async Task UnknownPowerOutcome_ClearedByGetStatus_RestoresSessionStart()
+    {
+        var options = new DbContextOptionsBuilder<GamingCafeDbContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options;
+        await using var db = new GamingCafeDbContext(options);
+        var deviceId = Guid.NewGuid();
+        var adminId = Guid.NewGuid();
+        db.Devices.Add(new Device { Id = deviceId, DeviceCode = "SLEEP-CLR", DisplayName = "Sleep Clear", RegistrationStatus = RegistrationStatuses.Approved });
+
+        var sleepCmd = new DeviceCommand
+        {
+            Id = Guid.NewGuid(), DeviceId = deviceId, RequestedBy = adminId,
+            CommandType = CommandTypes.Sleep, CommandStatus = "UNKNOWN",
+            RequestedAt = DateTime.UtcNow.AddSeconds(-30),
+            DispatchedAt = DateTime.UtcNow.AddSeconds(-29),
+            CompletedAt = DateTime.UtcNow.AddSeconds(-25),
+            ExpiresAt = DateTime.UtcNow.AddMinutes(4)
+        };
+        var getStatusCmd = new DeviceCommand
+        {
+            Id = Guid.NewGuid(), DeviceId = deviceId, RequestedBy = adminId,
+            CommandType = CommandTypes.GetStatus, CommandStatus = "DISPATCHED",
+            RequestedAt = DateTime.UtcNow.AddSeconds(-2),
+            DispatchedAt = DateTime.UtcNow.AddSeconds(-2),
+            ExpiresAt = DateTime.UtcNow.AddMinutes(4)
+        };
+        db.DeviceCommands.AddRange(sleepCmd, getStatusCmd);
+        await db.SaveChangesAsync();
+
+        var cmdService = new DeviceCommandService(new CommandRepository(db), new DeviceRepository(db), new LogRepository(db), db: db);
+        var sessionRepo = new SessionRepository(db);
+
+        // Before GET_STATUS confirmation, UNKNOWN still blocks
+        await FluentActions.Invoking(() => sessionRepo.CreateSessionWithPowerCommandGuardAsync(
+            new GamingSession { Id = Guid.NewGuid(), DeviceId = deviceId, SessionStatus = "ACTIVE", CustomerName = "Waiter" },
+            new AuditLog())).Should().ThrowAsync<InvalidOperationException>();
+
+        // Live GET_STATUS SUCCEEDED clears the stale UNKNOWN power reservation
+        (await cmdService.AcknowledgeCommandAsync(new CommandAckDto
+        {
+            CommandId = getStatusCmd.Id, DeviceId = deviceId, Status = "SUCCEEDED", ExecutedAtUtc = DateTime.UtcNow
+        })).Should().BeTrue();
+
+        (await db.DeviceCommands.FindAsync(sleepCmd.Id))!.CommandStatus.Should().Be("CANCELLED");
+
+        await sessionRepo.CreateSessionWithPowerCommandGuardAsync(
+            new GamingSession { Id = Guid.NewGuid(), DeviceId = deviceId, SessionStatus = "ACTIVE", CustomerName = "Player" },
+            new AuditLog());
+        (await db.GamingSessions.CountAsync()).Should().Be(1);
+    }
+
+    [Fact]
+    public async Task EnterAndExitMaintenanceCommands_SyncDeviceMaintenanceState()
+    {
+        var options = new DbContextOptionsBuilder<GamingCafeDbContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options;
+        await using var db = new GamingCafeDbContext(options);
+        var deviceId = Guid.NewGuid();
+        var adminId = Guid.NewGuid();
+        db.Devices.Add(new Device { Id = deviceId, DeviceCode = "MAINT-CMD", DisplayName = "Maint Cmd", RegistrationStatus = RegistrationStatuses.Approved });
+
+        var enterCmd = new DeviceCommand
+        {
+            Id = Guid.NewGuid(), DeviceId = deviceId, RequestedBy = adminId,
+            CommandType = CommandTypes.EnterMaintenance, CommandStatus = "DISPATCHED",
+            Reason = "GPU driver update", DispatchedAt = DateTime.UtcNow, ExpiresAt = DateTime.UtcNow.AddMinutes(5)
+        };
+        var exitCmd = new DeviceCommand
+        {
+            Id = Guid.NewGuid(), DeviceId = deviceId, RequestedBy = adminId,
+            CommandType = CommandTypes.ExitMaintenance, CommandStatus = "DISPATCHED",
+            Reason = "Done", DispatchedAt = DateTime.UtcNow, ExpiresAt = DateTime.UtcNow.AddMinutes(5)
+        };
+        db.DeviceCommands.AddRange(enterCmd, exitCmd);
+        await db.SaveChangesAsync();
+
+        var cmdService = new DeviceCommandService(new CommandRepository(db), new DeviceRepository(db), new LogRepository(db), db: db);
+        (await cmdService.AcknowledgeCommandAsync(new CommandAckDto { CommandId = enterCmd.Id, DeviceId = deviceId, Status = "SUCCEEDED" })).Should().BeTrue();
+        (await db.Devices.FindAsync(deviceId))!.IsMaintenance.Should().BeTrue();
+
+        (await cmdService.AcknowledgeCommandAsync(new CommandAckDto { CommandId = exitCmd.Id, DeviceId = deviceId, Status = "SUCCEEDED" })).Should().BeTrue();
+        var after = (await db.Devices.FindAsync(deviceId))!;
+        after.IsMaintenance.Should().BeFalse();
+        after.DesiredKioskState.Should().Be("LOCKED");
+    }
+
+    [Fact]
+    public async Task ApproveDevice_RelinksInactiveUnlinkedStation_AfterRevocation()
+    {
+        var options = new DbContextOptionsBuilder<GamingCafeDbContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options;
+        await using var db = new GamingCafeDbContext(options);
+        var branchId = Guid.NewGuid();
+        var deviceId = Guid.NewGuid();
+        var adminId = Guid.NewGuid();
+        db.Branches.Add(new Branch { Id = branchId, Code = "MAIN", Name = "Main" });
+        db.Devices.Add(new Device
+        {
+            Id = deviceId, BranchId = branchId, DeviceCode = "PC-02", DisplayName = "PC-02",
+            RegistrationStatus = RegistrationStatuses.Pending, EnrollmentRevision = 2
+        });
+        db.DeviceCredentials.Add(new DeviceCredential
+        {
+            Id = Guid.NewGuid(), DeviceId = deviceId,
+            CertificateThumbprint = new string('A', 64), CredentialStatus = CredentialStatuses.Pending, CreatedAt = DateTime.UtcNow
+        });
+        db.Stations.Add(new Station
+        {
+            Id = deviceId, BranchId = branchId, Code = "PC-02", DisplayName = "PC-02",
+            StationType = "PC_STANDARD", IsActive = false, DeviceId = null
+        });
+        await db.SaveChangesAsync();
+
+        var deviceService = new DeviceService(new DeviceRepository(db), new LogRepository(db), db);
+        (await deviceService.ApproveDeviceAsync(deviceId, adminId, enrollmentRevision: 2)).Should().BeTrue();
+
+        var station = await db.Stations.SingleAsync(s => s.Id == deviceId);
+        station.DeviceId.Should().Be(deviceId);
+        station.IsActive.Should().BeTrue();
+    }
 }

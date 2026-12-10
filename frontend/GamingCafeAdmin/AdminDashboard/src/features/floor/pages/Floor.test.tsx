@@ -17,7 +17,7 @@ vi.mock("../../../../../src/contexts/AuthContext", () => ({
   useAuth: () => ({ user: { roles: auth.roles } }),
 }));
 vi.mock("../../../../../src/services/devices", () => ({
-  devices: { list: vi.fn(), pending: vi.fn(), review: vi.fn() },
+  devices: { list: vi.fn(), pending: vi.fn(), review: vi.fn(), authorizeReenrollment: vi.fn() },
 }));
 vi.mock("../../../../../src/services/commands", () => ({ commands: { dispatch: vi.fn() } }));
 
@@ -278,5 +278,71 @@ describe("Live floor pending PC reviews", () => {
     show(<DeviceApproval />);
     fireEvent.click((await screen.findAllByRole("button", { name: "Approve" }))[0]);
     expect(within(await screen.findByRole("dialog")).getByLabelText("Display name (optional)")).toBeInTheDocument();
+  });
+
+  it("exposes Authorize re-enrollment for REVOKED devices to ADMIN/SUPER_ADMIN and disables Approve while awaiting client key", async () => {
+    auth.roles = ["ADMIN"];
+    const revokedPc = {
+      id: "pc-02",
+      deviceCode: "PC-02",
+      displayName: "PC-02",
+      registrationStatus: "REVOKED" as const,
+      enrollmentRevision: 1,
+      createdAt: registered,
+      updatedAt: registered,
+      isOnline: false,
+      networkInterfaces: [],
+    };
+    const awaitingPending = {
+      ...pending[0],
+      id: "pc-02",
+      deviceCode: "PC-02",
+      displayName: "PC-02",
+      enrollmentRevision: 2,
+      awaitingClientReenrollment: true,
+    };
+    vi.mocked(devices.pending).mockResolvedValue([awaitingPending]);
+    vi.mocked(devices.list).mockResolvedValue([revokedPc] as Device[]);
+    vi.mocked(devices.authorizeReenrollment).mockResolvedValue({
+      deviceId: "pc-02",
+      deviceCode: "PC-02",
+      registrationStatus: "PENDING",
+      enrollmentRevision: 2,
+      message: "Controlled re-enrollment unlocked.",
+    });
+
+    show(<DeviceApproval />);
+    expect(await screen.findByText(/Re-enrollment authorized — awaiting workstation replacement key submission/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Approve" })).toBeDisabled();
+
+    fireEvent.click(screen.getByRole("button", { name: /Rejected and Revoked/i }));
+    const row = within(await screen.findByRole("row", { name: /PC-02/ }));
+    const reenrollButton = row.getByRole("button", { name: "Authorize re-enrollment" });
+    fireEvent.click(reenrollButton);
+    const dialog = within(await screen.findByRole("dialog"));
+    fireEvent.click(dialog.getByRole("button", { name: "Confirm" }));
+    await waitFor(() => expect(devices.authorizeReenrollment).toHaveBeenCalledExactlyOnceWith("pc-02"));
+
+    cleanup();
+    auth.roles = ["STAFF"];
+    show(<DeviceApproval />);
+    fireEvent.click(screen.getByRole("button", { name: /Rejected and Revoked/i }));
+    expect(screen.queryByRole("button", { name: "Authorize re-enrollment" })).not.toBeInTheDocument();
+  });
+
+  it("surfaces the explicit server 409 conflict explanation instead of hiding why approval is blocked", async () => {
+    const conflict = new AxiosError("Conflict", undefined, undefined, undefined, {
+      status: 409,
+      statusText: "Conflict",
+      headers: {},
+      config: {} as never,
+      data: { message: "Re-enrollment is authorized, but this workstation has not submitted a replacement certificate yet." },
+    });
+    vi.mocked(devices.review).mockRejectedValueOnce(conflict);
+    show();
+    fireEvent.click((await screen.findAllByRole("button", { name: "Approve" }))[0]);
+    const dialog = within(await screen.findByRole("dialog"));
+    fireEvent.click(dialog.getByRole("button", { name: "Confirm" }));
+    expect(await dialog.findByRole("alert")).toHaveTextContent(/replacement certificate yet/i);
   });
 });

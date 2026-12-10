@@ -22,8 +22,15 @@ public class LockScreenStateMachine
 {
     private DeviceEnrollmentSnapshot? _enrollment;
     private bool _administrativeLock;
+    private bool _isUpdating;
+    private bool _isRecoveryRequired;
     private readonly Func<long> _monotonicMilliseconds;
     private long? _entitlementDeadline;
+
+    public bool IsAdministrativeLock => _administrativeLock;
+    public DeviceEnrollmentSnapshot? Enrollment => _enrollment;
+    public bool IsUpdating => _isUpdating;
+    public bool IsRecoveryRequired => _isRecoveryRequired;
 
     public string EnrollmentStatusText => !IsIpcConnected || _enrollment?.IsAvailable != true
         ? "Unavailable"
@@ -98,6 +105,18 @@ public class LockScreenStateMachine
 
         if (type == DeviceEnrollmentSnapshot.MessageType)
             return ApplyEnrollment(message.PayloadJson);
+
+        if (type == "UPDATE_STATUS")
+        {
+            _isUpdating = ReadBoolFlag(message.PayloadJson, "isUpdating");
+            return true;
+        }
+
+        if (type == "RECOVERY_STATUS")
+        {
+            _isRecoveryRequired = ReadBoolFlag(message.PayloadJson, "recoveryRequired");
+            return true;
+        }
 
         if (_enrollment?.IsAuthorizationDenied == true && type is "UNLOCK" or "RESUME" or "TIMESYNC" or "PAUSE" or "MAINTENANCE_MODE")
             return false;
@@ -340,6 +359,17 @@ public class LockScreenStateMachine
         {
             using var document = JsonDocument.Parse(payload);
             return document.RootElement.TryGetProperty("administrativeLock", out var value) && value.ValueKind == JsonValueKind.True;
+        }
+        catch (JsonException) { return false; }
+    }
+
+    private static bool ReadBoolFlag(string? payload, string propertyName)
+    {
+        if (string.IsNullOrWhiteSpace(payload)) return false;
+        try
+        {
+            using var document = JsonDocument.Parse(payload);
+            return document.RootElement.TryGetProperty(propertyName, out var value) && value.ValueKind == JsonValueKind.True;
         }
         catch (JsonException) { return false; }
     }

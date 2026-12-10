@@ -34,8 +34,8 @@ public sealed class J05LayoutTwoBrowserTests(WebApplicationFactory<Program> fact
         {
             var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
             managerA = await IntegrationTestUser.CreateAsync(db, ct);
-            managerB = await IntegrationTestUser.CreateAsync(db, ct);
-            cashier = await IntegrationTestUser.CreateAsync(db, ct);
+            managerB = await IntegrationTestUser.CreateAsync(db, "SUPER_ADMIN", ct);
+            cashier = await IntegrationTestUser.CreateAsync(db, "STAFF", ct);
             db.Devices.AddRange(pc1, pc2, pending);
             await db.SaveChangesAsync(ct);
         }

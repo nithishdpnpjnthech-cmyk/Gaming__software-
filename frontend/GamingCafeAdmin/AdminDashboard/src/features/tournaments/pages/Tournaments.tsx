@@ -2,6 +2,7 @@ import { useState, type FormEvent } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { DataTable, PageHeading } from "../../../../../shared-ui/src/ui";
 import { gamesApi, tournamentsApi, type TournamentDto } from "../../../services/modulesApi";
+import { toLocalDateTimeInput } from "../../../services/localDateTime";
 import { readApiError } from "../../../../../src/services/api-error";
 
 export function Tournaments() {
@@ -11,7 +12,7 @@ export function Tournaments() {
 
   const [name, setName] = useState("");
   const [gameId, setGameId] = useState("");
-  const [scheduledAt, setScheduledAt] = useState(() => new Date(Date.now() + 86400000).toISOString().slice(0, 16));
+  const [scheduledAt, setScheduledAt] = useState(() => toLocalDateTimeInput(new Date(Date.now() + 86400000)));
   const [maxParticipants, setMaxParticipants] = useState("16");
   const [selectedId, setSelectedId] = useState("");
   const [participantName, setParticipantName] = useState("");

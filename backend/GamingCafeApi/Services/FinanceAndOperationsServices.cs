@@ -8,31 +8,42 @@ namespace GamingCafe.Api.Services;
 
 public sealed class CashDrawerService(GamingCafeDbContext db)
 {
-    public Task<CashDrawerShift?> GetOpenShiftAsync(CancellationToken ct = default) =>
-        db.CashDrawerShifts.AsNoTracking()
+    public Task<CashDrawerShift?> GetOpenShiftAsync(CancellationToken ct = default, Guid? branchId = null)
+    {
+        var query = db.CashDrawerShifts.AsNoTracking()
             .Include(s => s.OpenedByUser)
             .Include(s => s.Movements)
-            .FirstOrDefaultAsync(s => s.Status == "OPEN", ct);
+            .Where(s => s.Status == "OPEN");
+        if (branchId.HasValue) query = query.Where(s => s.BranchId == branchId.Value);
+        return query.FirstOrDefaultAsync(ct);
+    }
 
-    public Task<List<CashDrawerShift>> ListShiftsAsync(int limit = 50, CancellationToken ct = default) =>
-        db.CashDrawerShifts.AsNoTracking()
+    public Task<List<CashDrawerShift>> ListShiftsAsync(int limit = 50, CancellationToken ct = default, Guid? branchId = null)
+    {
+        var query = db.CashDrawerShifts.AsNoTracking()
             .Include(s => s.OpenedByUser)
             .Include(s => s.ClosedByUser)
             .Include(s => s.Movements)
-            .OrderByDescending(s => s.OpenedAtUtc)
+            .AsQueryable();
+        if (branchId.HasValue) query = query.Where(s => s.BranchId == branchId.Value);
+        return query.OrderByDescending(s => s.OpenedAtUtc)
             .Take(Math.Clamp(limit, 1, 100))
             .ToListAsync(ct);
+    }
 
-    public async Task<CashDrawerShift> OpenShiftAsync(decimal openingBalance, string? notes, Guid userId, CancellationToken ct = default)
+    public async Task<CashDrawerShift> OpenShiftAsync(decimal openingBalance, string? notes, Guid userId, CancellationToken ct = default, Guid? branchId = null)
     {
-        if (openingBalance < 0) throw new ArgumentException("Opening balance cannot be negative.");
-        if (await db.CashDrawerShifts.AnyAsync(s => s.Status == "OPEN", ct))
+        var targetBranchId = branchId ?? BranchDefaults.DefaultBranchId;
+        if (openingBalance < 0 || decimal.Round(openingBalance, 2) != openingBalance)
+            throw new ArgumentException("Opening balance must be nonnegative and have at most two decimal places.");
+        if (await db.CashDrawerShifts.AnyAsync(s => s.Status == "OPEN" && s.BranchId == targetBranchId, ct))
             throw new InvalidOperationException("An open cash drawer shift already exists.");
 
         var now = DateTime.UtcNow;
         var shift = new CashDrawerShift
         {
             Id = Guid.NewGuid(),
+            BranchId = targetBranchId,
             OpenedByUserId = userId,
             OpeningBalance = decimal.Round(openingBalance, 2),
             ExpectedClosingCash = decimal.Round(openingBalance, 2),
@@ -59,7 +70,8 @@ public sealed class CashDrawerService(GamingCafeDbContext db)
         var type = (movementType ?? string.Empty).Trim().ToUpperInvariant();
         if (type is not ("ADDITION" or "WITHDRAWAL" or "PAYMENT"))
             throw new ArgumentException("Movement type must be ADDITION, WITHDRAWAL, or PAYMENT.");
-        if (amount <= 0) throw new ArgumentException("Movement amount must be positive.");
+        if (amount <= 0 || decimal.Round(amount, 2) != amount)
+            throw new ArgumentException("Movement amount must be positive and have at most two decimal places.");
         if (string.IsNullOrWhiteSpace(reason)) throw new ArgumentException("Reason is required.");
 
         var shift = await db.CashDrawerShifts.FirstOrDefaultAsync(s => s.Id == shiftId, ct)
@@ -100,7 +112,8 @@ public sealed class CashDrawerService(GamingCafeDbContext db)
 
     public async Task<CashDrawerShift> CloseShiftAsync(Guid shiftId, decimal actualClosingCash, string? notes, Guid userId, CancellationToken ct = default)
     {
-        if (actualClosingCash < 0) throw new ArgumentException("Actual closing cash cannot be negative.");
+        if (actualClosingCash < 0 || decimal.Round(actualClosingCash, 2) != actualClosingCash)
+            throw new ArgumentException("Actual closing cash must be nonnegative and have at most two decimal places.");
         var shift = await db.CashDrawerShifts.Include(s => s.Movements).FirstOrDefaultAsync(s => s.Id == shiftId, ct)
             ?? throw new KeyNotFoundException("Cash drawer shift not found.");
         if (shift.Status != "OPEN")
@@ -112,15 +125,28 @@ public sealed class CashDrawerService(GamingCafeDbContext db)
             : null;
 
         var cashPaymentsDuringShift = await db.SessionPayments
-            .Where(p => p.PaymentMethod == "CASH" && p.PaymentStatus == "PAID" && p.PaidAt >= shift.OpenedAtUtc && p.PaidAt <= now)
+            .Where(p => p.PaymentMethod == "CASH" && p.PaymentStatus == "PAID"
+                && p.PaidAt >= shift.OpenedAtUtc && p.PaidAt <= now
+                && (p.Session == null || p.Session.BranchId == shift.BranchId))
             .SumAsync(p => (decimal?)p.Amount, ct) ?? 0m;
         var refundsDuringShift = await db.SessionPayments
-            .Where(p => p.PaymentMethod == "CASH" && p.PaymentStatus == "REFUNDED" && p.PaidAt >= shift.OpenedAtUtc && p.PaidAt <= now)
+            .Where(p => p.PaymentMethod == "CASH" && p.PaymentStatus == "REFUNDED"
+                && p.PaidAt >= shift.OpenedAtUtc && p.PaidAt <= now
+                && (p.Session == null || p.Session.BranchId == shift.BranchId))
             .SumAsync(p => (decimal?)p.Amount, ct) ?? 0m;
+        var posCashDuringShift = await db.PosOrders
+            .Where(o => o.BranchId == shift.BranchId && o.PaymentMethod == "CASH" && o.PaymentStatus == "PAID"
+                && o.CreatedAtUtc >= shift.OpenedAtUtc && o.CreatedAtUtc <= now)
+            .SumAsync(o => (decimal?)o.TotalAmount, ct) ?? 0m;
+        var posPriorShiftCancelledCash = await db.PosOrders
+            .Where(o => o.BranchId == shift.BranchId && o.PaymentMethod == "CASH" && o.PaymentStatus == "CANCELLED"
+                && o.CreatedAtUtc < shift.OpenedAtUtc
+                && o.CancelledAtUtc != null && o.CancelledAtUtc >= shift.OpenedAtUtc && o.CancelledAtUtc <= now)
+            .SumAsync(o => (decimal?)o.TotalAmount, ct) ?? 0m;
 
         var additions = shift.Movements.Where(m => m.MovementType is "ADDITION" or "PAYMENT").Sum(m => m.Amount);
         var withdrawals = shift.Movements.Where(m => m.MovementType == "WITHDRAWAL").Sum(m => m.Amount);
-        var expected = decimal.Round(shift.OpeningBalance + cashPaymentsDuringShift + refundsDuringShift + additions - withdrawals, 2);
+        var expected = decimal.Round(shift.OpeningBalance + cashPaymentsDuringShift + refundsDuringShift + posCashDuringShift - posPriorShiftCancelledCash + additions - withdrawals, 2);
         var actual = decimal.Round(actualClosingCash, 2);
 
         shift.ExpectedClosingCash = expected;
@@ -295,17 +321,19 @@ public sealed class ExpenseService(GamingCafeDbContext db)
         return cat;
     }
 
-    public async Task<List<Expense>> ListExpensesAsync(DateTime? fromUtc, DateTime? toUtc, CancellationToken ct = default)
+    public async Task<List<Expense>> ListExpensesAsync(DateTime? fromUtc, DateTime? toUtc, CancellationToken ct = default, Guid? branchId = null)
     {
         var query = db.Expenses.AsNoTracking().Include(e => e.Category).Include(e => e.StaffUser).AsQueryable();
+        if (branchId.HasValue) query = query.Where(e => e.BranchId == branchId.Value);
         if (fromUtc.HasValue) query = query.Where(e => e.ExpenseDateUtc >= fromUtc.Value);
         if (toUtc.HasValue) query = query.Where(e => e.ExpenseDateUtc <= toUtc.Value);
         return await query.OrderByDescending(e => e.ExpenseDateUtc).ThenByDescending(e => e.CreatedAtUtc).Take(200).ToListAsync(ct);
     }
 
-    public async Task<Expense> CreateExpenseAsync(Guid categoryId, decimal amount, string description, DateTime expenseDateUtc, Guid staffUserId, CancellationToken ct = default)
+    public async Task<Expense> CreateExpenseAsync(Guid categoryId, decimal amount, string description, DateTime expenseDateUtc, Guid staffUserId, CancellationToken ct = default, Guid? branchId = null)
     {
-        if (amount <= 0) throw new ArgumentException("Expense amount must be positive.");
+        if (amount <= 0 || decimal.Round(amount, 2) != amount)
+            throw new ArgumentException("Expense amount must be positive and have at most two decimal places.");
         if (string.IsNullOrWhiteSpace(description)) throw new ArgumentException("Description is required.");
         var category = await db.ExpenseCategories.FirstOrDefaultAsync(c => c.Id == categoryId && c.IsActive, ct)
             ?? throw new KeyNotFoundException("Expense category not found or inactive.");
@@ -314,6 +342,7 @@ public sealed class ExpenseService(GamingCafeDbContext db)
         var expense = new Expense
         {
             Id = Guid.NewGuid(),
+            BranchId = branchId ?? BranchDefaults.DefaultBranchId,
             CategoryId = category.Id,
             Amount = decimal.Round(amount, 2),
             Description = description.Trim(),
@@ -483,10 +512,14 @@ public sealed class PosService(GamingCafeDbContext db)
         return cat;
     }
 
-    public Task<List<PosProduct>> ListProductsAsync(CancellationToken ct = default) =>
-        db.PosProducts.AsNoTracking().Include(p => p.Category).OrderBy(p => p.Name).ToListAsync(ct);
+    public Task<List<PosProduct>> ListProductsAsync(CancellationToken ct = default, Guid? branchId = null)
+    {
+        var query = db.PosProducts.AsNoTracking().Include(p => p.Category).AsQueryable();
+        if (branchId.HasValue) query = query.Where(p => p.BranchId == branchId.Value);
+        return query.OrderBy(p => p.Name).ToListAsync(ct);
+    }
 
-    public async Task<PosProduct> CreateProductAsync(Guid categoryId, string name, decimal sellingPrice, int stockQuantity, bool isAvailable, Guid userId, CancellationToken ct = default)
+    public async Task<PosProduct> CreateProductAsync(Guid categoryId, string name, decimal sellingPrice, int stockQuantity, bool isAvailable, Guid userId, CancellationToken ct = default, Guid? branchId = null)
     {
         if (string.IsNullOrWhiteSpace(name)) throw new ArgumentException("Product name is required.");
         if (sellingPrice < 0) throw new ArgumentException("Selling price cannot be negative.");
@@ -498,6 +531,7 @@ public sealed class PosService(GamingCafeDbContext db)
         var product = new PosProduct
         {
             Id = Guid.NewGuid(),
+            BranchId = branchId ?? BranchDefaults.DefaultBranchId,
             CategoryId = categoryId,
             Name = name.Trim(),
             SellingPrice = decimal.Round(sellingPrice, 2),
@@ -560,54 +594,76 @@ public sealed class PosService(GamingCafeDbContext db)
         return product;
     }
 
-    public Task<List<PosOrder>> ListOrdersAsync(int limit = 50, CancellationToken ct = default) =>
-        db.PosOrders.AsNoTracking().Include(o => o.Items).Include(o => o.Customer)
-            .OrderByDescending(o => o.CreatedAtUtc).Take(Math.Clamp(limit, 1, 100)).ToListAsync(ct);
+    public Task<List<PosOrder>> ListOrdersAsync(int limit = 50, CancellationToken ct = default, Guid? branchId = null)
+    {
+        var query = db.PosOrders.AsNoTracking().Include(o => o.Items).Include(o => o.Customer).AsQueryable();
+        if (branchId.HasValue) query = query.Where(o => o.BranchId == branchId.Value);
+        return query.OrderByDescending(o => o.CreatedAtUtc).Take(Math.Clamp(limit, 1, 100)).ToListAsync(ct);
+    }
 
-    public Task<List<PosStockMovement>> ListStockMovementsAsync(Guid? productId, CancellationToken ct = default)
+    public Task<List<PosStockMovement>> ListStockMovementsAsync(Guid? productId, CancellationToken ct = default, Guid? branchId = null)
     {
         var query = db.PosStockMovements.AsNoTracking().Include(m => m.Product).AsQueryable();
         if (productId.HasValue) query = query.Where(m => m.ProductId == productId.Value);
+        if (branchId.HasValue) query = query.Where(m => m.Product != null && m.Product.BranchId == branchId.Value);
         return query.OrderByDescending(m => m.OccurredAtUtc).Take(100).ToListAsync(ct);
     }
 
-    public async Task<PosOrder> CreateOrderAsync(List<(Guid ProductId, int Quantity)> items, string paymentMethod, Guid? customerId, Guid? sessionId, Guid userId, CancellationToken ct = default)
+    public async Task<PosOrder> CreateOrderAsync(List<(Guid ProductId, int Quantity)> items, string paymentMethod, Guid? customerId, Guid? sessionId, Guid userId, CancellationToken ct = default, Guid? branchId = null)
     {
         if (items == null || items.Count == 0) throw new ArgumentException("At least one order item is required.");
         if (string.IsNullOrWhiteSpace(paymentMethod)) throw new ArgumentException("Payment method is required.");
+        var normalizedPaymentMethod = paymentMethod.Trim().ToUpperInvariant();
+        if (normalizedPaymentMethod == "WALLET")
+            throw new InvalidOperationException("Wallet payments are not available in the current release.");
 
         var useTx = db.Database.IsRelational();
         await using var tx = useTx ? await db.Database.BeginTransactionAsync(ct) : null;
 
+        var targetBranchId = branchId ?? BranchDefaults.DefaultBranchId;
         var now = DateTime.UtcNow;
         var order = new PosOrder
         {
             Id = Guid.NewGuid(),
+            BranchId = targetBranchId,
             OrderNumber = $"POS-{now:yyyyMMdd}-{Guid.NewGuid().ToString("N")[..6].ToUpperInvariant()}",
             CustomerId = customerId,
             SessionId = sessionId,
-            PaymentMethod = paymentMethod.Trim().ToUpperInvariant(),
+            PaymentMethod = normalizedPaymentMethod,
             PaymentStatus = "PAID",
             CreatedByUserId = userId,
             CreatedAtUtc = now
         };
 
         decimal total = 0m;
+        var stagedLines = new List<(PosProduct Product, int Quantity, decimal LineTotal)>();
+        var pendingDemand = new Dictionary<Guid, int>();
+
         foreach (var (productId, quantity) in items)
         {
             if (quantity <= 0) throw new ArgumentException("Item quantity must be positive.");
             var product = await db.PosProducts.FirstOrDefaultAsync(p => p.Id == productId, ct)
                 ?? throw new KeyNotFoundException($"Product {productId} not found.");
+            if (branchId.HasValue && product.BranchId != targetBranchId)
+                throw new BranchAccessException("Product belongs to a different branch.");
             if (!product.IsAvailable)
                 throw new InvalidOperationException($"Product '{product.Name}' is currently unavailable.");
-            if (product.StockQuantity < quantity)
-                throw new InvalidOperationException($"Insufficient stock for '{product.Name}' (available: {product.StockQuantity}).");
 
-            product.StockQuantity -= quantity;
-            product.UpdatedAtUtc = now;
+            int requestedTotal = pendingDemand.GetValueOrDefault(product.Id) + quantity;
+            if (product.StockQuantity < requestedTotal)
+                throw new InvalidOperationException($"Insufficient stock for '{product.Name}' (available: {product.StockQuantity}).");
+            pendingDemand[product.Id] = requestedTotal;
 
             decimal lineTotal = decimal.Round(product.SellingPrice * quantity, 2);
             total += lineTotal;
+            stagedLines.Add((product, quantity, lineTotal));
+        }
+
+        order.TotalAmount = decimal.Round(total, 2);
+        foreach (var (product, quantity, lineTotal) in stagedLines)
+        {
+            product.StockQuantity -= quantity;
+            product.UpdatedAtUtc = now;
 
             order.Items.Add(new PosOrderItem
             {
@@ -633,7 +689,6 @@ public sealed class PosService(GamingCafeDbContext db)
             });
         }
 
-        order.TotalAmount = decimal.Round(total, 2);
         db.PosOrders.Add(order);
         db.AuditLogs.Add(new AuditLog
         {

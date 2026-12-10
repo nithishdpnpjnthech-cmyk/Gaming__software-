@@ -74,6 +74,16 @@ public class AgentTests
         policy.ShouldRestart(UiProbeResult.TimedOut, 180_008).Should().BeFalse();
         policy.ShouldRestart(UiProbeResult.TimedOut, 900_004).Should().BeTrue();
     }
+
+    [Fact]
+    public void UiWatchdog_RecoversAnInstalledCompanionThatNeverConnects()
+    {
+        var policy = new UiWatchdogPolicy();
+        policy.ShouldRestart(UiProbeResult.Disconnected, 0).Should().BeFalse();
+        policy.ShouldRestart(UiProbeResult.Disconnected, 5_000).Should().BeFalse();
+        policy.ShouldRestart(UiProbeResult.Disconnected, 10_000).Should().BeTrue(
+            "an installed companion that never reconnects cannot provide kiosk protection");
+    }
     [Fact]
     public async Task PowerProcessObserver_DistinguishesSchedulingFailureAndUnknown()
     {
@@ -467,7 +477,7 @@ public class AgentTests
             replayFail.Status.Should().Be("FAILED");
             executions.Should().Be(1, "reconnected duplicate delivery must not execute again");
 
-            // 2. Successful LOCK when LockScreen IPC confirms lock
+            // 2. LOCK accepted over LockScreen IPC without physical observation reports UNKNOWN
             var ipc = new Mock<ILockScreenIpcServer>();
             ipc.Setup(server => server.RequestCommandAsync("LOCK", It.IsAny<object?>(), It.IsAny<TimeSpan>()))
                 .ReturnsAsync(true);
@@ -478,9 +488,278 @@ public class AgentTests
             };
             var succeedingExecutor = new CommandExecutor(NullLogger<CommandExecutor>.Instance, ipcServer: ipc.Object);
             var okResult = await journal.ExecuteOnceAsync(successDto, () => succeedingExecutor.ExecuteCommandAsync(successDto));
-            okResult.Status.Should().Be("SUCCEEDED");
+            okResult.Status.Should().Be("UNKNOWN");
+            okResult.ErrorMessage.Should().Contain("physical lock state is unconfirmed");
             ipc.Verify(server => server.RequestCommandAsync("LOCK", It.IsAny<object?>(), It.IsAny<TimeSpan>()), Times.Once);
         }
         finally { dir.Delete(true); }
+    }
+
+    [Fact]
+    public void HardwareMonitor_AggregatesGpuEngineSamplesSafely_AndReturnsNullWhenUnavailable()
+    {
+        HardwareMonitor.AggregateGpuSamples([]).Should().BeNull();
+        HardwareMonitor.AggregateGpuSamples([(null, double.NaN), ("bad", -5)]).Should().BeNull();
+
+        var peak = HardwareMonitor.AggregateGpuSamples(new (string?, double)[]
+        {
+            (@"pid_1234_luid_0_eng_0_engtype_3D", 32.4),
+            (@"pid_5678_luid_0_eng_0_engtype_3D", 40.2),
+            (@"pid_1234_luid_0_eng_1_engtype_VideoDecode", 12.0),
+        });
+        peak.Should().BeApproximately(72.6, 0.01);
+
+        var clamped = HardwareMonitor.AggregateGpuSamples(new (string?, double)[]
+        {
+            (@"pid_1_engtype_3D", 85.0),
+            (@"pid_2_engtype_3D", 45.0),
+        });
+        clamped.Should().Be(100.0);
+    }
+
+    [Fact]
+    public void HardwareMonitor_CollectTelemetry_PopulatesExtendedHostFieldsWithoutFabricatingTemperatures()
+    {
+        var monitor = new HardwareMonitor();
+        var telemetry = monitor.CollectTelemetry(Guid.NewGuid(), AgentWorkerService.AgentVersion);
+
+        telemetry.AgentVersion.Should().Be(AgentWorkerService.AgentVersion);
+        telemetry.RamTotalMb.Should().NotBeNull();
+        telemetry.RamTotalMb!.Value.Should().BeGreaterThan(0);
+        telemetry.WindowsVersion.Should().NotBeNullOrWhiteSpace();
+        telemetry.UptimeSeconds.Should().NotBeNull();
+        telemetry.UptimeSeconds!.Value.Should().BeGreaterThanOrEqualTo(0);
+        telemetry.GpuTemperatureCelsius.Should().BeNull();
+        if (telemetry.CpuTemperatureCelsius.HasValue)
+            telemetry.CpuTemperatureCelsius.Value.Should().BeInRange(5.0, 125.0);
+    }
+
+    [Fact]
+    public void ServerTlsDiagnostics_TranslatesCertificateAndSocketErrorsToNonTechnicalMessages()
+    {
+        var certMismatch = new System.Security.Authentication.AuthenticationException("RemoteCertificateNameMismatch encountered");
+        ServerTlsDiagnostics.TranslateConnectionException(certMismatch).Should().Contain("does not match");
+
+        var untrusted = new System.Security.Authentication.AuthenticationException("PartialChain: certificate is invalid");
+        ServerTlsDiagnostics.TranslateConnectionException(untrusted).Should().Contain("does not trust");
+
+        var refused = new System.Net.Sockets.SocketException((int)System.Net.Sockets.SocketError.ConnectionRefused);
+        ServerTlsDiagnostics.TranslateConnectionException(refused).Should().Contain("refused the connection");
+    }
+
+    [Fact]
+    public async Task DeviceAuthenticationService_HandlesChallengeLoginAndAutomatedCredentialRenewal()
+    {
+        var dir = Directory.CreateTempSubdirectory("GamingCafeAuthRenew-");
+        try
+        {
+            var identity = new DeviceIdentityManager(dir.FullName);
+            await identity.InitializeAsync();
+            var originalThumb = identity.Identity.CertificateThumbprint;
+            var deviceId = Guid.NewGuid();
+            await identity.SaveBackendRegistrationAsync(deviceId, "https://127.0.0.1:5022");
+
+            var config = new Mock<IAgentConfigurationStore>();
+            config.SetupGet(c => c.Config).Returns(new AgentConfig { BackendDeviceId = deviceId, TokenRefreshMarginSeconds = 180 });
+
+            var api = new Mock<IApiClient>();
+            api.Setup(a => a.RequestChallengeAsync(deviceId, identity.Identity.DeviceCode, originalThumb, It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new DeviceAuthChallengeResponseDto { Challenge = "CHAL-1234", ExpiresAtUtc = DateTime.UtcNow.AddMinutes(5) });
+            api.Setup(a => a.AuthenticateDeviceAsync(It.IsAny<DeviceAuthRequestDto>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new DeviceAuthResponseDto { AccessToken = "jwt-initial", ExpiresInSeconds = 3600, DeviceId = deviceId, DeviceCode = identity.Identity.DeviceCode });
+
+            var authService = new DeviceAuthenticationService(config.Object, identity, api.Object, NullLogger<DeviceAuthenticationService>.Instance);
+            (await authService.EnsureAuthenticatedAsync(deviceId, CancellationToken.None)).Should().BeTrue();
+            authService.CurrentToken.Should().Be("jwt-initial");
+
+            api.Setup(a => a.RenewCredentialAsync(It.IsAny<DeviceCredentialRenewalRequestDto>(), "jwt-initial", It.IsAny<CancellationToken>()))
+                .ReturnsAsync((DeviceCredentialRenewalRequestDto req, string _, CancellationToken _) => new DeviceCredentialRenewalResponseDto
+                {
+                    DeviceId = deviceId,
+                    DeviceCode = req.DeviceCode,
+                    CredentialThumbprint = req.NewCertificateThumbprint,
+                    CredentialStatus = "ACTIVE",
+                    ExpiresAtUtc = DateTime.UtcNow.AddYears(2),
+                    AccessToken = "jwt-rotated",
+                    ExpiresInSeconds = 3600
+                });
+
+            // Simulate near-expiry threshold forcing automated rotation
+            identity.NeedsCertificateRenewal(3000).Should().BeTrue();
+            var (candidate, sig) = identity.CreateRenewalCandidate("CHAL-1234");
+            candidate.CertificateThumbprint.Should().NotBe(originalThumb);
+            sig.Should().NotBeNullOrWhiteSpace();
+            await identity.CommitRenewedIdentityAsync(candidate);
+            identity.Identity.CertificateThumbprint.Should().Be(candidate.CertificateThumbprint);
+        }
+        finally
+        {
+            dir.Delete(true);
+        }
+    }
+
+    [Fact]
+    public async Task DeviceEnrollmentService_RotatesKeyAndSubmitsReplacement_WhenAdminAuthorizesReenrollment()
+    {
+        var dir = Directory.CreateTempSubdirectory("GamingCafeReenroll-");
+        try
+        {
+            var identity = new DeviceIdentityManager(dir.FullName);
+            await identity.InitializeAsync();
+            var originalDeviceCode = identity.Identity.DeviceCode;
+            var originalLocalId = identity.Identity.LocalDeviceId;
+            var originalThumb = identity.Identity.CertificateThumbprint;
+            var backendId = Guid.NewGuid();
+            await identity.SaveBackendRegistrationAsync(backendId, "https://127.0.0.1:5022");
+
+            var config = new Mock<IAgentConfigurationStore>();
+            config.SetupGet(c => c.Config).Returns(new AgentConfig
+            {
+                ServerHost = "127.0.0.1",
+                ServerPort = 5022,
+                UseHttps = true,
+                BackendDeviceId = backendId,
+                DisplayName = "PC-02"
+            });
+            config.Setup(c => c.SaveAsync(It.IsAny<AgentConfig>())).Returns(Task.CompletedTask);
+
+            var hardware = new Mock<IHardwareMonitor>();
+            hardware.Setup(h => h.GetNetworkInterfaces()).Returns([]);
+
+            var api = new Mock<IApiClient>();
+            var pollCount = 0;
+            api.Setup(a => a.PollApprovalStatusAsync(backendId, originalDeviceCode, It.IsAny<CancellationToken>()))
+                .ReturnsAsync(() =>
+                {
+                    pollCount++;
+                    return pollCount switch
+                    {
+                        1 => new DeviceApprovalStatusDto
+                        {
+                            BackendDeviceId = backendId,
+                            DeviceCode = originalDeviceCode,
+                            RegistrationStatus = RegistrationStatuses.Pending,
+                            CredentialStatus = CredentialStatuses.Revoked,
+                            EnrollmentRevision = 2,
+                            ReenrollmentAuthorized = true
+                        },
+                        2 => new DeviceApprovalStatusDto
+                        {
+                            BackendDeviceId = backendId,
+                            DeviceCode = originalDeviceCode,
+                            RegistrationStatus = RegistrationStatuses.Approved,
+                            CredentialStatus = CredentialStatuses.Active,
+                            EnrollmentRevision = 2,
+                            ReenrollmentAuthorized = false
+                        },
+                        _ => null
+                    };
+                });
+
+            string? submittedThumb = null;
+            api.Setup(a => a.RegisterDeviceAsync(It.IsAny<DeviceRegistrationRequestDto>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync((DeviceRegistrationRequestDto req, CancellationToken _) =>
+                {
+                    submittedThumb = req.CertificateThumbprint;
+                    return new DeviceRegistrationResponseDto
+                    {
+                        BackendDeviceId = backendId,
+                        DeviceCode = req.DeviceCode,
+                        RegistrationStatus = RegistrationStatuses.Pending
+                    };
+                });
+
+            var ipc = new Mock<ILockScreenIpcServer>();
+            var service = new DeviceEnrollmentService(
+                config.Object, identity, api.Object, hardware.Object, ipc.Object, NullLogger<DeviceEnrollmentService>.Instance);
+
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            var approved = await service.EnsureApprovedAsync(backendId, () => Task.CompletedTask, timeout.Token, "1.0.0");
+
+            approved.Should().BeTrue();
+            identity.Identity.LocalDeviceId.Should().Be(originalLocalId);
+            identity.Identity.DeviceCode.Should().Be(originalDeviceCode);
+            identity.Identity.BackendDeviceId.Should().Be(backendId);
+            identity.Identity.CertificateThumbprint.Should().NotBe(originalThumb);
+            submittedThumb.Should().Be(identity.Identity.CertificateThumbprint);
+            api.Verify(a => a.RegisterDeviceAsync(
+                It.Is<DeviceRegistrationRequestDto>(r => r.DeviceCode == originalDeviceCode && r.CertificateThumbprint == submittedThumb),
+                It.IsAny<CancellationToken>()), Times.Once);
+        }
+        finally
+        {
+            dir.Delete(true);
+        }
+    }
+
+    [Fact]
+    public async Task CommandExecutor_ReportsDisconnectedLockScreenIpc_ClearlyOnLockAndUnlock()
+    {
+        var ipc = new Mock<ILockScreenIpcServer>();
+        ipc.Setup(s => s.GetObservation()).Returns(new LockScreenObservationSnapshot("UNKNOWN", false, false, DateTime.UtcNow));
+        ipc.Setup(s => s.RequestCommandAsync(It.IsAny<string>(), It.IsAny<object?>(), It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(false);
+
+        var executor = new CommandExecutor(NullLogger<CommandExecutor>.Instance, ipc.Object);
+        var lockAck = await executor.ExecuteCommandAsync(new DeviceCommandDto
+        {
+            CommandId = Guid.NewGuid(),
+            DeviceId = Guid.NewGuid(),
+            CommandType = CommandTypes.Lock,
+            ExpiresAtUtc = DateTime.UtcNow.AddMinutes(5)
+        });
+        lockAck.Status.Should().Be("FAILED");
+        lockAck.ErrorMessage.Should().Contain("GamingCafe.LockScreen is not running");
+
+        var unlockAck = await executor.ExecuteCommandAsync(new DeviceCommandDto
+        {
+            CommandId = Guid.NewGuid(),
+            DeviceId = Guid.NewGuid(),
+            CommandType = CommandTypes.Unlock,
+            ExpiresAtUtc = DateTime.UtcNow.AddMinutes(5)
+        });
+        unlockAck.Status.Should().Be("FAILED");
+        unlockAck.ErrorMessage.Should().Contain("GamingCafe.LockScreen is not running");
+    }
+
+    [Fact]
+    public async Task CommandExecutor_DoesNotClaimAnUnexpectedWakeCommandPoweredOnThePc()
+    {
+        var executor = new CommandExecutor(NullLogger<CommandExecutor>.Instance);
+
+        var result = await executor.ExecuteCommandAsync(new DeviceCommandDto
+        {
+            CommandId = Guid.NewGuid(),
+            DeviceId = Guid.NewGuid(),
+            CommandType = CommandTypes.Wake,
+            ExpiresAtUtc = DateTime.UtcNow.AddMinutes(1)
+        });
+
+        result.Status.Should().Be("UNSUPPORTED");
+        result.ErrorMessage.Should().Contain("Backend");
+        result.ResultPayload.Should().Contain("UNVERIFIABLE_BY_AGENT");
+    }
+
+    [Fact]
+    public async Task CommandExecutor_ReportsDisconnectedIpcForPlayerMessageInsteadOfClaimingDisplay()
+    {
+        var ipc = new Mock<ILockScreenIpcServer>();
+        ipc.Setup(s => s.GetObservation()).Returns(new LockScreenObservationSnapshot("UNKNOWN", false, false, DateTime.UtcNow));
+        ipc.Setup(s => s.RequestCommandAsync("PLAYER_MESSAGE", It.IsAny<object?>(), It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(false);
+        var executor = new CommandExecutor(NullLogger<CommandExecutor>.Instance, ipc.Object);
+
+        var result = await executor.ExecuteCommandAsync(new DeviceCommandDto
+        {
+            CommandId = Guid.NewGuid(),
+            DeviceId = Guid.NewGuid(),
+            CommandType = CommandTypes.PlayerMessage,
+            PayloadJson = "{\"message\":\"Please save your game\"}",
+            ExpiresAtUtc = DateTime.UtcNow.AddMinutes(1)
+        });
+
+        result.Status.Should().Be("FAILED");
+        result.ErrorMessage.Should().Contain("IPC is disconnected");
+        result.ResultPayload.Should().Contain("NoCompanion");
     }
 }

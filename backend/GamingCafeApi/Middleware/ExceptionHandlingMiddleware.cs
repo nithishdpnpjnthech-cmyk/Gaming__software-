@@ -42,6 +42,17 @@ public class ExceptionHandlingMiddleware
         {
             await _next(context);
         }
+        catch (GamingCafe.Api.Services.BranchAccessException ex)
+        {
+            _logger.LogWarning("Branch access denied: {Message}", ex.Message);
+            context.Response.ContentType = "application/json";
+            context.Response.StatusCode = ex.StatusCode;
+            await context.Response.WriteAsync(JsonSerializer.Serialize(new
+            {
+                status = ex.StatusCode,
+                message = ex.Message
+            }));
+        }
         catch (Exception ex)
         {
             var correlationId = Guid.NewGuid();

@@ -10,6 +10,7 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Server.Kestrel.Https;
+using Microsoft.Extensions.Configuration;
 using Xunit;
 
 namespace GamingCafe.SecurityTests;
@@ -60,20 +61,30 @@ public class TlsCertificateValidationTests
             cert = signedPublic.CopyWithPrivateKey(rsa);
         }
 
-        // Export & re-import as EphemeralKeySet PFX so Schannel/Kestrel on Windows can use the private key cleanly.
+        // Use ephemeral private keys for metadata and certificate-validation checks.
         var pfx = cert.Export(X509ContentType.Pfx);
         cert.Dispose();
-        return X509CertificateLoader.LoadPkcs12(pfx, null, X509KeyStorageFlags.Exportable);
+        return X509CertificateLoader.LoadPkcs12(
+            pfx,
+            null,
+            X509KeyStorageFlags.Exportable | X509KeyStorageFlags.EphemeralKeySet);
     }
 
     private static async Task<HttpResponseMessage> ConnectWithStrictCaAsync(X509Certificate2 serverCert, X509Certificate2 trustedCa, Uri uri)
     {
+        // Windows Schannel cannot serve an ephemeral PFX key. Import a temporary
+        // user-profile key only for the lifetime of this real HTTPS listener.
+        var serverPfx = serverCert.Export(X509ContentType.Pfx);
+        X509Certificate2 importedCertificate;
+        try { importedCertificate = X509CertificateLoader.LoadPkcs12(serverPfx, null, X509KeyStorageFlags.Exportable); }
+        finally { CryptographicOperations.ZeroMemory(serverPfx); }
+        using var listenerCertificate = importedCertificate;
         var builder = WebApplication.CreateBuilder();
         builder.WebHost.ConfigureKestrel(options =>
         {
             options.Listen(IPAddress.Loopback, 0, listen =>
             {
-                listen.UseHttps(new HttpsConnectionAdapterOptions { ServerCertificate = serverCert });
+                listen.UseHttps(new HttpsConnectionAdapterOptions { ServerCertificate = listenerCertificate });
             });
         });
 
@@ -201,7 +212,10 @@ public class TlsCertificateValidationTests
             rules.Should().NotContain(r => r.IdentityReference.Equals(everyone) || r.IdentityReference.Equals(users));
             rules.Should().ContainSingle(r => r.IdentityReference.Equals(currentUser));
 
-            using var loaded = X509CertificateLoader.LoadPkcs12FromFile(pfxPath, "KeyAclTest!2026");
+            using var loaded = X509CertificateLoader.LoadPkcs12FromFile(
+                pfxPath,
+                "KeyAclTest!2026",
+                X509KeyStorageFlags.Exportable | X509KeyStorageFlags.EphemeralKeySet);
             loaded.HasPrivateKey.Should().BeTrue();
             loaded.GetRSAPrivateKey().Should().NotBeNull();
         }
@@ -209,5 +223,82 @@ public class TlsCertificateValidationTests
         {
             dir.Delete(true);
         }
+    }
+
+    [Fact]
+    public async Task LanCertificateService_ProvisionAndExport_ProducesValidChainAndPublicOnlyTrustCer()
+    {
+        var tempRoot = Directory.CreateTempSubdirectory("gcms-cert-svc-");
+        var certsDir = Path.Combine(tempRoot.FullName, "Certs");
+        string? createdLeafThumb = null;
+        string? createdRootThumb = null;
+        try
+        {
+            var cfg = new Microsoft.Extensions.Configuration.ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["LanTls:StoreLocation"] = nameof(StoreLocation.CurrentUser),
+                    ["LanTls:ExportDirectory"] = certsDir
+                })
+                .Build();
+
+            var env = new Moq.Mock<Microsoft.Extensions.Hosting.IHostEnvironment>();
+            env.SetupGet(e => e.ContentRootPath).Returns(tempRoot.FullName);
+            env.SetupGet(e => e.EnvironmentName).Returns("Development");
+
+            var svc = new GamingCafe.Api.Services.LanCertificateService(
+                cfg,
+                env.Object,
+                Microsoft.Extensions.Logging.Abstractions.NullLogger<GamingCafe.Api.Services.LanCertificateService>.Instance);
+
+            var preStatus = svc.GetStatus();
+            preStatus.DetectedHostname.Should().NotBeNullOrWhiteSpace();
+
+            var result = await svc.ProvisionOrRotateAsync(new GamingCafe.Shared.DTOs.LanTlsProvisionRequestDto
+            {
+                Host = "localhost",
+                IpAddresses = ["127.0.0.1"],
+                Port = 5443,
+                ValidityDays = 365
+            });
+
+            createdLeafThumb = result.Status.Thumbprint;
+            result.Status.HasActiveCertificate.Should().BeTrue();
+            result.Status.ChainValid.Should().BeTrue();
+            result.Status.DnsSanNames.Should().Contain("localhost");
+            result.Status.IpSanAddresses.Should().Contain("127.0.0.1");
+            result.PublicCertificatePath.Should().NotBeNull();
+            File.Exists(result.PublicCertificatePath!).Should().BeTrue();
+
+            var publicBytes = svc.ReadPublicTrustCertificateBytes(out var exportName);
+            publicBytes.Should().NotBeNull();
+            exportName.Should().Be("gcms-lan-root.cer");
+            using var exportedRoot = X509CertificateLoader.LoadCertificate(publicBytes!);
+            createdRootThumb = exportedRoot.Thumbprint;
+            exportedRoot.HasPrivateKey.Should().BeFalse("public trust export must never distribute private keys");
+
+            var overrideJson = await File.ReadAllTextAsync(Path.Combine(tempRoot.FullName, "appsettings.LanTls.json"));
+            overrideJson.Should().Contain(result.Status.Thumbprint!);
+            overrideJson.Should().NotContain("PRIVATE KEY");
+        }
+        finally
+        {
+            RemoveStoreCert(StoreName.My, StoreLocation.CurrentUser, createdLeafThumb);
+            RemoveStoreCert(StoreName.Root, StoreLocation.CurrentUser, createdRootThumb);
+            tempRoot.Delete(true);
+        }
+    }
+
+    private static void RemoveStoreCert(StoreName name, StoreLocation location, string? thumbprint)
+    {
+        if (string.IsNullOrWhiteSpace(thumbprint)) return;
+        try
+        {
+            using var store = new X509Store(name, location);
+            store.Open(OpenFlags.ReadWrite);
+            foreach (var cert in store.Certificates.Find(X509FindType.FindByThumbprint, thumbprint, validOnly: false))
+                store.Remove(cert);
+        }
+        catch { }
     }
 }

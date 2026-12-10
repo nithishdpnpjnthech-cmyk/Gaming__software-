@@ -20,7 +20,11 @@ internal static class DeviceObservationValidation
             or PowerStates.Shutdown or PowerStates.Unknown &&
         IsPercent(heartbeat.CpuUsagePercent) && IsPercent(heartbeat.RamUsagePercent) &&
         IsPercent(heartbeat.DiskUsagePercent) && IsPercent(heartbeat.GpuUsagePercent) &&
-        Fits(heartbeat.AgentVersion, 30) && Fits(heartbeat.GpuName, 256) &&
+        IsTemperature(heartbeat.CpuTemperatureCelsius) && IsTemperature(heartbeat.GpuTemperatureCelsius) &&
+        (!heartbeat.RamTotalMb.HasValue || heartbeat.RamTotalMb.Value >= 0) &&
+        (!heartbeat.UptimeSeconds.HasValue || heartbeat.UptimeSeconds.Value >= 0) &&
+        Fits(heartbeat.AgentVersion, 30) && Fits(heartbeat.CpuModel, 256) &&
+        Fits(heartbeat.GpuName, 256) && Fits(heartbeat.WindowsVersion, 128) &&
         Fits(heartbeat.ActiveWindowsUser, 256) && ValidNetworks(heartbeat.NetworkInterfaces);
 
     public static bool ValidNetworks(List<NetworkInterfaceDto>? interfaces) =>
@@ -54,6 +58,9 @@ internal static class DeviceObservationValidation
 
     private static bool IsPercent(double? value) =>
         !value.HasValue || (double.IsFinite(value.Value) && value.Value is >= 0 and <= 100);
+
+    private static bool IsTemperature(double? value) =>
+        !value.HasValue || (double.IsFinite(value.Value) && value.Value is >= -40 and <= 150);
 
     private static bool Fits(string? value, int length) =>
         value == null || (value.Length <= length && !value.Contains('\0'));

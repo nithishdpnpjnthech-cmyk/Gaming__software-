@@ -45,7 +45,9 @@ public class GamingCafeDbContext : DbContext
                 $"A finalized invoice is immutable; {changed.Entity.GetType().Name} cannot be {changed.State.ToString().ToLowerInvariant()}.");
     }
 
+    public DbSet<Branch> Branches => Set<Branch>();
     public DbSet<User> Users => Set<User>();
+    public DbSet<StaffRefreshToken> StaffRefreshTokens => Set<StaffRefreshToken>();
     public DbSet<Role> Roles => Set<Role>();
     public DbSet<Permission> Permissions => Set<Permission>();
     public DbSet<UserRole> UserRoles => Set<UserRole>();
@@ -65,6 +67,12 @@ public class GamingCafeDbContext : DbContext
 
     // Business Entities
     public DbSet<Customer> Customers => Set<Customer>();
+#if EXPERIMENTAL_MEMBERSHIP
+    public DbSet<MembershipPlan> MembershipPlans => Set<MembershipPlan>();
+    public DbSet<CustomerMembership> CustomerMemberships => Set<CustomerMembership>();
+    public DbSet<WalletAccount> WalletAccounts => Set<WalletAccount>();
+    public DbSet<WalletTransaction> WalletTransactions => Set<WalletTransaction>();
+#endif
     public DbSet<SessionRate> SessionRates => Set<SessionRate>();
     public DbSet<SessionPackage> SessionPackages => Set<SessionPackage>();
     public DbSet<Station> Stations => Set<Station>();
@@ -76,7 +84,6 @@ public class GamingCafeDbContext : DbContext
     public DbSet<SessionEvent> SessionEvents => Set<SessionEvent>();
     public DbSet<NotificationOutbox> NotificationOutbox => Set<NotificationOutbox>();
     public DbSet<UserNotification> UserNotifications => Set<UserNotification>();
-    public DbSet<Branch> Branches => Set<Branch>();
     public DbSet<CustomerWallet> CustomerWallets => Set<CustomerWallet>();
     public DbSet<WalletTransaction> WalletTransactions => Set<WalletTransaction>();
     public DbSet<PricingQuote> PricingQuotes => Set<PricingQuote>();
@@ -187,6 +194,9 @@ public class GamingCafeDbContext : DbContext
 
         bool isNpgsql = Database.ProviderName?.Contains("Npgsql", StringComparison.OrdinalIgnoreCase) == true;
         modelBuilder.ConfigureBusinessModules(isNpgsql);
+#if EXPERIMENTAL_MEMBERSHIP
+        modelBuilder.ConfigureMembershipsAndWallets(isNpgsql);
+#endif
 
         var inetConverter = new ValueConverter<string?, IPAddress?>(
             v => string.IsNullOrWhiteSpace(v) ? null : IPAddress.Parse(v),
@@ -199,6 +209,28 @@ public class GamingCafeDbContext : DbContext
         var cidrConverter = new ValueConverter<string?, IPNetwork?>(
             v => string.IsNullOrWhiteSpace(v) ? null : DeviceObservationValidation.ParseRequiredSubnet(v),
             v => v == null ? null : v.ToString());
+
+        // 0. Branches
+        modelBuilder.Entity<Branch>(entity =>
+        {
+            entity.ToTable("branches");
+            entity.HasKey(e => e.Id);
+            entity.Property(e => e.Id).HasColumnName("id");
+            entity.Property(e => e.Code).HasColumnName("code").HasMaxLength(32).IsRequired();
+            entity.HasIndex(e => e.Code).IsUnique();
+            entity.Property(e => e.Name).HasColumnName("name").HasMaxLength(100).IsRequired();
+            entity.Property(e => e.TimeZone).HasColumnName("time_zone").HasMaxLength(64).IsRequired();
+            entity.Property(e => e.TaxPercent).HasColumnName("tax_percent").HasPrecision(5, 2);
+            entity.Property(e => e.TaxInclusive).HasColumnName("tax_inclusive");
+            entity.Property(e => e.IsActive).HasColumnName("is_active").HasDefaultValue(true);
+            entity.Property(e => e.CreatedAt).HasColumnName("created_at");
+            entity.Property(e => e.UpdatedAt).HasColumnName("updated_at");
+            if (isNpgsql)
+            {
+                entity.Property(e => e.CreatedAt).HasColumnType("timestamptz");
+                entity.Property(e => e.UpdatedAt).HasColumnType("timestamptz");
+            }
+        });
 
         // 1. Roles
         modelBuilder.Entity<Role>(entity =>
@@ -234,6 +266,7 @@ public class GamingCafeDbContext : DbContext
             entity.ToTable("users");
             entity.HasKey(e => e.Id);
             entity.Property(e => e.Id).HasColumnName("id");
+            entity.Property(e => e.BranchId).HasColumnName("branch_id").HasDefaultValue(BranchDefaults.DefaultBranchId);
             entity.Property(e => e.Username).HasColumnName("username").HasMaxLength(100).IsRequired();
             entity.HasIndex(e => e.Username).IsUnique();
             entity.Property(e => e.Email).HasColumnName("email").HasMaxLength(255);
@@ -241,6 +274,7 @@ public class GamingCafeDbContext : DbContext
             entity.Property(e => e.PasswordHash).HasColumnName("password_hash").IsRequired();
             entity.Property(e => e.IsActive).HasColumnName("is_active").HasDefaultValue(true);
             entity.Property(e => e.SecurityRevision).HasColumnName("security_revision").HasDefaultValue(1L);
+            entity.Property(e => e.TokenVersion).HasColumnName("token_version").HasDefaultValue(1);
             entity.Property(e => e.CreatedAt).HasColumnName("created_at");
             entity.Property(e => e.UpdatedAt).HasColumnName("updated_at");
             if (isNpgsql)
@@ -248,6 +282,39 @@ public class GamingCafeDbContext : DbContext
                 entity.Property(e => e.CreatedAt).HasColumnType("timestamptz");
                 entity.Property(e => e.UpdatedAt).HasColumnType("timestamptz");
             }
+            entity.HasOne(e => e.Branch)
+                .WithMany()
+                .HasForeignKey(e => e.BranchId)
+                .OnDelete(DeleteBehavior.Restrict);
+            entity.HasIndex(e => e.BranchId).HasDatabaseName("idx_users_branch");
+        });
+
+        modelBuilder.Entity<StaffRefreshToken>(entity =>
+        {
+            entity.ToTable("staff_refresh_tokens");
+            entity.HasKey(e => e.Id);
+            entity.Property(e => e.Id).HasColumnName("id");
+            entity.Property(e => e.UserId).HasColumnName("user_id");
+            entity.Property(e => e.TokenHash).HasColumnName("token_hash").HasMaxLength(64).IsRequired();
+            entity.HasIndex(e => e.TokenHash).IsUnique();
+            entity.Property(e => e.FamilyId).HasColumnName("family_id");
+            entity.Property(e => e.CreatedAtUtc).HasColumnName("created_at_utc");
+            entity.Property(e => e.ExpiresAtUtc).HasColumnName("expires_at_utc");
+            entity.Property(e => e.RevokedAtUtc).HasColumnName("revoked_at_utc").IsConcurrencyToken();
+            entity.Property(e => e.ReplacedByTokenHash).HasColumnName("replaced_by_token_hash").HasMaxLength(64);
+            entity.Property(e => e.RevokeReason).HasColumnName("revoke_reason").HasMaxLength(100);
+            if (isNpgsql)
+            {
+                entity.Property(e => e.CreatedAtUtc).HasColumnType("timestamptz");
+                entity.Property(e => e.ExpiresAtUtc).HasColumnType("timestamptz");
+                entity.Property(e => e.RevokedAtUtc).HasColumnType("timestamptz");
+            }
+            entity.HasOne(e => e.User)
+                .WithMany(u => u.RefreshTokens)
+                .HasForeignKey(e => e.UserId)
+                .OnDelete(DeleteBehavior.Cascade);
+            entity.HasIndex(e => e.UserId).HasDatabaseName("idx_staff_refresh_tokens_user");
+            entity.HasIndex(e => e.FamilyId).HasDatabaseName("idx_staff_refresh_tokens_family");
         });
 
         // 4. User Roles
@@ -343,7 +410,7 @@ public class GamingCafeDbContext : DbContext
             entity.ToTable("devices");
             entity.HasKey(e => e.Id);
             entity.Property(e => e.Id).HasColumnName("id");
-            entity.Property<Guid>("BranchId").HasColumnName("branch_id").HasDefaultValue(Branch.DefaultBranchId);
+            entity.Property(e => e.BranchId).HasColumnName("branch_id").HasDefaultValue(BranchDefaults.DefaultBranchId);
             entity.Property(e => e.DeviceCode).HasColumnName("device_code").HasMaxLength(50).IsRequired();
             entity.HasIndex(e => e.DeviceCode).IsUnique();
             entity.Property(e => e.DisplayName).HasColumnName("display_name").HasMaxLength(100).IsRequired();
@@ -374,6 +441,12 @@ public class GamingCafeDbContext : DbContext
                 .WithMany()
                 .HasForeignKey(e => e.ApprovedBy)
                 .OnDelete(DeleteBehavior.SetNull);
+
+            entity.HasOne(e => e.Branch)
+                .WithMany()
+                .HasForeignKey(e => e.BranchId)
+                .OnDelete(DeleteBehavior.Restrict);
+            entity.HasIndex(e => e.BranchId).HasDatabaseName("idx_devices_branch");
         });
 
         // 9. Device Credentials
@@ -556,6 +629,7 @@ public class GamingCafeDbContext : DbContext
             entity.Property(e => e.CommandType).HasColumnName("command_type").HasMaxLength(30).IsRequired();
             entity.Property(e => e.CommandStatus).HasColumnName("command_status").HasMaxLength(30).HasDefaultValue("PENDING").IsRequired().IsConcurrencyToken();
             entity.Property(e => e.Reason).HasColumnName("reason");
+            entity.Property(e => e.PayloadJson).HasColumnName("payload_json").HasColumnType("jsonb");
             entity.Property(e => e.RequestedAt).HasColumnName("requested_at");
             entity.Property(e => e.ExpiresAt).HasColumnName("expires_at");
             entity.Property(e => e.DispatchedAt).HasColumnName("dispatched_at");
@@ -640,7 +714,9 @@ public class GamingCafeDbContext : DbContext
             entity.ToTable("session_rates");
             entity.HasKey(e => e.Id);
             entity.Property(e => e.Id).HasColumnName("id");
-            entity.Property<Guid>("BranchId").HasColumnName("branch_id").HasDefaultValue(Branch.DefaultBranchId);
+            entity.Property(e => e.BranchId).HasColumnName("branch_id").HasDefaultValue(BranchDefaults.DefaultBranchId);
+            entity.HasOne(e => e.Branch).WithMany().HasForeignKey(e => e.BranchId).OnDelete(DeleteBehavior.Restrict);
+            entity.HasIndex(e => e.BranchId).HasDatabaseName("idx_session_rates_branch");
             entity.Property(e => e.Name).HasColumnName("name").HasMaxLength(100).IsRequired();
             entity.Property(e => e.Description).HasColumnName("description");
             entity.Property(e => e.HourlyRate).HasColumnName("hourly_rate").HasPrecision(10, 2);
@@ -666,10 +742,12 @@ public class GamingCafeDbContext : DbContext
             entity.ToTable("session_packages");
             entity.HasKey(e => e.Id);
             entity.Property(e => e.Id).HasColumnName("id");
+            entity.Property(e => e.BranchId).HasColumnName("branch_id").HasDefaultValue(BranchDefaults.DefaultBranchId);
+            entity.HasOne(e => e.Branch).WithMany().HasForeignKey(e => e.BranchId).OnDelete(DeleteBehavior.Restrict);
+            entity.HasIndex(e => e.BranchId).HasDatabaseName("idx_session_packages_branch");
             entity.Property(e => e.Name).HasColumnName("name").HasMaxLength(100).IsRequired();
             entity.Property(e => e.Description).HasColumnName("description");
             entity.Property(e => e.DurationMinutes).HasColumnName("duration_minutes");
-            entity.Property<Guid>("BranchId").HasColumnName("branch_id").HasDefaultValue(Branch.DefaultBranchId);
             entity.Property(e => e.Price).HasColumnName("price").HasPrecision(10, 2);
             entity.Property(e => e.IsActive).HasColumnName("is_active").HasDefaultValue(true);
             entity.Property(e => e.SortOrder).HasColumnName("sort_order").HasDefaultValue(0);
@@ -704,8 +782,10 @@ public class GamingCafeDbContext : DbContext
             entity.ToTable("gaming_sessions");
             entity.HasKey(e => e.Id);
             entity.Property(e => e.Id).HasColumnName("id");
+            entity.Property(e => e.BranchId).HasColumnName("branch_id").HasDefaultValue(BranchDefaults.DefaultBranchId);
+            entity.HasOne(e => e.Branch).WithMany().HasForeignKey(e => e.BranchId).OnDelete(DeleteBehavior.Restrict);
+            entity.HasIndex(e => e.BranchId).HasDatabaseName("idx_gaming_sessions_branch");
             entity.Property(e => e.DeviceId).HasColumnName("device_id");
-            entity.Property<Guid>("BranchId").HasColumnName("branch_id").HasDefaultValue(Branch.DefaultBranchId);
             entity.Property(e => e.StationId).HasColumnName("station_id").ValueGeneratedOnAdd();
             entity.Property(e => e.CustomerId).HasColumnName("customer_id");
             entity.Property(e => e.CustomerName).HasColumnName("customer_name").HasMaxLength(100).IsRequired();
@@ -912,7 +992,9 @@ public class GamingCafeDbContext : DbContext
             entity.ToTable("customers");
             entity.HasKey(e => e.Id);
             entity.Property(e => e.Id).HasColumnName("id");
-            entity.Property<Guid>("BranchId").HasColumnName("branch_id").HasDefaultValue(Branch.DefaultBranchId);
+            entity.Property(e => e.BranchId).HasColumnName("branch_id").HasDefaultValue(BranchDefaults.DefaultBranchId);
+            entity.HasOne(e => e.Branch).WithMany().HasForeignKey(e => e.BranchId).OnDelete(DeleteBehavior.Restrict);
+            entity.HasIndex(e => e.BranchId).HasDatabaseName("idx_customers_branch");
             entity.Property(e => e.CustomerCode).HasColumnName("customer_code").HasMaxLength(50).IsRequired();
             entity.HasIndex(e => e.CustomerCode).IsUnique();
             entity.Property(e => e.Name).HasColumnName("name").HasMaxLength(100).IsRequired();

@@ -203,6 +203,56 @@ public class DeviceRegistrationTests
     }
 
     [Fact]
+    public async Task AuthorizedReenrollment_RestoresRecordedUnassignedStation_ForTheSameDevice()
+    {
+        using var db = CreateInMemoryDbContext();
+        var service = new DeviceService(new DeviceRepository(db), new LogRepository(db), db: db);
+        var adminId = Guid.NewGuid();
+        var branchId = Guid.NewGuid();
+        var registration = await service.RegisterDeviceAsync(new DeviceRegistrationRequestDto
+        {
+            DeviceCode = "PC-02",
+            DisplayName = "PC-02",
+            CertificateThumbprint = "OLD-CERTIFICATE"
+        });
+        var device = await db.Devices.SingleAsync(value => value.Id == registration.BackendDeviceId);
+        device.BranchId = branchId;
+        await db.SaveChangesAsync();
+        await service.ApproveDeviceAsync(device.Id, adminId);
+
+        var station = new Station
+        {
+            Id = Guid.NewGuid(),
+            BranchId = branchId,
+            Code = "PC-02",
+            DisplayName = "PC-02",
+            IsActive = true,
+            DeviceId = device.Id,
+            CreatedAt = DateTime.UtcNow,
+            UpdatedAt = DateTime.UtcNow
+        };
+        db.Stations.Add(station);
+        await db.SaveChangesAsync();
+
+        await service.RevokeDeviceAsync(device.Id, adminId);
+        // PostgreSQL's approved-device trigger clears this link on revocation.
+        station.DeviceId = null;
+        await db.SaveChangesAsync();
+
+        await service.AuthorizeReenrollmentAsync(device.Id, adminId);
+        await service.RegisterDeviceAsync(new DeviceRegistrationRequestDto
+        {
+            DeviceCode = "PC-02",
+            DisplayName = "PC-02",
+            CertificateThumbprint = "REPLACEMENT-CERTIFICATE"
+        });
+        await service.ApproveDeviceAsync(device.Id, adminId, enrollmentRevision: 2);
+
+        (await db.Stations.SingleAsync(value => value.Id == station.Id)).DeviceId.Should().Be(device.Id);
+        db.AuditLogs.Should().Contain(log => log.Action == "STATION_ASSIGNMENT_RESTORED_AFTER_REENROLLMENT" && log.TargetId == station.Id);
+    }
+
+    [Fact]
     public async Task DashboardSummary_CorrectlyComputesOnlineVsOfflineDevices()
     {
         // Arrange
@@ -258,5 +308,128 @@ public class DeviceRegistrationTests
 
         summary.Devices.First(d => d.DeviceCode == "PC-ONLINE").IsOnline.Should().BeTrue();
         summary.Devices.First(d => d.DeviceCode == "PC-OFFLINE").IsOnline.Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task DashboardSummary_ScopesDevicesSessionsAndSecurityEventsBeforeLimiting()
+    {
+        using var db = CreateInMemoryDbContext();
+        var branchA = Guid.NewGuid();
+        var branchB = Guid.NewGuid();
+        var a = new Device { Id = Guid.NewGuid(), BranchId = branchA, DeviceCode = "A", DisplayName = "A", RegistrationStatus = "APPROVED" };
+        var b = new Device { Id = Guid.NewGuid(), BranchId = branchB, DeviceCode = "B", DisplayName = "B", RegistrationStatus = "APPROVED" };
+        db.Devices.AddRange(a, b);
+        db.GamingSessions.AddRange(
+            new GamingSession { Id = Guid.NewGuid(), DeviceId = a.Id, BranchId = branchA, SessionStatus = "ACTIVE" },
+            new GamingSession { Id = Guid.NewGuid(), DeviceId = b.Id, BranchId = branchB, SessionStatus = "ACTIVE" });
+        db.SecurityEvents.Add(new SecurityEvent { DeviceId = a.Id, EventType = "A_EVENT", OccurredAt = DateTime.UtcNow.AddHours(-1) });
+        for (var i = 0; i < 12; i++)
+            db.SecurityEvents.Add(new SecurityEvent { DeviceId = b.Id, EventType = "B_EVENT", OccurredAt = DateTime.UtcNow.AddMinutes(-i) });
+        await db.SaveChangesAsync();
+
+        var dashboard = new DashboardService(new DeviceRepository(db), new LogRepository(db),
+            new SystemSettingsRepository(db), new SessionRepository(db));
+        var summary = await dashboard.GetDashboardSummaryAsync(branchId: branchA);
+
+        summary.TotalDevices.Should().Be(1);
+        summary.Devices.Should().ContainSingle(d => d.Id == a.Id);
+        summary.ActiveSessions.Should().Be(1);
+        summary.RecentSecurityEvents.Should().ContainSingle(e => e.EventType == "A_EVENT");
+    }
+
+    [Fact]
+    public async Task RenewDeviceCredential_And_AuthorizeReenrollment_EnforceStrictLifecycle()
+    {
+        using var db = CreateInMemoryDbContext();
+        var deviceRepo = new DeviceRepository(db);
+        var logRepo = new LogRepository(db);
+        var userRepo = new UserRepository(db);
+        var cfg = new Microsoft.Extensions.Configuration.ConfigurationBuilder().Build();
+        var jwt = new GamingCafe.Api.Authentication.JwtTokenService(cfg);
+        var auth = new AuthService(userRepo, deviceRepo, logRepo, jwt, db: db);
+        var deviceSvc = new DeviceService(deviceRepo, logRepo, db: db);
+
+        using var rsaOld = System.Security.Cryptography.RSA.Create(2048);
+        var reqOld = new System.Security.Cryptography.X509Certificates.CertificateRequest(
+            "CN=GamingCafe-Device-PC-RENEW01", rsaOld,
+            System.Security.Cryptography.HashAlgorithmName.SHA256,
+            System.Security.Cryptography.RSASignaturePadding.Pkcs1);
+        using var certOld = reqOld.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(10));
+        var oldThumb = certOld.GetCertHashString(System.Security.Cryptography.HashAlgorithmName.SHA256);
+
+        var reg = await deviceSvc.RegisterDeviceAsync(new DeviceRegistrationRequestDto
+        {
+            DeviceCode = "PC-RENEW01",
+            DisplayName = "Renew PC",
+            CertificateThumbprint = oldThumb,
+            CertificateSubject = certOld.Subject
+        });
+        var adminId = Guid.NewGuid();
+        (await deviceSvc.ApproveDeviceAsync(reg.BackendDeviceId, adminId)).Should().BeTrue();
+
+        var challenge = await auth.CreateDeviceChallengeAsync(new DeviceAuthChallengeRequestDto
+        {
+            DeviceId = reg.BackendDeviceId,
+            DeviceCode = "PC-RENEW01",
+            CertificateThumbprint = oldThumb
+        });
+        challenge.Should().NotBeNull();
+
+        using var rsaNew = System.Security.Cryptography.RSA.Create(2048);
+        var reqNew = new System.Security.Cryptography.X509Certificates.CertificateRequest(
+            "CN=GamingCafe-Device-PC-RENEW01", rsaNew,
+            System.Security.Cryptography.HashAlgorithmName.SHA256,
+            System.Security.Cryptography.RSASignaturePadding.Pkcs1);
+        using var certNew = reqNew.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddYears(2));
+        var newThumb = certNew.GetCertHashString(System.Security.Cryptography.HashAlgorithmName.SHA256);
+        var newSig = Convert.ToHexString(rsaNew.SignData(
+            System.Text.Encoding.UTF8.GetBytes(challenge!.Challenge),
+            System.Security.Cryptography.HashAlgorithmName.SHA256,
+            System.Security.Cryptography.RSASignaturePadding.Pkcs1));
+
+        var renewed = await auth.RenewDeviceCredentialAsync(new DeviceCredentialRenewalRequestDto
+        {
+            DeviceId = reg.BackendDeviceId,
+            DeviceCode = "PC-RENEW01",
+            CurrentThumbprint = oldThumb,
+            NewCertificateThumbprint = newThumb,
+            NewCertificateSerialNumber = certNew.SerialNumber,
+            NewCertificateSubject = certNew.Subject,
+            NewCertificateBase64 = Convert.ToBase64String(certNew.RawData),
+            Challenge = challenge.Challenge,
+            NewKeyChallengeSignature = newSig
+        });
+
+        renewed.Should().NotBeNull();
+        renewed!.CredentialThumbprint.Should().Be(newThumb);
+        renewed.AccessToken.Should().NotBeNullOrWhiteSpace();
+        (await deviceRepo.GetCredentialByThumbprintAsync(oldThumb))!.CredentialStatus.Should().Be(CredentialStatuses.Revoked);
+        (await deviceRepo.GetCredentialByThumbprintAsync(newThumb))!.CredentialStatus.Should().Be(CredentialStatuses.Active);
+
+        // Revoke, then authorize controlled re-enrollment and verify new registration goes PENDING (never auto-approved)
+        (await deviceSvc.RevokeDeviceAsync(reg.BackendDeviceId, adminId)).Should().BeTrue();
+        var unlocked = await deviceSvc.AuthorizeReenrollmentAsync(reg.BackendDeviceId, adminId);
+        unlocked.Should().NotBeNull();
+        unlocked!.RegistrationStatus.Should().Be(RegistrationStatuses.Pending);
+        unlocked.EnrollmentRevision.Should().Be(2);
+
+        using var rsaReplace = System.Security.Cryptography.RSA.Create(2048);
+        var reqReplace = new System.Security.Cryptography.X509Certificates.CertificateRequest(
+            "CN=GamingCafe-Device-PC-RENEW01", rsaReplace,
+            System.Security.Cryptography.HashAlgorithmName.SHA256,
+            System.Security.Cryptography.RSASignaturePadding.Pkcs1);
+        using var certReplace = reqReplace.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddYears(2));
+        var replaceThumb = certReplace.GetCertHashString(System.Security.Cryptography.HashAlgorithmName.SHA256);
+
+        var reReg = await deviceSvc.RegisterDeviceAsync(new DeviceRegistrationRequestDto
+        {
+            DeviceCode = "PC-RENEW01",
+            DisplayName = "Renew PC Replaced",
+            CertificateThumbprint = replaceThumb,
+            CertificateSubject = certReplace.Subject
+        });
+        reReg.RegistrationStatus.Should().Be(RegistrationStatuses.Pending);
+        (await deviceSvc.ApproveDeviceAsync(reg.BackendDeviceId, adminId, enrollmentRevision: 2)).Should().BeTrue();
+        (await deviceRepo.GetCredentialByThumbprintAsync(replaceThumb))!.CredentialStatus.Should().Be(CredentialStatuses.Active);
     }
 }

@@ -59,7 +59,7 @@ public class HardwareAndLockScreenTests
     }
 
     [Fact]
-    public void HardwareMonitor_CollectTelemetry_SamplesCpuWithoutBlockingAndNeverFabricatesGpuUsage()
+    public void HardwareMonitor_CollectTelemetry_SamplesCpuAndGpuWithoutBlockingAndHandlesMissingCounters()
     {
         var monitor = new HardwareMonitor();
         var deviceId = Guid.NewGuid();
@@ -67,7 +67,7 @@ public class HardwareAndLockScreenTests
         var first = monitor.CollectTelemetry(deviceId, "1.0.0");
         first.DeviceId.Should().Be(deviceId);
         first.CpuUsagePercent.Should().BeNull(); // Baseline sample only
-        first.GpuUsagePercent.Should().BeNull(); // Never fabricated
+        first.GpuUsagePercent.Should().BeNull(); // Baseline sample only
 
         Thread.Sleep(50);
         var sw = System.Diagnostics.Stopwatch.StartNew();
@@ -83,6 +83,7 @@ public class HardwareAndLockScreenTests
             second.RamUsagePercent.Value.Should().BeInRange(0.0, 100.0);
         if (second.DiskUsagePercent.HasValue)
             second.DiskUsagePercent.Value.Should().BeInRange(0.0, 100.0);
-        second.GpuUsagePercent.Should().BeNull();
+        if (second.GpuUsagePercent.HasValue)
+            second.GpuUsagePercent.Value.Should().BeInRange(0.0, 100.0);
     }
 }

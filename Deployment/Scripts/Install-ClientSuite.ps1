@@ -16,9 +16,137 @@ param(
     [switch]$ForceOverwriteConfig
 )
 
+function Restore-ClientCopySnapshot {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$BackupDirectory,
+        [Parameter(Mandatory = $true)][string]$AgentDirectory,
+        [Parameter(Mandatory = $true)][string]$LockDirectory,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][object[]]$IntroducedFiles
+    )
+
+    foreach ($directory in @($BackupDirectory, $AgentDirectory, $LockDirectory)) {
+        $directoryItem = Get-Item -LiteralPath $directory -Force
+        if (-not $directoryItem.PSIsContainer -or ($directoryItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'A rollback directory is not a regular local directory.'
+        }
+    }
+
+    # Preserve newly introduced files for diagnosis before restoring the old
+    # binaries. Only files directly inside the two explicit install paths may
+    # be moved; do not follow reparse points or computed directory targets.
+    $validatedFiles = [System.Collections.Generic.List[object]]::new()
+    foreach ($entry in $IntroducedFiles) {
+        $expected = if ($entry.Component -eq 'Agent') { $AgentDirectory }
+                    elseif ($entry.Component -eq 'LockScreen') { $LockDirectory }
+                    else { throw 'Unknown rollback component.' }
+        $target = [IO.Path]::GetFullPath([string]$entry.Path)
+        if ([IO.Path]::GetDirectoryName($target) -ine [IO.Path]::GetFullPath($expected).TrimEnd('\')) {
+            throw 'A rollback file was outside the expected component directory.'
+        }
+        if (Test-Path -LiteralPath $target) {
+            $item = Get-Item -LiteralPath $target -Force
+            if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw 'A rollback file was not a regular file.'
+            }
+            $validatedFiles.Add([pscustomobject]@{ Target = $target; Component = $entry.Component; Name = $item.Name })
+        }
+    }
+    foreach ($entry in $validatedFiles) {
+        $quarantine = Join-Path (Join-Path $BackupDirectory 'IntroducedFiles') $entry.Component
+        New-Item -ItemType Directory -Path $quarantine -Force | Out-Null
+        Move-Item -LiteralPath $entry.Target -Destination (Join-Path $quarantine $entry.Name)
+    }
+
+    foreach ($component in @(@{ Name = 'Agent'; Target = $AgentDirectory }, @{ Name = 'LockScreen'; Target = $LockDirectory })) {
+        $snapshot = Join-Path $BackupDirectory $component.Name
+        if (Test-Path -LiteralPath $snapshot -PathType Container) {
+            Get-ChildItem -LiteralPath $snapshot -Force | ForEach-Object {
+                Copy-Item -LiteralPath $_.FullName -Destination $component.Target -Recurse -Force
+            }
+        }
+    }
+}
+
+function Recover-ClientBeforeCopyCommit {
+    [CmdletBinding()]
+    param(
+        [bool]$BinariesTouched,
+        [bool]$BackupComplete,
+        [string]$BackupDirectory,
+        [string]$AgentDirectory,
+        [string]$LockDirectory,
+        [AllowEmptyCollection()][object[]]$IntroducedFiles,
+        [bool]$StartupChanged,
+        [bool]$WasRunning,
+        [scriptblock]$RestoreAfterFiles,
+        [scriptblock]$RestoreStartup,
+        [scriptblock]$RestartService
+    )
+    if ($BinariesTouched) {
+        if (-not $BackupComplete) { throw 'No complete binary snapshot is available for recovery.' }
+        Restore-ClientCopySnapshot -BackupDirectory $BackupDirectory -AgentDirectory $AgentDirectory `
+            -LockDirectory $LockDirectory -IntroducedFiles $IntroducedFiles
+    }
+    if ($RestoreAfterFiles) { & $RestoreAfterFiles }
+    # A service is never restarted on top of a failed binary restoration.
+    if ($StartupChanged) {
+        & $RestoreStartup
+        if ($WasRunning) { & $RestartService }
+    }
+}
+
+function Restore-ClientConfigurationSnapshot {
+    param([string]$ConfigPath, [string]$BackupDirectory, [bool]$OriginallyPresent)
+    $snapshot = Join-Path $BackupDirectory 'agent_config.before-install.json'
+    if ($OriginallyPresent) {
+        if (-not (Test-Path -LiteralPath $snapshot -PathType Leaf)) { throw 'The configuration snapshot is missing.' }
+        Copy-Item -LiteralPath $snapshot -Destination $ConfigPath -Force
+    } elseif (Test-Path -LiteralPath $ConfigPath) {
+        $item = Get-Item -LiteralPath $ConfigPath -Force
+        if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'The newly created configuration is not a regular file.'
+        }
+        Move-Item -LiteralPath $ConfigPath -Destination (Join-Path $BackupDirectory 'agent_config.failed-install.json')
+    }
+}
+
+function Update-ClientEndpointConfiguration {
+    param([Parameter(Mandatory=$true)][string]$ExistingJson, [string]$HostName, [int]$Port, [bool]$Https)
+    $existing = $ExistingJson | ConvertFrom-Json -ErrorAction Stop
+    if ($null -eq $existing -or $existing.GetType() -ne [System.Management.Automation.PSCustomObject]) { throw 'Existing client configuration is not a JSON object.' }
+    foreach ($setting in @(@{ Name = 'ServerHost'; Value = $HostName }, @{ Name = 'ServerPort'; Value = $Port }, @{ Name = 'UseHttps'; Value = $Https })) {
+        $existing | Add-Member -NotePropertyName $setting.Name -NotePropertyValue $setting.Value -Force
+    }
+    return ConvertTo-Json -InputObject $existing -Depth 100 -WarningAction Stop
+}
+
+function Assert-ClientEndpoint {
+    param([string]$HostName, [int]$Port, [bool]$Https)
+    if (-not $Https) { throw 'The Client Suite requires HTTPS.' }
+    if ([Uri]::CheckHostName($HostName) -eq [UriHostNameType]::Unknown -or $Port -lt 1 -or $Port -gt 65535) {
+        throw 'Enter a valid server hostname or IP address and a port between 1 and 65535.'
+    }
+}
+
+function Recover-ClientAfterDeploymentFailure {
+    param([scriptblock]$StopNewService, [scriptblock]$RestoreConfig,
+          [scriptblock]$RestoreServiceConfiguration, [scriptblock]$RestoreFilesAndStartup,
+          [scriptblock]$RestoreFirewall)
+    # Do not overwrite files while a newly deployed service could be using them.
+    try {
+        & $StopNewService
+        & $RestoreConfig
+        & $RestoreServiceConfiguration
+        & $RestoreFilesAndStartup
+    } finally {
+        & $RestoreFirewall
+    }
+}
+
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
-if (-not $UseHttps) { throw "The Client Suite requires HTTPS." }
+Assert-ClientEndpoint -HostName $ServerHost -Port $ServerPort -Https ([bool]$UseHttps)
 
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) {
@@ -58,30 +186,25 @@ $dataDir = Join-Path $env:ProgramData "GamingCafe"
 $configPath = Join-Path $dataDir "agent_config.json"
 $serviceName = "GamingCafeClientAgent"
 
-# 1. Stop existing service and LockScreen process before updating binaries
+# 1. Identify an existing installation before touching its running processes.
 $svc = Get-Service -Name $serviceName -ErrorAction SilentlyContinue
-if ($svc) {
-    Set-Service -Name $serviceName -StartupType Disabled
-}
-if ($svc -and $svc.Status -ne "Stopped") {
-    Write-Host "Stopping existing $serviceName service..." -ForegroundColor Yellow
-    Stop-Service -Name $serviceName -Force
-    $svc.WaitForStatus("Stopped", [TimeSpan]::FromSeconds(15))
-}
-
-Get-Process -Name "GamingCafe.LockScreen" -ErrorAction SilentlyContinue | ForEach-Object {
-    Write-Host "Stopping running GamingCafe.LockScreen (PID $($_.Id))..." -ForegroundColor Yellow
-    Stop-Process -InputObject $_ -Force
-    if (-not $_.WaitForExit(15000)) { throw "Lock Screen process did not exit." }
-}
+$existingEnforcement = Join-Path $dataDir 'maintenance\enforcement.json'
+$existingRecoveryTest = Join-Path $dataDir 'maintenance\recovery-test.json'
+$preserveEnforcement = [bool]$svc -or $identityCheck -ne 3 -or
+    (Test-Path -LiteralPath $existingEnforcement) -or (Test-Path -LiteralPath $existingRecoveryTest)
 
 # 2. Create target directories and copy binaries
 New-Item -ItemType Directory -Path $agentInstallDir -Force | Out-Null
 New-Item -ItemType Directory -Path $lockInstallDir -Force | Out-Null
 New-Item -ItemType Directory -Path $dataDir -Force | Out-Null
-if ((Get-Item -LiteralPath $dataDir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
-    throw "The GamingCafe data directory must be a local directory."
+foreach ($directory in @($baseInstallDir, $agentInstallDir, $lockInstallDir, $dataDir)) {
+    if ((Get-Item -LiteralPath $directory -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw "GamingCafe installation and data directories must be local directories."
+    }
 }
+$previousAgentAcl = Get-Acl -LiteralPath $agentInstallDir
+$previousLockAcl = Get-Acl -LiteralPath $lockInstallDir
+$installAclsChanged = $false
 
 # The service trusts maintenance data only under a directory owned and writable by SYSTEM or Administrators.
 $systemSid = [Security.Principal.SecurityIdentifier]::new("S-1-5-18")
@@ -96,58 +219,138 @@ foreach ($sid in @($systemSid, $adminSid)) {
 }
 Set-Acl -LiteralPath $dataDir -AclObject $dataAcl
 
-& $agentSourceExe --stage-lockscreen
-if ($LASTEXITCODE -ne 0) { throw 'Could not prepare staged Lock Screen installation.' }
+if ($preserveEnforcement) {
+    # Never erase an existing enforcement or recovery marker during an upgrade.
+    & $agentSourceExe --check-maintenance-storage
+    if ($LASTEXITCODE -ne 0) {
+        throw 'Protected maintenance storage failed verification. The installer did not stop the existing service or Lock Screen; resolve the reported ownership or access issue before upgrading.'
+    }
+} else {
+    & $agentSourceExe --stage-lockscreen
+    if ($LASTEXITCODE -ne 0) { throw 'Could not prepare staged Lock Screen installation.' }
+}
 
 $backupDir = $null
-if ((Test-Path $agentInstallDir) -or (Test-Path $lockInstallDir)) {
-    $backupDir = Join-Path (Join-Path $baseInstallDir "Backup") (Get-Date -Format "yyyyMMdd-HHmmss")
-    New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
-    if (Test-Path $agentInstallDir) { Copy-Item -Path $agentInstallDir -Destination (Join-Path $backupDir "Agent") -Recurse -Force }
-    if (Test-Path $lockInstallDir) { Copy-Item -Path $lockInstallDir -Destination (Join-Path $backupDir "LockScreen") -Recurse -Force }
-    Write-Host "[OK] Backed up existing client binaries to $backupDir (identity.bin and agent_config.json preserved)." -ForegroundColor Cyan
+$backupComplete = $false
+$binariesTouched = $false
+$startupChanged = $false
+$introducedFiles = [System.Collections.Generic.List[object]]::new()
+$wasRunning = $false
+$previousStartType = $null
+$previousDelayedStart = $false
+$previousServicePath = $null
+$servicePathChanged = $false
+$serviceCreated = $false
+$configurationTouched = $false
+$configOriginallyPresent = Test-Path -LiteralPath $configPath -PathType Leaf
+if (Test-Path -LiteralPath $configPath) {
+    $configItem = Get-Item -LiteralPath $configPath -Force
+    if ($configItem.PSIsContainer -or ($configItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'The existing client configuration is not a regular file.'
+    }
 }
-
+if ($configOriginallyPresent -and $ForceOverwriteConfig) {
+    # Reject malformed configuration before disabling or stopping the running
+    # service. Re-read after the service stops so its last changes are retained.
+    try {
+        Update-ClientEndpointConfiguration -ExistingJson (Get-Content -LiteralPath $configPath -Raw) `
+            -HostName $ServerHost -Port $ServerPort -Https ([bool]$UseHttps) | Out-Null
+    } catch {
+        throw "Existing client configuration could not be safely updated; the running service was not stopped. $($_.Exception.Message)"
+    }
+}
+$firewallCreatedName = $null
+if ($svc) {
+    $svc.Refresh()
+    $wasRunning = $svc.Status -eq 'Running'
+    $previousStartType = $svc.StartType.ToString()
+    if ($previousStartType -notin @('Automatic', 'Manual', 'Disabled')) {
+        throw "The existing service startup type '$previousStartType' cannot be safely restored."
+    }
+    $previousServicePath = (Get-CimInstance -ClassName Win32_Service -Filter "Name='$serviceName'").PathName
+    if ([string]::IsNullOrWhiteSpace($previousServicePath)) { throw 'The existing service path could not be backed up.' }
+    if ($previousStartType -eq 'Automatic') {
+        $delayed = Get-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$serviceName" -Name DelayedAutoStart -ErrorAction SilentlyContinue
+        $previousDelayedStart = $null -ne $delayed -and $delayed.DelayedAutoStart -eq 1
+    }
+}
 try {
+    # Stop the old installation only after staging/preflight succeeds.
+    if ($svc) {
+        Set-Service -Name $serviceName -StartupType Disabled
+        $startupChanged = $true
+    }
+    if ($svc -and $svc.Status -ne "Stopped") {
+        Write-Host "Stopping existing $serviceName service..." -ForegroundColor Yellow
+        Stop-Service -Name $serviceName -Force
+        $svc.WaitForStatus("Stopped", [TimeSpan]::FromSeconds(15))
+    }
+
+    Get-Process -Name "GamingCafe.LockScreen" -ErrorAction SilentlyContinue | ForEach-Object {
+        Write-Host "Stopping running GamingCafe.LockScreen (PID $($_.Id))..." -ForegroundColor Yellow
+        Stop-Process -InputObject $_ -Force
+        if (-not $_.WaitForExit(15000)) { throw "Lock Screen process did not exit." }
+    }
+
+    if ((Test-Path $agentInstallDir) -or (Test-Path $lockInstallDir)) {
+        $backupRoot = Join-Path $baseInstallDir 'Backup'
+        New-Item -ItemType Directory -Path $backupRoot -Force | Out-Null
+        if ((Get-Item -LiteralPath $backupRoot -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw 'The client backup directory must be a local directory.'
+        }
+        $backupDir = Join-Path $backupRoot ([Guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $backupDir | Out-Null
+        & icacls.exe $backupDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Could not protect the client rollback snapshot.' }
+        if (Test-Path $agentInstallDir) { Copy-Item -LiteralPath $agentInstallDir -Destination (Join-Path $backupDir "Agent") -Recurse -Force }
+        if (Test-Path $lockInstallDir) { Copy-Item -LiteralPath $lockInstallDir -Destination (Join-Path $backupDir "LockScreen") -Recurse -Force }
+        if ($configOriginallyPresent) { Copy-Item -LiteralPath $configPath -Destination (Join-Path $backupDir 'agent_config.before-install.json') }
+        $backupComplete = $true
+        Write-Host "[OK] Backed up existing client binaries to $backupDir (identity.bin and agent_config.json preserved)." -ForegroundColor Cyan
+    }
+
     Get-ChildItem -Path $agentSourceDir -File | ForEach-Object {
-        Copy-Item -Path $_.FullName -Destination (Join-Path $agentInstallDir $_.Name) -Force
+        $target = Join-Path $agentInstallDir $_.Name
+        if (-not (Test-Path -LiteralPath $target)) { $introducedFiles.Add([pscustomobject]@{ Component = 'Agent'; Path = $target }) }
+        $binariesTouched = $true
+        Copy-Item -LiteralPath $_.FullName -Destination $target -Force
     }
     Get-ChildItem -Path $lockSourceDir -File | ForEach-Object {
-        Copy-Item -Path $_.FullName -Destination (Join-Path $lockInstallDir $_.Name) -Force
+        $target = Join-Path $lockInstallDir $_.Name
+        if (-not (Test-Path -LiteralPath $target)) { $introducedFiles.Add([pscustomobject]@{ Component = 'LockScreen'; Path = $target }) }
+        $binariesTouched = $true
+        Copy-Item -LiteralPath $_.FullName -Destination $target -Force
     }
     Write-Host "[OK] Deployed Agent to $agentInstallDir and LockScreen to $lockInstallDir" -ForegroundColor Green
-}
-catch {
-    Write-Warning "Client deployment failed: $($_.Exception.Message). Attempting automatic rollback from $backupDir..."
-    if ($backupDir -and (Test-Path $backupDir)) {
-        $bakAgent = Join-Path $backupDir "Agent"
-        $bakLock = Join-Path $backupDir "LockScreen"
-        if (Test-Path $bakAgent) { Copy-Item -Path "$bakAgent\*" -Destination $agentInstallDir -Recurse -Force }
-        if (Test-Path $bakLock) { Copy-Item -Path "$bakLock\*" -Destination $lockInstallDir -Recurse -Force }
-        Write-Warning "Rolled back Agent and LockScreen binaries from $backupDir (identity.bin and agent_config.json untouched)."
-    }
-    throw
-}
 
 # 3. Write agent_config.json
 if ((Test-Path $configPath) -and -not $ForceOverwriteConfig) {
     Write-Host "[SKIP] Existing $configPath preserved. Use -ForceOverwriteConfig to overwrite." -ForegroundColor Yellow
 } else {
     $scheme = if ($UseHttps) { "https" } else { "http" }
-    $cfgObj = [ordered]@{
-        ServerHost = $ServerHost
-        ServerPort = $ServerPort
-        UseHttps = [bool]$UseHttps
-        HeartbeatIntervalSeconds = 5
-        MaintenanceTimeoutMinutes = 30
-        TokenRefreshMarginSeconds = 180
-        BackendDeviceId = $null
+    if ($configOriginallyPresent) {
+        # A forced endpoint change must not reset device identity or unrelated settings.
+        $newConfig = Update-ClientEndpointConfiguration -ExistingJson (Get-Content -LiteralPath $configPath -Raw) `
+            -HostName $ServerHost -Port $ServerPort -Https ([bool]$UseHttps)
+    } else {
+        $cfgObj = [ordered]@{
+            ServerHost = $ServerHost
+            ServerPort = $ServerPort
+            UseHttps = [bool]$UseHttps
+            HeartbeatIntervalSeconds = 5
+            MaintenanceTimeoutMinutes = 30
+            TokenRefreshMarginSeconds = 180
+            BackendDeviceId = $null
+        }
+        $newConfig = $cfgObj | ConvertTo-Json -Depth 4
     }
-    $cfgObj | ConvertTo-Json -Depth 4 | Set-Content -Path $configPath -Encoding UTF8
+    $configurationTouched = $true
+    $newConfig | Set-Content -LiteralPath $configPath -Encoding UTF8
     Write-Host "[OK] Wrote $configPath -> ${scheme}://${ServerHost}:${ServerPort}" -ForegroundColor Green
 }
 
 # 4. Harden directory ACLs (Users: ReadAndExecute on LockScreen, no Write; Admins/SYSTEM: FullControl)
+$installAclsChanged = $true
 & icacls.exe $agentInstallDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "Could not secure $agentInstallDir." }
 & icacls.exe $lockInstallDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" | Out-Null
@@ -157,20 +360,37 @@ Write-Host "[OK] Applied restrictive NTFS ACLs on install and data directories."
 # 5. Create/update Windows Service with automatic failure recovery
 if (-not $svc) {
     & sc.exe create $serviceName binPath= "`"$targetAgentExe`"" start= demand DisplayName= "Gaming Cafe Client Agent" | Out-Null
+    if ($LASTEXITCODE -eq 0) { $serviceCreated = $true }
 } else {
+    $servicePathChanged = $true
     & sc.exe config $serviceName binPath= "`"$targetAgentExe`"" start= demand | Out-Null
 }
 if ($LASTEXITCODE -ne 0) { throw "Could not configure Windows service '$serviceName'." }
-& sc.exe failure $serviceName reset= 86400 actions= restart/5000/restart/10000/restart/30000 | Out-Null
-& sc.exe failureflag $serviceName 1 | Out-Null
+if (-not $svc) {
+    & sc.exe failure $serviceName reset= 86400 actions= restart/5000/restart/10000/restart/30000 | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Could not configure service recovery for '$serviceName'." }
+    & sc.exe failureflag $serviceName 1 | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Could not enable service recovery for '$serviceName'." }
+}
 
 # 6. Outbound-only firewall rule (0 inbound ports on gaming PC)
 $fwName = "Gaming Cafe Client Agent (Outbound)"
-$fwExisting = Get-NetFirewallRule -DisplayName $fwName -ErrorAction SilentlyContinue
-if ($fwExisting) { Remove-NetFirewallRule -DisplayName $fwName | Out-Null }
-New-NetFirewallRule -DisplayName $fwName -Direction Outbound -Action Allow -Program $targetAgentExe -Profile @("Domain", "Private") -Enabled True | Out-Null
+$fwExisting = @(Get-NetFirewallRule -DisplayName $fwName -ErrorAction SilentlyContinue)
+$hasTargetRule = $false
+foreach ($rule in $fwExisting) {
+    $filter = Get-NetFirewallApplicationFilter -AssociatedNetFirewallRule $rule
+    if ($rule.Direction -eq 'Outbound' -and $rule.Action -eq 'Allow' -and $rule.Enabled -eq 'True' -and
+        $filter.Program -ieq $targetAgentExe) { $hasTargetRule = $true; break }
+}
+if (-not $hasTargetRule) {
+    $firewallCreatedName = "GamingCafeClientAgent-$([Guid]::NewGuid().ToString('N'))"
+    New-NetFirewallRule -Name $firewallCreatedName -DisplayName $fwName -Direction Outbound -Action Allow -Program $targetAgentExe -Profile @("Domain", "Private") -Enabled True | Out-Null
+}
 
-# 7. Start the service with persistent Lock Screen enforcement staged off.
+# 7. Make the Agent persistent before its first start.  A reboot between an
+# on-demand service start and a later StartType change previously left an
+# installed station without automatic companion supervision.
+Set-Service -Name $serviceName -StartupType Automatic
 Start-Service -Name $serviceName
 $service = Get-Service -Name $serviceName
 $service.WaitForStatus('Running', [TimeSpan]::FromSeconds(15))
@@ -180,10 +400,78 @@ if ($service.Status -ne 'Running') {
     & sc.exe queryex $serviceName
     throw "Service '$serviceName' did not stay running. Check the Application event log and ProgramData GamingCafe logs."
 }
-Set-Service -Name $serviceName -StartupType Automatic
 if ($identityCheck -eq 2) {
     Write-Warning "Service is running in RE_ENROLLMENT_REQUIRED. Preserve the stored identity and complete supervised administrator recovery."
 } else {
     Write-Host "[OK] Service '$serviceName' installed and remained running during the startup check." -ForegroundColor Green
 }
-Write-Host 'Lock Screen enforcement is staged off. Complete the recovery verification before running --enable-lockscreen.'
+if ($preserveEnforcement) {
+    Write-Host 'Existing Lock Screen enforcement and recovery markers were preserved.'
+} else {
+    Write-Host 'Lock Screen enforcement is staged off. Complete the recovery verification before running --enable-lockscreen.'
+}
+}
+catch {
+    $installationError = $_
+    Write-Warning "Client deployment failed: $($installationError.Exception.Message). Attempting recovery."
+    try {
+        Recover-ClientAfterDeploymentFailure -StopNewService {
+            if (-not ($binariesTouched -or $serviceCreated -or $servicePathChanged)) { return }
+            $current = Get-Service -Name $serviceName -ErrorAction SilentlyContinue
+            if ($current -and $current.Status -ne 'Stopped') {
+                Stop-Service -Name $serviceName -Force
+                $current.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(15))
+            }
+            Get-Process -Name 'GamingCafe.LockScreen' -ErrorAction SilentlyContinue | ForEach-Object {
+                Stop-Process -InputObject $_ -Force
+                if (-not $_.WaitForExit(15000)) { throw 'Lock Screen process did not exit for recovery.' }
+            }
+        } -RestoreConfig {
+            if ($configurationTouched) {
+                if (-not $backupComplete) { throw 'No configuration snapshot is available for recovery.' }
+                Restore-ClientConfigurationSnapshot -ConfigPath $configPath -BackupDirectory $backupDir -OriginallyPresent $configOriginallyPresent
+            }
+        } -RestoreServiceConfiguration {
+            if ($serviceCreated) {
+                & sc.exe delete $serviceName | Out-Null
+                if ($LASTEXITCODE -ne 0) { throw 'Could not remove the newly created service during recovery.' }
+            } elseif ($servicePathChanged) {
+                & sc.exe config $serviceName binPath= $previousServicePath | Out-Null
+                if ($LASTEXITCODE -ne 0) { throw 'Could not restore the previous service path.' }
+            }
+        } -RestoreFilesAndStartup {
+            Recover-ClientBeforeCopyCommit -BinariesTouched $binariesTouched -BackupComplete $backupComplete `
+                -BackupDirectory $backupDir -AgentDirectory $agentInstallDir -LockDirectory $lockInstallDir `
+                -IntroducedFiles $introducedFiles.ToArray() -StartupChanged $startupChanged -WasRunning $wasRunning `
+                -RestoreAfterFiles {
+                    if ($installAclsChanged) {
+                        Set-Acl -LiteralPath $agentInstallDir -AclObject $previousAgentAcl
+                        Set-Acl -LiteralPath $lockInstallDir -AclObject $previousLockAcl
+                    }
+                } `
+                -RestoreStartup {
+                    $recoveryStartType = if ($wasRunning -and $previousStartType -eq 'Disabled') { 'Manual' } else { $previousStartType }
+                    Set-Service -Name $serviceName -StartupType $recoveryStartType
+                    if ($previousDelayedStart) {
+                        & sc.exe config $serviceName start= delayed-auto | Out-Null
+                        if ($LASTEXITCODE -ne 0) { throw 'Could not restore delayed automatic service startup.' }
+                    }
+                } `
+                -RestartService {
+                    Start-Service -Name $serviceName
+                    (Get-Service -Name $serviceName).WaitForStatus('Running', [TimeSpan]::FromSeconds(15))
+                    if ($previousStartType -eq 'Disabled') { Set-Service -Name $serviceName -StartupType Disabled }
+                }
+        } -RestoreFirewall {
+            if ($firewallCreatedName) {
+                $rule = Get-NetFirewallRule -Name $firewallCreatedName -ErrorAction SilentlyContinue
+                if ($rule) { $rule | Remove-NetFirewallRule | Out-Null }
+            }
+        }
+        Write-Warning 'Recovery restored the prior deployment where possible. Verify Lock Screen and recovery before continuing.'
+    }
+    catch {
+        Write-Error "Automatic recovery did not complete: $($_.Exception.Message). Keep the PC supervised and use authorized recovery. Original error: $($installationError.Exception.Message)" -ErrorAction Continue
+    }
+    throw $installationError
+}

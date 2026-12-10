@@ -64,11 +64,11 @@ internal sealed class SessionCompletionLockDispatcher(
             var device = await db.Devices.AsNoTracking().Include(d => d.Status).SingleAsync(d => d.Id == command.DeviceId, ct);
             sessionRevision = await SessionCompletionLockContext.ReadCurrentSessionRevisionAsync(db, command, ct);
             if (sessionRevision <= 0)
-                Finish(db, command, "CANCELLED", "Superseded by a newer session or device assignment.", now);
+                Finish(db, command, device.BranchId, "CANCELLED", "Superseded by a newer session or device assignment.", now);
             else if (device.RegistrationStatus != "APPROVED" || DeviceState.IsInMaintenance(device, now))
-                Finish(db, command, "REJECTED", "Device enrollment or maintenance state forbids delivery. Review after restoring eligibility.", now);
+                Finish(db, command, device.BranchId, "REJECTED", "Device enrollment or maintenance state forbids delivery. Review after restoring eligibility.", now);
             else if (command.ExpiresAt <= now || command.CompletionDispatchAttempts >= MaxAttempts)
-                Finish(db, command, command.CompletionDispatchAttempts == 0 ? "EXPIRED" : "UNKNOWN",
+                Finish(db, command, device.BranchId, command.CompletionDispatchAttempts == 0 ? "EXPIRED" : "UNKNOWN",
                     $"Completion lock exhausted its delivery window or retry budget. {command.ErrorMessage}", now);
 
             connectionId = command.CompletedAt is null ? device.Status?.ObservationEpoch : null;
@@ -167,7 +167,7 @@ internal sealed class SessionCompletionLockDispatcher(
     private static bool IsReady(DeviceConnectionTracker readiness, Guid deviceId, string connectionId) =>
         readiness.GetConnectionIds(deviceId).Contains(connectionId, StringComparer.Ordinal);
 
-    private void Finish(GamingCafeDbContext db, DeviceCommand command, string status, string error, DateTime now)
+    private void Finish(GamingCafeDbContext db, DeviceCommand command, Guid branchId, string status, string error, DateTime now)
     {
         command.CommandStatus = status;
         command.CompletedAt = now;
@@ -183,7 +183,7 @@ internal sealed class SessionCompletionLockDispatcher(
             recordedAtUtc = now
         });
         AddLog(db, command, status, error, now);
-        DeviceNotifications.Enqueue(db, "SESSION_COMPLETION_LOCK_OUTCOME", "AdminDashboard", "CommandAcknowledged",
+        DeviceNotifications.EnqueueScoped(db, "SESSION_COMPLETION_LOCK_OUTCOME", branchId, "CommandAcknowledged",
             new { commandId = command.Id, deviceId = command.DeviceId });
         logger.LogWarning("Completion lock {CommandId} ended as {Status}: {Reason}", command.Id, status, error);
     }

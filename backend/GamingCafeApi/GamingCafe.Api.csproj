@@ -5,12 +5,22 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <UserSecretsId>35fa3847-907a-4c95-8898-625d232141ab</UserSecretsId>
+    <DefineConstants Condition="'$(EnableExperimentalMembership)' == 'true'">$(DefineConstants);EXPERIMENTAL_MEMBERSHIP</DefineConstants>
   </PropertyGroup>
 
   <ItemGroup>
     <InternalsVisibleTo Include="GamingCafe.Api.Tests" />
     <InternalsVisibleTo Include="GamingCafe.IntegrationTests" />
     <ProjectReference Include="..\..\client\GamingCafeClientShared\GamingCafe.Shared.csproj" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(EnableExperimentalMembership)' != 'true'">
+    <!-- The default release excludes membership until the isolated implementation and migration are verified. -->
+    <Compile Remove="Controllers\WalletAndMembershipController.cs" />
+    <Compile Remove="Data\Migrations\20261208102000_MembershipAndWalletsFoundation.cs" />
+    <Compile Remove="Data\WalletAndMembershipModelBuilderExtensions.cs" />
+    <Compile Remove="Models\WalletAndMembershipEntities.cs" />
+    <Compile Remove="Services\WalletAndMembershipService.cs" />
   </ItemGroup>
 
   <ItemGroup>
@@ -37,6 +47,8 @@
   <ItemGroup>
     <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="10.0.15" />
     <PackageReference Include="Microsoft.AspNetCore.OpenApi" Version="10.0.15" />
+    <PackageReference Include="Microsoft.Extensions.Hosting.WindowsServices" Version="10.0.15" />
+    <PackageReference Include="Swashbuckle.AspNetCore.SwaggerUI" Version="11.0.0" />
     <PackageReference Include="Npgsql.EntityFrameworkCore.PostgreSQL" Version="10.0.0" />
     <PackageReference Include="Microsoft.EntityFrameworkCore.Design" Version="10.0.0">
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>

@@ -1,11 +1,28 @@
 export interface User {
   id: string;
+  branchId?: string;
   username: string;
   email?: string;
   isActive: boolean;
+  tokenVersion?: number;
   createdAt: string;
   updatedAt: string;
   roles: string[];
+}
+
+export interface BranchSummary {
+  id: string;
+  code: string;
+  name: string;
+  timeZone: string;
+  taxPercent: number;
+  taxInclusive: boolean;
+  isActive: boolean;
+  createdAt: string;
+  updatedAt: string;
+  deviceCount: number;
+  stationCount: number;
+  staffCount: number;
 }
 
 export interface NetworkInterface {
@@ -32,12 +49,15 @@ export interface LatestCompletionLock {
 
 export interface Device {
   id: string;
+  branchId?: string;
   deviceCode: string;
   displayName: string;
   hostname?: string;
   hardwareFingerprintHash?: string;
   agentVersion?: string;
   registrationStatus: 'PENDING' | 'APPROVED' | 'REJECTED' | 'REVOKED';
+  enrollmentRevision?: number;
+  hasPendingCredential?: boolean;
   approvedBy?: string;
   approvedByUsername?: string;
   approvedAt?: string;

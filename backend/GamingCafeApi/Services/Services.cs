@@ -24,11 +24,25 @@ using GamingCafe.Shared.DTOs;
 
 namespace GamingCafe.Api.Services;
 
+public sealed record StaffAuthSessionResult(
+    string Token,
+    string RefreshToken,
+    DateTime AccessTokenExpiresAtUtc,
+    DateTime RefreshTokenExpiresAtUtc,
+    User User,
+    List<string> Roles,
+    List<string> Permissions);
+
 public interface IAuthService
 {
     Task<(string Token, User User, List<string> Roles, List<string> Permissions)?> LoginUserAsync(string username, string password, CancellationToken ct = default);
+    Task<StaffAuthSessionResult?> LoginUserWithRefreshAsync(string username, string password, CancellationToken ct = default);
+    Task<StaffAuthSessionResult?> RefreshStaffTokenAsync(string refreshToken, CancellationToken ct = default);
+    Task LogoutStaffAsync(Guid userId, string? refreshToken = null, CancellationToken ct = default);
+    Task RevokeUserTokensAsync(Guid userId, string reason, CancellationToken ct = default);
     Task<DeviceAuthChallengeResponseDto?> CreateDeviceChallengeAsync(DeviceAuthChallengeRequestDto request, CancellationToken ct = default);
     Task<DeviceAuthResponseDto?> AuthenticateDeviceAsync(DeviceAuthRequestDto request, CancellationToken ct = default);
+    Task<DeviceCredentialRenewalResponseDto?> RenewDeviceCredentialAsync(DeviceCredentialRenewalRequestDto request, CancellationToken ct = default);
 }
 
 public class AuthService : IAuthService
@@ -38,9 +52,12 @@ public class AuthService : IAuthService
     private readonly ILogRepository _logRepo;
     private readonly IJwtTokenService _jwtService;
     private readonly TimeProvider _clock;
+    private readonly GamingCafeDbContext? _db;
+    private readonly AdminConnectionTracker? _adminConnections;
 
     // Challenge cache: Key = DeviceId, Value = (Challenge, Expiry)
     private static readonly ConcurrentDictionary<Guid, (string Challenge, string Thumbprint, DateTime Expiry)> _challenges = new();
+    private static readonly ConcurrentDictionary<string, SemaphoreSlim> _refreshLocks = new();
 
     public AuthService(
         IUserRepository userRepo,
@@ -48,11 +65,26 @@ public class AuthService : IAuthService
         ILogRepository logRepo,
         IJwtTokenService jwtService,
         TimeProvider? clock = null)
+        : this(userRepo, deviceRepo, logRepo, jwtService, db: null, clock: clock)
+    {
+    }
+
+    [Microsoft.Extensions.DependencyInjection.ActivatorUtilitiesConstructor]
+    public AuthService(
+        IUserRepository userRepo,
+        IDeviceRepository deviceRepo,
+        ILogRepository logRepo,
+        IJwtTokenService jwtService,
+        GamingCafeDbContext? db,
+        TimeProvider? clock = null,
+        AdminConnectionTracker? adminConnections = null)
     {
         _userRepo = userRepo;
         _deviceRepo = deviceRepo;
         _logRepo = logRepo;
         _jwtService = jwtService;
+        _db = db;
+        _adminConnections = adminConnections;
         _clock = clock ?? TimeProvider.System;
     }
 
@@ -96,6 +128,234 @@ public class AuthService : IAuthService
             }, ct);
 
         return (token, user, roles, permissions);
+    }
+
+    public async Task<StaffAuthSessionResult?> LoginUserWithRefreshAsync(
+        string username, string password, CancellationToken ct = default)
+    {
+        var baseLogin = await LoginUserAsync(username, password, ct);
+        if (baseLogin == null) return null;
+
+        var now = _clock.GetUtcNow().UtcDateTime;
+        var accessExpires = now.AddMinutes(_jwtService.UserTokenExpiryMinutes);
+        var refreshExpires = now.AddDays(_jwtService.RefreshTokenExpiryDays);
+
+        if (_db == null)
+        {
+            return new StaffAuthSessionResult(
+                baseLogin.Value.Token,
+                string.Empty,
+                accessExpires,
+                refreshExpires,
+                baseLogin.Value.User,
+                baseLogin.Value.Roles,
+                baseLogin.Value.Permissions);
+        }
+
+        var rawRefresh = GenerateOpaqueRefreshToken();
+        var entity = new StaffRefreshToken
+        {
+            Id = Guid.NewGuid(),
+            UserId = baseLogin.Value.User.Id,
+            TokenHash = HashRefreshToken(rawRefresh),
+            FamilyId = Guid.NewGuid(),
+            CreatedAtUtc = now,
+            ExpiresAtUtc = refreshExpires
+        };
+
+        await _db.StaffRefreshTokens.AddAsync(entity, ct);
+        await _db.SaveChangesAsync(ct);
+
+        return new StaffAuthSessionResult(
+            baseLogin.Value.Token,
+            rawRefresh,
+            accessExpires,
+            refreshExpires,
+            baseLogin.Value.User,
+            baseLogin.Value.Roles,
+            baseLogin.Value.Permissions);
+    }
+
+    public async Task<StaffAuthSessionResult?> RefreshStaffTokenAsync(string refreshToken, CancellationToken ct = default)
+    {
+        if (_db == null || string.IsNullOrWhiteSpace(refreshToken))
+            return null;
+
+        var tokenHash = HashRefreshToken(refreshToken.Trim());
+        var gate = _refreshLocks.GetOrAdd(tokenHash, _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(ct);
+        try
+        {
+            var now = _clock.GetUtcNow().UtcDateTime;
+            var existing = await _db.StaffRefreshTokens
+                .Include(r => r.User)
+                .ThenInclude(u => u!.UserRoles)
+                .ThenInclude(ur => ur.Role)
+                .FirstOrDefaultAsync(r => r.TokenHash == tokenHash, ct);
+
+            if (existing == null)
+                return null;
+
+            if (existing.RevokedAtUtc != null)
+            {
+                await RevokeTokenFamilyInternalAsync(existing.FamilyId, existing.User, "REFRESH_TOKEN_REUSE_DETECTED", bumpTokenVersion: existing.ReplacedByTokenHash != null, now, ct);
+                await _logRepo.AddSecurityEventAsync(new SecurityEvent
+                {
+                    EventType = "REFRESH_TOKEN_REUSE",
+                    Outcome = "FAILURE",
+                    Details = $"Refresh token reuse detected for user {existing.UserId} token family {existing.FamilyId}."
+                }, ct);
+                return null;
+            }
+
+            if (existing.ExpiresAtUtc <= now)
+            {
+                existing.RevokedAtUtc = now;
+                existing.RevokeReason = "EXPIRED";
+                await _db.SaveChangesAsync(ct);
+                return null;
+            }
+
+            if (existing.User == null || !existing.User.IsActive)
+            {
+                await RevokeTokenFamilyInternalAsync(existing.FamilyId, existing.User, "USER_INACTIVE", bumpTokenVersion: false, now, ct);
+                return null;
+            }
+
+            var nextRaw = GenerateOpaqueRefreshToken();
+            var nextHash = HashRefreshToken(nextRaw);
+            var refreshExpires = now.AddDays(_jwtService.RefreshTokenExpiryDays);
+            var accessExpires = now.AddMinutes(_jwtService.UserTokenExpiryMinutes);
+
+            existing.RevokedAtUtc = now;
+            existing.RevokeReason = "ROTATED";
+            existing.ReplacedByTokenHash = nextHash;
+
+            var replacement = new StaffRefreshToken
+            {
+                Id = Guid.NewGuid(),
+                UserId = existing.UserId,
+                TokenHash = nextHash,
+                FamilyId = existing.FamilyId,
+                CreatedAtUtc = now,
+                ExpiresAtUtc = refreshExpires
+            };
+
+            await _db.StaffRefreshTokens.AddAsync(replacement, ct);
+            try
+            {
+                await _db.SaveChangesAsync(ct);
+            }
+            catch (DbUpdateConcurrencyException)
+            {
+                await RevokeTokenFamilyInternalAsync(existing.FamilyId, existing.User, "CONCURRENT_REFRESH_REUSE", bumpTokenVersion: true, now, ct);
+                return null;
+            }
+
+            var roles = existing.User.UserRoles.Select(ur => ur.Role?.Code ?? "").Where(c => !string.IsNullOrEmpty(c)).ToList();
+            var permissions = await _userRepo.GetUserPermissionsAsync(existing.User.Id, ct);
+            var jwt = _jwtService.GenerateUserToken(existing.User, roles, permissions);
+
+            return new StaffAuthSessionResult(
+                jwt,
+                nextRaw,
+                accessExpires,
+                refreshExpires,
+                existing.User,
+                roles,
+                permissions);
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    public async Task LogoutStaffAsync(Guid userId, string? refreshToken = null, CancellationToken ct = default)
+    {
+        if (_db == null) return;
+        var now = _clock.GetUtcNow().UtcDateTime;
+
+        if (!string.IsNullOrWhiteSpace(refreshToken))
+        {
+            var tokenHash = HashRefreshToken(refreshToken.Trim());
+            var token = await _db.StaffRefreshTokens.FirstOrDefaultAsync(t => t.TokenHash == tokenHash && t.UserId == userId, ct);
+            if (token != null)
+            {
+                await RevokeTokenFamilyInternalAsync(token.FamilyId, null, "USER_LOGOUT", bumpTokenVersion: false, now, ct);
+            }
+        }
+        else
+        {
+            await RevokeUserTokensAsync(userId, "USER_LOGOUT_ALL", ct);
+        }
+
+        await _logRepo.AddSecurityEventAsync(new SecurityEvent
+        {
+            EventType = "USER_LOGOUT",
+            Outcome = "SUCCESS",
+            Details = $"User {userId} signed out and revoked refresh session."
+        }, ct);
+    }
+
+    public async Task RevokeUserTokensAsync(Guid userId, string reason, CancellationToken ct = default)
+    {
+        if (_db == null) return;
+        var now = _clock.GetUtcNow().UtcDateTime;
+        var user = await _db.Users.FirstOrDefaultAsync(u => u.Id == userId, ct);
+        if (user != null)
+        {
+            user.TokenVersion++;
+            user.UpdatedAt = now;
+        }
+
+        var activeTokens = await _db.StaffRefreshTokens
+            .Where(t => t.UserId == userId && t.RevokedAtUtc == null)
+            .ToListAsync(ct);
+
+        foreach (var t in activeTokens)
+        {
+            t.RevokedAtUtc = now;
+            t.RevokeReason = reason;
+        }
+
+        await _db.SaveChangesAsync(ct);
+        _adminConnections?.AbortUser(userId);
+    }
+
+    private async Task RevokeTokenFamilyInternalAsync(Guid familyId, User? user, string reason, bool bumpTokenVersion, DateTime now, CancellationToken ct)
+    {
+        if (_db == null) return;
+        if (bumpTokenVersion && user != null)
+        {
+            user.TokenVersion++;
+            user.UpdatedAt = now;
+        }
+
+        var familyTokens = await _db.StaffRefreshTokens
+            .Where(t => t.FamilyId == familyId && t.RevokedAtUtc == null)
+            .ToListAsync(ct);
+
+        foreach (var item in familyTokens)
+        {
+            item.RevokedAtUtc = now;
+            item.RevokeReason = reason;
+        }
+
+        await _db.SaveChangesAsync(ct);
+        if (bumpTokenVersion && user != null) _adminConnections?.AbortUser(user.Id);
+    }
+
+    private static string GenerateOpaqueRefreshToken()
+    {
+        var bytes = RandomNumberGenerator.GetBytes(32);
+        return Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+    }
+
+    internal static string HashRefreshToken(string rawToken)
+    {
+        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(rawToken));
+        return Convert.ToHexString(hash).ToLowerInvariant();
     }
 
     public async Task<DeviceAuthChallengeResponseDto?> CreateDeviceChallengeAsync(DeviceAuthChallengeRequestDto request, CancellationToken ct = default)
@@ -242,6 +502,105 @@ public class AuthService : IAuthService
         };
     }
 
+    public async Task<DeviceCredentialRenewalResponseDto?> RenewDeviceCredentialAsync(DeviceCredentialRenewalRequestDto request, CancellationToken ct = default)
+    {
+        var device = await _deviceRepo.GetByIdAsync(request.DeviceId, ct);
+        if (device == null || device.RegistrationStatus != RegistrationStatuses.Approved ||
+            !string.Equals(device.DeviceCode, request.DeviceCode, StringComparison.OrdinalIgnoreCase))
+            return null;
+
+        var current = await _deviceRepo.GetCredentialByThumbprintAsync(request.CurrentThumbprint, ct);
+        if (current == null || current.DeviceId != device.Id || current.CredentialStatus != CredentialStatuses.Active)
+            return null;
+
+        if (!_challenges.TryGetValue(device.Id, out var cached) ||
+            cached.Expiry <= _clock.GetUtcNow().UtcDateTime ||
+            !string.Equals(cached.Thumbprint, current.CertificateThumbprint, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(cached.Challenge, request.Challenge, StringComparison.Ordinal) ||
+            !_challenges.TryRemove(new KeyValuePair<Guid, (string, string, DateTime)>(device.Id, cached)))
+        {
+            await _logRepo.AddSecurityEventAsync(new SecurityEvent
+            {
+                DeviceId = device.Id,
+                EventType = "DEVICE_RENEWAL_INVALID_CHALLENGE",
+                Outcome = "DENIED",
+                Details = "Credential renewal challenge missing, expired, or mismatched."
+            }, ct);
+            return null;
+        }
+
+        if (request.NewCertificateThumbprint is not { Length: 64 } ||
+            !request.NewCertificateThumbprint.All(Uri.IsHexDigit) ||
+            string.Equals(request.NewCertificateThumbprint, current.CertificateThumbprint, StringComparison.OrdinalIgnoreCase))
+            return null;
+
+        var checkDto = new DeviceAuthRequestDto
+        {
+            DeviceId = device.Id,
+            DeviceCode = device.DeviceCode,
+            CertificateThumbprint = request.NewCertificateThumbprint,
+            CertificateBase64 = request.NewCertificateBase64,
+            Challenge = request.Challenge,
+            ChallengeSignature = request.NewKeyChallengeSignature
+        };
+        if (!VerifyChallengeSignature(checkDto, request.NewCertificateThumbprint))
+        {
+            await _logRepo.AddSecurityEventAsync(new SecurityEvent
+            {
+                DeviceId = device.Id,
+                EventType = "DEVICE_RENEWAL_SIGNATURE_MISMATCH",
+                Outcome = "DENIED",
+                Details = "New device credential signature verification failed during renewal."
+            }, ct);
+            return null;
+        }
+
+        var existingConflict = await _deviceRepo.GetCredentialByThumbprintAsync(request.NewCertificateThumbprint, ct);
+        if (existingConflict != null) return null;
+
+        var now = _clock.GetUtcNow().UtcDateTime;
+        var expiresAt = now.AddYears(1);
+        await using var transaction = await DeviceWriteTransaction.BeginAsync(_db, device.Id.ToString(), ct);
+        current.CredentialStatus = CredentialStatuses.Revoked;
+        current.RevokedAt = now;
+        await _deviceRepo.UpdateCredentialAsync(current, ct);
+
+        var nextCredential = new DeviceCredential
+        {
+            Id = Guid.NewGuid(),
+            DeviceId = device.Id,
+            CertificateThumbprint = request.NewCertificateThumbprint.ToUpperInvariant(),
+            CertificateSerialNumber = request.NewCertificateSerialNumber,
+            CertificateSubject = request.NewCertificateSubject,
+            CredentialStatus = CredentialStatuses.Active,
+            IssuedAt = now,
+            ExpiresAt = expiresAt,
+            CreatedAt = now
+        };
+        await _deviceRepo.AddCredentialAsync(nextCredential, ct);
+        await _logRepo.AddSecurityEventAsync(new SecurityEvent
+        {
+            DeviceId = device.Id,
+            EventType = "DEVICE_CREDENTIAL_RENEWED",
+            Outcome = "SUCCESS",
+            Details = $"Rotated credential for {device.DeviceCode} to thumbprint {nextCredential.CertificateThumbprint[..12]}..."
+        }, ct);
+        if (transaction != null) await transaction.CommitAsync(ct);
+
+        string refreshedToken = _jwtService.GenerateDeviceToken(device, nextCredential.CertificateThumbprint);
+        return new DeviceCredentialRenewalResponseDto
+        {
+            DeviceId = device.Id,
+            DeviceCode = device.DeviceCode,
+            CredentialThumbprint = nextCredential.CertificateThumbprint,
+            CredentialStatus = nextCredential.CredentialStatus,
+            ExpiresAtUtc = expiresAt,
+            AccessToken = refreshedToken,
+            ExpiresInSeconds = 3600,
+            Message = "Device credential rotated cleanly."
+        };
+    }
+
     private static bool VerifyChallengeSignature(DeviceAuthRequestDto request, string thumbprint)
     {
         if (request.CertificateBase64 is not { Length: > 0 and <= 8192 } ||
@@ -277,13 +636,17 @@ public interface IDeviceService
     Task<bool> ApproveDeviceAsync(Guid deviceId, Guid adminUserId, CancellationToken ct = default, int? enrollmentRevision = null);
     Task<bool> RejectDeviceAsync(Guid deviceId, Guid adminUserId, CancellationToken ct = default, int? enrollmentRevision = null);
     Task<bool> RevokeDeviceAsync(Guid deviceId, Guid adminUserId, CancellationToken ct = default);
+    Task<DeviceReenrollmentAuthorizeResponseDto?> AuthorizeReenrollmentAsync(Guid deviceId, Guid adminUserId, CancellationToken ct = default);
     Task<List<Device>> GetAllDevicesAsync(string? status = null, CancellationToken ct = default);
     Task<Device?> GetDeviceByIdAsync(Guid deviceId, CancellationToken ct = default);
     Task<bool> UpdateDisplayNameAsync(Guid deviceId, string displayName, CancellationToken ct = default);
     Task<bool> SetMaintenanceModeAsync(Guid deviceId, bool isMaintenance, string? reason, Guid adminUserId, CancellationToken ct = default, int? durationMinutes = null);
+    Task<MaintenanceLeaseDto> AcquireMaintenanceLeaseAsync(Guid deviceId, string purpose, int durationMinutes, Guid adminUserId, CancellationToken ct = default);
+    Task<bool> ReleaseMaintenanceLeaseAsync(Guid deviceId, Guid? leaseId, Guid adminUserId, CancellationToken ct = default);
 }
 
-public sealed class DeviceReviewConflictException() : InvalidOperationException("This device is no longer pending review or its enrollment changed. Refresh the queue.");
+public sealed class DeviceReviewConflictException(string? message = null)
+    : InvalidOperationException(message ?? "This device is no longer pending review or its enrollment changed. Refresh the queue.");
 
 public class DeviceService : IDeviceService
 {
@@ -322,11 +685,19 @@ public class DeviceService : IDeviceService
         var existing = await _deviceRepo.GetByCodeAsync(code, ct);
         if (existing != null)
         {
-            var credentialMatches = existing.Credentials.Count == 1 &&
-                string.Equals(existing.Credentials.First().CertificateThumbprint, request.CertificateThumbprint,
-                    StringComparison.OrdinalIgnoreCase);
-            if (!credentialMatches || existing.RegistrationStatus == RegistrationStatuses.Revoked)
-                throw new InvalidOperationException("The device code is bound to a different or revoked enrollment.");
+            var credentialMatches = existing.Credentials.Any(c =>
+                string.Equals(c.CertificateThumbprint, request.CertificateThumbprint, StringComparison.OrdinalIgnoreCase) &&
+                (c.CredentialStatus != CredentialStatuses.Revoked || existing.RegistrationStatus == RegistrationStatuses.Rejected));
+            var unlockedReenrollment = existing.RegistrationStatus == RegistrationStatuses.Pending &&
+                existing.EnrollmentRevision > 1 &&
+                existing.Credentials.All(c => c.CredentialStatus == CredentialStatuses.Revoked);
+            var reusesRevokedCredential = unlockedReenrollment && existing.Credentials.Any(c =>
+                string.Equals(c.CertificateThumbprint, request.CertificateThumbprint, StringComparison.OrdinalIgnoreCase));
+
+            if ((!credentialMatches && !unlockedReenrollment) || reusesRevokedCredential || existing.RegistrationStatus == RegistrationStatuses.Revoked)
+                throw new InvalidOperationException(reusesRevokedCredential
+                    ? "Revoked credentials cannot be reused for controlled re-enrollment; rotate the workstation keypair before re-enrolling."
+                    : "The device code is bound to a different or revoked enrollment.");
 
             // If already approved, return existing backend ID and status
             if (existing.RegistrationStatus == RegistrationStatuses.Approved)
@@ -346,10 +717,25 @@ public class DeviceService : IDeviceService
             existing.HardwareFingerprintHash = request.HardwareFingerprintHash;
             existing.AgentVersion = request.AgentVersion;
             var resubmitted = existing.RegistrationStatus == RegistrationStatuses.Rejected;
-            if (resubmitted)
+            if (unlockedReenrollment)
+            {
+                var replacementCredential = new DeviceCredential
+                {
+                    Id = Guid.NewGuid(),
+                    DeviceId = existing.Id,
+                    CertificateThumbprint = request.CertificateThumbprint.ToUpperInvariant(),
+                    CertificateSerialNumber = request.CertificateSerialNumber,
+                    CertificateSubject = request.CertificateSubject,
+                    CredentialStatus = CredentialStatuses.Pending,
+                    CreatedAt = DateTime.UtcNow
+                };
+                await _deviceRepo.AddCredentialAsync(replacementCredential, ct);
+                DeviceNotifications.EnqueueStatus(_db, existing, false, existing.Status?.LastSeenAt);
+            }
+            else if (resubmitted)
             {
                 existing.EnrollmentRevision = checked(existing.EnrollmentRevision + 1);
-                var rejectedCredential = existing.Credentials.First();
+                var rejectedCredential = existing.Credentials.OrderByDescending(c => c.CreatedAt).First();
                 rejectedCredential.CredentialStatus = CredentialStatuses.Pending;
                 rejectedCredential.RevokedAt = null;
                 existing.RegistrationStatus = RegistrationStatuses.Pending;
@@ -359,7 +745,7 @@ public class DeviceService : IDeviceService
 
             await _deviceRepo.UpdateAsync(existing, ct);
             if (transaction != null) await transaction.CommitAsync(ct);
-            if (resubmitted) await NotifyEnrollmentChangedAsync(existing.Id);
+            if (resubmitted || unlockedReenrollment) await NotifyEnrollmentChangedAsync(existing.Id, existing.BranchId);
 
             return new DeviceRegistrationResponseDto
             {
@@ -431,7 +817,7 @@ public class DeviceService : IDeviceService
         }, ct);
 
         if (transaction != null) await transaction.CommitAsync(ct);
-        await NotifyEnrollmentChangedAsync(newDevice.Id);
+        await NotifyEnrollmentChangedAsync(newDevice.Id, newDevice.BranchId);
         return new DeviceRegistrationResponseDto
         {
             BackendDeviceId = newDevice.Id,
@@ -456,16 +842,30 @@ public class DeviceService : IDeviceService
         }
 
         var activeCred = device.Credentials.FirstOrDefault(c => c.CredentialStatus == CredentialStatuses.Active)
-            ?? device.Credentials.FirstOrDefault();
+            ?? device.Credentials
+                .Where(c => c.CredentialStatus == CredentialStatuses.Pending)
+                .OrderByDescending(c => c.CreatedAt)
+                .FirstOrDefault()
+            ?? device.Credentials
+                .OrderByDescending(c => c.CreatedAt)
+                .FirstOrDefault();
+        var credentialStatus = activeCred?.CredentialStatus ?? CredentialStatuses.Pending;
+        var reenrollmentAuthorized = device.RegistrationStatus == RegistrationStatuses.Pending &&
+            device.EnrollmentRevision > 1 &&
+            credentialStatus == CredentialStatuses.Revoked;
 
         return new DeviceApprovalStatusDto
         {
             BackendDeviceId = device.Id,
             DeviceCode = device.DeviceCode,
             RegistrationStatus = device.RegistrationStatus,
-            CredentialStatus = activeCred?.CredentialStatus ?? CredentialStatuses.Pending,
+            CredentialStatus = credentialStatus,
+            EnrollmentRevision = device.EnrollmentRevision,
+            ReenrollmentAuthorized = reenrollmentAuthorized,
             ApprovedAt = device.ApprovedAt,
-            Message = $"Current status: {device.RegistrationStatus}"
+            Message = reenrollmentAuthorized
+                ? "Controlled re-enrollment authorized. Rotate workstation certificate and submit replacement registration."
+                : $"Current status: {device.RegistrationStatus}"
         };
     }
 
@@ -475,11 +875,14 @@ public class DeviceService : IDeviceService
         var device = await _deviceRepo.GetByIdAsync(deviceId, ct);
         if (device == null) return false;
         EnsurePendingReview(device, enrollmentRevision);
-        if (device.Credentials.Count != 1)
-            throw new DeviceReviewConflictException();
-        var credential = device.Credentials.First();
-        if (credential.CredentialStatus != CredentialStatuses.Pending)
-            throw new DeviceReviewConflictException();
+        var pendingCredentials = device.Credentials.Where(c => c.CredentialStatus == CredentialStatuses.Pending).ToList();
+        if (pendingCredentials.Count == 0)
+            throw new DeviceReviewConflictException(device.EnrollmentRevision > 1
+                ? "Re-enrollment is authorized, but this workstation has not submitted a replacement certificate yet. Run registration or restart the Client Agent first, then retry approval."
+                : "This device has no pending enrollment credential. Refresh the queue or authorize re-enrollment.");
+        if (pendingCredentials.Count > 1)
+            throw new DeviceReviewConflictException("Multiple pending credentials exist for this device; authorize controlled re-enrollment to reset cleanly.");
+        var credential = pendingCredentials[0];
 
         device.RegistrationStatus = RegistrationStatuses.Approved;
         device.ApprovedBy = adminUserId;
@@ -507,8 +910,10 @@ public class DeviceService : IDeviceService
             Details = $"Device {device.DeviceCode} approved by admin {adminUserId}. Credential activated."
         }, ct);
 
+        await RestoreRecordedStationAssociationAsync(device, adminUserId, ct);
+
         if (transaction != null) await transaction.CommitAsync(ct);
-        await NotifyEnrollmentChangedAsync(deviceId);
+        await NotifyEnrollmentChangedAsync(deviceId, device.BranchId);
         return true;
     }
 
@@ -540,7 +945,7 @@ public class DeviceService : IDeviceService
 
         if (transaction != null) await transaction.CommitAsync(ct);
         _connections?.Disconnect(deviceId);
-        await NotifyEnrollmentChangedAsync(deviceId);
+        await NotifyEnrollmentChangedAsync(deviceId, device.BranchId);
         return true;
     }
 
@@ -548,9 +953,10 @@ public class DeviceService : IDeviceService
     {
         // Legacy bodyless callers can review the first attempt. A resubmission always
         // requires an explicit revision because the device ID itself has not changed.
-        if (device.RegistrationStatus != RegistrationStatuses.Pending ||
-            device.EnrollmentRevision != (enrollmentRevision ?? 1))
-            throw new DeviceReviewConflictException();
+        if (device.RegistrationStatus != RegistrationStatuses.Pending)
+            throw new DeviceReviewConflictException("This device is no longer pending review. Close this dialog and check the queue.");
+        if (device.EnrollmentRevision != (enrollmentRevision ?? 1))
+            throw new DeviceReviewConflictException($"This device moved to enrollment revision {device.EnrollmentRevision}. Close this dialog and refresh the queue before reviewing.");
     }
 
     public async Task<bool> RevokeDeviceAsync(Guid deviceId, Guid adminUserId, CancellationToken ct = default)
@@ -559,6 +965,15 @@ public class DeviceService : IDeviceService
         var device = await _deviceRepo.GetByIdAsync(deviceId, ct);
         if (device == null) return false;
         if (device.RegistrationStatus == RegistrationStatuses.Revoked) return true;
+
+        // PostgreSQL clears stations.device_id when an approved device is revoked.
+        // Preserve the operator-approved station identity in the audit record so a
+        // later approval of this same Device row can safely restore it only when
+        // that station remains unassigned and in the same branch.
+        var priorStation = _db == null ? null : await _db.Stations.AsNoTracking()
+            .Where(station => station.DeviceId == device.Id && station.BranchId == device.BranchId)
+            .Select(station => new { station.Id, station.Code, station.DisplayName })
+            .SingleOrDefaultAsync(ct);
 
         device.RegistrationStatus = RegistrationStatuses.Revoked;
         device.UpdatedAt = DateTime.UtcNow;
@@ -579,7 +994,13 @@ public class DeviceService : IDeviceService
             Action = "DEVICE_REVOKED",
             TargetType = "Device",
             TargetId = device.Id,
-            Details = JsonSerializer.Serialize(new { device.DeviceCode }),
+            Details = JsonSerializer.Serialize(new
+            {
+                device.DeviceCode,
+                PriorStationId = priorStation?.Id,
+                PriorStationCode = priorStation?.Code,
+                PriorStationDisplayName = priorStation?.DisplayName
+            }),
             OccurredAt = DateTime.UtcNow
         }, ct);
 
@@ -592,17 +1013,118 @@ public class DeviceService : IDeviceService
         }, ct);
 
         if (transaction != null) await transaction.CommitAsync(ct);
-        await NotifyEnrollmentChangedAsync(deviceId);
+        await NotifyEnrollmentChangedAsync(deviceId, device.BranchId);
         return true;
     }
 
-    private async Task NotifyEnrollmentChangedAsync(Guid deviceId)
+    private async Task RestoreRecordedStationAssociationAsync(Device device, Guid adminUserId, CancellationToken ct)
+    {
+        if (_db == null) return;
+        if (await _db.Stations.AnyAsync(station => station.DeviceId == device.Id, ct)) return;
+
+        Guid? priorStationId = null;
+        var priorRevokeDetails = await _db.AuditLogs.AsNoTracking()
+            .Where(log => log.Action == "DEVICE_REVOKED" && log.TargetType == "Device" && log.TargetId == device.Id)
+            .OrderByDescending(log => log.OccurredAt)
+            .Select(log => log.Details)
+            .FirstOrDefaultAsync(ct);
+        if (!string.IsNullOrWhiteSpace(priorRevokeDetails))
+        {
+            try
+            {
+                using var json = JsonDocument.Parse(priorRevokeDetails);
+                if (json.RootElement.TryGetProperty("PriorStationId", out var value) &&
+                    Guid.TryParse(value.GetString(), out var parsed))
+                    priorStationId = parsed;
+            }
+            catch (JsonException)
+            {
+                // Historical audit records may predate this field. They are not
+                // evidence of a station relationship and must not be guessed.
+            }
+        }
+
+        // Stage-2-created stations use the original device ID as their station
+        // ID. This is a safe legacy restoration path because it cannot target a
+        // station belonging to another physical device.
+        var station = priorStationId.HasValue
+            ? await _db.Stations.SingleOrDefaultAsync(value => value.Id == priorStationId.Value && value.BranchId == device.BranchId, ct)
+            : await _db.Stations.SingleOrDefaultAsync(value => value.Id == device.Id && value.BranchId == device.BranchId, ct);
+
+        // A station now assigned to another device is never overwritten. An
+        // administrator must use the explicit station assignment workflow.
+        if (station == null || station.DeviceId.HasValue) return;
+
+        station.DeviceId = device.Id;
+        station.IsActive = true;
+        station.UpdatedAt = DateTime.UtcNow;
+        _db.AuditLogs.Add(new AuditLog
+        {
+            UserId = adminUserId,
+            Action = "STATION_ASSIGNMENT_RESTORED_AFTER_REENROLLMENT",
+            TargetType = "Station",
+            TargetId = station.Id,
+            Details = JsonSerializer.Serialize(new { station.Code, station.DeviceId, device.EnrollmentRevision })
+        });
+        await _db.SaveChangesAsync(ct);
+    }
+
+    public async Task<DeviceReenrollmentAuthorizeResponseDto?> AuthorizeReenrollmentAsync(Guid deviceId, Guid adminUserId, CancellationToken ct = default)
+    {
+        await using var transaction = await DeviceWriteTransaction.BeginAsync(_db, deviceId.ToString(), ct);
+        var device = await _deviceRepo.GetByIdAsync(deviceId, ct);
+        if (device == null) return null;
+        if (device.RegistrationStatus is not (RegistrationStatuses.Revoked or RegistrationStatuses.Rejected))
+            throw new InvalidOperationException("Controlled re-enrollment can only be authorized for rejected or revoked devices.");
+
+        var now = DateTime.UtcNow;
+        device.RegistrationStatus = RegistrationStatuses.Pending;
+        device.EnrollmentRevision = checked(device.EnrollmentRevision + 1);
+        device.UpdatedAt = now;
+        foreach (var cred in device.Credentials.Where(c => c.CredentialStatus != CredentialStatuses.Revoked))
+        {
+            cred.CredentialStatus = CredentialStatuses.Revoked;
+            cred.RevokedAt = now;
+        }
+        DeviceNotifications.EnqueueStatus(_db, device, false, device.Status?.LastSeenAt);
+        await _deviceRepo.UpdateAsync(device, ct);
+        await _deviceRepo.SaveEnrollmentReviewAsync(new AuditLog
+        {
+            UserId = adminUserId,
+            Action = "DEVICE_REENROLLMENT_AUTHORIZED",
+            TargetType = "Device",
+            TargetId = device.Id,
+            Details = JsonSerializer.Serialize(new { device.DeviceCode, device.EnrollmentRevision }),
+            OccurredAt = now
+        }, new SecurityEvent
+        {
+            DeviceId = device.Id,
+            EventType = "DEVICE_REENROLLMENT_AUTHORIZED",
+            Outcome = "SUCCESS",
+            Details = $"Administrator {adminUserId} authorized controlled re-enrollment (revision {device.EnrollmentRevision}) for {device.DeviceCode}."
+        }, ct);
+
+        if (transaction != null) await transaction.CommitAsync(ct);
+        _connections?.Disconnect(deviceId);
+        await NotifyEnrollmentChangedAsync(deviceId, device.BranchId);
+
+        return new DeviceReenrollmentAuthorizeResponseDto
+        {
+            DeviceId = device.Id,
+            DeviceCode = device.DeviceCode,
+            RegistrationStatus = device.RegistrationStatus,
+            EnrollmentRevision = device.EnrollmentRevision,
+            Message = "Controlled re-enrollment unlocked. Device remains locked until new identity registers and receives explicit admin approval."
+        };
+    }
+
+    private async Task NotifyEnrollmentChangedAsync(Guid deviceId, Guid branchId)
     {
         if (_hub is null) return;
 
         try
         {
-            await _hub.Clients.Group("AdminDashboard").SendAsync("DeviceEnrollmentChanged", new { deviceId });
+            await AdminRealtime.SendAsync(_hub.Clients, branchId, "DeviceEnrollmentChanged", new { deviceId });
         }
         catch (Exception ex)
         {
@@ -645,8 +1167,27 @@ public class DeviceService : IDeviceService
         device.MaintenanceReason = maintenanceReason;
         device.MaintenanceUntilUtc = expiresAt;
         device.UpdatedAt = now;
+        if (!isMaintenance && _db != null)
+        {
+            var openLeases = await _db.DeviceCommands
+                .Where(c => c.DeviceId == deviceId && c.CommandType == CommandTypes.EnterMaintenance && c.CommandStatus == "SCHEDULED")
+                .ToListAsync(ct);
+            foreach (var lease in openLeases)
+            {
+                lease.CommandStatus = "SUCCEEDED";
+                lease.CompletedAt = now;
+                lease.ErrorMessage = "Maintenance mode cleared by administrator.";
+                _db.DeviceCommandLogs.Add(new DeviceCommandLog
+                {
+                    CommandId = lease.Id,
+                    EventType = "SUCCEEDED",
+                    Details = lease.ErrorMessage,
+                    EventTime = now
+                });
+            }
+        }
         var payload = new { deviceId, isMaintenance, reason = maintenanceReason, expiresAtUtc = expiresAt, timestamp = now };
-        DeviceNotifications.Enqueue(_db, "DEVICE_MAINTENANCE_CHANGED", "AdminDashboard", "DeviceMaintenanceChanged", payload);
+        DeviceNotifications.EnqueueScoped(_db, "DEVICE_MAINTENANCE_CHANGED", device.BranchId, "DeviceMaintenanceChanged", payload);
         DeviceNotifications.Enqueue(_db, "DEVICE_MAINTENANCE_CHANGED", $"device_{deviceId}", "DeviceMaintenanceChanged", payload);
         await _deviceRepo.UpdateAsync(device, ct);
 
@@ -663,11 +1204,28 @@ public class DeviceService : IDeviceService
         if (transaction != null) await transaction.CommitAsync(ct);
         return true;
     }
+
+    public async Task<MaintenanceLeaseDto> AcquireMaintenanceLeaseAsync(
+        Guid deviceId, string purpose, int durationMinutes, Guid adminUserId, CancellationToken ct = default)
+    {
+        if (_db is null)
+            throw new InvalidOperationException("Database context is unavailable for maintenance leases.");
+        var repo = new GamingCafe.Api.Repositories.CommandRepository(_db);
+        return await repo.AcquireMaintenanceLeaseAsync(deviceId, adminUserId, purpose, durationMinutes, ct);
+    }
+
+    public async Task<bool> ReleaseMaintenanceLeaseAsync(
+        Guid deviceId, Guid? leaseId, Guid adminUserId, CancellationToken ct = default)
+    {
+        if (_db is null) return false;
+        var repo = new GamingCafe.Api.Repositories.CommandRepository(_db);
+        return await repo.ReleaseMaintenanceLeaseAsync(deviceId, leaseId, adminUserId, ct);
+    }
 }
 
 public interface IDeviceCommandService
 {
-    Task<DeviceCommand?> DispatchCommandAsync(Guid deviceId, Guid requestedBy, string commandType, string? reason, int expirySeconds = 300, CancellationToken ct = default);
+    Task<DeviceCommand?> DispatchCommandAsync(Guid deviceId, Guid requestedBy, string commandType, string? reason, int expirySeconds = 300, CancellationToken ct = default, string? payloadJson = null);
     Task<bool> AcknowledgeCommandAsync(CommandAckDto ack, CancellationToken ct = default);
     Task<List<DeviceCommand>> GetCommandsForDeviceAsync(Guid deviceId, int limit = 50, CancellationToken ct = default);
 }
@@ -708,23 +1266,69 @@ public class DeviceCommandService : IDeviceCommandService
         WakeSender = wakeOnLan is null ? SendWakeAsync : SendWakeThroughSenderAsync;
     }
 
+    private static string? ExtractJsonText(JsonDocument? doc, params string[] propertyNames)
+    {
+        if (doc == null || doc.RootElement.ValueKind != JsonValueKind.Object) return null;
+        foreach (var propName in propertyNames)
+        {
+            foreach (var prop in doc.RootElement.EnumerateObject())
+            {
+                if (!prop.Name.Equals(propName, StringComparison.OrdinalIgnoreCase)) continue;
+                var val = prop.Value.ValueKind == JsonValueKind.String ? prop.Value.GetString() : prop.Value.ToString();
+                if (!string.IsNullOrWhiteSpace(val)) return val.Trim();
+            }
+        }
+        return null;
+    }
+
     public async Task<DeviceCommand?> DispatchCommandAsync(
-        Guid deviceId, Guid requestedBy, string commandType, string? reason, int expirySeconds = 300, CancellationToken ct = default)
+        Guid deviceId, Guid requestedBy, string commandType, string? reason, int expirySeconds = 300, CancellationToken ct = default, string? payloadJson = null)
     {
         if (requestedBy == Guid.Empty)
             throw new ArgumentException("A valid authenticated administrator is required.");
         if (expirySeconds is < 1 or > 3600)
             throw new ArgumentException("Command expiry must be between 1 and 3600 seconds.");
-        if (string.IsNullOrWhiteSpace(commandType) || !CommandTypes.AllowedCommands.Contains(commandType.ToUpperInvariant()))
+        var normalizedCommand = CommandTypes.Normalize(commandType);
+        if (string.IsNullOrWhiteSpace(normalizedCommand) || !CommandTypes.AllowedCommands.Contains(normalizedCommand))
             throw new ArgumentException($"Command '{commandType}' is not in the allowed command allowlist.");
+        if (payloadJson is { Length: > 4_000 }) throw new ArgumentException("Command payload is too large.");
+        JsonDocument? parsedPayload = null;
+        if (payloadJson is not null)
+        {
+            try { parsedPayload = JsonDocument.Parse(payloadJson); }
+            catch (JsonException) { throw new ArgumentException("Command payload must be valid JSON."); }
+        }
+        using (parsedPayload)
+        {
+            if (normalizedCommand == CommandTypes.PlayerMessage)
+            {
+                var msg = ExtractJsonText(parsedPayload, "message", "text", "messageText") ?? reason?.Trim();
+                if (string.IsNullOrWhiteSpace(msg) || msg.Length > 500)
+                    throw new ArgumentException("PLAYER_MESSAGE requires a non-empty message up to 500 characters.");
+                payloadJson ??= JsonSerializer.Serialize(new { message = msg });
+            }
+            else if (normalizedCommand == CommandTypes.CloseApprovedApplication)
+            {
+                var target = ExtractJsonText(parsedPayload, "executablePath", "processName", "title", "gameId") ?? reason?.Trim();
+                if (string.IsNullOrWhiteSpace(target) || target.Length > 500)
+                    throw new ArgumentException("CLOSE_APPROVED_APPLICATION requires a target application or game identifier.");
+            }
+        }
+        commandType = normalizedCommand;
 
         var device = await _deviceRepo.GetByIdAsync(deviceId, ct);
         if (device == null || device.RegistrationStatus != RegistrationStatuses.Approved)
             throw new InvalidOperationException("Commands can only be dispatched to approved devices.");
 
-        var disruptivePower = commandType.ToUpperInvariant() is "SHUTDOWN" or "RESTART" or "SLEEP" or "HIBERNATE";
+        var disruptivePower = commandType is "SHUTDOWN" or "RESTART" or "SLEEP" or "HIBERNATE";
         if (disruptivePower && _sessions == null)
             throw new InvalidOperationException("Session state is unavailable; power commands are disabled.");
+        if (commandType is CommandTypes.EnterMaintenance or CommandTypes.UpdateClient && _sessions != null)
+        {
+            var blockingSession = await _sessions.GetActiveSessionForDeviceAsync(deviceId, ct);
+            if (blockingSession != null)
+                throw new InvalidOperationException($"Command '{commandType}' cannot be dispatched while a gaming session ({blockingSession.SessionStatus}) is active or reserved.");
+        }
 
         var wake = string.Equals(commandType, CommandTypes.Wake, StringComparison.OrdinalIgnoreCase);
         var connectionId = _connections?.Find(deviceId);
@@ -743,6 +1347,7 @@ public class DeviceCommandService : IDeviceCommandService
             // until a later device observation/reconnection can be evaluated.
             CommandStatus = wake && error is not null ? "FAILED" : offline ? "PENDING" : "DISPATCHED",
             Reason = reason,
+            PayloadJson = payloadJson,
             RequestedAt = now,
             ExpiresAt = now.AddSeconds(expirySeconds),
             DispatchedAt = dispatched ? now : null,
@@ -784,6 +1389,7 @@ public class DeviceCommandService : IDeviceCommandService
                 DeviceId = command.DeviceId,
                 CommandType = command.CommandType,
                 Reason = command.Reason,
+                PayloadJson = command.PayloadJson,
                 ExpiresAtUtc = command.ExpiresAt
             }, ct);
         }
@@ -901,10 +1507,19 @@ public class DeviceCommandService : IDeviceCommandService
         if (!CanAdvanceOrdinaryCommand(command, status, hasReceipt)) return false;
 
         var now = DateTime.UtcNow;
+        if (status != "EXPIRED" && ack.ExecutedAtUtc > command.ExpiresAt)
+            return false;
         command.CommandStatus = status;
-        command.CompletedAt = status == "ACKNOWLEDGED" ? null : now;
-        command.ErrorMessage = ack.ErrorMessage is { Length: > 1000 } ? ack.ErrorMessage[..1000] : ack.ErrorMessage;
-        command.ResultPayload = ack.ResultPayload;
+        if (status == "ACKNOWLEDGED")
+        {
+            command.CompletedAt = null;
+        }
+        else
+        {
+            command.CompletedAt = now;
+            command.ErrorMessage = ack.ErrorMessage is { Length: > 1000 } ? ack.ErrorMessage[..1000] : ack.ErrorMessage;
+            command.ResultPayload = ack.ResultPayload;
+        }
 
         var applied = await _commandRepo.CompleteCommandAsync(command, new DeviceCommandLog
         {
@@ -916,9 +1531,32 @@ public class DeviceCommandService : IDeviceCommandService
         if (!applied)
             return command.CommandStatus == status && command.DispatchedAt.HasValue;
 
+        if (_db != null && status == "SUCCEEDED")
+        {
+            if (command.CommandType == CommandTypes.GetStatus)
+            {
+                await ClearStalePowerAfterGetStatusAsync(_db, command, now, ct);
+                await _db.SaveChangesAsync(ct);
+            }
+            else if (command.CommandType is CommandTypes.EnterMaintenance or CommandTypes.ExitMaintenance)
+            {
+                var dev = await _deviceRepo.GetByIdAsync(command.DeviceId, ct);
+                if (dev != null)
+                {
+                    var entering = command.CommandType == CommandTypes.EnterMaintenance;
+                    dev.IsMaintenance = entering;
+                    dev.MaintenanceReason = entering ? (command.Reason ?? "Remote maintenance") : null;
+                    dev.MaintenanceUntilUtc = null;
+                    if (!entering) dev.DesiredKioskState = "LOCKED";
+                    dev.UpdatedAt = now;
+                    await _deviceRepo.UpdateAsync(dev, ct);
+                }
+            }
+        }
+
         if (_hubContext is not null)
-            await _hubContext.Clients.Group("AdminDashboard")
-                .SendAsync("CommandAcknowledged", new { ack.CommandId, ack.DeviceId }, ct);
+            await AdminRealtime.SendForDeviceAsync(_hubContext.Clients, _deviceRepo, ack.DeviceId,
+                "CommandAcknowledged", new { ack.CommandId, ack.DeviceId }, ct);
         return true;
     }
 
@@ -949,19 +1587,58 @@ public class DeviceCommandService : IDeviceCommandService
             if (!CanAdvanceOrdinaryCommand(command, status, hasReceipt)) return false;
 
             command.CommandStatus = status;
-            command.CompletedAt = status == "ACKNOWLEDGED" ? null : now;
-            command.ErrorMessage = ack.ErrorMessage is { Length: > 1000 } ? ack.ErrorMessage[..1000] : ack.ErrorMessage;
-            command.ResultPayload = ack.ResultPayload;
+            if (status == "ACKNOWLEDGED")
+            {
+                command.CompletedAt = null;
+            }
+            else
+            {
+                command.CompletedAt = now;
+                command.ErrorMessage = ack.ErrorMessage is { Length: > 1000 } ? ack.ErrorMessage[..1000] : ack.ErrorMessage;
+                command.ResultPayload = ack.ResultPayload;
+            }
             _db.DeviceCommandLogs.Add(new DeviceCommandLog
             {
                 CommandId = command.Id, EventType = status,
-                Details = status == "ACKNOWLEDGED" ? DeviceCommandLog.AgentReceipt : command.ErrorMessage ?? "Command acknowledged by agent", EventTime = now
+                Details = status == "ACKNOWLEDGED" ? DeviceCommandLog.AgentReceipt : (command.ErrorMessage ?? "Command acknowledged by agent"), EventTime = now
             });
+
+            var cmdDevice = await _db.Devices.Include(d => d.Status).FirstOrDefaultAsync(d => d.Id == command.DeviceId, ct);
+            if (cmdDevice != null && normalizedObserved != null &&
+                DeviceState.TryApplyObservedKioskState(cmdDevice, normalizedObserved, ack.ObservationEpoch, ack.ObservedAtUtc, now, out var kioskChanged) &&
+                kioskChanged)
+            {
+                DeviceNotifications.EnqueueScoped(_db, "KIOSK_STATE_UPDATED", cmdDevice.BranchId, "KioskStateUpdated", new
+                {
+                    deviceId = cmdDevice.Id,
+                    observedKioskState = cmdDevice.ObservedKioskState,
+                    desiredKioskState = cmdDevice.DesiredKioskState,
+                    timestamp = cmdDevice.KioskStateUpdatedAtUtc
+                });
+            }
+
+            if (cmdDevice != null && status == "SUCCEEDED" &&
+                command.CommandType is CommandTypes.EnterMaintenance or CommandTypes.ExitMaintenance)
+            {
+                var entering = command.CommandType == CommandTypes.EnterMaintenance;
+                cmdDevice.IsMaintenance = entering;
+                cmdDevice.MaintenanceReason = entering ? (command.Reason ?? "Remote maintenance") : null;
+                cmdDevice.MaintenanceUntilUtc = null;
+                if (!entering) cmdDevice.DesiredKioskState = "LOCKED";
+                cmdDevice.UpdatedAt = now;
+                var maintPayload = new { deviceId = cmdDevice.Id, isMaintenance = entering, reason = cmdDevice.MaintenanceReason, timestamp = now };
+                DeviceNotifications.EnqueueScoped(_db, "DEVICE_MAINTENANCE_CHANGED", cmdDevice.BranchId, "DeviceMaintenanceChanged", maintPayload);
+                DeviceNotifications.Enqueue(_db, "DEVICE_MAINTENANCE_CHANGED", $"device_{cmdDevice.Id}", "DeviceMaintenanceChanged", maintPayload);
+            }
+
+            if (status == "SUCCEEDED" && command.CommandType == CommandTypes.GetStatus)
+                await ClearStalePowerAfterGetStatusAsync(_db, command, now, ct);
+
             await _db.SaveChangesAsync(ct);
             if (transaction != null) await transaction.CommitAsync(ct);
             if (_hubContext is not null)
-                await _hubContext.Clients.Group("AdminDashboard")
-                    .SendAsync("CommandAcknowledged", new { ack.CommandId, ack.DeviceId }, ct);
+                await AdminRealtime.SendForDeviceAsync(_hubContext.Clients, _deviceRepo, ack.DeviceId,
+                    "CommandAcknowledged", new { ack.CommandId, ack.DeviceId }, ct);
             return true;
         }
 
@@ -1000,9 +1677,23 @@ public class DeviceCommandService : IDeviceCommandService
             shouldNotifyCommand = true;
             result = true;
         }
-        else if (command.CommandStatus != "DISPATCHED")
+        else if (command.CommandStatus is not ("DISPATCHED" or "ACKNOWLEDGED"))
         {
             return false;
+        }
+        else if (status == "ACKNOWLEDGED")
+        {
+            if (command.CommandStatus == "ACKNOWLEDGED" && command.DispatchedAt.HasValue)
+                return true;
+            command.CommandStatus = "ACKNOWLEDGED";
+            command.CompletedAt = null;
+            _db.DeviceCommandLogs.Add(new DeviceCommandLog
+            {
+                CommandId = command.Id, EventType = "ACKNOWLEDGED",
+                Details = DeviceCommandLog.AgentReceipt, EventTime = now
+            });
+            shouldNotifyCommand = true;
+            result = true;
         }
         else if (status == "SUCCEEDED" &&
                  (command.ExpiresAt <= now || device.RegistrationStatus != RegistrationStatuses.Approved ||
@@ -1048,7 +1739,7 @@ public class DeviceCommandService : IDeviceCommandService
                     desiredKioskState = device.DesiredKioskState,
                     timestamp = device.KioskStateUpdatedAtUtc
                 };
-                DeviceNotifications.Enqueue(_db, "KIOSK_STATE_UPDATED", "AdminDashboard", "KioskStateUpdated", kioskChangedPayload);
+                DeviceNotifications.EnqueueScoped(_db, "KIOSK_STATE_UPDATED", device.BranchId, "KioskStateUpdated", kioskChangedPayload);
             }
             shouldNotifyCommand = true;
             result = true;
@@ -1080,7 +1771,7 @@ public class DeviceCommandService : IDeviceCommandService
                     desiredKioskState = device.DesiredKioskState,
                     timestamp = device.KioskStateUpdatedAtUtc
                 };
-                DeviceNotifications.Enqueue(_db, "KIOSK_STATE_UPDATED", "AdminDashboard", "KioskStateUpdated", kioskChangedPayload);
+                DeviceNotifications.EnqueueScoped(_db, "KIOSK_STATE_UPDATED", device.BranchId, "KioskStateUpdated", kioskChangedPayload);
             }
 
             shouldNotifyCommand = true;
@@ -1088,14 +1779,39 @@ public class DeviceCommandService : IDeviceCommandService
         }
 
         if (shouldNotifyCommand && transaction is null)
-            DeviceNotifications.Enqueue(_db, "SESSION_COMPLETION_LOCK_OUTCOME", "AdminDashboard", "CommandAcknowledged",
+            DeviceNotifications.EnqueueScoped(_db, "SESSION_COMPLETION_LOCK_OUTCOME", device.BranchId, "CommandAcknowledged",
                 new { commandId = ack.CommandId, deviceId = ack.DeviceId });
         await _db.SaveChangesAsync(ct);
         if (transaction != null) await transaction.CommitAsync(ct);
-        if (shouldNotifyCommand && transaction is not null && _hubContext is not null)
-            await _hubContext.Clients.Group("AdminDashboard")
-                .SendAsync("CommandAcknowledged", new { ack.CommandId, ack.DeviceId }, ct);
+        if (shouldNotifyCommand && _hubContext is not null)
+            await AdminRealtime.SendAsync(_hubContext.Clients, device.BranchId,
+                "CommandAcknowledged", new { ack.CommandId, ack.DeviceId }, ct);
         return result;
+    }
+
+    private static async Task ClearStalePowerAfterGetStatusAsync(
+        GamingCafeDbContext db, DeviceCommand getStatusCommand, DateTime now, CancellationToken ct)
+    {
+        var stalePower = await db.DeviceCommands.Where(other => other.DeviceId == getStatusCommand.DeviceId &&
+            other.Id != getStatusCommand.Id &&
+            (other.CommandType == "SHUTDOWN" || other.CommandType == "RESTART" || other.CommandType == "SLEEP" || other.CommandType == "HIBERNATE") &&
+            (other.CommandStatus == "SCHEDULED" || other.CommandStatus == "UNKNOWN") &&
+            other.ExpiresAt > now &&
+            other.RequestedAt <= getStatusCommand.RequestedAt)
+            .ToListAsync(ct);
+        foreach (var power in stalePower)
+        {
+            power.CommandStatus = "CANCELLED";
+            power.CompletedAt = now;
+            power.ErrorMessage = "Cleared after live agent status check confirmed station online.";
+            db.DeviceCommandLogs.Add(new DeviceCommandLog
+            {
+                CommandId = power.Id,
+                EventType = "CANCELLED",
+                Details = power.ErrorMessage,
+                EventTime = now
+            });
+        }
     }
 
     private static bool IsAgentReceipt(DeviceCommandLog log) =>
@@ -1225,7 +1941,7 @@ public class SecurityEventDto
 
 public interface IDashboardService
 {
-    Task<DashboardSummaryDto> GetDashboardSummaryAsync(CancellationToken ct = default);
+    Task<DashboardSummaryDto> GetDashboardSummaryAsync(CancellationToken ct = default, Guid? branchId = null);
 }
 
 internal static class DevicePresence
@@ -1260,9 +1976,10 @@ public class DashboardService : IDashboardService
         _sessionRepo = sessionRepo;
     }
 
-    public async Task<DashboardSummaryDto> GetDashboardSummaryAsync(CancellationToken ct = default)
+    public async Task<DashboardSummaryDto> GetDashboardSummaryAsync(CancellationToken ct = default, Guid? branchId = null)
     {
         var devices = await _deviceRepo.GetAllAsync(null, ct);
+        if (branchId.HasValue) devices = devices.Where(d => d.BranchId == branchId.Value).ToList();
 
         var timeoutSetting = await _settingsRepo.GetSettingValueAsync(DeviceConnectivity.SettingKey, ct);
         var cutoff = DeviceConnectivity.Cutoff(DateTime.UtcNow, timeoutSetting);
@@ -1286,7 +2003,7 @@ public class DashboardService : IDashboardService
             };
         }).ToList();
 
-        var recentEvents = await _logRepo.GetSecurityEventsAsync(10, ct);
+        var recentEvents = await _logRepo.GetSecurityEventsAsync(10, ct, branchId);
         var activeSessions = await _sessionRepo.GetActiveSessionsAsync(ct);
 
         return new DashboardSummaryDto
@@ -1295,7 +2012,7 @@ public class DashboardService : IDashboardService
             OnlineDevices = deviceSummaries.Count(d => d.IsOnline),
             OfflineDevices = deviceSummaries.Count(d => !d.IsOnline && d.RegistrationStatus == RegistrationStatuses.Approved),
             PendingApprovals = devices.Count(d => d.RegistrationStatus == RegistrationStatuses.Pending),
-            ActiveSessions = activeSessions.Count,
+            ActiveSessions = activeSessions.Count(s => !branchId.HasValue || s.BranchId == branchId.Value),
             Devices = deviceSummaries,
             RecentSecurityEvents = recentEvents.Select(e => new SecurityEventDto
             {
@@ -1385,6 +2102,8 @@ public class PricingEngine : IPricingEngine
             throw new ArgumentException("A pricing type (HOURLY or PACKAGE) is required.", nameof(pricingType));
         if (durationMinutes <= 0)
             throw new ArgumentException("Duration must be greater than zero.", nameof(durationMinutes));
+        if (durationMinutes > PricingLimits.MaxSessionDurationMinutes)
+            throw new ArgumentException($"Duration cannot exceed {PricingLimits.MaxSessionDurationMinutes} minutes. Use an approved extension for longer play.", nameof(durationMinutes));
         ValidateMoneyInput(discountAmount, "Discount", nameof(discountAmount));
 
         var tax = await _taxConfig.GetRequiredAsync(ct);
@@ -1649,9 +2368,11 @@ public class GamingSessionService : IGamingSessionService
             : null;
         if (request.CustomerId.HasValue && customer?.IsActive != true)
             throw new InvalidOperationException("Select an active customer profile.");
+        if (customer != null && customer.BranchId != device.BranchId)
+            throw new InvalidOperationException("Customer and gaming station must belong to the same branch.");
 
         var paymentMethod = request.PaymentMethod.ToUpperInvariant();
-        if (paymentMethod is not ("CASH" or "UPI" or "CARD" or "WALLET" or "SPLIT"))
+        if (paymentMethod is not ("CASH" or "UPI" or "CARD" or "SPLIT"))
             throw new ArgumentException("Select a supported payment method.");
 
         var nowUtc = DateTime.UtcNow;
@@ -1707,6 +2428,7 @@ public class GamingSessionService : IGamingSessionService
         var session = new GamingSession
         {
             Id = Guid.NewGuid(),
+            BranchId = device.BranchId,
             DeviceId = deviceId,
             StationId = request.StationId,
             CustomerId = request.CustomerId,
@@ -2404,7 +3126,8 @@ public class GamingSessionService : IGamingSessionService
             try
             {
                 await _hubContext.Clients.Group($"device_{req.DeviceId}").SendAsync("ExtensionReviewed", notification, ct);
-                await _hubContext.Clients.Group("AdminDashboard").SendAsync("ExtensionReviewed", notification, ct);
+                await AdminRealtime.SendForDeviceAsync(_hubContext.Clients, _deviceRepo, req.DeviceId,
+                    "ExtensionReviewed", notification, ct);
             }
             catch (Exception ex) { _logger?.LogWarning(ex, "Extension review {RequestId} was committed but notification delivery failed.", req.Id); }
         }
@@ -2701,6 +3424,7 @@ public class GamingSessionService : IGamingSessionService
         return new GamingSessionDto
         {
             Id = s.Id,
+            BranchId = s.BranchId,
             DeviceId = s.DeviceId,
             CustomerId = s.CustomerId,
             DeviceCode = deviceCode,

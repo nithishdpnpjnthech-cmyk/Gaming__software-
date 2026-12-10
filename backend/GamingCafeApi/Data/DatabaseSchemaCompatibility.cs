@@ -35,10 +35,12 @@ public sealed class DatabaseSchemaCompatibility(GamingCafeDbContext db, IHostEnv
                         ('offer_applications'),('pos_categories'),('pos_products'),('pos_orders'),('pos_order_items'),
                         ('pos_stock_movements'),('station_bookings'),('games'),('game_devices'),('tournaments'),
                         ('tournament_participants'),('session_transfers'),('player_messages'),
-                        ('user_notifications'),('customer_wallets'),('wallet_transactions')) AS tables(name)
+                        ('user_notifications'),('customer_wallets'),('wallet_transactions'),
+                        ('staff_refresh_tokens')) AS tables(name)
                       WHERE to_regclass(format('%I.%I', current_schema(), name)) IS NULL
                       UNION ALL
                       SELECT 'column', expected.table_name || '.' || expected.column_name FROM (VALUES
+                        ('users','branch_id'),('users','token_version'),
                         ('devices','branch_id'),('devices','enrollment_revision'),('devices','maintenance_until_utc'),
                         ('devices','is_maintenance'),('devices','maintenance_reason'),('devices','desired_kiosk_state'),
                         ('devices','observed_kiosk_state'),('devices','kiosk_state_updated_at_utc'),
@@ -46,7 +48,11 @@ public sealed class DatabaseSchemaCompatibility(GamingCafeDbContext db, IHostEnv
                         ('notification_outbox','status'),('notification_outbox','next_attempt_at_utc'),
                         ('pc_layouts','revision'),('device_telemetry','payload'),
                         ('gaming_sessions','station_id'),('gaming_sessions','branch_id'),('customers','branch_id'),
-                        ('session_rates','branch_id'),('session_packages','branch_id'),('session_invoices','tax_percentage_snapshot')
+                        ('session_rates','branch_id'),('session_packages','branch_id'),('session_invoices','tax_percentage_snapshot'),
+                        ('cash_drawer_shifts','branch_id'),('expenses','branch_id'),
+                        ('pos_products','branch_id'),('pos_orders','branch_id'),('station_bookings','branch_id')
+                        ,('game_devices','executable_path'),('game_devices','working_directory'),('game_devices','launch_arguments_json'),
+                        ('device_commands','payload_json')
                       ) AS expected(table_name,column_name)
                       WHERE NOT EXISTS (SELECT 1 FROM information_schema.columns c WHERE c.table_schema=current_schema()
                         AND c.table_name=expected.table_name AND c.column_name=expected.column_name)

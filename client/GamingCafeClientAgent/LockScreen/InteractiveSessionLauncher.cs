@@ -12,6 +12,7 @@ public interface IInteractiveSessionLauncher
     bool EnsureCompanionRunning();
     bool IsCompanionRunningInSession(uint sessionId);
     bool StopUnresponsiveCompanion(int processId);
+    int? GetTrustedCompanionProcessId() => null;
 }
 
 /// <summary>
@@ -36,6 +37,8 @@ public class InteractiveSessionLauncher : IInteractiveSessionLauncher
         if (sessionId == 0 || sessionId == 0xFFFFFFFF)
             return false;
 
+        var expectedPath = ResolveCompanionExecutablePath();
+        if (string.IsNullOrWhiteSpace(expectedPath)) return false;
         try
         {
             var procs = Process.GetProcessesByName(CompanionProcessName);
@@ -43,7 +46,8 @@ public class InteractiveSessionLauncher : IInteractiveSessionLauncher
             {
                 try
                 {
-                    if (!p.HasExited && (uint)p.SessionId == sessionId)
+                    if (!p.HasExited && (uint)p.SessionId == sessionId &&
+                        string.Equals(p.MainModule?.FileName, expectedPath, StringComparison.OrdinalIgnoreCase))
                         return true;
                 }
                 catch { }
@@ -67,11 +71,6 @@ public class InteractiveSessionLauncher : IInteractiveSessionLauncher
             return false;
         }
 
-        if (IsCompanionRunningInSession(activeSessionId))
-        {
-            return true;
-        }
-
         string? exePath = ResolveCompanionExecutablePath();
         if (string.IsNullOrEmpty(exePath) || !File.Exists(exePath))
         {
@@ -79,7 +78,33 @@ public class InteractiveSessionLauncher : IInteractiveSessionLauncher
             return false;
         }
 
+        if (IsCompanionRunningInSession(activeSessionId))
+            return true;
+
         return LaunchInSession(activeSessionId, exePath);
+    }
+
+    public int? GetTrustedCompanionProcessId()
+    {
+        var activeSessionId = WTSGetActiveConsoleSessionId();
+        var expectedPath = ResolveCompanionExecutablePath();
+        if (activeSessionId is 0 or uint.MaxValue || string.IsNullOrWhiteSpace(expectedPath)) return null;
+        try
+        {
+            foreach (var process in Process.GetProcessesByName(CompanionProcessName))
+            {
+                try
+                {
+                    if (!process.HasExited && (uint)process.SessionId == activeSessionId &&
+                        string.Equals(process.MainModule?.FileName, expectedPath, StringComparison.OrdinalIgnoreCase))
+                        return process.Id;
+                }
+                catch { }
+                finally { process.Dispose(); }
+            }
+        }
+        catch { }
+        return null;
     }
 
     public bool StopUnresponsiveCompanion(int processId)
@@ -129,12 +154,15 @@ public class InteractiveSessionLauncher : IInteractiveSessionLauncher
             if (!WTSQueryUserToken(sessionId, out userToken))
             {
                 int err = Marshal.GetLastWin32Error();
-                _logger.LogDebug("WTSQueryUserToken failed for session {SessionId} (Win32={Err}). User may not be logged in yet.", sessionId, err);
+                if (err != 1008) // ERROR_NO_TOKEN is expected while no interactive user is signed into the console session.
+                    _logger.LogWarning("WTSQueryUserToken failed for session {SessionId} (Win32={Err}).", sessionId, err);
+                else
+                    _logger.LogDebug("No logged-in interactive user token in console session {SessionId} yet.", sessionId);
                 return false;
             }
 
             var sa = new SECURITY_ATTRIBUTES { nLength = Marshal.SizeOf<SECURITY_ATTRIBUTES>() };
-            if (!DuplicateTokenEx(userToken, MAXIMUM_ALLOWED, ref sa, SECURITY_IMPERSONATION_LEVEL.SecurityIdentification, TOKEN_TYPE.TokenPrimary, out duplicatedToken))
+            if (!DuplicateTokenEx(userToken, MAXIMUM_ALLOWED, ref sa, SECURITY_IMPERSONATION_LEVEL.SecurityImpersonation, TOKEN_TYPE.TokenPrimary, out duplicatedToken))
             {
                 _logger.LogWarning("DuplicateTokenEx failed (Win32={Err}).", Marshal.GetLastWin32Error());
                 return false;
@@ -149,7 +177,9 @@ public class InteractiveSessionLauncher : IInteractiveSessionLauncher
             var si = new STARTUPINFO
             {
                 cb = Marshal.SizeOf<STARTUPINFO>(),
-                lpDesktop = "winsta0\\default"
+                lpDesktop = "winsta0\\default",
+                dwFlags = 0x00000001, // STARTF_USESHOWWINDOW
+                wShowWindow = 5       // SW_SHOW
             };
 
             string? workingDir = Path.GetDirectoryName(exePath);

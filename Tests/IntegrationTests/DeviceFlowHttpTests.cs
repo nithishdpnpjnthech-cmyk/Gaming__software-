@@ -75,7 +75,10 @@ public sealed class DeviceFlowHttpTests(WebApplicationFactory<Program> factory)
         using var detail = await GetAsync(client, $"/api/devices/{id}");
         Assert.Equal(admin.Id, detail.RootElement.GetProperty("approvedBy").GetGuid());
         Assert.NotEqual(default, detail.RootElement.GetProperty("approvedAt").GetDateTime());
-        using var audit = await GetAsync(client, "/api/devices/logs/audit");
+        using var forbiddenAudit = await client.GetAsync("/api/devices/logs/audit");
+        Assert.Equal(HttpStatusCode.Forbidden, forbiddenAudit.StatusCode);
+        using var ownerClient = Client(UserToken(admin, "SUPER_ADMIN"));
+        using var audit = await GetAsync(ownerClient, "/api/devices/logs/audit");
         var entry = Assert.Single(audit.RootElement.EnumerateArray(), row =>
             row.GetProperty("targetId").ValueKind == JsonValueKind.String &&
             row.GetProperty("targetId").GetGuid() == id);
@@ -624,7 +627,7 @@ public sealed class DeviceFlowHttpTests(WebApplicationFactory<Program> factory)
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task CommandDeadline_ExpiresWithoutAcceptingLateSuccess(bool received)
+    public async Task CommandDeadline_MarksDispatchedOutcomeUnknownAndRejectsLateSuccess(bool received)
     {
         var (id, admin) = await SeedAsync(RegistrationStatuses.Approved);
         var command = new DeviceCommand
@@ -657,7 +660,12 @@ public sealed class DeviceFlowHttpTests(WebApplicationFactory<Program> factory)
         {
             using var history = await browser.GetFromJsonAsync<JsonDocument>($"/api/devices/commands/{id}", deadline.Token);
             var row = Assert.Single(history!.RootElement.EnumerateArray());
-            if (row.GetProperty("commandStatus").GetString() == "UNKNOWN") break;
+            if (row.GetProperty("commandStatus").GetString() == "UNKNOWN")
+            {
+                Assert.Contains("outcome was not confirmed", row.GetProperty("errorMessage").GetString());
+                Assert.NotEqual(default, row.GetProperty("completedAt").GetDateTime());
+                break;
+            }
             await Task.Delay(100, deadline.Token);
         }
     }
@@ -834,6 +842,17 @@ public sealed class DeviceFlowHttpTests(WebApplicationFactory<Program> factory)
             await WaitForJournalDispositionAsync(commandId);
             if (scenario == 0)
             {
+                // The server saves the outcome before the agent persists its acknowledgement.
+                // Wait for that second write before checking whether replay changed the journal.
+                var ackDeadline = DateTime.UtcNow.AddSeconds(5);
+                var pending = true;
+                while (pending && DateTime.UtcNow < ackDeadline)
+                {
+                    try { pending = (await new CommandJournal(directory.FullName).GetPendingAcknowledgementsAsync(id)).Any(x => x.CommandId == commandId); }
+                    catch (IOException) { }
+                    if (pending) await Task.Delay(25);
+                }
+                Assert.False(pending, "Agent did not persist the command acknowledgement.");
                 var protectedJournal = await File.ReadAllBytesAsync(Path.Combine(directory.FullName, "command-journal.bin"));
                 var barrier = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                 hardware.Setup(x => x.CollectTelemetry(id, It.IsAny<string>())).Callback(() => barrier.TrySetResult())
@@ -1251,6 +1270,256 @@ public sealed class DeviceFlowHttpTests(WebApplicationFactory<Program> factory)
         finally { journalDir.Delete(true); }
     }
 
+    [Fact]
+    public async Task RevokedDevice_AuthorizedReenrollment_RestoresCustomStationAssociation_AndReauthenticates()
+    {
+        using var rsaOld = System.Security.Cryptography.RSA.Create(2048);
+        var reqOld = new System.Security.Cryptography.X509Certificates.CertificateRequest(
+            "CN=GamingCafe-Device-PC02-REC", rsaOld,
+            System.Security.Cryptography.HashAlgorithmName.SHA256,
+            System.Security.Cryptography.RSASignaturePadding.Pkcs1);
+        using var certOld = reqOld.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddYears(2));
+        var oldThumb = certOld.GetCertHashString(System.Security.Cryptography.HashAlgorithmName.SHA256);
+
+        var code = "PC-02-" + Guid.NewGuid().ToString("N")[..8].ToUpperInvariant();
+        Guid deviceId;
+        User admin;
+        using (var anon = factory.CreateClient())
+        {
+            var reg = await RegisterAsync(anon, new DeviceRegistrationRequestDto
+            {
+                DeviceCode = code,
+                DisplayName = "PC-02",
+                Hostname = "PC-02-HOST",
+                CertificateThumbprint = oldThumb,
+                CertificateSerialNumber = certOld.SerialNumber,
+                CertificateSubject = certOld.Subject,
+                PublicKeyPem = rsaOld.ExportSubjectPublicKeyInfoPem()
+            });
+            deviceId = reg.BackendDeviceId;
+        }
+
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+            admin = new User
+            {
+                Id = Guid.NewGuid(),
+                Username = "adm-" + Guid.NewGuid().ToString("N")[..8],
+                PasswordHash = "unused-in-token-test",
+                IsActive = true
+            };
+            db.Users.Add(admin);
+            await db.SaveChangesAsync();
+        }
+
+        using var adminClient = Client(UserToken(admin));
+        Assert.Equal(HttpStatusCode.OK, (await adminClient.PostAsync($"/api/devices/approvals/{deviceId}/approve?enrollmentRevision=1", null)).StatusCode);
+
+        // Replace the auto-provisioned station with an operator-created station. Its
+        // ID deliberately differs from the device ID, which is the shape that
+        // previously lost its assignment after revoke and re-enrollment.
+        var customStationId = Guid.NewGuid();
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+            var autoStation = await db.Stations.SingleAsync(s => s.Id == deviceId);
+            autoStation.DeviceId = null;
+            await db.SaveChangesAsync();
+
+            db.Stations.Add(new Station
+            {
+                Id = customStationId,
+                BranchId = autoStation.BranchId,
+                Code = "PC02-CUSTOM-" + Guid.NewGuid().ToString("N")[..6].ToUpperInvariant(),
+                DisplayName = "PC-02 Custom Station",
+                StationType = "PC_HIGH_END",
+                NeedsTypeReview = false,
+                IsActive = true,
+                DeviceId = deviceId,
+                CreatedAt = DateTime.UtcNow,
+                UpdatedAt = DateTime.UtcNow
+            });
+            await db.SaveChangesAsync();
+        }
+
+        Assert.Equal(HttpStatusCode.OK, (await adminClient.PostAsync($"/api/devices/approvals/{deviceId}/revoke", null)).StatusCode);
+
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+            Assert.Null((await db.Stations.SingleAsync(s => s.Id == customStationId)).DeviceId);
+        }
+
+        // Old key cannot challenge/login or re-register while REVOKED
+        using (var anon = factory.CreateClient())
+        {
+            using var revokedChal = await anon.PostAsJsonAsync("/api/auth/device/challenge", new DeviceAuthChallengeRequestDto
+            {
+                DeviceId = deviceId,
+                DeviceCode = code,
+                CertificateThumbprint = oldThumb
+            });
+            Assert.Equal(HttpStatusCode.Unauthorized, revokedChal.StatusCode);
+
+            using var blockedReg = await anon.PostAsJsonAsync("/api/devices/register", new DeviceRegistrationRequestDto
+            {
+                DeviceCode = code,
+                DisplayName = "PC-02",
+                CertificateThumbprint = oldThumb,
+                CertificateSubject = certOld.Subject
+            });
+            Assert.Equal(HttpStatusCode.Conflict, blockedReg.StatusCode);
+        }
+
+        // 1. Admin authorizes controlled re-enrollment
+        using var unlockRes = await adminClient.PostAsync($"/api/devices/approvals/{deviceId}/authorize-reenroll", null);
+        Assert.Equal(HttpStatusCode.OK, unlockRes.StatusCode);
+        var unlockDto = await unlockRes.Content.ReadFromJsonAsync<DeviceReenrollmentAuthorizeResponseDto>();
+        Assert.Equal(RegistrationStatuses.Pending, unlockDto!.RegistrationStatus);
+        Assert.Equal(2, unlockDto.EnrollmentRevision);
+
+        using (var anon = factory.CreateClient())
+        {
+            // Poll explicitly reports ReenrollmentAuthorized
+            var pollBeforeSubmit = await anon.GetFromJsonAsync<DeviceApprovalStatusDto>(
+                $"/api/devices/status/poll?deviceId={deviceId}&deviceCode={Uri.EscapeDataString(code)}");
+            Assert.Equal(RegistrationStatuses.Pending, pollBeforeSubmit!.RegistrationStatus);
+            Assert.Equal(CredentialStatuses.Revoked, pollBeforeSubmit.CredentialStatus);
+            Assert.Equal(2, pollBeforeSubmit.EnrollmentRevision);
+            Assert.True(pollBeforeSubmit.ReenrollmentAuthorized);
+
+            // Reusing the old revoked thumbprint is rejected cleanly (never bypasses rotation)
+            using var reusedKeyReg = await anon.PostAsJsonAsync("/api/devices/register", new DeviceRegistrationRequestDto
+            {
+                DeviceCode = code,
+                DisplayName = "PC-02",
+                CertificateThumbprint = oldThumb,
+                CertificateSubject = certOld.Subject
+            });
+            Assert.Equal(HttpStatusCode.Conflict, reusedKeyReg.StatusCode);
+        }
+
+        // Premature approval before client replacement key arrives must not auto-approve
+        using var prematureApprove = await adminClient.PostAsync($"/api/devices/approvals/{deviceId}/approve?enrollmentRevision=2", null);
+        Assert.Equal(HttpStatusCode.Conflict, prematureApprove.StatusCode);
+        var prematureBody = await prematureApprove.Content.ReadAsStringAsync();
+        Assert.Contains("replacement certificate", prematureBody, StringComparison.OrdinalIgnoreCase);
+
+        // 2. Existing Client rotates keypair (keeping same DeviceCode) and submits re-enrollment
+        using var rsaNew = System.Security.Cryptography.RSA.Create(2048);
+        var reqNew = new System.Security.Cryptography.X509Certificates.CertificateRequest(
+            $"CN=GamingCafe-Device-{code}", rsaNew,
+            System.Security.Cryptography.HashAlgorithmName.SHA256,
+            System.Security.Cryptography.RSASignaturePadding.Pkcs1);
+        using var certNew = reqNew.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddYears(2));
+        var newThumb = certNew.GetCertHashString(System.Security.Cryptography.HashAlgorithmName.SHA256);
+
+        await using var dashboard = Connect(UserToken(admin));
+        var changed = new TaskCompletionSource<Guid>(TaskCreationOptions.RunContinuationsAsynchronously);
+        dashboard.On<JsonElement>("DeviceEnrollmentChanged", evt =>
+        {
+            if (evt.TryGetProperty("deviceId", out var did) && did.GetGuid() == deviceId)
+                changed.TrySetResult(deviceId);
+        });
+        await dashboard.StartAsync();
+
+        using (var anon = factory.CreateClient())
+        {
+            var reReg = await RegisterAsync(anon, new DeviceRegistrationRequestDto
+            {
+                DeviceCode = code,
+                DisplayName = "PC-02 Recovered",
+                Hostname = "PC-02-HOST",
+                CertificateThumbprint = newThumb,
+                CertificateSerialNumber = certNew.SerialNumber,
+                CertificateSubject = certNew.Subject,
+                PublicKeyPem = rsaNew.ExportSubjectPublicKeyInfoPem()
+            });
+            Assert.Equal(deviceId, reReg.BackendDeviceId);
+            Assert.Equal(RegistrationStatuses.Pending, reReg.RegistrationStatus);
+
+            var pollPending = await anon.GetFromJsonAsync<DeviceApprovalStatusDto>(
+                $"/api/devices/status/poll?deviceId={deviceId}&deviceCode={Uri.EscapeDataString(code)}");
+            Assert.Equal(RegistrationStatuses.Pending, pollPending!.RegistrationStatus);
+            Assert.Equal(CredentialStatuses.Pending, pollPending.CredentialStatus);
+            Assert.False(pollPending.ReenrollmentAuthorized);
+        }
+
+        Assert.Equal(deviceId, await changed.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+
+        using var pendingList = await GetAsync(adminClient, "/api/devices/approvals/pending");
+        var pendingItem = Assert.Single(pendingList.RootElement.EnumerateArray(), row => row.GetProperty("id").GetGuid() == deviceId);
+        Assert.False(pendingItem.GetProperty("awaitingClientReenrollment").GetBoolean());
+        Assert.Equal(newThumb, pendingItem.GetProperty("thumbprint").GetString());
+
+        // 3. Admin approves revision 2 -> Credential issuance + Device authentication + Station history intact
+        Assert.Equal(HttpStatusCode.OK,
+            (await adminClient.PostAsync($"/api/devices/approvals/{deviceId}/approve?enrollmentRevision=2", null)).StatusCode);
+
+        string accessToken;
+        using (var anon = factory.CreateClient())
+        {
+            using var chalRes = await anon.PostAsJsonAsync("/api/auth/device/challenge", new DeviceAuthChallengeRequestDto
+            {
+                DeviceId = deviceId,
+                DeviceCode = code,
+                CertificateThumbprint = newThumb
+            });
+            chalRes.EnsureSuccessStatusCode();
+            var chalDto = await chalRes.Content.ReadFromJsonAsync<DeviceAuthChallengeResponseDto>();
+
+            var sig = Convert.ToHexString(rsaNew.SignData(
+                System.Text.Encoding.UTF8.GetBytes(chalDto!.Challenge),
+                System.Security.Cryptography.HashAlgorithmName.SHA256,
+                System.Security.Cryptography.RSASignaturePadding.Pkcs1));
+            using var loginRes = await anon.PostAsJsonAsync("/api/auth/device/login", new DeviceAuthRequestDto
+            {
+                DeviceId = deviceId,
+                DeviceCode = code,
+                CertificateThumbprint = newThumb,
+                Challenge = chalDto.Challenge,
+                ChallengeSignature = sig,
+                CertificateBase64 = Convert.ToBase64String(certNew.RawData)
+            });
+            loginRes.EnsureSuccessStatusCode();
+            var authDto = await loginRes.Content.ReadFromJsonAsync<DeviceAuthResponseDto>();
+            accessToken = authDto!.AccessToken;
+            Assert.False(string.IsNullOrWhiteSpace(accessToken));
+        }
+
+        await using var agentHub = Connect(accessToken);
+        await agentHub.StartAsync();
+        Assert.Equal(HubConnectionState.Connected, agentHub.State);
+
+        using (var verifyScope = factory.Services.CreateScope())
+        {
+            var verifyDb = verifyScope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+            var station = await verifyDb.Stations.AsNoTracking().SingleAsync(s => s.Id == customStationId);
+            Assert.Equal(deviceId, station.DeviceId);
+            Assert.Equal("PC_HIGH_END", station.StationType);
+            Assert.False(station.NeedsTypeReview);
+            Assert.Contains(await verifyDb.AuditLogs.AsNoTracking().ToListAsync(), log =>
+                log.Action == "STATION_ASSIGNMENT_RESTORED_AFTER_REENROLLMENT" && log.TargetId == customStationId);
+            var creds = await verifyDb.DeviceCredentials.AsNoTracking().Where(c => c.DeviceId == deviceId).ToListAsync();
+            Assert.Contains(creds, c => c.CertificateThumbprint == oldThumb && c.CredentialStatus == CredentialStatuses.Revoked);
+            Assert.Contains(creds, c => c.CertificateThumbprint == newThumb && c.CredentialStatus == CredentialStatuses.Active);
+        }
+
+        // The restored custom station must satisfy the production session-start
+        // guard, then remain usable through a normal end operation.
+        using var start = await adminClient.PostAsJsonAsync("/api/sessions/start", new
+        {
+            deviceId,
+            customerName = "Re-enrollment regression guest",
+            durationMinutes = 30
+        });
+        Assert.Equal(HttpStatusCode.OK, start.StatusCode);
+        using var started = await start.Content.ReadFromJsonAsync<JsonDocument>();
+        var sessionId = started!.RootElement.GetProperty("id").GetGuid();
+        Assert.Equal(HttpStatusCode.OK, (await adminClient.PostAsync($"/api/sessions/{sessionId}/end", null)).StatusCode);
+    }
+
     private static async Task<JsonDocument> GetAsync(HttpClient client, string route)
         => (await client.GetFromJsonAsync<JsonDocument>(route))!;
 
@@ -1280,7 +1549,13 @@ public sealed class DeviceFlowHttpTests(WebApplicationFactory<Program> factory)
     }
 
     private IJwtTokenService Tokens => factory.Services.GetRequiredService<IJwtTokenService>();
-    private string UserToken(User user, string role = "ADMIN") => Tokens.GenerateUserToken(user, [role], []);
+    private string UserToken(User user, string role = "ADMIN")
+    {
+        // Roles are authoritative from the database, so align the stored role with the one being exercised.
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+        return IntegrationTestUser.TokenAsync(db, Tokens, user, role).GetAwaiter().GetResult();
+    }
     private string DeviceToken(Guid id) => Tokens.GenerateDeviceToken(new Device { Id = id, DeviceCode = id.ToString("N") }, Thumbprint(id));
 
     private async Task<User> SeedUserAsync(string role)

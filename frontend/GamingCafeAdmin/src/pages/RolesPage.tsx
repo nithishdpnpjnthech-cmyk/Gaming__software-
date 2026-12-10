@@ -1,5 +1,4 @@
 import React, { useEffect, useState } from 'react';
-import { readApiError } from '../services/api-error';
 import { apiClient } from '../services/api';
 import { readApiError } from '../services/api-error';
 import { Shield, Check, X } from 'lucide-react';
@@ -45,7 +44,9 @@ const fallbackK04Matrix: PermissionMatrixRow[] = [
 
 export const RolesPage: React.FC = () => {
   const [roles, setRoles] = useState<Role[]>([]);
-  const [loadError, setLoadError] = useState('');
+  const [matrix, setMatrix] = useState<PermissionMatrixRow[]>(fallbackK04Matrix);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
 
   useEffect(() => {
     const fetchRoles = async () => {
@@ -53,10 +54,15 @@ export const RolesPage: React.FC = () => {
       setError('');
       try {
         const res = await apiClient.get<Role[]>('/roles');
-        setLoadError('');
-        setRoles(res.data);
+        setRoles(Array.isArray(res?.data) ? res.data : []);
+        const matrixRes = await apiClient.get<PermissionMatrixRow[]>('/roles/matrix').catch(() => null);
+        if (Array.isArray(matrixRes?.data) && matrixRes.data.length > 0) {
+          setMatrix(matrixRes.data);
+        }
       } catch (err) {
-        setLoadError(`Roles could not be loaded. ${readApiError(err).message.replace(/\.$/, "")}.`);
+        setError(readApiError(err).message || 'Could not load roles.');
+      } finally {
+        setLoading(false);
       }
     };
     void fetchRoles();
@@ -64,11 +70,6 @@ export const RolesPage: React.FC = () => {
 
   return (
     <div className="space-y-6">
-      {loadError && (
-        <div role="alert" className="rounded-xl border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm text-red-200">
-          {loadError}
-        </div>
-      )}
       <div>
         <h1 className="text-2xl font-bold text-white tracking-tight">Roles &amp; K04 Permission Matrix</h1>
         <p className="text-sm text-slate-400 mt-1">

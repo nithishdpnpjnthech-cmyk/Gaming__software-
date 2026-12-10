@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Security.Claims;
+using System.Text.Json;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
@@ -26,11 +27,13 @@ public class DevicesController : ControllerBase
 {
     private readonly IDeviceService _deviceService;
     private readonly GamingCafeDbContext? _db;
+    private readonly IBranchAccessService? _branchAccess;
 
-    public DevicesController(IDeviceService deviceService, GamingCafeDbContext? db = null)
+    public DevicesController(IDeviceService deviceService, GamingCafeDbContext? db = null, IBranchAccessService? branchAccess = null)
     {
         _deviceService = deviceService;
         _db = db;
+        _branchAccess = branchAccess;
     }
 
     [EnableRateLimiting("AuthPolicy")]
@@ -51,9 +54,9 @@ public class DevicesController : ControllerBase
         {
             return Ok(await _deviceService.RegisterDeviceAsync(req, HttpContext.RequestAborted));
         }
-        catch (InvalidOperationException)
+        catch (InvalidOperationException ex)
         {
-            return Conflict(new { message = "The device code cannot be reused for this enrollment." });
+            return Conflict(new { message = ex.Message });
         }
         catch (DbUpdateException ex) when (ex.InnerException is PostgresException { SqlState: PostgresErrorCodes.UniqueViolation })
         {
@@ -65,7 +68,10 @@ public class DevicesController : ControllerBase
     [HttpGet]
     public async Task<IActionResult> GetAll([FromQuery] string? status, CancellationToken ct = default)
     {
+        var scope = _branchAccess != null ? await _branchAccess.ResolveScopeAsync(User, null, ct) : null;
         var devices = await _deviceService.GetAllDevicesAsync(status, ct);
+        if (scope?.FilterBranchId is { } filterBranchId)
+            devices = devices.Where(d => d.BranchId == filterBranchId).ToList();
         var cutoff = await GetHeartbeatCutoffAsync();
         var now = DateTime.UtcNow;
         var latestLocks = new Dictionary<Guid, DeviceCommand>();
@@ -89,12 +95,15 @@ public class DevicesController : ControllerBase
             return new
             {
                 d.Id,
+                d.BranchId,
                 d.DeviceCode,
                 d.DisplayName,
                 d.Hostname,
                 d.HardwareFingerprintHash,
                 d.AgentVersion,
                 d.RegistrationStatus,
+                d.EnrollmentRevision,
+                HasPendingCredential = d.Credentials.Any(c => c.CredentialStatus == CredentialStatuses.Pending),
                 d.ApprovedBy,
                 ApprovedByUsername = d.ApprovedByUser?.Username,
                 d.ApprovedAt,
@@ -147,12 +156,15 @@ public class DevicesController : ControllerBase
     {
         var device = await _deviceService.GetDeviceByIdAsync(id);
         if (device == null) return NotFound();
+        if (_branchAccess != null)
+            await _branchAccess.EnsureEntityBranchAsync(User, device.BranchId, null, HttpContext?.RequestAborted ?? default);
 
-        var telemetry = _db == null ? null : await _db.Set<DeviceTelemetry>().FindAsync([id], HttpContext.RequestAborted);
+        var ct = HttpContext?.RequestAborted ?? default;
+        var telemetry = _db == null ? null : await _db.Set<DeviceTelemetry>().FindAsync([id], ct);
         var latestLock = _db == null ? null : await _db.DeviceCommands.AsNoTracking()
             .Where(c => c.DeviceId == id && c.CompletionSessionId != null)
             .OrderByDescending(c => c.RequestedAt)
-            .FirstOrDefaultAsync(HttpContext.RequestAborted);
+            .FirstOrDefaultAsync(ct);
         var seconds = Math.Clamp(configuration?.GetValue<int?>("Telemetry:FreshnessSeconds") ?? 15, 1, 86400);
         var now = DateTime.UtcNow;
         var cutoff = await GetHeartbeatCutoffAsync();
@@ -161,12 +173,15 @@ public class DevicesController : ControllerBase
         return Ok(new
         {
             device.Id,
+            device.BranchId,
             device.DeviceCode,
             device.DisplayName,
             device.Hostname,
             device.HardwareFingerprintHash,
             device.AgentVersion,
             device.RegistrationStatus,
+            device.EnrollmentRevision,
+            HasPendingCredential = device.Credentials.Any(c => c.CredentialStatus == CredentialStatuses.Pending),
             device.ApprovedBy,
             ApprovedByUsername = device.ApprovedByUser?.Username,
             device.ApprovedAt,
@@ -219,6 +234,11 @@ public class DevicesController : ControllerBase
         if (string.IsNullOrWhiteSpace(displayName))
             return BadRequest(new { message = "Display name cannot be empty." });
 
+        var existing = await _deviceService.GetDeviceByIdAsync(id);
+        if (existing == null) return NotFound();
+        if (_branchAccess != null)
+            await _branchAccess.EnsureEntityBranchAsync(User, existing.BranchId, null, HttpContext?.RequestAborted ?? default);
+
         var success = await _deviceService.UpdateDisplayNameAsync(id, displayName);
         if (!success) return NotFound();
 
@@ -234,11 +254,64 @@ public class DevicesController : ControllerBase
     {
         var idClaim = User.FindFirstValue(ClaimTypes.NameIdentifier);
         if (!Guid.TryParse(idClaim, out var adminId) || adminId == Guid.Empty) return Forbid();
+        var existing = await _deviceService.GetDeviceByIdAsync(id);
+        if (existing == null) return NotFound();
+        if (_branchAccess != null)
+            await _branchAccess.EnsureEntityBranchAsync(User, existing.BranchId, null, HttpContext?.RequestAborted ?? default);
+
         var success = await _deviceService.SetMaintenanceModeAsync(id, request.IsMaintenance, request.Reason,
-            adminId, HttpContext.RequestAborted, request.DurationMinutes);
+            adminId, HttpContext?.RequestAborted ?? default, request.DurationMinutes);
         if (!success) return NotFound();
 
         return Ok(new { id, request.IsMaintenance, request.Reason });
+    }
+
+    public record MaintenanceLeaseRequest(string Purpose, int DurationMinutes = 30);
+
+    [Authorize(Roles = "SUPER_ADMIN,ADMIN")]
+    [HttpPost("{id:guid}/maintenance-lease")]
+    public async Task<IActionResult> AcquireMaintenanceLease(Guid id, [FromBody] MaintenanceLeaseRequest request)
+    {
+        var idClaim = User.FindFirstValue(ClaimTypes.NameIdentifier);
+        if (!Guid.TryParse(idClaim, out var adminId) || adminId == Guid.Empty) return Forbid();
+        var existing = await _deviceService.GetDeviceByIdAsync(id);
+        if (existing == null) return NotFound();
+        if (_branchAccess != null)
+            await _branchAccess.EnsureEntityBranchAsync(User, existing.BranchId, null, HttpContext?.RequestAborted ?? default);
+
+        try
+        {
+            var lease = await _deviceService.AcquireMaintenanceLeaseAsync(
+                id, request.Purpose, request.DurationMinutes, adminId, HttpContext?.RequestAborted ?? default);
+            return Ok(lease);
+        }
+        catch (KeyNotFoundException)
+        {
+            return NotFound();
+        }
+        catch (ArgumentException ex)
+        {
+            return BadRequest(new { message = ex.Message });
+        }
+        catch (InvalidOperationException ex)
+        {
+            return Conflict(new { message = ex.Message });
+        }
+    }
+
+    [Authorize(Roles = "SUPER_ADMIN,ADMIN")]
+    [HttpDelete("{id:guid}/maintenance-lease")]
+    public async Task<IActionResult> ReleaseMaintenanceLease(Guid id, [FromQuery] Guid? leaseId = null)
+    {
+        var idClaim = User.FindFirstValue(ClaimTypes.NameIdentifier);
+        if (!Guid.TryParse(idClaim, out var adminId) || adminId == Guid.Empty) return Forbid();
+        var existing = await _deviceService.GetDeviceByIdAsync(id);
+        if (existing == null) return NotFound();
+        if (_branchAccess != null)
+            await _branchAccess.EnsureEntityBranchAsync(User, existing.BranchId, null, HttpContext?.RequestAborted ?? default);
+
+        bool released = await _deviceService.ReleaseMaintenanceLeaseAsync(id, leaseId, adminId, HttpContext?.RequestAborted ?? default);
+        return released ? Ok(new { id, released = true }) : NotFound();
     }
 }
 
@@ -250,32 +323,42 @@ public class DeviceApprovalController : ControllerBase
     private readonly ILogger<DeviceApprovalController> _logger;
     private readonly IHubContext<AgentHub>? _hubContext;
     private readonly DeviceConnectionTracker? _connections;
+    private readonly IBranchAccessService? _branchAccess;
 
     public DeviceApprovalController(IDeviceService deviceService, ILogger<DeviceApprovalController> logger, IHubContext<AgentHub>? hubContext = null,
-        DeviceConnectionTracker? connections = null)
+        DeviceConnectionTracker? connections = null, IBranchAccessService? branchAccess = null)
     {
         _deviceService = deviceService;
         _logger = logger;
         _hubContext = hubContext;
         _connections = connections;
+        _branchAccess = branchAccess;
     }
 
     [Authorize(Roles = "SUPER_ADMIN,ADMIN,STAFF")]
     [HttpGet("pending")]
     public async Task<IActionResult> GetPending()
     {
+        var scope = _branchAccess != null ? await _branchAccess.ResolveScopeAsync(User, null, HttpContext?.RequestAborted ?? default) : null;
         var pending = await _deviceService.GetAllDevicesAsync(RegistrationStatuses.Pending);
+        if (scope?.FilterBranchId is { } filterBranchId)
+            pending = pending.Where(d => d.BranchId == filterBranchId).ToList();
         return Ok(pending.Select(d => new
         {
             d.Id,
+            d.BranchId,
             d.DeviceCode,
             d.DisplayName,
             d.Hostname,
             d.HardwareFingerprintHash,
             d.AgentVersion,
             d.CreatedAt,
-            Thumbprint = d.Credentials.FirstOrDefault()?.CertificateThumbprint,
+            Thumbprint = (d.Credentials
+                .Where(c => c.CredentialStatus == CredentialStatuses.Pending)
+                .OrderByDescending(c => c.CreatedAt)
+                .FirstOrDefault() ?? d.Credentials.OrderByDescending(c => c.CreatedAt).FirstOrDefault())?.CertificateThumbprint,
             d.EnrollmentRevision,
+            AwaitingClientReenrollment = !d.Credentials.Any(c => c.CredentialStatus == CredentialStatuses.Pending),
             NetworkInterfaces = d.NetworkInterfaces.Select(n => new
             {
                 n.InterfaceName,
@@ -304,6 +387,11 @@ public class DeviceApprovalController : ControllerBase
         if (adminId == Guid.Empty) return Forbid();
         try
         {
+            var existing = await _deviceService.GetDeviceByIdAsync(id, ct);
+            if (existing == null) return NotFound(new { message = "Device not found." });
+            if (_branchAccess != null)
+                await _branchAccess.EnsureEntityBranchAsync(User, existing.BranchId, null, ct);
+
             var success = approve
                 ? await _deviceService.ApproveDeviceAsync(id, adminId, ct, enrollmentRevision)
                 : await _deviceService.RejectDeviceAsync(id, adminId, ct, enrollmentRevision);
@@ -339,6 +427,10 @@ public class DeviceApprovalController : ControllerBase
         Guid.TryParse(adminIdStr, out var adminId);
 
         if (adminId == Guid.Empty) return Forbid();
+        var existing = await _deviceService.GetDeviceByIdAsync(id, HttpContext.RequestAborted);
+        if (existing == null) return NotFound(new { message = "Device not found." });
+        if (_branchAccess != null)
+            await _branchAccess.EnsureEntityBranchAsync(User, existing.BranchId, null, HttpContext.RequestAborted);
         var success = await _deviceService.RevokeDeviceAsync(id, adminId, HttpContext.RequestAborted);
         if (!success) return NotFound(new { message = "Device not found." });
 
@@ -360,6 +452,28 @@ public class DeviceApprovalController : ControllerBase
         }
 
         return Ok(new { message = "Device credentials revoked.", deviceId = id });
+    }
+
+    [Authorize(Roles = "SUPER_ADMIN,ADMIN")]
+    [HttpPost("{id:guid}/authorize-reenroll")]
+    public async Task<IActionResult> AuthorizeReenrollment(Guid id, CancellationToken ct)
+    {
+        var adminIdStr = User.FindFirstValue(ClaimTypes.NameIdentifier) ?? User.FindFirstValue("sub");
+        if (!Guid.TryParse(adminIdStr, out var adminId) || adminId == Guid.Empty) return Forbid();
+        var existing = await _deviceService.GetDeviceByIdAsync(id, ct);
+        if (existing == null) return NotFound(new { message = "Device not found." });
+        if (_branchAccess != null)
+            await _branchAccess.EnsureEntityBranchAsync(User, existing.BranchId, null, ct);
+
+        try
+        {
+            var result = await _deviceService.AuthorizeReenrollmentAsync(id, adminId, ct);
+            return result == null ? NotFound(new { message = "Device not found." }) : Ok(result);
+        }
+        catch (InvalidOperationException ex)
+        {
+            return Conflict(new { message = ex.Message });
+        }
     }
 }
 
@@ -385,17 +499,83 @@ public class DeviceStatusController : ControllerBase
     }
 }
 
+/// <summary>Returns only the approved game launch records assigned to the authenticated station.</summary>
+[ApiController]
+[Route("api/device/games")]
+public sealed class DeviceGameCatalogController(GamingCafeDbContext db) : ControllerBase
+{
+    [Authorize(Roles = "Device")]
+    [HttpGet("catalog")]
+    public async Task<IActionResult> GetCatalog(CancellationToken ct)
+    {
+        var claim = User.FindFirstValue("device_id") ?? User.FindFirstValue(ClaimTypes.NameIdentifier);
+        if (!Guid.TryParse(claim, out var deviceId) || deviceId == Guid.Empty) return Forbid();
+
+        var assigned = await db.GameDevices.AsNoTracking()
+            .Where(x => x.DeviceId == deviceId && x.Game!.IsAvailable && x.ExecutablePath != null)
+            .Select(x => new
+            {
+                x.GameId,
+                x.Game!.Title,
+                x.Game.Category,
+                x.Game.Publisher,
+                x.Game.ArtworkDataUri,
+                x.ExecutablePath,
+                x.WorkingDirectory,
+                x.LaunchArgumentsJson
+            })
+            .ToListAsync(ct);
+
+        var result = new List<ApprovedGameLaunchDto>();
+        foreach (var game in assigned)
+        {
+            try
+            {
+                var arguments = string.IsNullOrWhiteSpace(game.LaunchArgumentsJson)
+                    ? [] : JsonSerializer.Deserialize<List<string>>(game.LaunchArgumentsJson) ?? [];
+                result.Add(new ApprovedGameLaunchDto
+                {
+                    GameId = game.GameId,
+                    Title = game.Title,
+                    Category = game.Category,
+                    Publisher = game.Publisher,
+                    ArtworkDataUri = game.ArtworkDataUri,
+                    ExecutablePath = game.ExecutablePath!,
+                    WorkingDirectory = game.WorkingDirectory,
+                    LaunchArguments = arguments
+                });
+            }
+            catch (JsonException)
+            {
+                // A malformed legacy configuration must never become a launchable record.
+            }
+        }
+        return Ok(result);
+    }
+}
+
 [ApiController]
 [Route("api/devices/credentials")]
 public class DeviceCredentialsController : ControllerBase
 {
     private readonly GamingCafeDbContext _db;
-    public DeviceCredentialsController(GamingCafeDbContext db) => _db = db;
+    private readonly IBranchAccessService? _branchAccess;
+    public DeviceCredentialsController(GamingCafeDbContext db, IBranchAccessService? branchAccess = null)
+    {
+        _db = db;
+        _branchAccess = branchAccess;
+    }
 
     [Authorize(Roles = "SUPER_ADMIN,ADMIN")]
     [HttpGet("{deviceId:guid}")]
     public async Task<IActionResult> GetCredentials(Guid deviceId)
     {
+        if (_branchAccess != null)
+        {
+            var deviceBranch = await _db.Devices.AsNoTracking().Where(d => d.Id == deviceId).Select(d => (Guid?)d.BranchId).FirstOrDefaultAsync();
+            if (!deviceBranch.HasValue) return NotFound();
+            await _branchAccess.EnsureEntityBranchAsync(User, deviceBranch.Value);
+        }
         var creds = await _db.DeviceCredentials
             .Where(c => c.DeviceId == deviceId)
             .OrderByDescending(c => c.CreatedAt)
@@ -425,15 +605,17 @@ public class DeviceCommandsController : ControllerBase
     private readonly IDeviceCommandService _commandService;
     private readonly IDeviceRepository _deviceRepository;
     private readonly ILogRepository? _logRepository;
+    private readonly IBranchAccessService? _branchAccess;
 
-    public DeviceCommandsController(IDeviceCommandService commandService, IDeviceRepository deviceRepository, ILogRepository? logRepository = null)
+    public DeviceCommandsController(IDeviceCommandService commandService, IDeviceRepository deviceRepository, ILogRepository? logRepository = null, IBranchAccessService? branchAccess = null)
     {
         _commandService = commandService;
         _deviceRepository = deviceRepository;
         _logRepository = logRepository;
+        _branchAccess = branchAccess;
     }
 
-    public record DispatchCommandRequest(Guid DeviceId, string CommandType, string? Reason, int ExpirySeconds = 300);
+    public record DispatchCommandRequest(Guid DeviceId, string CommandType, string? Reason, int ExpirySeconds = 300, string? PayloadJson = null);
 
     [Authorize(Roles = "SUPER_ADMIN,ADMIN")]
     [HttpPost("dispatch")]
@@ -446,10 +628,12 @@ public class DeviceCommandsController : ControllerBase
         var existingDevice = await _deviceRepository.GetByIdAsync(req.DeviceId);
         if (existingDevice == null)
             return NotFound(new { message = "Device not found." });
+        if (_branchAccess != null)
+            await _branchAccess.EnsureEntityBranchAsync(User, existingDevice.BranchId, null, HttpContext?.RequestAborted ?? default);
 
         try
         {
-            var cmd = await _commandService.DispatchCommandAsync(req.DeviceId, adminId, req.CommandType, req.Reason, req.ExpirySeconds);
+            var cmd = await _commandService.DispatchCommandAsync(req.DeviceId, adminId, req.CommandType, req.Reason, req.ExpirySeconds, payloadJson: req.PayloadJson);
             return Ok(new
             {
                 commandId = cmd!.Id,
@@ -484,6 +668,8 @@ public class DeviceCommandsController : ControllerBase
         var device = await _deviceRepository.GetByIdAsync(deviceId);
         if (device == null)
             return NotFound(new { message = "Device not found." });
+        if (_branchAccess != null)
+            await _branchAccess.EnsureEntityBranchAsync(User, device.BranchId, null, HttpContext?.RequestAborted ?? default);
 
         var commands = await _commandService.GetCommandsForDeviceAsync(deviceId, limit);
         return Ok(commands.Select(c => new
@@ -546,12 +732,25 @@ public class DeviceCommandsController : ControllerBase
 public class DeviceLogsController : ControllerBase
 {
     private readonly ILogRepository _logRepo;
-    public DeviceLogsController(ILogRepository logRepo) => _logRepo = logRepo;
+    private readonly GamingCafeDbContext? _db;
+    private readonly IBranchAccessService? _branchAccess;
+    public DeviceLogsController(ILogRepository logRepo, GamingCafeDbContext? db = null, IBranchAccessService? branchAccess = null)
+    {
+        _logRepo = logRepo;
+        _db = db;
+        _branchAccess = branchAccess;
+    }
 
     [Authorize(Roles = "SUPER_ADMIN,ADMIN,STAFF")]
     [HttpGet("agent/{deviceId:guid}")]
     public async Task<IActionResult> GetAgentLogs(Guid deviceId, [FromQuery] int limit = 100)
     {
+        if (_db != null && _branchAccess != null)
+        {
+            var deviceBranch = await _db.Devices.AsNoTracking().Where(d => d.Id == deviceId).Select(d => (Guid?)d.BranchId).FirstOrDefaultAsync();
+            if (deviceBranch.HasValue)
+                await _branchAccess.EnsureEntityBranchAsync(User, deviceBranch.Value);
+        }
         var logs = await _logRepo.GetAgentLogsByDeviceIdAsync(deviceId, limit);
         return Ok(logs.Select(l => new
         {
@@ -583,6 +782,11 @@ public class DeviceLogsController : ControllerBase
         if (offset < 0 || limit < 1 || limit > 200)
             return BadRequest(new { message = "Invalid pagination bounds (offset >= 0, 1 <= limit <= 200)." });
 
+        // Audit records do not yet carry a reliably resolvable target branch.
+        // A scoped administrator must not receive the global cross-branch feed.
+        if (_branchAccess == null) return Forbid();
+        var scope = await _branchAccess.ResolveScopeAsync(User, null, ct);
+        if (!scope.IsSuperAdmin || scope.FilterBranchId.HasValue) return Forbid();
         var logs = await _logRepo.QueryAuditLogsAsync(offset, limit, action, targetType, search, fromUtc, toUtc, ct);
         return Ok(logs.Select(l => new
         {
@@ -601,7 +805,8 @@ public class DeviceLogsController : ControllerBase
     [HttpGet("security")]
     public async Task<IActionResult> GetSecurityEvents([FromQuery] int limit = 100)
     {
-        var events = await _logRepo.GetSecurityEventsAsync(limit);
+        var scope = _branchAccess != null ? await _branchAccess.ResolveScopeAsync(User) : null;
+        var events = await _logRepo.GetSecurityEventsAsync(limit, branchId: scope?.FilterBranchId);
         return Ok(events.Select(e => new
         {
             e.Id,
@@ -728,29 +933,36 @@ public class DashboardController : ControllerBase
 {
     private readonly IDashboardService _dashboardService;
     private readonly GamingCafeDbContext _db;
+    private readonly IBranchAccessService? _branchAccess;
 
-    public DashboardController(IDashboardService dashboardService, GamingCafeDbContext db)
+    public DashboardController(IDashboardService dashboardService, GamingCafeDbContext db, IBranchAccessService? branchAccess = null)
     {
         _dashboardService = dashboardService;
         _db = db;
+        _branchAccess = branchAccess;
     }
 
     [HttpGet]
-    public async Task<IActionResult> GetSummary()
+    public async Task<IActionResult> GetSummary(CancellationToken ct = default)
     {
-        var summary = await _dashboardService.GetDashboardSummaryAsync();
+        var scope = _branchAccess != null ? await _branchAccess.ResolveScopeAsync(User, null, ct) : null;
+        var summary = await _dashboardService.GetDashboardSummaryAsync(ct, scope?.FilterBranchId);
         return Ok(summary);
     }
 
     [HttpGet("session-payments")]
     public async Task<IActionResult> GetSessionPayments(System.Threading.CancellationToken cancellationToken)
     {
+        var scope = _branchAccess != null ? await _branchAccess.ResolveScopeAsync(User, null, cancellationToken) : null;
         var cutoff = DateTime.UtcNow.Date.AddDays(-30);
-        var payments = await _db.SessionPayments.AsNoTracking()
+        var query = _db.SessionPayments.AsNoTracking()
             .Where(payment => payment.PaidAt >= cutoff &&
                 payment.Currency == "INR" &&
                 (payment.PaymentStatus == PaymentStatuses.Paid ||
-                 payment.PaymentStatus == PaymentStatuses.Refunded))
+                 payment.PaymentStatus == PaymentStatuses.Refunded));
+        if (scope?.FilterBranchId is { } branchId)
+            query = query.Where(payment => payment.Session != null && payment.Session.BranchId == branchId);
+        var payments = await query
             .Select(payment => new { Time = payment.PaidAt, payment.Amount })
             .OrderBy(payment => payment.Time)
             .ToListAsync(cancellationToken);
@@ -808,9 +1020,9 @@ public class HealthController : ControllerBase
 [ApiController]
 [Route("api/devices/commands")]
 [Authorize(Roles = "SUPER_ADMIN,ADMIN")]
-public class BulkDeviceCommandsController(IDeviceCommandService commandService) : ControllerBase
+public class BulkDeviceCommandsController(IDeviceCommandService commandService, IDeviceRepository? deviceRepo = null, IBranchAccessService? branchAccess = null) : ControllerBase
 {
-    public record BulkDispatchRequest(Guid[] DeviceIds, string CommandType, string? Reason, int ExpirySeconds = 300);
+    public record BulkDispatchRequest(Guid[] DeviceIds, string CommandType, string? Reason, int ExpirySeconds = 300, string? PayloadJson = null);
     public record BulkDispatchResult(Guid DeviceId, Guid? CommandId, string? CommandStatus, string? Message)
     {
         public DateTime? ExpiresAt { get; init; }
@@ -822,8 +1034,9 @@ public class BulkDeviceCommandsController(IDeviceCommandService commandService) 
         if (request.DeviceIds is not { Length: >= 1 and <= 50 } || request.DeviceIds.Contains(Guid.Empty))
             return BadRequest(new { message = "Provide between 1 and 50 valid device IDs." });
 
-        if (string.IsNullOrWhiteSpace(request.CommandType) ||
-            !CommandTypes.AllowedCommands.Contains(request.CommandType.ToUpper()) ||
+        var normalizedCommand = CommandTypes.Normalize(request.CommandType);
+        if (string.IsNullOrWhiteSpace(normalizedCommand) ||
+            !CommandTypes.AllowedCommands.Contains(normalizedCommand) ||
             request.ExpirySeconds is < 1 or > 3600)
             return BadRequest(new { message = "Provide an allowed command and an expiry between 1 and 3600 seconds." });
 
@@ -831,13 +1044,24 @@ public class BulkDeviceCommandsController(IDeviceCommandService commandService) 
         if (!Guid.TryParse(adminIdStr, out var adminId))
             return Forbid();
 
+        var uniqueIds = request.DeviceIds.Distinct().ToArray();
+        if (branchAccess != null && deviceRepo != null)
+        {
+            foreach (var did in uniqueIds)
+            {
+                var d = await deviceRepo.GetByIdAsync(did);
+                if (d != null)
+                    await branchAccess.EnsureEntityBranchAsync(User, d.BranchId, null, HttpContext?.RequestAborted ?? default);
+            }
+        }
+
         var results = new List<BulkDispatchResult>();
-        foreach (var deviceId in request.DeviceIds.Distinct())
+        foreach (var deviceId in uniqueIds)
         {
             try
             {
                 var command = await commandService.DispatchCommandAsync(
-                    deviceId, adminId, request.CommandType, request.Reason, request.ExpirySeconds);
+                    deviceId, adminId, normalizedCommand, request.Reason, request.ExpirySeconds, payloadJson: request.PayloadJson);
                 results.Add(command is null
                     ? new(deviceId, null, null, "Dispatch could not be confirmed.")
                     : new(deviceId, command.Id, command.CommandStatus, command.ErrorMessage) { ExpiresAt = command.ExpiresAt });

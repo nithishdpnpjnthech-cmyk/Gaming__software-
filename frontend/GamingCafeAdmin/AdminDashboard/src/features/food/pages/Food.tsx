@@ -1,7 +1,9 @@
 import { useState, type FormEvent } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { DataTable, PageHeading, money } from "../../../../../shared-ui/src/ui";
+import { ReceiptDialog, type Receipt } from "../../../../../shared-ui/src/ReceiptDialog";
 import { posApi } from "../../../services/modulesApi";
+import { apiClient } from "../../../../../src/services/api";
 import { readApiError } from "../../../../../src/services/api-error";
 
 export function Food() {
@@ -10,6 +12,10 @@ export function Food() {
   const products = useQuery({ queryKey: ["pos-products"], queryFn: posApi.products });
   const orders = useQuery({ queryKey: ["pos-orders"], queryFn: posApi.orders });
   const movements = useQuery({ queryKey: ["pos-movements"], queryFn: () => posApi.movements() });
+  const customers = useQuery({
+    queryKey: ["pos-customers"],
+    queryFn: async () => (await apiClient.get<{ id: string; name: string; customerCode: string }[]>("/customers")).data,
+  });
 
   const [catName, setCatName] = useState("");
   const [prodCatId, setProdCatId] = useState("");
@@ -18,6 +24,8 @@ export function Food() {
   const [prodStock, setProdStock] = useState("10");
   const [cart, setCart] = useState<Record<string, number>>({});
   const [payMethod, setPayMethod] = useState("CASH");
+  const [selectedCustomerId, setSelectedCustomerId] = useState("");
+  const [activeReceipt, setActiveReceipt] = useState<{ receipt: Receipt; business: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
 
@@ -74,7 +82,11 @@ export function Food() {
     if (items.length === 0) return;
     setBusy(true); setMessage("");
     try {
-      const order = await posApi.createOrder({ items, paymentMethod: payMethod });
+      const order = await posApi.createOrder({
+        items,
+        paymentMethod: payMethod,
+        customerId: selectedCustomerId || undefined,
+      });
       setCart({});
       await refresh();
       setMessage(`Order ${order.orderNumber} recorded (${money(order.totalAmount)}).`);
@@ -92,6 +104,53 @@ export function Food() {
       setMessage("Order cancelled and stock restored.");
     } catch (err) { setMessage(readApiError(err).message || "Could not cancel order."); }
     finally { setBusy(false); }
+  }
+
+  async function viewOrderReceipt(id: string) {
+    try {
+      const { data } = await apiClient.get<{
+        receiptNumber: string;
+        businessName: string;
+        customerName: string;
+        issuedAtUtc: string;
+        subtotal: number;
+        discountAmount: number;
+        taxAmount: number;
+        totalAmount: number;
+        lines: { label: string; quantity: number; lineTotal: number }[];
+        payments: { method: string; amount: number }[];
+      }>(`/pos/orders/${id}/receipt`);
+      setActiveReceipt({
+        business: data.businessName,
+        receipt: {
+          id: data.receiptNumber,
+          name: data.customerName,
+          time: Date.parse(data.issuedAtUtc) || Date.now(),
+          subtotal: data.subtotal,
+          discount: data.discountAmount,
+          tax: data.taxAmount,
+          total: data.totalAmount,
+          lines: data.lines.map(l => ({ label: l.quantity > 1 ? `${l.label} x${l.quantity}` : l.label, amount: l.lineTotal })),
+          payments: data.payments.map(p => ({ method: p.method, amount: p.amount })),
+        },
+      });
+    } catch (err) {
+      setMessage(readApiError(err).message || "Could not load receipt.");
+    }
+  }
+
+  async function downloadOrderPdf(id: string, orderNumber: string) {
+    try {
+      const res = await apiClient.get<Blob>(`/pos/orders/${id}/receipt.pdf`, { responseType: "blob" });
+      const url = URL.createObjectURL(res.data);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `${orderNumber}.pdf`;
+      link.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err) {
+      setMessage(readApiError(err).message || "Could not download PDF.");
+    }
   }
 
   return (
@@ -134,10 +193,15 @@ export function Food() {
           )}
         />
         <div className="row">
-          <select value={payMethod} onChange={e => setPayMethod(e.target.value)}>
+          <select aria-label="POS payment method" value={payMethod} onChange={e => setPayMethod(e.target.value)}>
             <option value="CASH">Cash</option>
             <option value="UPI">UPI</option>
             <option value="CARD">Card</option>
+            <option value="WALLET">Wallet</option>
+          </select>
+          <select aria-label="POS customer" value={selectedCustomerId} onChange={e => setSelectedCustomerId(e.target.value)}>
+            <option value="">Walk-in customer</option>
+            {(customers.data ?? []).map(c => <option key={c.id} value={c.id}>{c.name} ({c.customerCode})</option>)}
           </select>
           <button className="primary" disabled={busy || Object.values(cart).every(q => q <= 0)} onClick={() => void submitOrder()}>Create POS order</button>
         </div>
@@ -154,9 +218,16 @@ export function Food() {
             { label: "Method", value: r => r.paymentMethod },
             { label: "Status", value: r => r.paymentStatus === "CANCELLED" ? `CANCELLED (${r.cancellationReason ?? ""})` : r.paymentStatus },
           ]}
-          actions={r => r.paymentStatus === "PAID" ? <button className="secondary" disabled={busy} onClick={() => void cancelOrder(r.id)}>Cancel</button> : null}
+          actions={r => (
+            <span className="row">
+              <button className="secondary" onClick={() => void viewOrderReceipt(r.id)}>Receipt</button>
+              <button className="secondary" onClick={() => void downloadOrderPdf(r.id, r.orderNumber)}>PDF</button>
+              {r.paymentStatus === "PAID" && <button className="secondary" disabled={busy} onClick={() => void cancelOrder(r.id)}>Cancel</button>}
+            </span>
+          )}
         />
       </section>
+      {activeReceipt && <ReceiptDialog business={activeReceipt.business} receipts={[activeReceipt.receipt]} close={() => setActiveReceipt(null)} />}
 
       <section className="panel stack">
         <h3>Stock movement history</h3>

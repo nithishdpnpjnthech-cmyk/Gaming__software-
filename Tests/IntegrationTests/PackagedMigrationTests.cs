@@ -52,6 +52,155 @@ public sealed class PackagedMigrationTests
     private const string SessionEventTypesUnion = "20261208100000_SessionEventTypesUnion";
     private const string SessionFinalInvoices = "20261208120000_SessionFinalInvoices";
     private const string HumanSecurityRevision = "20261209180000_HumanSecurityRevision";
+    private const string UserNotificationsAndCustomerWallets = "20261209140000_UserNotificationsAndCustomerWallets";
+    private const string AuthRefreshAndBranchScope = "20261208100000_AuthRefreshAndBranchScope";
+    private const string BranchScopeBusinessModules = "20261208101000_BranchScopeBusinessModules";
+#if EXPERIMENTAL_MEMBERSHIP
+    private const string MembershipAndWalletsFoundation = "20261208102000_MembershipAndWalletsFoundation";
+#endif
+    private const string ApprovedGameLaunchCatalog = "20261209100000_ApprovedGameLaunchCatalog";
+    private const string GameCatalogArtwork = "20261209110000_GameCatalogArtwork";
+    private static readonly string[] ExpectedAllMigrations = [
+        Initial, Branch, PricingSnapshotAndQuotes, Station, Revision, K01, BusinessModules,
+        CommandLifecycle, CommandObservation, SessionRevision, DeviceSessionRevision,
+        SessionTransferEvent, SessionOperationIdempotency, DurableSessionCompletionLock,
+        SessionInvoiceFinalization, AuthRefreshAndBranchScope, SessionEventTypesUnion,
+        BranchScopeBusinessModules,
+#if EXPERIMENTAL_MEMBERSHIP
+        MembershipAndWalletsFoundation,
+#endif
+        SessionFinalInvoices, ApprovedGameLaunchCatalog, GameCatalogArtwork,
+        UserNotificationsAndCustomerWallets, HumanSecurityRevision
+    ];
+
+#if EXPERIMENTAL_MEMBERSHIP
+    [BranchFoundationFact]
+    public Task ExperimentalMembershipWallet_PreservesLedgerAndRejectsConflictingReplays() => InScratchSchemaAsync(async db =>
+    {
+        await db.Database.MigrateAsync();
+        var actor = new User { Username = $"wallet-{Guid.NewGuid():N}", PasswordHash = "unused" };
+        var customer = new Customer { CustomerCode = $"W-{Guid.NewGuid():N}"[..20], Name = "Wallet integration customer" };
+        db.AddRange(actor, customer);
+        await db.SaveChangesAsync();
+        var service = new WalletAndMembershipService(db);
+        await Assert.ThrowsAsync<ArgumentException>(() => service.CreatePlanAsync(new SaveMembershipPlanRequest("INVALID", "Invalid", null, 1.001m, 0, 0, false), actor.Id));
+        await Assert.ThrowsAsync<ArgumentException>(() => service.CreatePlanAsync(new SaveMembershipPlanRequest("INVALID", "Invalid", null, 1m, 1.001m, 0, false), actor.Id));
+        var plan = await service.CreatePlanAsync(new SaveMembershipPlanRequest("TEST", "Test plan", null, 100, 10, 60, true), actor.Id);
+        await Assert.ThrowsAsync<ArgumentException>(() => service.UpdatePlanAsync(plan.Id, new SaveMembershipPlanRequest("TEST", "Test plan", null, 100.001m, 10, 60, true), actor.Id));
+        var otherBranch = new Branch { Code = $"WALLET-{Guid.NewGuid():N}"[..18].ToUpperInvariant(), Name = "Other wallet branch" };
+        var otherCustomer = new Customer { BranchId = otherBranch.Id, CustomerCode = $"O-{Guid.NewGuid():N}"[..20], Name = "Other branch customer" };
+        db.AddRange(otherBranch, otherCustomer);
+        await db.SaveChangesAsync();
+        await Assert.ThrowsAsync<InvalidOperationException>(() => service.AssignMembershipAsync(otherCustomer.Id, plan.Id, 30, actor.Id));
+        var membership = await service.AssignMembershipAsync(customer.Id, plan.Id, 30, actor.Id);
+        Assert.Equal(60, membership.RemainingIncludedMinutes);
+        var topup = await service.TopUpWalletAsync(customer.Id, 100m, "CASH", "topup-test", null, actor.Id);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => service.TopUpWalletAsync(customer.Id, 9999999999.99m, "CASH", "overflow-test", null, actor.Id));
+        await Assert.ThrowsAsync<ArgumentException>(() => service.TopUpWalletAsync(customer.Id, 10000000000m, "CASH", "too-large-test", null, actor.Id));
+        var replay = await service.TopUpWalletAsync(customer.Id, 100m, "CASH", "topup-test", null, actor.Id);
+        Assert.Equal(topup.Id, replay.Id);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => service.TopUpWalletAsync(customer.Id, 101m, "CASH", "topup-test", null, actor.Id));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => service.TopUpWalletAsync(customer.Id, 1m, "UPI", "unverified-upi", null, actor.Id));
+        var reference = Guid.NewGuid();
+        var debit = await service.DebitWalletAsync(customer.Id, 30m, "INVOICE", reference, "debit-test", null, actor.Id);
+        Assert.Equal(debit.Id, (await service.DebitWalletAsync(customer.Id, 30m, "INVOICE", reference, "debit-test", null, actor.Id)).Id);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => service.DebitWalletAsync(customer.Id, 30m, "INVOICE", Guid.NewGuid(), "debit-test", null, actor.Id));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => service.DebitWalletAsync(customer.Id, 71m, "INVOICE", reference, "overdraft-test", null, actor.Id));
+        db.ChangeTracker.Clear();
+        Assert.Equal(70m, (await db.WalletAccounts.SingleAsync(w => w.CustomerId == customer.Id)).Balance);
+        var entries = await db.WalletTransactions.Where(w => w.CustomerId == customer.Id).OrderBy(w => w.CreatedAtUtc).ToListAsync();
+        Assert.Equal(2, entries.Count);
+        Assert.Equal(new[] { 100m, -30m }, entries.Select(w => w.Amount));
+    });
+
+    [BranchFoundationFact]
+    public Task ExperimentalWallet_ConcurrentDebitsCannotOverspend() => InScratchSchemaAsync(async db =>
+    {
+        await db.Database.MigrateAsync();
+        var actor = new User { Username = $"wallet-race-{Guid.NewGuid():N}", PasswordHash = "unused" };
+        var customer = new Customer { CustomerCode = $"WR-{Guid.NewGuid():N}"[..20], Name = "Wallet concurrency customer" };
+        db.AddRange(actor, customer);
+        await db.SaveChangesAsync();
+        await new WalletAndMembershipService(db).TopUpWalletAsync(customer.Id, 100m, "CASH", "race-fund", null, actor.Id);
+
+        var options = new DbContextOptionsBuilder<GamingCafeDbContext>().UseNpgsql(ScratchConnectionString(db)).Options;
+        async Task<bool> Debit(string key)
+        {
+            await using var worker = new GamingCafeDbContext(options);
+            try
+            {
+                await new WalletAndMembershipService(worker).DebitWalletAsync(customer.Id, 70m, "INVOICE", Guid.NewGuid(), key, null, actor.Id);
+                return true;
+            }
+            catch (InvalidOperationException) { return false; }
+        }
+        var outcomes = await Task.WhenAll(Debit("race-debit-a"), Debit("race-debit-b"));
+        Assert.Single(outcomes, success => success);
+        db.ChangeTracker.Clear();
+        Assert.Equal(30m, (await db.WalletAccounts.SingleAsync(w => w.CustomerId == customer.Id)).Balance);
+        Assert.Single(await db.WalletTransactions.Where(t => t.CustomerId == customer.Id && t.TransactionType == "DEBIT").ToListAsync());
+    });
+
+    [BranchFoundationFact]
+    public Task ExperimentalMembership_ConcurrentReplacementRetainsExactlyOneActivePlan() => InScratchSchemaAsync(async db =>
+    {
+        await db.Database.MigrateAsync();
+        var actor = new User { Username = $"membership-race-{Guid.NewGuid():N}", PasswordHash = "unused" };
+        var customer = new Customer { CustomerCode = $"MR-{Guid.NewGuid():N}"[..20], Name = "Membership concurrency customer" };
+        db.AddRange(actor, customer);
+        await db.SaveChangesAsync();
+        var service = new WalletAndMembershipService(db);
+        var plan = await service.CreatePlanAsync(new SaveMembershipPlanRequest("RACE", "Race plan", null, 0, 0, 60, true), actor.Id);
+        await service.AssignMembershipAsync(customer.Id, plan.Id, 30, actor.Id);
+        var options = new DbContextOptionsBuilder<GamingCafeDbContext>().UseNpgsql(ScratchConnectionString(db)).Options;
+        async Task Replace()
+        {
+            await using var worker = new GamingCafeDbContext(options);
+            await new WalletAndMembershipService(worker).AssignMembershipAsync(customer.Id, plan.Id, 30, actor.Id);
+        }
+        await Task.WhenAll(Replace(), Replace());
+        db.ChangeTracker.Clear();
+        var rows = await db.CustomerMemberships.Where(m => m.CustomerId == customer.Id).ToListAsync();
+        Assert.Equal(3, rows.Count);
+        Assert.Equal(180, Assert.Single(rows, m => m.Status == "ACTIVE").RemainingIncludedMinutes);
+        Assert.Equal(2, rows.Count(m => m.Status == "CANCELLED"));
+        var duplicate = await Assert.ThrowsAsync<PostgresException>(() => db.Database.ExecuteSqlInterpolatedAsync($"""
+            INSERT INTO customer_memberships
+                (id, branch_id, customer_id, plan_id, status, starts_at_utc, expires_at_utc,
+                 remaining_included_minutes, assigned_by_user_id, created_at_utc, updated_at_utc)
+            SELECT gen_random_uuid(), branch_id, customer_id, plan_id, status, starts_at_utc, expires_at_utc,
+                   remaining_included_minutes, assigned_by_user_id, created_at_utc, updated_at_utc
+            FROM customer_memberships WHERE customer_id = {customer.Id} AND status = 'ACTIVE'
+            """));
+        Assert.Equal(PostgresErrorCodes.UniqueViolation, duplicate.SqlState);
+    });
+
+    [BranchFoundationFact]
+    public async Task ExperimentalMembership_DowngradeRefusesToDiscardPlansOrAccounts()
+    {
+        foreach (var keepPlan in new[] { true, false })
+        {
+            await InScratchSchemaAsync(async db =>
+            {
+                await db.Database.MigrateAsync();
+                if (keepPlan)
+                    db.MembershipPlans.Add(new MembershipPlan { Code = "KEEP", Name = "Preserved plan" });
+                else
+                {
+                    var customer = new Customer { CustomerCode = $"KEEP-{Guid.NewGuid():N}"[..20], Name = "Preserved account customer" };
+                    db.Customers.Add(customer);
+                    db.WalletAccounts.Add(new WalletAccount { CustomerId = customer.Id, Customer = customer });
+                }
+                await db.SaveChangesAsync();
+                var error = await Assert.ThrowsAsync<PostgresException>(() => db.GetService<IMigrator>().MigrateAsync(BranchScopeBusinessModules));
+                Assert.Contains("would discard wallet or membership records", error.MessageText);
+                Assert.Contains(MembershipAndWalletsFoundation, await db.Database.GetAppliedMigrationsAsync());
+                Assert.Equal(keepPlan ? 1 : 0, await db.MembershipPlans.CountAsync());
+                Assert.Equal(keepPlan ? 0 : 1, await db.WalletAccounts.CountAsync());
+            });
+        }
+    }
+#endif
 
     [BranchFoundationFact]
     public Task RestrictedRole_SessionOrderingRequiresOnlyExplicitTablePrivileges() => InScratchSchemaAsync(async db =>
@@ -145,7 +294,7 @@ public sealed class PackagedMigrationTests
             Payments = await db.Database.SqlQuery<string>($"SELECT COALESCE(jsonb_agg(to_jsonb(p) ORDER BY p.id), '[]'::jsonb)::text AS \"Value\" FROM session_payments p WHERE p.session_id = {session}").SingleAsync()
         });
         var before = await Ledger();
-        var options = new DbContextOptionsBuilder<GamingCafeDbContext>().UseNpgsql(db.Database.GetDbConnection().ConnectionString).Options;
+        var options = new DbContextOptionsBuilder<GamingCafeDbContext>().UseNpgsql(ScratchConnectionString(db)).Options;
         await using var extensionDb = new GamingCafeDbContext(options);
         await using var expiryDb = new GamingCafeDbContext(options);
         var repo = new SessionRepository(extensionDb);
@@ -256,8 +405,8 @@ public sealed class PackagedMigrationTests
             VALUES ({first}, {device}, 'One', 'COMPLETED', 'Test', 60, 60, 18, 42.50),
                    ({second}, {device}, 'Two', 'COMPLETED', 'Test', 60, 60, 18, 42.50);
             """);
-        await using var a = new NpgsqlConnection(db.Database.GetDbConnection().ConnectionString);
-        await using var b = new NpgsqlConnection(db.Database.GetDbConnection().ConnectionString);
+        await using var a = new NpgsqlConnection(ScratchConnectionString(db));
+        await using var b = new NpgsqlConnection(ScratchConnectionString(db));
         await a.OpenAsync(); await b.OpenAsync();
         await using var txA = await a.BeginTransactionAsync();
         await using var cmdA = new NpgsqlCommand("UPDATE gaming_sessions SET allocated_duration_minutes = 61 WHERE id = @id", a, txA);
@@ -383,7 +532,7 @@ public sealed class PackagedMigrationTests
     public Task FreshInstall_UsesPackagedSchemaAndApprovalTrigger() => InScratchSchemaAsync(async db =>
     {
         await db.Database.MigrateAsync();
-        Assert.Equal(new[] { Initial, Branch, PricingSnapshotAndQuotes, Station, Revision, K01, BusinessModules, CommandLifecycle, CommandObservation, SessionRevision, DeviceSessionRevision, SessionTransferEvent, SessionOperationIdempotency, DurableSessionCompletionLock, SessionInvoiceFinalization, SessionEventTypesUnion, SessionFinalInvoices, HumanSecurityRevision }, await db.Database.GetAppliedMigrationsAsync());
+        Assert.Equal(ExpectedAllMigrations, await db.Database.GetAppliedMigrationsAsync());
         await using (var command = db.Database.GetDbConnection().CreateCommand())
         {
             command.CommandText = "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'device_commands'::regclass AND conname = 'device_commands_command_status_check'";
@@ -527,7 +676,7 @@ public sealed class PackagedMigrationTests
         await db.Database.MigrateAsync();
         await db.Database.MigrateAsync();
 
-        Assert.Equal(new[] { Initial, Branch, PricingSnapshotAndQuotes, Station, Revision, K01, BusinessModules, CommandLifecycle, CommandObservation, SessionRevision, DeviceSessionRevision, SessionTransferEvent, SessionOperationIdempotency, DurableSessionCompletionLock, SessionInvoiceFinalization, SessionEventTypesUnion, SessionFinalInvoices, HumanSecurityRevision }, await db.Database.GetAppliedMigrationsAsync());
+        Assert.Equal(ExpectedAllMigrations, await db.Database.GetAppliedMigrationsAsync());
         var session = await db.GamingSessions.SingleAsync(row => row.DeviceId == historical);
         Assert.Equal(42.50m, session.TotalAmount);
         Assert.Equal(historical, session.StationId);
@@ -552,6 +701,20 @@ public sealed class PackagedMigrationTests
         Assert.False(await db.Stations.AnyAsync(station => station.DeviceId == id));
         await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE devices SET registration_status = 'APPROVED' WHERE id = {id}");
         Assert.True(await db.Stations.AnyAsync(station => station.DeviceId == id));
+    }
+
+    private static string ScratchConnectionString(GamingCafeDbContext db)
+    {
+        // Npgsql redacts passwords from an already-open connection. Rebuild
+        // from the isolated test input, retaining this test's scratch schema.
+        var active = new NpgsqlConnectionStringBuilder(db.Database.GetDbConnection().ConnectionString);
+        var config = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable(BranchFoundationMigrationTests.ConnectionVariable)!);
+        Assert.Contains(config.Host, new[] { "127.0.0.1", "localhost" });
+        Assert.StartsWith("gcms_branch_stage1_test_", config.Database, StringComparison.Ordinal);
+        Assert.StartsWith("packaged_test_", active.SearchPath, StringComparison.Ordinal);
+        config.SearchPath = active.SearchPath;
+        config.Pooling = false;
+        return config.ConnectionString;
     }
 
     private static async Task InScratchSchemaAsync(Func<GamingCafeDbContext, Task> check)

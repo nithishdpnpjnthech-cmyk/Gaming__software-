@@ -20,7 +20,10 @@ if (-not (Test-Path -LiteralPath $csprojPath -PathType Leaf)) {
 }
 
 [xml]$projXml = Get-Content -LiteralPath $csprojPath -Raw
-$userSecretsId = @($projXml.Project.PropertyGroup | ForEach-Object { $_.UserSecretsId } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) | Select-Object -First 1
+$userSecretsId = @($projXml.Project.PropertyGroup | ForEach-Object {
+    $node = $_.SelectSingleNode('UserSecretsId')
+    if ($null -ne $node) { $node.InnerText }
+} | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) | Select-Object -First 1
 if ([string]::IsNullOrWhiteSpace($userSecretsId)) {
     Write-Error "UserSecretsId is not configured in GamingCafe.Api.csproj."
     exit 1

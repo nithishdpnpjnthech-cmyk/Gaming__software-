@@ -17,6 +17,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Hosting.WindowsServices;
 using Microsoft.IdentityModel.Tokens;
 using Npgsql;
 using Serilog;
@@ -34,7 +35,20 @@ using Scalar.AspNetCore;
 using Microsoft.OpenApi;
 using Microsoft.AspNetCore.Authorization;
 
-var builder = WebApplication.CreateBuilder(args);
+var runningAsWindowsService = OperatingSystem.IsWindows() && WindowsServiceHelpers.IsWindowsService();
+var builder = WebApplication.CreateBuilder(new WebApplicationOptions
+{
+    Args = args,
+    // Services otherwise inherit C:\Windows\System32 as their working directory.
+    // Keep configuration, static Admin files and logs beside the installed binary.
+    ContentRootPath = runningAsWindowsService ? AppContext.BaseDirectory : null
+});
+if (runningAsWindowsService)
+    builder.Host.UseWindowsService();
+builder.Configuration.AddJsonFile(
+    System.IO.Path.Combine(builder.Environment.ContentRootPath, "appsettings.LanTls.json"),
+    optional: true,
+    reloadOnChange: false);
 
 if (args.Contains("--provision-first-admin", StringComparer.Ordinal))
 {
@@ -136,8 +150,12 @@ builder.Services.AddDbContext<GamingCafeDbContext>(options =>
 });
 
 // DI Registrations
+builder.Services.AddHttpContextAccessor();
+builder.Services.AddScoped<IBranchAccessService, BranchAccessService>();
+builder.Services.AddScoped<IBranchManagementService, BranchManagementService>();
 builder.Services.AddScoped<IUserRepository, UserRepository>();
 builder.Services.AddSingleton<DeviceConnectionTracker>();
+builder.Services.AddSingleton<AdminConnectionTracker>();
 builder.Services.AddScoped<IDeviceRepository, DeviceRepository>();
 builder.Services.AddScoped<ICommandRepository, CommandRepository>();
 builder.Services.AddScoped<ILogRepository, LogRepository>();
@@ -160,6 +178,9 @@ builder.Services.AddScoped<IGamingSessionService, GamingSessionService>();
 builder.Services.AddScoped<SessionPostCommitActions>();
 builder.Services.AddScoped<BillingService>();
 builder.Services.AddScoped<InvoiceFinalizationService>();
+#if EXPERIMENTAL_MEMBERSHIP
+builder.Services.AddScoped<WalletAndMembershipService>();
+#endif
 builder.Services.AddScoped<CustomerService>();
 builder.Services.AddScoped<CashDrawerService>();
 builder.Services.AddScoped<ExpenseService>();
@@ -171,6 +192,9 @@ builder.Services.AddScoped<TournamentService>();
 builder.Services.AddScoped<ArenaActionsService>();
 builder.Services.AddScoped<NotificationService>();
 builder.Services.AddScoped<CustomerWalletService>();
+builder.Services.AddScoped<ReceiptService>();
+builder.Services.AddScoped<ReportingAndAnalyticsService>();
+builder.Services.AddSingleton<LanCertificateService>();
 
 // Hosted Services
 builder.Services.AddScoped<DatabaseSchemaCompatibility>();
@@ -278,6 +302,19 @@ builder.Services.AddAuthentication(options =>
                 }
 
                 HumanAuthorization.ApplyAuthoritativeClaims(principal!, validation.Authority);
+
+                var tokenUserId = validation.Authority.UserId;
+                var tokenState = await authDb.Users.AsNoTracking()
+                    .Where(u => u.Id == tokenUserId)
+                    .Select(u => new { u.TokenVersion })
+                    .FirstOrDefaultAsync(context.HttpContext.RequestAborted);
+                if (tokenState == null ||
+                    !int.TryParse(principal!.FindFirst("token_version")?.Value, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var tokenVersion) ||
+                    tokenVersion != tokenState.TokenVersion)
+                {
+                    context.Fail("Access token has been revoked.");
+                    return;
+                }
                 return;
             }
 
@@ -469,11 +506,11 @@ if (System.IO.Directory.Exists(app.Environment.WebRootPath))
 if (app.Environment.IsDevelopment())
 {
     app.MapOpenApi();
-
     app.MapScalarApiReference(options =>
     {
         options.WithTitle("Gaming Cafe Management API");
     });
+    app.UseSwaggerUI(options => options.SwaggerEndpoint("/openapi/v1.json", "Gaming Cafe API v1"));
 }
 
 app.UseRouting();

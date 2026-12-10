@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useSearchParams } from "react-router-dom";
-import { Activity, Lock, Unlock, Power, RotateCw, Moon, Timer, Radio } from "lucide-react";
+import { Activity, Lock, Unlock, Power, RotateCw, Moon, Timer, Radio, MessageSquare, Wrench, RefreshCw, Gamepad2, XCircle, Download } from "lucide-react";
 import { isAxiosError } from "axios";
 import { DataTable, Drawer, EmptyState, FormField, Modal, PageHeading, QueryState, StatusBadge } from "../../../shared-ui/src/ui";
 import { useAuth, useToasts } from "../../../shared-ui/src/store";
+import { apiClient } from "../../../src/services/api";
 import { devices, type PendingDevice } from "../../../src/services/devices";
 import { commandDispatchNotice, deviceOperations, deviceOperationsKeys as keys, devicePresenceNotice, deviceReviewError, formatCompletionCommandProgress, formatDeviceLockState, refreshDeviceReview } from "../services/device-operations";
 import { useAuth as useBackendAuth } from "../../../src/contexts/AuthContext";
@@ -256,7 +257,7 @@ function DeviceDetails({ id, close }: { id: string; close: () => void }) {
   </Drawer>;
 }
 
-type Review = { kind: "approve" | "reject" | "rename" | "revoke"; id: string; name: string; enrollmentRevision?: number };
+type Review = { kind: "approve" | "reject" | "rename" | "revoke" | "reenroll"; id: string; name: string; enrollmentRevision?: number };
 
 function usePendingReviewPermissions() {
   const roles = useBackendAuth().user?.roles ?? [];
@@ -275,9 +276,24 @@ function DeviceReviewDialog({ review, busy, error, close, submit, disabled = fal
 }) {
   const isPendingReview = review.kind === "approve" || review.kind === "reject";
   const unavailable = isPendingReview ? deviceReviewError(error) : undefined;
-  return <Modal open title={review.kind[0].toUpperCase() + review.kind.slice(1) + " device"} onOpen={open => !open && !busy && close()}>
+  const dialogTitles: Record<Review["kind"], string> = {
+    approve: "Approve device",
+    reject: "Reject device",
+    rename: "Rename device",
+    revoke: "Revoke device",
+    reenroll: "Authorize re-enrollment",
+  };
+  return <Modal open title={dialogTitles[review.kind]} onOpen={open => !open && !busy && close()}>
     <form className="stack" onSubmit={event => { event.preventDefault(); if (!busy && !disabled && !unavailable) submit(); }}>
-      <p>{review.kind === "revoke" ? "Revoke access for " : review.kind === "reject" ? "Reject enrollment for " : "Device: "}{review.name}</p>
+      <p>
+        {review.kind === "revoke"
+          ? `Revoke access for ${review.name}`
+          : review.kind === "reject"
+            ? `Reject enrollment for ${review.name}`
+            : review.kind === "reenroll"
+              ? `Authorize controlled re-enrollment for ${review.name}? Existing revoked credentials stay disabled, device history and station association remain intact, and explicit approval will still be required once the workstation submits a new identity.`
+              : `Device: ${review.name}`}
+      </p>
       {children}
       {unavailable ? <p role="alert">{unavailable}</p> : error != null && <ApiFailure error={error} />}
       <div className="row">
@@ -353,7 +369,9 @@ export function PendingPcReviewPanel() {
       } },
       { label: "Registered", value: device => time(device.createdAt) },
     ]} actions={canReview ? device => <div className="row">
-      <button className="primary" disabled={busy || pending.isError} onClick={() => startReview("approve", device)}>Approve</button>
+      {device.awaitingClientReenrollment
+        ? <span className="device-muted">Awaiting client re-enrollment</span>
+        : <button className="primary" disabled={busy || pending.isError} onClick={() => startReview("approve", device)}>Approve</button>}
       <button className="secondary" disabled={busy || pending.isError} onClick={() => startReview("reject", device)}>Reject</button>
     </div> : undefined} />}
     {review && <DeviceReviewDialog review={review} busy={busy} error={error} disabled={!canReview}
@@ -361,9 +379,32 @@ export function PendingPcReviewPanel() {
   </section>;
 }
 
+type StationRecord = {
+  id: string;
+  branchId: string;
+  code: string;
+  displayName: string;
+  stationType: string;
+  isActive: boolean;
+  deviceId: string | null;
+};
+
 export function DeviceApproval() {
   const pending = usePendingDevices();
   const inventory = useDevices();
+  const stationsQuery = useQuery({
+    queryKey: ["device-operations", "stations"],
+    enabled: true,
+    retry: false,
+    queryFn: async () => {
+      try {
+        const res = await apiClient.get<StationRecord[]>("/stations");
+        return Array.isArray(res?.data) ? res.data : [];
+      } catch {
+        return [] as StationRecord[];
+      }
+    },
+  });
   const cache = useQueryClient();
   const notify = useToasts(s => s.notify);
   const canManage = useCanManage();
@@ -373,11 +414,20 @@ export function DeviceApproval() {
   const [search, setSearch] = useState("");
   const [details, setDetails] = useState("");
   const [review, setReview] = useState<Review>();
+  const [assignTarget, setAssignTarget] = useState<Device>();
+  const [selectedStationId, setSelectedStationId] = useState("");
+  const [stationCode, setStationCode] = useState("");
+  const [stationError, setStationError] = useState<string>();
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
   const submitting = useRef(false);
   const [reviewError, setReviewError] = useState<unknown>();
   const all = inventory.data ?? [];
+  const stationList = stationsQuery.data ?? [];
+  const stationByDevice = new Map<string, StationRecord>();
+  for (const s of stationList) {
+    if (s.deviceId && !stationByDevice.has(s.deviceId)) stationByDevice.set(s.deviceId, s);
+  }
   const pendingRows = pending.data ?? [];
   const approved = all.filter(device => device.registrationStatus === "APPROVED");
   const archived = all.filter(device => ["REJECTED", "REVOKED"].includes(device.registrationStatus));
@@ -396,7 +446,8 @@ export function DeviceApproval() {
   async function submit() {
     if (!review || submitting.current) return;
     const isPendingReview = review.kind === "approve" || review.kind === "reject";
-    if (!(isPendingReview ? canReview : canManage) || (review.kind === "rename" && !name.trim())) return;
+    const needsReviewPermission = isPendingReview || review.kind === "reenroll";
+    if (!(needsReviewPermission ? canReview : canManage) || (review.kind === "rename" && !name.trim())) return;
     if (isPendingReview && (!review.enrollmentRevision || !cache.getQueryData<PendingDevice[]>(keys.pending)?.some(device =>
       device.id === review.id && device.enrollmentRevision === review.enrollmentRevision))) {
       notify("The enrollment changed or is unavailable. Refresh the queue before reviewing.");
@@ -412,6 +463,8 @@ export function DeviceApproval() {
         await devices.rename(review.id, name.trim());
       } else if (review.kind === "revoke") {
         await devices.revoke(review.id);
+      } else if (review.kind === "reenroll") {
+        await devices.authorizeReenrollment(review.id);
       } else {
         await deviceOperations.review(review.id, review.kind, review.enrollmentRevision);
         if (review.kind === "approve" && name.trim() && name.trim() !== review.name) {
@@ -421,13 +474,17 @@ export function DeviceApproval() {
         }
       }
       notify(review.kind === "approve" && name.trim() && name.trim() !== review.name ? "Device display name saved." : {
-        approve: "Device approved.", reject: "Device rejected.", rename: "Device renamed.", revoke: "Device revoked.",
+        approve: "Device approved.",
+        reject: "Device rejected.",
+        rename: "Device renamed.",
+        revoke: "Device revoked.",
+        reenroll: "Controlled re-enrollment authorized. Run registration or refresh the workstation, then approve it in Pending.",
       }[review.kind]);
       setReview(undefined);
     } catch (error) {
       setReviewError(error);
     } finally {
-      if (isPendingReview) {
+      if (isPendingReview || review.kind === "reenroll") {
         await refreshDeviceReview(cache);
         void cache.invalidateQueries({ queryKey: keys.audit });
       } else {
@@ -464,14 +521,22 @@ export function DeviceApproval() {
           <div><dt>First seen</dt><dd>{minutes < 1 ? "Just now" : minutes + " min ago"}</dd></div>
         </dl>
         <div className="row">
-          {canReview && <><button className="primary" onClick={() => startReview("approve", device)}>Approve</button>
-            <button className="secondary" onClick={() => startReview("reject", device)}>Reject</button></>}
+          {canReview && <>
+            <button className="primary" disabled={Boolean(device.awaitingClientReenrollment)} onClick={() => startReview("approve", device)}>Approve</button>
+            <button className="secondary" onClick={() => startReview("reject", device)}>Reject</button>
+          </>}
           <button className="secondary" onClick={() => setDetails(device.id)}>View details</button>
         </div>
+        {device.awaitingClientReenrollment && <p className="device-muted">Re-enrollment authorized — awaiting workstation replacement key submission.</p>}
       </article>;
     })}</div> : <EmptyState title="No pending devices" detail="Devices matching these filters will appear here." />)}
     {tab !== "Pending" && inventory.data && <DataTable rows={displayed} columns={[
       { label: "Display name", value: device => device.displayName },
+      { label: "Station", value: device => stationByDevice.get(device.id)?.code ?? (device.registrationStatus === "APPROVED" ? "Unassigned" : "None"), render: device => {
+        const assigned = stationByDevice.get(device.id);
+        return assigned ? <span>{assigned.displayName} ({assigned.code})</span>
+          : device.registrationStatus === "APPROVED" ? <StatusBadge status="Unassigned" /> : <span className="device-muted">None</span>;
+      } },
       { label: "Presence", value: presence, render: device => <span><i className={device.isOnline ? "device-dot online" : "device-dot"} />{presence(device)}</span> },
       { label: "Kiosk lock", value: device => formatDeviceLockState(device) },
       { label: "Registration", value: device => device.registrationStatus, render: device => <StatusBadge status={device.registrationStatus} /> },
@@ -481,16 +546,80 @@ export function DeviceApproval() {
       <summary>Actions</summary>
       <button className="secondary" onClick={() => setDetails(device.id)}>View details</button>
       {canManage && <button className="secondary" onClick={() => startReview("rename", device)}>Rename</button>}
+      {canReview && device.registrationStatus === "APPROVED" && <button className="secondary" onClick={() => {
+        const candidates = stationList.filter(s => (!device.branchId || s.branchId === device.branchId) && (!s.deviceId || s.deviceId === device.id));
+        const matching = candidates.find(s => s.deviceId === device.id) ?? candidates.find(s => s.id === device.id) ?? candidates[0];
+        setAssignTarget(device);
+        setSelectedStationId(matching ? matching.id : "__new__");
+        setStationCode(device.deviceCode);
+        setStationError(undefined);
+      }}>Assign to station</button>}
       {canManage && device.registrationStatus === "APPROVED" && <>
         <Link className="secondary" to={"/remote-commands?device=" + encodeURIComponent(device.id)}>Send command</Link>
         <button className="secondary" onClick={() => startReview("revoke", device)}>Revoke</button>
       </>}
-      <Unavailable>Assign to station</Unavailable><Unavailable>Delete device</Unavailable>
+      {canReview && (device.registrationStatus === "REVOKED" || device.registrationStatus === "REJECTED") && (
+        <button className="primary" onClick={() => startReview("reenroll", device)}>Authorize re-enrollment</button>
+      )}
+      <Unavailable>Delete device</Unavailable>
     </details>} />}
-    <p className="device-muted">Station assignment and device deletion — Not available on the server yet.</p>
+    <p className="device-muted">Device deletion is unavailable to preserve financial and audit history.</p>
     {details && <DeviceDetails id={details} close={() => setDetails("")} />}
+    {assignTarget && <Modal open title="Assign to station" onOpen={open => !open && !busy && setAssignTarget(undefined)}>
+      <form className="stack" onSubmit={async event => {
+        event.preventDefault();
+        if (busy || !canReview) return;
+        setBusy(true);
+        setStationError(undefined);
+        try {
+          let targetStationId = selectedStationId;
+          if (targetStationId === "__new__") {
+            const branchId = assignTarget.branchId ?? stationList[0]?.branchId;
+            if (!branchId) throw new Error("Branch ID is unavailable for station creation.");
+            const created = (await apiClient.post<StationRecord>("/stations", {
+              branchId,
+              code: stationCode.trim() || assignTarget.deviceCode,
+              displayName: assignTarget.displayName || stationCode.trim() || assignTarget.deviceCode,
+            })).data;
+            targetStationId = created.id;
+          }
+          await apiClient.put(`/stations/${encodeURIComponent(targetStationId)}/device`, { deviceId: assignTarget.id });
+          notify(`Assigned ${assignTarget.displayName} to station.`);
+          setAssignTarget(undefined);
+          await Promise.all([
+            cache.invalidateQueries({ queryKey: ["device-operations", "stations"] }),
+            cache.invalidateQueries({ queryKey: keys.devices }),
+            cache.invalidateQueries({ queryKey: ["cafe"] }),
+          ]);
+        } catch (failure) {
+          setStationError(readApiError(failure).message);
+        } finally {
+          setBusy(false);
+        }
+      }}>
+        <p>Link approved PC <strong>{assignTarget.displayName}</strong> ({assignTarget.deviceCode}) to an active station so customer sessions can start on it.</p>
+        <FormField label="Station">
+          <select value={selectedStationId} disabled={busy} onChange={event => setSelectedStationId(event.target.value)}>
+            {stationList.filter(s => (!assignTarget.branchId || s.branchId === assignTarget.branchId) && (!s.deviceId || s.deviceId === assignTarget.id)).map(station => (
+              <option key={station.id} value={station.id}>
+                {station.displayName} ({station.code}){station.deviceId === assignTarget.id ? " — currently linked" : " — unassigned"}
+              </option>
+            ))}
+            <option value="__new__">+ Create new station in this branch</option>
+          </select>
+        </FormField>
+        {selectedStationId === "__new__" && <FormField label="New station code">
+          <input value={stationCode} disabled={busy} onChange={event => setStationCode(event.target.value)} required />
+        </FormField>}
+        {stationError && <p role="alert">{stationError}</p>}
+        <div className="row">
+          <button className="primary" disabled={busy}>{busy ? "Assigning…" : "Confirm assignment"}</button>
+          <button type="button" className="secondary" disabled={busy} onClick={() => setAssignTarget(undefined)}>Cancel</button>
+        </div>
+      </form>
+    </Modal>}
     {review && <DeviceReviewDialog review={review} busy={busy} error={reviewError}
-      disabled={review.kind === "rename" ? !name.trim() : (review.kind === "approve" || review.kind === "reject") && !canReview}
+      disabled={review.kind === "rename" ? !name.trim() : (review.kind === "approve" || review.kind === "reject" || review.kind === "reenroll") && !canReview}
       close={() => setReview(undefined)} submit={() => void submit()}>
         {(review.kind === "approve" || review.kind === "rename") && <FormField label={review.kind === "approve" ? "Display name (optional)" : "Display name"}>
           <input value={name} onChange={event => setName(event.target.value)} />
@@ -502,7 +631,14 @@ export function DeviceApproval() {
 const catalog = [
   { type: "GET_STATUS", label: "Refresh status", description: "Request a fresh heartbeat.", icon: Activity },
   { type: "LOCK", label: "Lock", description: "Show the workstation lock screen.", icon: Lock, confirm: true },
-  { type: "UNLOCK", label: "Unlock", description: "Dismiss the workstation lock screen.", icon: Unlock, confirm: true },
+  { type: "UNLOCK", label: "Unlock", description: "Dismiss an administrative lock during an active session.", icon: Unlock, confirm: true },
+  { type: "PLAYER_MESSAGE", label: "Player message", description: "Display a counter message on the workstation.", icon: MessageSquare, confirm: true, needsPayload: "message" as const },
+  { type: "ENTER_MAINTENANCE", label: "Enter maintenance", description: "Unlock for technician maintenance (no active session).", icon: Wrench, confirm: true },
+  { type: "EXIT_MAINTENANCE", label: "Exit maintenance", description: "Exit maintenance mode and restore lock screen.", icon: Lock, confirm: true },
+  { type: "REFRESH_CONFIGURATION", label: "Refresh configuration", description: "Sync approved games catalog and branding.", icon: RefreshCw, confirm: true },
+  { type: "LAUNCH_GAME", label: "Launch game", description: "Launch an approved catalog game during an active session.", icon: Gamepad2, confirm: true, needsPayload: "game" as const },
+  { type: "CLOSE_APPROVED_APPLICATION", label: "Close approved app", description: "Close an approved running game or app.", icon: XCircle, confirm: true, needsPayload: "app" as const },
+  { type: "UPDATE_CLIENT", label: "Update client", description: "Deploy a signed client setup update package.", icon: Download, confirm: true, needsPayload: "update" as const },
   { type: "RESTART", label: "Restart", description: "Restart Windows.", icon: RotateCw, confirm: true },
   { type: "SHUTDOWN", label: "Shut down", description: "Power off Windows.", icon: Power, confirm: true },
   { type: "SLEEP", label: "Sleep", description: "Suspend Windows.", icon: Moon, confirm: true },
@@ -568,6 +704,9 @@ export function RemoteCommands() {
   const [presenceFilter, setPresenceFilter] = useState<PresenceFilter>("ALL");
   const [sessionFilter, setSessionFilter] = useState<SessionFilter>("");
   const [reason, setReason] = useState("");
+  const [payloadText, setPayloadText] = useState("");
+  const [updateUrl, setUpdateUrl] = useState("");
+  const [updateSha, setUpdateSha] = useState("");
   const [tab, setTab] = useState("Commands");
   const [confirmation, setConfirmation] = useState<{ command: CatalogCommand; targets: Device[] }>();
   const [result, setResult] = useState<DispatchRow[]>([]);
@@ -687,9 +826,29 @@ export function RemoteCommands() {
           throw new Error(`A ${command.label} command is already ${commandLifecycleLabel(duplicate.commandStatus, duplicate.acknowledgedAt)}. Refresh history before sending again.`);
         }
       }
+      let payloadJson: string | undefined;
+      if (command.type === "PLAYER_MESSAGE") {
+        const msg = payloadText.trim() || reason.trim();
+        if (!msg) throw new Error("Enter a message to send to the workstation.");
+        payloadJson = JSON.stringify({ message: msg });
+      } else if (command.type === "LAUNCH_GAME") {
+        const gameId = payloadText.trim();
+        if (!gameId) throw new Error("Enter the Game UUID to launch.");
+        payloadJson = JSON.stringify({ gameId });
+      } else if (command.type === "CLOSE_APPROVED_APPLICATION") {
+        const target = payloadText.trim() || reason.trim();
+        if (!target) throw new Error("Enter an approved executable path, game ID, or title.");
+        payloadJson = JSON.stringify({ target, executablePath: target, title: target });
+      } else if (command.type === "UPDATE_CLIENT") {
+        const version = payloadText.trim();
+        if (!version || !updateUrl.trim() || !updateSha.trim()) {
+          throw new Error("Provide version, HTTPS package URL, and SHA-256 checksum for client update.");
+        }
+        payloadJson = JSON.stringify({ version, packageUrl: updateUrl.trim(), sha256: updateSha.trim() });
+      }
       dispatchAttempted = true;
       setResult([]);
-      const details = await deviceOperations.dispatch(chosen.map(device => device.id), command.type, reason.trim() || undefined);
+      const details = await deviceOperations.dispatch(chosen.map(device => device.id), command.type, reason.trim() || undefined, payloadJson);
       setResult(details.map(row => {
         const device = chosen.find(target => target.id === row.deviceId);
         return { ...row, commandType: command.type, expiresAt: row.expiresAt ?? undefined, name: device?.displayName ?? row.deviceId, online: !!device?.isOnline };
@@ -844,6 +1003,20 @@ export function RemoteCommands() {
         {confirmation.targets.length === 1
           ? `${confirmation.targets[0].displayName} (${confirmation.targets[0].deviceCode})`
           : `${confirmation.targets.length} devices (${confirmation.targets.map(target => `${target.displayName} (${target.deviceCode})`).join(", ")})`}?</p>
+        {confirmation.command.type === "PLAYER_MESSAGE" && <FormField label="Message text">
+          <input value={payloadText} disabled={busy} placeholder="Message for player at PC" onChange={event => setPayloadText(event.target.value)} />
+        </FormField>}
+        {confirmation.command.type === "LAUNCH_GAME" && <FormField label="Approved Game ID (UUID)">
+          <input value={payloadText} disabled={busy} placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" onChange={event => setPayloadText(event.target.value)} />
+        </FormField>}
+        {confirmation.command.type === "CLOSE_APPROVED_APPLICATION" && <FormField label="Target game or executable name">
+          <input value={payloadText} disabled={busy} placeholder="e.g. Valorant or Game UUID" onChange={event => setPayloadText(event.target.value)} />
+        </FormField>}
+        {confirmation.command.type === "UPDATE_CLIENT" && <>
+          <FormField label="Target version"><input value={payloadText} disabled={busy} placeholder="1.0.2" onChange={event => setPayloadText(event.target.value)} /></FormField>
+          <FormField label="Signed package HTTPS URL"><input value={updateUrl} disabled={busy} placeholder="https://..." onChange={event => setUpdateUrl(event.target.value)} /></FormField>
+          <FormField label="SHA-256 checksum"><input value={updateSha} disabled={busy} placeholder="64-hex SHA-256" onChange={event => setUpdateSha(event.target.value)} /></FormField>
+        </>}
         {isDisruptivePowerCommand(confirmation.command.type) && powerRestriction && <p role="status">{powerRestriction}</p>}
         <div className="row"><button className="secondary" disabled={busy} onClick={() => setConfirmation(undefined)}>Go back</button>
           <button className="primary" disabled={busy || (isDisruptivePowerCommand(confirmation.command.type) && !!powerRestriction)}

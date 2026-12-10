@@ -101,7 +101,7 @@ public sealed class M03ConcurrencyTests
         foreach (var g in results.Where(r => r.Result.StatusCode != HttpStatusCode.OK).GroupBy(r => r.Result.Body)) _out.WriteLine($"   x{g.Count()} {g.Key}");
         results.Should().OnlyContain(r => r.Error == null);
         byStatus.GetValueOrDefault(HttpStatusCode.OK).Should().Be(1);
-        byStatus.GetValueOrDefault(HttpStatusCode.BadRequest).Should().Be(SessionRequests - 1, "duplicates are business rejections, never 500");
+        byStatus.GetValueOrDefault(HttpStatusCode.Conflict).Should().Be(SessionRequests - 1, "duplicates are business conflicts (409), never 500");
         await AssertSingleOpenSessionAsync(device);
     }
 
@@ -296,6 +296,7 @@ public sealed class M03ConcurrencyTests
     {
         using var scope = factory.Services.CreateScope();
         var jwt = scope.ServiceProvider.GetRequiredService<IJwtTokenService>();
-        return jwt.GenerateUserToken(new User { Id = M03Database.AdminUserId, Username = "m03_admin" }, new[] { role }, Array.Empty<string>());
+        var admin = scope.ServiceProvider.GetRequiredService<GamingCafe.Api.Data.GamingCafeDbContext>().Users.AsNoTracking().Single(u => u.Id == M03Database.AdminUserId); // carries the stored security revision
+        return jwt.GenerateUserToken(admin, new[] { role }, Array.Empty<string>());
     }
 }

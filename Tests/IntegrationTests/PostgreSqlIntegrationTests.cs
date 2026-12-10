@@ -44,6 +44,21 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
 {
     private readonly WebApplicationFactory<Program> _factory;
 
+    private static async Task EnsureSeedAdminAsync(GamingCafeDbContext db, Guid adminId, CancellationToken ct)
+    {
+        if (!await db.Users.AnyAsync(u => u.Id == adminId, ct))
+        {
+            db.Users.Add(new User
+            {
+                Id = adminId,
+                Username = "pg-integration-admin",
+                PasswordHash = "test-token-only",
+                IsActive = true
+            });
+            await db.SaveChangesAsync(ct);
+        }
+    }
+
     public PostgreSqlIntegrationTests(WebApplicationFactory<Program> factory)
     {
         _factory = factory;
@@ -251,6 +266,12 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
                 options.AccessTokenProvider = () => Task.FromResult<string?>(jwt.GenerateDeviceToken(destination, destinationThumb));
             }).Build();
             await destinationConnection.StartAsync(ct);
+            // Connecting alone does not establish device liveness. A transfer
+            // requires a current authenticated heartbeat from its destination.
+            Assert.True((await destinationConnection.InvokeAsync<HeartbeatAckDto>("SendHeartbeat", new HeartbeatDto
+            {
+                DeviceId = destinationId, ConnectionId = destinationConnection.ConnectionId!, SequenceNumber = 1
+            }, ct)).Accepted);
             var arena = scope.ServiceProvider.GetRequiredService<ArenaActionsService>();
             var snapshotField = typeof(AgentWorkerService).GetField("_snapshotReceived", BindingFlags.Instance | BindingFlags.NonPublic)!;
             var transferSnapshot = new TaskCompletionSource<OrderedSessionSnapshotDto>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1425,11 +1446,11 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
         var manager = await IntegrationTestUser.CreateAsync(db);
 
         // STAFF cannot list or create users
-        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", jwt.GenerateUserToken(manager, ["STAFF"], []));
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", await IntegrationTestUser.TokenAsync(db, jwt, manager, "STAFF"));
         (await client.GetAsync("/api/users")).StatusCode.Should().Be(HttpStatusCode.Forbidden);
 
         // ADMIN cannot create ADMIN/SUPER_ADMIN, but can create STAFF
-        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", jwt.GenerateUserToken(manager, ["ADMIN"], []));
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", await IntegrationTestUser.TokenAsync(db, jwt, manager, "ADMIN"));
         var escalateResp = await client.PostAsJsonAsync("/api/users", new UsersController.CreateUserRequest($"esc_{Guid.NewGuid():N}"[..16], null, "StrongPass1!", ["ADMIN"]));
         escalateResp.StatusCode.Should().Be(HttpStatusCode.Forbidden);
 
@@ -1440,11 +1461,11 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
         var staffId = createdUser.GetProperty("id").GetGuid();
 
         // SUPER_ADMIN can filter/list users, update email+role (STAFF -> ADMIN), and toggle status
-        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", jwt.GenerateUserToken(owner, ["SUPER_ADMIN"], []));
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", await IntegrationTestUser.TokenAsync(db, jwt, owner, "SUPER_ADMIN"));
         var listed = await client.GetFromJsonAsync<List<JsonElement>>($"/api/users?search={Uri.EscapeDataString(staffUsername)}&role=STAFF&offset=0&limit=10");
         listed.Should().ContainSingle(u => u.GetProperty("id").GetGuid() == staffId);
 
-        var promoteResp = await client.PutAsJsonAsync($"/api/users/{staffId}", new UsersController.UpdateUserRequest($"{staffUsername}.mgr@gcms.test", true, ["ADMIN"]));
+        var promoteResp = await client.PutAsJsonAsync($"/api/users/{staffId}", new UsersController.UpdateUserRequest(null, $"{staffUsername}.mgr@gcms.test", null, ["ADMIN"], true));
         promoteResp.StatusCode.Should().Be(HttpStatusCode.OK);
         var promotedBody = await promoteResp.Content.ReadFromJsonAsync<JsonElement>();
         promotedBody.GetProperty("roles").EnumerateArray().Select(r => r.GetString()).Should().Contain("ADMIN");

@@ -22,6 +22,7 @@ export const useSessionCheckout = create<CheckoutState>((set) => ({
 
 function Checkout({ ids, close }: { ids: string[]; close: () => void }) {
   const cache = useQueryClient();
+  const show = useSessionCheckout(s => s.show);
   const [busy, setBusy] = useState(false);
   const submitting = useRef(false);
   const ended = useRef(new Set<string>());
@@ -38,7 +39,41 @@ function Checkout({ ids, close }: { ids: string[]; close: () => void }) {
         await apiClient.post(`/sessions/${id}/end`);
         ended.current.add(id);
       }
-      close();
+      const receiptResults = await Promise.all(
+        Array.from(ended.current).map(async (id): Promise<Receipt | null> => {
+          try {
+            const { data } = await apiClient.get<{
+              receiptNumber: string;
+              customerName: string;
+              stationCode?: string | null;
+              issuedAtUtc: string;
+              subtotal: number;
+              discountAmount: number;
+              taxAmount: number;
+              totalAmount: number;
+              lines: { label: string; quantity: number; lineTotal: number }[];
+              payments: { method: string; amount: number }[];
+            }>(`/sessions/${id}/receipt`);
+            return {
+              id: data.receiptNumber,
+              name: data.customerName,
+              station: data.stationCode ?? undefined,
+              time: Date.parse(data.issuedAtUtc) || Date.now(),
+              subtotal: data.subtotal,
+              discount: data.discountAmount,
+              tax: data.taxAmount,
+              total: data.totalAmount,
+              lines: data.lines.map(l => ({ label: l.quantity > 1 ? `${l.label} x${l.quantity}` : l.label, amount: l.lineTotal })),
+              payments: data.payments.map(p => ({ method: p.method, amount: p.amount })),
+            };
+          } catch {
+            return null;
+          }
+        })
+      );
+      const loaded = receiptResults.filter((r): r is Receipt => r !== null);
+      if (loaded.length > 0) show(loaded);
+      else close();
     } catch (error) {
       setError(`${readApiError(error).message} ${ended.current.size} of ${ids.length} ended.`);
     } finally {

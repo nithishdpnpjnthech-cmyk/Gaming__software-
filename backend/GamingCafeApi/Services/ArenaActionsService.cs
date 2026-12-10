@@ -36,11 +36,14 @@ public sealed class ArenaActionsService(
         if (!IsConnected(targetDeviceId))
             throw new InvalidOperationException("Destination PC must be online to receive a transferred session.");
 
-        bool targetBusy = await db.GamingSessions.AnyAsync(s => s.DeviceId == targetDeviceId && (s.SessionStatus == "ACTIVE" || s.SessionStatus == "PAUSED"), ct);
+        bool targetBusy = await db.GamingSessions.AnyAsync(s => s.DeviceId == targetDeviceId &&
+            (s.SessionStatus == "CREATED" || s.SessionStatus == "ACTIVE" || s.SessionStatus == "PAUSED"), ct);
         if (targetBusy)
-            throw new InvalidOperationException("Destination PC already has an active or paused session.");
+            throw new InvalidOperationException("Destination PC already has an active, paused, or reserved session.");
 
         var fromDeviceId = session.DeviceId;
+        if (targetDevice.BranchId != session.BranchId)
+            throw new InvalidOperationException("Sessions cannot be transferred to a PC in another branch.");
         var fromDevice = await db.Devices.FirstOrDefaultAsync(d => d.Id == fromDeviceId, ct);
         var now = DateTime.UtcNow;
         int remainingSeconds = session.SessionStatus == "PAUSED" && session.EndTimeUtc.HasValue && session.PausedAtUtc.HasValue
@@ -49,7 +52,15 @@ public sealed class ArenaActionsService(
                 ? Math.Max(0, (int)(session.EndTimeUtc.Value - now).TotalSeconds)
                 : Math.Max(0, session.AllocatedDurationMinutes * 60 - session.ElapsedSeconds));
 
+        var destinationStationId = await db.Stations.AsNoTracking()
+            .Where(s => s.DeviceId == targetDeviceId && s.BranchId == session.BranchId && s.IsActive)
+            .Select(s => (Guid?)s.Id)
+            .FirstOrDefaultAsync(ct);
+        if (!destinationStationId.HasValue)
+            throw new InvalidOperationException("Destination PC must be assigned to an active station before a session can be transferred.");
+
         session.DeviceId = targetDeviceId;
+        session.StationId = destinationStationId.Value;
         session.UpdatedAt = now;
         if (fromDevice != null) fromDevice.DesiredKioskState = "LOCKED";
         targetDevice.DesiredKioskState = session.SessionStatus == "ACTIVE" ? "UNLOCKED" : "LOCKED";
@@ -107,7 +118,7 @@ public sealed class ArenaActionsService(
             SessionStatus = session.SessionStatus
         }, ct);
 
-        await hubContext.Clients.Group("AdminDashboard").SendAsync("DeviceStatusChanged", new { fromDeviceId, toDeviceId = targetDeviceId, sessionId = session.Id }, ct);
+        await AdminRealtime.SendAsync(hubContext.Clients, session.BranchId, "DeviceStatusChanged", new { fromDeviceId, toDeviceId = targetDeviceId, sessionId = session.Id }, ct);
         return transfer;
     }
 

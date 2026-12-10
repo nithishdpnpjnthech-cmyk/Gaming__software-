@@ -13,10 +13,18 @@ using GamingCafe.ClientAgent.Security;
 
 if (args is ["--provision-maintenance"])
     return MaintenanceAccess.Provision();
+if (args is ["--provision-maintenance-stdin"])
+    return MaintenanceAccess.ProvisionFromStandardInput();
 if (args is ["--stage-lockscreen"])
     return MaintenanceAccess.ConfigureEnforcement(enable: false);
+if (args is ["--check-maintenance-storage"])
+    return MaintenanceAccess.CheckStorageForSetup();
+if (args is ["--launch-staged-lockscreen"])
+    return MaintenanceAccess.RequestStagedLaunch();
 if (args is ["--enable-lockscreen"])
     return MaintenanceAccess.ConfigureEnforcement(enable: true);
+if (args is ["--enable-lockscreen-setup"])
+    return MaintenanceAccess.EnableEnforcementFromSetup();
 if (args is ["--check-identity"])
     return await new DeviceIdentityManager().InspectAsync();
 
@@ -60,10 +68,19 @@ try
     builder.Services.AddSingleton<IDeviceIdentityManager, DeviceIdentityManager>();
     builder.Services.AddSingleton<MaintenanceAccess>();
     builder.Services.AddSingleton<IHardwareMonitor, HardwareMonitor>();
+    builder.Services.AddSingleton<GamingCafe.ClientAgent.Commands.IGameCatalogStore, GamingCafe.ClientAgent.Commands.GameCatalogStore>();
+    builder.Services.AddSingleton<GamingCafe.ClientAgent.Updates.SignedUpdateVerifier>();
+    builder.Services.AddSingleton<GamingCafe.ClientAgent.Updates.ClientUpdateCoordinator>();
+    builder.Services.AddSingleton<GamingCafe.ClientAgent.Commands.ICommandExecutionExtensions, GamingCafe.ClientAgent.Commands.CommandExecutionExtensions>();
     builder.Services.AddSingleton<ICommandExecutor, CommandExecutor>();
     builder.Services.AddSingleton<CommandJournal>();
+    builder.Services.AddSingleton<GamingCafe.ClientAgent.Commands.ICommandRouterService, GamingCafe.ClientAgent.Commands.CommandRouterService>();
     builder.Services.AddSingleton<GamingCafe.ClientAgent.LockScreen.ILockScreenIpcServer, GamingCafe.ClientAgent.LockScreen.LockScreenIpcServer>();
     builder.Services.AddSingleton<GamingCafe.ClientAgent.LockScreen.IInteractiveSessionLauncher, GamingCafe.ClientAgent.LockScreen.InteractiveSessionLauncher>();
+    builder.Services.AddSingleton<IDeviceEnrollmentService, DeviceEnrollmentService>();
+    builder.Services.AddSingleton<IDeviceAuthenticationService, DeviceAuthenticationService>();
+    builder.Services.AddSingleton<IHeartbeatService, HeartbeatService>();
+    builder.Services.AddSingleton<ISessionSyncService, SessionSyncService>();
 
     builder.Services.AddHostedService<AgentWorkerService>();
 

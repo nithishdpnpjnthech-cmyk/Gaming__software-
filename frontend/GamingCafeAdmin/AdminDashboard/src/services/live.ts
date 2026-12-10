@@ -256,8 +256,35 @@ export function mergeSessionReads(history: GamingSession[], active: GamingSessio
   return [...sessions.values()];
 }
 
+interface ApiBookingDto {
+  id: string;
+  customerId: string;
+  customer?: { name: string };
+  deviceId: string;
+  startTimeUtc: string;
+  durationMinutes: number;
+  status: string;
+}
+
+interface ApiCustomerBenefitDto {
+  customerId: string;
+  walletBalance: number;
+  remainingMinutes: number;
+  tierName: string;
+}
+
+function toLocalBookingDateTime(startTimeUtc: string): { date: string; time: string } {
+  const dt = new Date(startTimeUtc);
+  if (!Number.isFinite(dt.getTime())) return { date: "1970-01-01", time: "00:00:00" };
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return {
+    date: `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}`,
+    time: `${pad(dt.getHours())}:${pad(dt.getMinutes())}:${pad(dt.getSeconds())}`,
+  };
+}
+
 export async function loadLiveCafe(data: Cafe): Promise<Cafe> {
-  const [devices, sessions, active, customers, summary, payments, settings, stationList] = await Promise.all([
+  const [devices, sessions, active, customers, summary, payments, settings, stationList, serverBookings, benefits] = await Promise.all([
     apiClient.get<Device[]>("/devices"),
     apiClient.get<GamingSession[]>("/sessions", { params: { limit: 100 } }),
     apiClient.get<GamingSession[]>("/sessions/active"),
@@ -268,7 +295,24 @@ export async function loadLiveCafe(data: Cafe): Promise<Cafe> {
     apiClient.get<Record<string, string>>("/settings").catch(() => ({ data: undefined })),
     // Older servers have no stations API; the floor then falls back to device names.
     apiClient.get<StationRecord[]>("/stations").catch(() => ({ data: [] as StationRecord[] })),
+    apiClient.get<ApiBookingDto[]>("/bookings").catch(() => ({ data: [] as ApiBookingDto[] })),
+    apiClient.get<ApiCustomerBenefitDto[]>("/customers/benefits/summary").catch(() => ({ data: [] as ApiCustomerBenefitDto[] })),
   ]);
+  const liveBookings: Cafe["bookings"] = (Array.isArray(serverBookings.data) ? serverBookings.data : []).map((b) => {
+    const { date, time } = toLocalBookingDateTime(b.startTimeUtc);
+    return {
+      id: b.id,
+      station: b.deviceId,
+      member: b.customer?.name || b.customerId,
+      date,
+      time,
+      hours: Math.max(0.25, Math.round((b.durationMinutes / 60) * 100) / 100),
+      state: b.status === "CANCELLED" ? "Cancelled" : b.status === "CONVERTED" ? "Checked in" : "Confirmed",
+    };
+  });
+  const benefitByCustomer = new Map(
+    (Array.isArray(benefits.data) ? benefits.data : []).map((b) => [b.customerId, b]),
+  );
   const stationByDevice = new Map(
     (Array.isArray(stationList.data) ? stationList.data : [])
       .filter(station => station.isActive && station.deviceId)
@@ -343,7 +387,7 @@ export async function loadLiveCafe(data: Cafe): Promise<Cafe> {
     // Never mix browser-local demo records into a live snapshot.
     games: [],
     notices: [],
-    bookings: [],
+    bookings: liveBookings,
     menu: [],
     orders: [],
     staff: [],
@@ -359,16 +403,19 @@ export async function loadLiveCafe(data: Cafe): Promise<Cafe> {
     stations,
     floorLayout: [...layout, ...floorLayout(unassigned).filter(zone => zone.rows.length > 0).map(zone => ({ ...zone, id: `live-${zone.id}` }))],
     sessions: records,
-    members: customers.data.map(customer => ({
-      id: customer.id,
-      name: customer.name,
-      phone: customer.phone ?? "",
-      banned: !customer.isActive,
-      wallet: 0,
-      points: 0,
-      tier: "Bronze",
-      joined: Date.parse(customer.createdAtUtc),
-    })),
+    members: customers.data.map(customer => {
+      const benefit = benefitByCustomer.get(customer.id);
+      return {
+        id: customer.id,
+        name: customer.name,
+        phone: customer.phone ?? "",
+        banned: !customer.isActive,
+        wallet: benefit?.walletBalance ?? 0,
+        points: benefit?.remainingMinutes ?? 0,
+        tier: benefit?.tierName ?? "Standard",
+        joined: Date.parse(customer.createdAtUtc),
+      };
+    }),
   };
 }
 

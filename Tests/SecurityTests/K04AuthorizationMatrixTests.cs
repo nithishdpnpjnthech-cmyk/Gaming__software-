@@ -12,6 +12,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Moq;
 using Xunit;
 
 namespace GamingCafe.SecurityTests;
@@ -180,7 +181,7 @@ public class K04AuthorizationMatrixTests
         db.SessionInvoices.Add(invoice);
         await db.SaveChangesAsync();
 
-        UsersController ControllerFor(Guid actorId, params string[] roles) => new(db)
+        UsersController ControllerFor(Guid actorId, params string[] roles) => new(db, Mock.Of<IAuthService>(), new BranchAccessService(db))
         {
             ControllerContext = new ControllerContext
             {

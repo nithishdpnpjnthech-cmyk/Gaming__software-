@@ -28,7 +28,7 @@ import {
   Bell,
 } from "lucide-react";
 import { z } from "zod";
-import { apiClient } from "../../src/services/api";
+import { apiClient, logoutBackendSession } from "../../src/services/api";
 import { getUnreadNotificationCount } from "../../src/services/notifications-api";
 import { useLiveUpdates } from "./services/live";
 import { BrandLogo } from "../../shared-ui/src/BrandLogo";
@@ -37,26 +37,18 @@ import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { AppShell, FormField, PageHeading } from "../../shared-ui/src/ui";
 import { useAuth } from "../../shared-ui/src/store";
-import { type Role } from "../../shared-ui/src/types";
-import { Overview } from "./features/overview/pages/Overview";
-import { Floor } from "./features/floor/pages/Floor";
-import { Sessions } from "./features/sessions/pages/Sessions";
+import { roles, type Role } from "../../shared-ui/src/types";
 import { useCafe } from "./services/cafe";
 import { QueryState } from "../../shared-ui/src/ui";
 import { readApiError, readLoginError } from "../../src/services/api-error";
-import { Food } from "./features/food/pages/Food";
-import { Bookings } from "./features/bookings/pages/Bookings";
-import { Games } from "./features/games/pages/Games";
-import { Tournaments } from "./features/tournaments/pages/Tournaments";
-import { OffersPage } from "./features/settings/pages/OffersPage";
 import type { ComponentType, ReactNode } from "react";
 import type { Cafe } from "./types";
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import {
   SessionCheckout,
   useSessionCheckout,
 } from "./features/sessions/components/EndSession";
-import { ExtendForm } from "./features/sessions/pages/Sessions";
+import { ExtendForm, Sessions } from "./features/sessions/pages/Sessions";
 import { useToasts } from "../../shared-ui/src/store";
 import { hasLiveSessionTime, mayStartSession, minute } from "./services/sessions";
 import { EmptyState, useClock } from "../../shared-ui/src/ui";
@@ -65,27 +57,35 @@ import "./shell.css";
 import { DeviceApproval, RemoteCommands, usePendingDevices } from "./features/device-operations";
 import "./features/device-operations.css";
 import { StartForm } from "./features/sessions/components/StartForm";
-import { DesignSystem } from "./features/design-system/pages/DesignSystem";
-import { Expenses } from "./features/operations/Expenses";
-import { CashDrawer } from "./features/operations/CashDrawer";
-import { AuditBackup } from "./features/operations/AuditBackup";
-import { Help } from "./features/operations/Help";
 import { useBranch } from "./services/branches";
-import { Display } from "./features/operations/Display";
 import { AuthProvider, useAuth as useAccount } from "../../src/contexts/AuthContext";
-import { SessionsPage } from "../../src/pages/SessionsPage";
 import { stopSignalR } from "../../src/services/signalr";
-import { UsersPage } from "../../src/pages/UsersPage";
-import { RolesPage } from "../../src/pages/RolesPage";
-import { AuditLogsPage } from "../../src/pages/AuditLogsPage";
-import { SecurityEventsPage } from "../../src/pages/SecurityEventsPage";
-import { SecurityPoliciesPage } from "../../src/pages/SecurityPoliciesPage";
-import { BillingPage } from "../../src/pages/BillingPage";
-import { CustomerPage } from "../../src/pages/customerPage";
-import { ReportsPage } from "../../src/pages/ReportsPage";
-import { NotificationsPage } from "../../src/pages/NotificationsPage";
-import { SettingsPage as SystemSettingsPage } from "../../src/pages/SettingsPage";
 import "./operations-utilities.css";
+
+const Overview = lazy(() => import("./features/overview/pages/Overview").then((m) => ({ default: m.Overview })));
+const Floor = lazy(() => import("./features/floor/pages/Floor").then((m) => ({ default: m.Floor })));
+const Food = lazy(() => import("./features/food/pages/Food").then((m) => ({ default: m.Food })));
+const Bookings = lazy(() => import("./features/bookings/pages/Bookings").then((m) => ({ default: m.Bookings })));
+const Games = lazy(() => import("./features/games/pages/Games").then((m) => ({ default: m.Games })));
+const Tournaments = lazy(() => import("./features/tournaments/pages/Tournaments").then((m) => ({ default: m.Tournaments })));
+const OffersPage = lazy(() => import("./features/settings/pages/OffersPage").then((m) => ({ default: m.OffersPage })));
+const DesignSystem = lazy(() => import("./features/design-system/pages/DesignSystem").then((m) => ({ default: m.DesignSystem })));
+const Expenses = lazy(() => import("./features/operations/Expenses").then((m) => ({ default: m.Expenses })));
+const CashDrawer = lazy(() => import("./features/operations/CashDrawer").then((m) => ({ default: m.CashDrawer })));
+const AuditBackup = lazy(() => import("./features/operations/AuditBackup").then((m) => ({ default: m.AuditBackup })));
+const Help = lazy(() => import("./features/operations/Help").then((m) => ({ default: m.Help })));
+const Display = lazy(() => import("./features/operations/Display").then((m) => ({ default: m.Display })));
+const SessionsPage = lazy(() => import("../../src/pages/SessionsPage").then((m) => ({ default: m.SessionsPage })));
+const UsersPage = lazy(() => import("../../src/pages/UsersPage").then((m) => ({ default: m.UsersPage })));
+const RolesPage = lazy(() => import("../../src/pages/RolesPage").then((m) => ({ default: m.RolesPage })));
+const AuditLogsPage = lazy(() => import("../../src/pages/AuditLogsPage").then((m) => ({ default: m.AuditLogsPage })));
+const SecurityEventsPage = lazy(() => import("../../src/pages/SecurityEventsPage").then((m) => ({ default: m.SecurityEventsPage })));
+const SecurityPoliciesPage = lazy(() => import("../../src/pages/SecurityPoliciesPage").then((m) => ({ default: m.SecurityPoliciesPage })));
+const BillingPage = lazy(() => import("../../src/pages/BillingPage").then((m) => ({ default: m.BillingPage })));
+const CustomerPage = lazy(() => import("../../src/pages/customerPage").then((m) => ({ default: m.CustomerPage })));
+const ReportsPage = lazy(() => import("../../src/pages/ReportsPage").then((m) => ({ default: m.ReportsPage })));
+const NotificationsPage = lazy(() => import("../../src/pages/NotificationsPage").then((m) => ({ default: m.NotificationsPage })));
+const SystemSettingsPage = lazy(() => import("../../src/pages/SettingsPage").then((m) => ({ default: m.SettingsPage })));
 const schema = z.object({
   username: z.string().trim().min(1, "Enter your username."),
   password: z.string().min(1, "Enter your password."),
@@ -116,7 +116,8 @@ function Login() {
             try {
               const { data } = await apiClient.post<{
                 token: string;
-                user: { username: string; roles: string[] };
+                refreshToken?: string;
+                user: { username: string; branchId?: string; roles: string[] };
               }>("/auth/login", values);
               const role: Role | undefined = data.user.roles.includes("SUPER_ADMIN") ? "Owner"
                 : data.user.roles.includes("ADMIN") ? "Manager"
@@ -126,7 +127,9 @@ function Login() {
                 return;
               }
               localStorage.setItem("gcms_token", data.token);
+              if (data.refreshToken) localStorage.setItem("gcms_refresh_token", data.refreshToken);
               localStorage.setItem("gcms_user", JSON.stringify(data.user));
+              if (data.user.branchId) useBranch.getState().setUserBranch(data.user.branchId);
               cache.clear();
               signIn(data.user.username, role);
               navigate("/", { replace: true });
@@ -403,11 +406,17 @@ function Dashboard() {
   const canReadDevices = !!user && deviceReadRoles.includes(user.role);
   const pending = usePendingDevices({ enabled: canReadDevices, announce: true });
   const [starting, setStarting] = useState(false);
+  const cache = useQueryClient();
   const branch = useBranch((s) => s.branch);
+  const branchItems = useBranch((s) => s.items);
+  const selectBranch = useBranch((s) => s.selectBranch);
+  const loadBranches = useBranch((s) => s.loadBranches);
+  useEffect(() => {
+    void loadBranches();
+  }, [loadBranches]);
   const closeCheckout = useSessionCheckout((s) => s.close);
   const query = useCafe();
   const data = query.data;
-  const cache = useQueryClient();
   const unreadQuery = useQuery({
     queryKey: ["notifications", "unread-count"],
     queryFn: ({ signal }) => getUnreadNotificationCount(signal).catch(() => 0),
@@ -462,10 +471,35 @@ function Dashboard() {
         })),
       ]
     : [];
+  const activeBranch = branchItems.find((b) => b.id === branch);
+  const branchPicker = branchItems.length > 0 ? (
+    user?.role === "Owner" && branchItems.length > 1 ? (
+      <select
+        aria-label="Active branch"
+        value={branch}
+        onChange={(e) => {
+          selectBranch(e.target.value);
+          void cache.invalidateQueries();
+        }}
+        className="secondary"
+      >
+        {branchItems.map((b) => (
+          <option key={b.id} value={b.id}>
+            {b.name} ({b.code})
+          </option>
+        ))}
+      </select>
+    ) : (
+      <span className="pill" title="Assigned branch">
+        {activeBranch ? `${activeBranch.name} (${activeBranch.code})` : "Default"}
+      </span>
+    )
+  ) : undefined;
   return (
     <AppShell
       key={branch}
       groups={groups}
+      branchPicker={branchPicker}
       unread={unreadQuery.data ?? data?.notices.filter((notice) => !notice.read).length ?? 0}
       onQuickStart={data && canStart ? () => setStarting(true) : undefined}
       quickActions={quickActions}
@@ -473,7 +507,9 @@ function Dashboard() {
       user={user ?? undefined}
       onLogout={() => {
         closeCheckout();
+        void logoutBackendSession();
         localStorage.removeItem("gcms_token");
+        localStorage.removeItem("gcms_refresh_token");
         localStorage.removeItem("gcms_user");
         void stopSignalR();
         signOut();
@@ -488,6 +524,7 @@ function Dashboard() {
       )}
       {data && <Expiration data={data} showWarning={pathname !== "/"} />}
       {data && <SessionCheckout data={data} />}
+      <Suspense fallback={<QueryState />}>
       <Routes>
         <Route path={sessionManagerPath} element={<SessionsPage />} />
         <Route path="/commands" element={<Navigate to={{ pathname: remoteCommandsPath, search, hash }} replace />} />
@@ -546,6 +583,7 @@ function Dashboard() {
           />
         )}
       </Routes>
+      </Suspense>
     </AppShell>
   );
 }
@@ -580,9 +618,11 @@ function AccountSync({ children }: { children: ReactNode }) {
 
 export function App() {
   return (
-    <Routes>
-      <Route path="/display" element={<Display />} />
-      <Route path="*" element={<StaffApp />} />
-    </Routes>
+    <Suspense fallback={<QueryState />}>
+      <Routes>
+        <Route path="/display" element={<Display />} />
+        <Route path="*" element={<StaffApp />} />
+      </Routes>
+    </Suspense>
   );
 }

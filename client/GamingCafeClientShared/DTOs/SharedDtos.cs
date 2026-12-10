@@ -42,6 +42,8 @@ public class DeviceApprovalStatusDto
     public string DeviceCode { get; set; } = string.Empty;
     public string RegistrationStatus { get; set; } = string.Empty; // PENDING, APPROVED, REJECTED, REVOKED
     public string CredentialStatus { get; set; } = string.Empty;   // PENDING, ACTIVE, REVOKED
+    public int EnrollmentRevision { get; set; } = 1;
+    public bool ReenrollmentAuthorized { get; set; }
     public DateTime? ApprovedAt { get; set; }
     public string? Message { get; set; }
 }
@@ -87,12 +89,84 @@ public class HeartbeatDto
     public string PowerState { get; set; } = "ON";
     public DateTimeOffset? MaintenanceExpiresAtUtc { get; set; }
     public double? CpuUsagePercent { get; set; }
+    public string? CpuModel { get; set; }
     public double? RamUsagePercent { get; set; }
+    public long? RamTotalMb { get; set; }
     public double? DiskUsagePercent { get; set; }
     public string? GpuName { get; set; }
     public double? GpuUsagePercent { get; set; }
+    public double? CpuTemperatureCelsius { get; set; }
+    public double? GpuTemperatureCelsius { get; set; }
+    public string? WindowsVersion { get; set; }
+    public long? UptimeSeconds { get; set; }
+    public bool? NetworkConnected { get; set; }
     public string? ActiveWindowsUser { get; set; }
     public List<NetworkInterfaceDto> NetworkInterfaces { get; set; } = new();
+}
+
+public sealed class DeviceCredentialRenewalRequestDto
+{
+    public Guid DeviceId { get; set; }
+    public string DeviceCode { get; set; } = string.Empty;
+    public string CurrentThumbprint { get; set; } = string.Empty;
+    public string NewCertificateThumbprint { get; set; } = string.Empty;
+    public string? NewCertificateSerialNumber { get; set; }
+    public string? NewCertificateSubject { get; set; }
+    public string NewCertificateBase64 { get; set; } = string.Empty;
+    public string Challenge { get; set; } = string.Empty;
+    public string NewKeyChallengeSignature { get; set; } = string.Empty;
+}
+
+public sealed class DeviceCredentialRenewalResponseDto
+{
+    public Guid DeviceId { get; set; }
+    public string DeviceCode { get; set; } = string.Empty;
+    public string CredentialThumbprint { get; set; } = string.Empty;
+    public string CredentialStatus { get; set; } = string.Empty;
+    public DateTime ExpiresAtUtc { get; set; }
+    public string AccessToken { get; set; } = string.Empty;
+    public int ExpiresInSeconds { get; set; }
+    public string Message { get; set; } = string.Empty;
+}
+
+public sealed class DeviceReenrollmentAuthorizeResponseDto
+{
+    public Guid DeviceId { get; set; }
+    public string DeviceCode { get; set; } = string.Empty;
+    public string RegistrationStatus { get; set; } = string.Empty;
+    public int EnrollmentRevision { get; set; }
+    public string Message { get; set; } = string.Empty;
+}
+
+public sealed class ServerTlsStatusDto
+{
+    public bool Enabled { get; set; }
+    public string? Host { get; set; }
+    public string? ListenAddress { get; set; }
+    public int Port { get; set; }
+    public string DetectedHostname { get; set; } = string.Empty;
+    public List<string> DetectedLanIps { get; set; } = new();
+    public bool HasActiveCertificate { get; set; }
+    public string? Subject { get; set; }
+    public string? Thumbprint { get; set; }
+    public DateTimeOffset? NotBeforeUtc { get; set; }
+    public DateTimeOffset? NotAfterUtc { get; set; }
+    public int? ExpiresInDays { get; set; }
+    public bool RenewalRecommended { get; set; }
+    public List<string> DnsSanNames { get; set; } = new();
+    public List<string> IpSanAddresses { get; set; } = new();
+    public bool ChainValid { get; set; }
+    public string? ValidationError { get; set; }
+    public bool CanExportPublicCertificate { get; set; }
+}
+
+public sealed class LanTlsProvisionRequestDto
+{
+    public string Host { get; set; } = string.Empty;
+    public List<string>? DnsNames { get; set; }
+    public List<string>? IpAddresses { get; set; }
+    public int Port { get; set; } = 5022;
+    public int ValidityDays { get; set; } = 730;
 }
 
 public class HeartbeatAckDto
@@ -109,7 +183,28 @@ public class DeviceCommandDto
     public Guid DeviceId { get; set; }
     public string CommandType { get; set; } = string.Empty;
     public string? Reason { get; set; }
+    // Command-specific data is structured JSON produced by the server. Agents
+    // must still validate it against their local approved catalog.
+    public string? PayloadJson { get; set; }
     public DateTime ExpiresAtUtc { get; set; }
+}
+
+public sealed record MaintenanceLeaseDto(
+    Guid LeaseId,
+    Guid DeviceId,
+    string Purpose,
+    DateTime ExpiresAtUtc);
+
+public sealed class ApprovedGameLaunchDto
+{
+    public Guid GameId { get; set; }
+    public string Title { get; set; } = string.Empty;
+    public string? Category { get; set; }
+    public string? Publisher { get; set; }
+    public string? ArtworkDataUri { get; set; }
+    public string ExecutablePath { get; set; } = string.Empty;
+    public string? WorkingDirectory { get; set; }
+    public List<string> LaunchArguments { get; set; } = new();
 }
 
 public class CommandAckDto
@@ -184,7 +279,6 @@ public class CreateQuoteRequestDto
     public int DurationMinutes { get; set; }
     public Guid? RateId { get; set; }
     public Guid? PackageId { get; set; }
-    public Guid? RateId { get; set; }
     public Guid? DeviceId { get; set; }
     public decimal DiscountAmount { get; set; }
     public Guid? CustomerId { get; set; }
@@ -193,6 +287,7 @@ public class CreateQuoteRequestDto
 public class GamingSessionDto
 {
     public Guid Id { get; set; }
+    public Guid BranchId { get; set; }
     public Guid DeviceId { get; set; }
     public Guid? CustomerId { get; set; }
     public string DeviceCode { get; set; } = string.Empty;
@@ -273,6 +368,7 @@ public class SessionRateDto
 {
     public Guid Id { get; set; }
     public string Name { get; set; } = string.Empty;
+    public string? Description { get; set; }
     public decimal HourlyRate { get; set; }
     public decimal? WeekendRate { get; set; }
     public decimal? PeakRate { get; set; }

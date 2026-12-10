@@ -1,4 +1,17 @@
 # Shared DER SAN parser and certificate checks. Compatible with Windows PowerShell 5.1.
+function Get-LanCertificateThumbprint {
+    param([Parameter(Mandatory=$true)][string]$Thumbprint)
+    $normalized = $Thumbprint -replace '\s', ''
+    if ($normalized -notmatch '^[0-9A-Fa-f]{40}$') { throw 'Certificate thumbprint must be a 40-digit SHA-1 hexadecimal value.' }
+    return $normalized.ToUpperInvariant()
+}
+
+function Test-LanCertificateRenewalNeeded {
+    param([Parameter(Mandatory=$true)][datetime]$ExpiresAt, [datetime]$Now = (Get-Date),
+          [ValidateRange(1, 365)][int]$WarningDays = 30)
+    return $ExpiresAt.ToUniversalTime() -le $Now.ToUniversalTime().AddDays($WarningDays)
+}
+
 function Get-LanSanNames {
     param([Parameter(Mandatory=$true)][byte[]]$RawData)
     $offset = 0
@@ -52,4 +65,20 @@ function Assert-LanCertificate {
     $names = Get-LanSanNames -RawData $san[0].RawData
     if (-not @($names.DnsNames | Where-Object { [string]::Equals($_, $ServerHostname, [StringComparison]::OrdinalIgnoreCase) }).Count) { throw 'Certificate DNS SAN does not match the server hostname.' }
     if (-not @($names.IpAddresses | Where-Object { $_.Equals($ServerIp) }).Count) { throw 'Certificate IP SAN does not match the server IP.' }
+}
+
+function Export-LanCertificateSafely {
+    param([Parameter(Mandatory=$true)]$Certificate, [Parameter(Mandatory=$true)][string]$Destination)
+    $destinationPath = [IO.Path]::GetFullPath($Destination)
+    if ([IO.File]::Exists($destinationPath) -or [IO.Directory]::Exists($destinationPath)) {
+        throw "Public certificate already exists at $destinationPath. Choose another ExportDir to avoid overwriting it."
+    }
+    $temporaryPath = Join-Path ([IO.Path]::GetDirectoryName($destinationPath)) ('.gcms-certificate-' + [Guid]::NewGuid().ToString('N') + '.tmp')
+    try {
+        Export-Certificate -Cert $Certificate -FilePath $temporaryPath -ErrorAction Stop | Out-Null
+        # File.Move fails if another process created the destination meanwhile.
+        [IO.File]::Move($temporaryPath, $destinationPath)
+    } finally {
+        if ([IO.File]::Exists($temporaryPath)) { [IO.File]::Delete($temporaryPath) }
+    }
 }

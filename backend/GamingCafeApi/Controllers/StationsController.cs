@@ -9,6 +9,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using GamingCafe.Api.Data;
 using GamingCafe.Api.Models;
+using GamingCafe.Api.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
@@ -19,7 +20,7 @@ namespace GamingCafe.Api.Controllers;
 [ApiController]
 [Route("api/stations")]
 [Authorize(Roles = "SUPER_ADMIN,ADMIN,STAFF")]
-public class StationsController(GamingCafeDbContext db) : ControllerBase
+public class StationsController(GamingCafeDbContext db, IBranchAccessService? branchAccess = null) : ControllerBase
 {
     public record CreateStationRequest(Guid BranchId,
         [Required, StringLength(50)] string Code,
@@ -29,12 +30,20 @@ public class StationsController(GamingCafeDbContext db) : ControllerBase
 
     [HttpGet]
     public async Task<IActionResult> List(CancellationToken ct)
-        => Ok(await db.Stations.AsNoTracking().OrderBy(station => station.Code).ToListAsync(ct));
+    {
+        var scope = branchAccess != null ? await branchAccess.ResolveScopeAsync(User, null, ct) : null;
+        var query = db.Stations.AsNoTracking();
+        if (scope?.FilterBranchId is { } filterBranchId)
+            query = query.Where(station => station.BranchId == filterBranchId);
+        return Ok(await query.OrderBy(station => station.Code).ToListAsync(ct));
+    }
 
     [HttpPost]
     [Authorize(Roles = "SUPER_ADMIN,ADMIN")]
     public async Task<IActionResult> Create(CreateStationRequest request, CancellationToken ct)
     {
+        if (branchAccess != null)
+            await branchAccess.EnsureEntityBranchAsync(User, request.BranchId, request.BranchId, ct);
         var code = Regex.Replace(request.Code.Trim().ToUpperInvariant(), "[^A-Z0-9]+", "-").Trim('-');
         if (code.Length == 0 || string.IsNullOrWhiteSpace(request.DisplayName))
             return BadRequest(new { message = "Provide a station code and display name." });
@@ -57,6 +66,8 @@ public class StationsController(GamingCafeDbContext db) : ControllerBase
     {
         var station = await db.Stations.SingleOrDefaultAsync(value => value.Id == id, ct);
         if (station is null) return NotFound();
+        if (branchAccess != null)
+            await branchAccess.EnsureEntityBranchAsync(User, station.BranchId, null, ct);
         if (request.DeviceId == Guid.Empty)
             return BadRequest(new { message = "Provide a device ID or null to unlink." });
         if (request.DeviceId == station.DeviceId) return Ok(station);
@@ -81,6 +92,8 @@ public class StationsController(GamingCafeDbContext db) : ControllerBase
 
         var station = await db.Stations.SingleOrDefaultAsync(value => value.Id == id, ct);
         if (station is null) return NotFound();
+        if (branchAccess != null)
+            await branchAccess.EnsureEntityBranchAsync(User, station.BranchId, null, ct);
         if (!station.NeedsTypeReview && station.StationType == stationType) return Ok(station);
 
         var previous = new { station.StationType, station.NeedsTypeReview };

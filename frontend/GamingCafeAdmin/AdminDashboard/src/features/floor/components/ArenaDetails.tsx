@@ -133,7 +133,7 @@ function Summary({
           ))}
         </ul>
       ) : (
-        <p>{data.liveSummary ? "Booking data is unavailable." : "No reservations coming up."}</p>
+        <p>No reservations coming up.</p>
       )}
     </>
   );
@@ -478,7 +478,6 @@ export function ArenaDetails(props: Props) {
             <button
               className="primary"
               disabled={!!data.liveSummary || props.selection.ids.length !== selected.length}
-              title={data.liveSummary ? "Bookings are not connected to the server." : undefined}
               onClick={props.onBook}
             >
               Book {selected.length} stations

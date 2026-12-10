@@ -43,6 +43,23 @@ interface ReportSummary {
   dailySeries: { date: string; revenue: number }[];
 }
 
+// This endpoint is the newer operational report. Keep it alongside the verified
+// branch/POS report above so the two report contracts remain available together.
+interface OperationalAnalytics {
+  grossSessionRevenue: number;
+  grossPosRevenue: number;
+  walletTopUpRevenue: number;
+  totalExpenses: number;
+  totalRefundsAndCancellations: number;
+  netOperatingRevenue: number;
+  reconciledCashInflow: number;
+  customerAnalytics: {
+    activeMemberships: number;
+    totalWalletLiability: number;
+    repeatCustomersInPeriod: number;
+  };
+}
+
 interface InventoryReport {
   summary: {
     totalSkus: number;
@@ -90,10 +107,12 @@ export const ReportsPage: React.FC = () => {
   const [appliedDates, setAppliedDates] = useState<{ fromUtc?: string; toUtc?: string }>({});
 
   const [summary, setSummary] = useState<ReportSummary | null>(null);
+  const [analytics, setAnalytics] = useState<OperationalAnalytics | null>(null);
   const [inventory, setInventory] = useState<InventoryReport | null>(null);
   const [movementTypeFilter, setMovementTypeFilter] = useState('');
   const [error, setError] = useState('');
   const [inventoryError, setInventoryError] = useState('');
+  const [analyticsError, setAnalyticsError] = useState('');
   const [exportError, setExportError] = useState('');
   const [exporting, setExporting] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -126,6 +145,21 @@ export const ReportsPage: React.FC = () => {
     } catch (err) {
       setError(readApiError(err).message || 'Could not load reports from backend.');
       setSummary(null);
+    }
+
+    try {
+      const analyticsRes = await apiClient.get<OperationalAnalytics>('/reports/analytics', {
+        params: {
+          range,
+          branchId: selectedBranchId || undefined,
+          fromUtc: appliedDates.fromUtc,
+          toUtc: appliedDates.toUtc,
+        },
+      });
+      setAnalytics(analyticsRes.data);
+    } catch (err) {
+      setAnalytics(null);
+      setAnalyticsError(readApiError(err).message || 'Could not load the operational finance report.');
     }
 
     try {
@@ -205,6 +239,18 @@ export const ReportsPage: React.FC = () => {
   const exportInventoryCsv = () =>
     downloadCsv('/reports/export/inventory.csv', {}, 'gcms-inventory.csv');
 
+  const exportFinanceCsv = () =>
+    downloadCsv(
+      '/reports/export/finance.csv',
+      {
+        range,
+        branchId: selectedBranchId || undefined,
+        fromUtc: appliedDates.fromUtc,
+        toUtc: appliedDates.toUtc,
+      },
+      `gcms-finance-${range}.csv`,
+    );
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
@@ -257,6 +303,14 @@ export const ReportsPage: React.FC = () => {
           >
             Export Inventory CSV
           </button>
+          <button
+            type="button"
+            disabled={exporting}
+            onClick={() => void exportFinanceCsv()}
+            className="px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-emerald-700 hover:bg-emerald-600 text-white disabled:opacity-50"
+          >
+            Export Finance CSV
+          </button>
         </div>
       </div>
 
@@ -289,6 +343,7 @@ export const ReportsPage: React.FC = () => {
 
       {error && <p role="alert" className="p-3 bg-rose-500/10 border border-rose-500/30 text-rose-400 text-xs rounded-lg">{error}</p>}
       {exportError && <p role="alert" className="p-3 bg-rose-500/10 border border-rose-500/30 text-rose-400 text-xs rounded-lg">{exportError}</p>}
+      {analyticsError && <p role="alert" className="p-3 bg-rose-500/10 border border-rose-500/30 text-rose-400 text-xs rounded-lg">{analyticsError}</p>}
 
       {loading ? <p role="status" className="text-slate-400">Loading analytics…</p> : summary && (
         <>
@@ -322,6 +377,18 @@ export const ReportsPage: React.FC = () => {
               </div>
             </div>
           </div>
+
+          {analytics && (
+            <div className="bg-slate-900 border border-slate-800 rounded-xl p-5">
+              <h2 className="text-base font-bold text-white mb-3">Operational Finance &amp; Customer Health</h2>
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
+                <div className="rounded-lg bg-slate-950 p-3 border border-slate-800"><div className="text-slate-400">Session / POS Revenue</div><div className="text-lg font-bold text-emerald-400">INR {(analytics.grossSessionRevenue + analytics.grossPosRevenue).toFixed(2)}</div></div>
+                <div className="rounded-lg bg-slate-950 p-3 border border-slate-800"><div className="text-slate-400">Expenses / Refunds</div><div className="text-lg font-bold text-rose-300">INR {(analytics.totalExpenses + analytics.totalRefundsAndCancellations).toFixed(2)}</div></div>
+                <div className="rounded-lg bg-slate-950 p-3 border border-slate-800"><div className="text-slate-400">Net / Cash Inflow</div><div className="text-lg font-bold text-white">INR {analytics.netOperatingRevenue.toFixed(2)} / {analytics.reconciledCashInflow.toFixed(2)}</div></div>
+                <div className="rounded-lg bg-slate-950 p-3 border border-slate-800"><div className="text-slate-400">Memberships / Wallet Liability</div><div className="text-lg font-bold text-indigo-300">{analytics.customerAnalytics.activeMemberships} / INR {analytics.customerAnalytics.totalWalletLiability.toFixed(2)}</div><div className="text-slate-500 mt-1">Repeat customers: {analytics.customerAnalytics.repeatCustomersInPeriod}</div></div>
+              </div>
+            </div>
+          )}
 
           {summary.branchBreakdown && summary.branchBreakdown.length > 0 && (
             <div className="bg-slate-900 border border-slate-800 rounded-xl p-5">

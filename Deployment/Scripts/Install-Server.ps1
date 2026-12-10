@@ -12,7 +12,8 @@ param(
     [string[]]$RemoteAddress,
     [string]$InterfaceAlias,
     [switch]$ApproveFirewallChange,
-    [switch]$ForceOverwriteConfig
+    [switch]$ForceOverwriteConfig,
+    [string]$ServiceName = "GamingCafeServer"
 )
 
 Set-StrictMode -Version Latest
@@ -95,5 +96,20 @@ if ($ApproveFirewallChange) {
     & (Join-Path $serverDir 'Firewall/Configure-Firewall.ps1') -Port $ServerPort -ServerBinaryPath $serverExe `
         -InterfaceAlias $InterfaceAlias -RemoteAddress $RemoteAddress -ApproveFirewallChange
 }
+$serviceCommand = '"' + $serverExe + '" --contentRoot "' + $serverDir + '"'
+$existingService = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+if ($existingService) {
+    # Preserve a running service until the administrator deliberately starts the
+    # newly configured version after migration/recovery checks have completed.
+    & sc.exe config $ServiceName binPath= $serviceCommand start= delayed-auto | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Could not update Windows service '$ServiceName'." }
+} else {
+    New-Service -Name $ServiceName -BinaryPathName $serviceCommand -DisplayName "Gaming Cafe Server" -Description "Gaming Cafe Management System backend API" -StartupType Automatic
+    & sc.exe config $ServiceName start= delayed-auto | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Could not configure delayed startup for Windows service '$ServiceName'." }
+}
+& sc.exe failure $ServiceName reset= 86400 actions= restart/5000/restart/15000/restart/60000 | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "Could not configure recovery actions for Windows service '$ServiceName'." }
+Write-Host "[OK] Windows service '$ServiceName' is registered with delayed startup and recovery actions." -ForegroundColor Green
 Write-Host "[NOTICE] Database migrations are NOT executed automatically in RC1." -ForegroundColor Yellow
-Write-Host "         Review Database/Scripts/ and Documentation/03-PostgreSQL-Setup-Guide.md before running migrations." -ForegroundColor Yellow
+Write-Host "         Run the backup/rehearsal procedure and apply verified migrations before starting '$ServiceName'." -ForegroundColor Yellow

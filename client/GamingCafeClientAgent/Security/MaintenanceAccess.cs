@@ -20,6 +20,13 @@ public sealed class MaintenanceAccess(
     private static readonly string Credential = Path.Combine(Store, "credential.bin");
     private static readonly string Enforcement = Path.Combine(Store, "enforcement.json");
     private static readonly string RecoveryTest = Path.Combine(Store, "recovery-test.json");
+    private static readonly string StagedLaunch = Path.Combine(Store, "staged-launch.json");
+    // This marker is intentionally distinct from the one-shot staged-launch
+    // request.  It means that setup has a protected local recovery credential
+    // and the interactive companion must be relaunched after a service or OS
+    // restart until setup either enables enforcement or deliberately stages it
+    // off again.
+    private static readonly string SetupCompanion = Path.Combine(Store, "setup-companion.json");
     private static readonly string Throttle = Path.Combine(Store, "throttle.json");
     private static readonly string LeasePath = Path.Combine(Store, "lease.json");
     private static readonly string Outbox = Path.Combine(Store, "outbox");
@@ -233,17 +240,26 @@ public sealed class MaintenanceAccess(
 
     internal static bool IsEnforcementEnabled()
     {
-        if (!File.Exists(Enforcement)) return false;
+        bool markerPresent = File.Exists(Enforcement);
+        if (!markerPresent) return false;
         try
         {
             EnsureStorage();
-            return Read<string>(Enforcement) == "enabled" && HasReadableCredential(ReadCredential());
+            bool validMarker = Read<string>(Enforcement) == "enabled" && HasReadableCredential(ReadCredential());
+            return ShouldEnforceLockScreen(markerPresent, validMarker);
         }
         catch
         {
-            return false;
+            // An existing persistent-enforcement marker is security state. A
+            // corrupt marker, credential, or ACL must never silently disable
+            // the watchdog. An elevated administrator can deliberately stage
+            // recovery with --stage-lockscreen after investigating the fault.
+            return ShouldEnforceLockScreen(markerPresent, markerValid: false);
         }
     }
+
+    internal static bool ShouldEnforceLockScreen(bool markerPresent, bool markerValid) =>
+        markerPresent; // Invalid marked state is fail-closed, not disabled.
 
     private static bool HasReadableCredential(byte[]? encrypted)
     {
@@ -259,6 +275,224 @@ public sealed class MaintenanceAccess(
         encrypted != null && testedFingerprint != null && HasReadableCredential(encrypted) &&
         testedFingerprint == Convert.ToHexString(SHA256.HashData(encrypted));
 
+    internal static int CheckStorageForSetup()
+    {
+        try
+        {
+            using var current = WindowsIdentity.GetCurrent();
+            if (!new WindowsPrincipal(current).IsInRole(WindowsBuiltInRole.Administrator))
+            {
+                Console.Error.WriteLine("Maintenance storage verification requires an elevated administrator.");
+                return 1;
+            }
+            EnsureStorage();
+            return 0;
+        }
+        catch (IOException ex)
+        {
+            Console.Error.WriteLine($"Maintenance storage verification failed: {ex.Message}");
+            return 1;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            Console.Error.WriteLine("Maintenance storage verification failed: access to the protected directory was denied.");
+            return 1;
+        }
+        catch (System.Security.SecurityException)
+        {
+            Console.Error.WriteLine("Maintenance storage verification failed: Windows denied a required security operation.");
+            return 1;
+        }
+    }
+
+    internal static bool HasCredential()
+    {
+        try
+        {
+            EnsureStorage();
+            return HasReadableCredential(ReadCredential());
+        }
+        catch { return false; }
+    }
+
+    internal static bool IsRecoveryVerified()
+    {
+        try
+        {
+            EnsureStorage();
+            return MatchesRecoveryTest(ReadCredential(), Read<string>(RecoveryTest));
+        }
+        catch { return false; }
+    }
+
+    internal static bool ShouldKeepSetupCompanionRunning()
+    {
+        try
+        {
+            if (!File.Exists(SetupCompanion)) return false;
+            EnsureStorage();
+            return HasReadableCredential(ReadCredential());
+        }
+        catch
+        {
+            // A setup marker is not equivalent to persistent enforcement.
+            // Do not create an unattended companion launch from corrupt or
+            // unreadable recovery state; an administrator can stage recovery
+            // explicitly after correcting the protected storage.
+            return false;
+        }
+    }
+
+    internal static bool ShouldKeepSetupCompanionRunningAt(string dataDirectory)
+    {
+        var store = Path.Combine(dataDirectory, "maintenance");
+        return File.Exists(Path.Combine(store, "setup-companion.json")) &&
+            HasReadableCredential(ReadCredentialAt(Path.Combine(store, "credential.bin")));
+    }
+
+    internal static int RequestStagedLaunch(TimeSpan? lifetime = null)
+    {
+        try
+        {
+            using var current = WindowsIdentity.GetCurrent();
+            if (!new WindowsPrincipal(current).IsInRole(WindowsBuiltInRole.Administrator))
+            {
+                Console.Error.WriteLine("Staged LockScreen launch requires an elevated administrator.");
+                return 1;
+            }
+            EnsureStorage();
+            RequestStagedLaunchAt(DataDirectory, lifetime);
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"Could not schedule staged LockScreen launch: {ex.Message}");
+            return 1;
+        }
+    }
+
+    internal static void RequestStagedLaunchAt(string dataDirectory, TimeSpan? lifetime = null) =>
+        Write(Path.Combine(dataDirectory, "maintenance", "staged-launch.json"), DateTimeOffset.UtcNow + (lifetime ?? TimeSpan.FromMinutes(10)));
+
+    internal static bool ConsumeStagedLaunchRequest()
+    {
+        try
+        {
+            if (!File.Exists(StagedLaunch)) return false;
+            EnsureStorage();
+            return ConsumeStagedLaunchRequestAt(DataDirectory);
+        }
+        catch
+        {
+            try { File.Delete(StagedLaunch); } catch { }
+            return false;
+        }
+    }
+
+    internal static bool ConsumeStagedLaunchRequestAt(string dataDirectory)
+    {
+        var path = Path.Combine(dataDirectory, "maintenance", "staged-launch.json");
+        if (!File.Exists(path)) return false;
+        try
+        {
+            var expiresAt = JsonSerializer.Deserialize<DateTimeOffset>(File.ReadAllBytes(path));
+            File.Delete(path);
+            return expiresAt > DateTimeOffset.UtcNow;
+        }
+        catch
+        {
+            try { File.Delete(path); } catch { }
+            return false;
+        }
+    }
+
+    internal static int ProvisionFromStandardInput()
+    {
+        try
+        {
+            using var current = WindowsIdentity.GetCurrent();
+            if (!new WindowsPrincipal(current).IsInRole(WindowsBuiltInRole.Administrator))
+            {
+                Console.Error.WriteLine("Provisioning requires an elevated administrator.");
+                return 1;
+            }
+            EnsureStorage();
+            var raw = Console.In.ReadLine();
+            return ProvisionPasswordAt(DataDirectory, raw) ? 0 : 1;
+        }
+        catch
+        {
+            Console.Error.WriteLine("Unable to save the maintenance credential. Check the installed data directory and permissions.");
+            return 1;
+        }
+    }
+
+    internal static bool ProvisionPasswordAt(string dataDirectory, string? raw)
+    {
+        if (raw is not { Length: >= 16 and <= 128 })
+        {
+            Console.Error.WriteLine("Maintenance password must contain 16-128 characters.");
+            return false;
+        }
+        var data = new byte[49];
+        try
+        {
+            data[0] = 1;
+            RandomNumberGenerator.Fill(data.AsSpan(1, 16));
+            Rfc2898DeriveBytes.Pbkdf2(raw, data.AsSpan(1, 16), data.AsSpan(17),
+                Iterations, HashAlgorithmName.SHA256);
+            var store = Path.Combine(dataDirectory, "maintenance");
+            WriteBytes(Path.Combine(store, "credential.bin"),
+                ProtectedData.Protect(data, null, DataProtectionScope.LocalMachine));
+            // Keep the recovery-verification companion available across a
+            // reboot.  This does not enable kiosk enforcement and the marker
+            // is removed on either deliberate staging-off or promotion to
+            // verified enforcement.
+            Write(Path.Combine(store, "setup-companion.json"), "pending-recovery-verification");
+            return true;
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(data);
+        }
+    }
+
+    internal static int EnableEnforcementFromSetup()
+    {
+        try
+        {
+            using var current = WindowsIdentity.GetCurrent();
+            if (!new WindowsPrincipal(current).IsInRole(WindowsBuiltInRole.Administrator))
+                return 1;
+            EnsureStorage();
+            return EnableEnforcementFromSetupAt(DataDirectory) ? 0 : 1;
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"Could not enable Lock Screen enforcement: {ex.Message}");
+            return 1;
+        }
+    }
+
+    internal static bool EnableEnforcementFromSetupAt(string dataDirectory)
+    {
+        var store = Path.Combine(dataDirectory, "maintenance");
+        var credPath = Path.Combine(store, "credential.bin");
+        var recoveryPath = Path.Combine(store, "recovery-test.json");
+        var enforcementPath = Path.Combine(store, "enforcement.json");
+        var stagedPath = Path.Combine(store, "staged-launch.json");
+        var setupCompanionPath = Path.Combine(store, "setup-companion.json");
+        if (!MatchesRecoveryTest(ReadCredentialAt(credPath), Read<string>(recoveryPath)))
+        {
+            Console.Error.WriteLine("Verify recovery unlock and re-lock using the LockScreen first.");
+            return false;
+        }
+        Write(enforcementPath, "enabled");
+        if (File.Exists(stagedPath)) File.Delete(stagedPath);
+        if (File.Exists(setupCompanionPath)) File.Delete(setupCompanionPath);
+        return true;
+    }
+
     internal static int ConfigureEnforcement(bool enable)
     {
         try
@@ -273,6 +507,7 @@ public sealed class MaintenanceAccess(
             {
                 File.Delete(Enforcement);
                 File.Delete(RecoveryTest);
+                File.Delete(SetupCompanion);
                 return 0;
             }
 
@@ -287,6 +522,16 @@ public sealed class MaintenanceAccess(
             if (!MatchesRecoveryTest(ReadCredential(), Read<string>(RecoveryTest))) return 1;
             Write(Enforcement, "enabled");
             return 0;
+        }
+        catch (IOException ex)
+        {
+            Console.Error.WriteLine($"Could not change Lock Screen enforcement: {ex.Message}");
+            return 1;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            Console.Error.WriteLine("Could not change Lock Screen enforcement: access to protected maintenance storage was denied.");
+            return 1;
         }
         catch
         {
@@ -325,6 +570,11 @@ public sealed class MaintenanceAccess(
                 Rfc2898DeriveBytes.Pbkdf2(first.AsSpan(0, size), data.AsSpan(1, 16), data.AsSpan(17),
                     Iterations, HashAlgorithmName.SHA256);
                 WriteBytes(Credential, ProtectedData.Protect(data, null, DataProtectionScope.LocalMachine));
+                // Match the setup-stdin provisioning path.  Until recovery
+                // verification promotes this state to enforcement, the Agent
+                // must still relaunch the interactive companion after a
+                // service or Windows restart.
+                Write(SetupCompanion, "pending-recovery-verification");
                 Console.WriteLine("Maintenance credential saved.");
                 return 0;
             }
@@ -364,11 +614,16 @@ public sealed class MaintenanceAccess(
         }
     }
 
-    private static void EnsureStorage()
+    private static void EnsureStorage() => ValidateSetupStorageAt(DataDirectory);
+
+    // The same validation path is used by setup and by the service. An isolated
+    // path allows the security boundary to be exercised without touching ProgramData.
+    internal static void ValidateSetupStorageAt(string dataDirectory)
     {
-        ValidateDirectory(new DirectoryInfo(DataDirectory));
-        EnsurePrivateDirectory(Store);
-        EnsurePrivateDirectory(Outbox);
+        ValidateDirectory(new DirectoryInfo(dataDirectory));
+        var store = Path.Combine(dataDirectory, "maintenance");
+        EnsurePrivateDirectory(store);
+        EnsurePrivateDirectory(Path.Combine(store, "outbox"));
     }
 
     private static void EnsurePrivateDirectory(string path)

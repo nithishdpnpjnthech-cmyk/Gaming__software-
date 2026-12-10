@@ -14,6 +14,59 @@ namespace GamingCafe.Api.Tests;
 public class BillingServiceTests
 {
     [Fact]
+    public async Task ReceiptService_OnlyShowsBalanceForOpenInvoices()
+    {
+        var options = new DbContextOptionsBuilder<GamingCafeDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options;
+        await using var db = new GamingCafeDbContext(options);
+        var session = new GamingSession { Id = Guid.NewGuid(), DeviceId = Guid.NewGuid(), SessionStatus = "COMPLETED" };
+        db.Devices.Add(new Device { Id = session.DeviceId, DeviceCode = "RECEIPT-BALANCE", DisplayName = "Receipt test PC" });
+        var statuses = new[] { "ISSUED", "PARTIALLY_PAID", "PAID", "REFUNDED", "CANCELLED" };
+        var invoices = statuses.Select((status, i) => new SessionInvoice
+        {
+            Id = Guid.NewGuid(), SessionId = session.Id, InvoiceNumber = $"BALANCE-{i}", TotalAmount = 100m, InvoiceStatus = status
+        }).ToArray();
+        db.GamingSessions.Add(session);
+        db.SessionInvoices.AddRange(invoices);
+        db.SessionPayments.AddRange(
+            new SessionPayment { Id = Guid.NewGuid(), InvoiceId = invoices[1].Id, SessionId = session.Id, Amount = 40m, PaymentStatus = "PAID", PaymentMethod = "CASH" },
+            new SessionPayment { Id = Guid.NewGuid(), InvoiceId = invoices[2].Id, SessionId = session.Id, Amount = 100m, PaymentStatus = "PAID", PaymentMethod = "CASH" },
+            new SessionPayment { Id = Guid.NewGuid(), InvoiceId = invoices[3].Id, SessionId = session.Id, Amount = 100m, PaymentStatus = "PAID", PaymentMethod = "CASH" },
+            new SessionPayment { Id = Guid.NewGuid(), InvoiceId = invoices[3].Id, SessionId = session.Id, Amount = -100m, PaymentStatus = "REFUNDED", PaymentMethod = "CASH" });
+        await db.SaveChangesAsync();
+        var service = new ReceiptService(db);
+        var balances = new List<decimal>();
+        foreach (var invoice in invoices) balances.Add((await service.BuildSessionInvoiceReceiptAsync(invoice.Id))!.BalanceDue);
+        balances.Should().Equal(100m, 60m, 0m, 0m, 0m);
+    }
+
+    [Fact]
+    public async Task ScopedOutbox_DeliversOnlyToTheOwningBranchAndGlobalSuperAdmins()
+    {
+        var branch = Guid.NewGuid();
+        var otherBranch = Guid.NewGuid();
+        var hub = new StubHubContext();
+        // Keep the same in-memory database across scopes, as the dispatcher creates a new scope.
+        var databaseName = Guid.NewGuid().ToString();
+        var services = new ServiceCollection();
+        services.AddDbContext<GamingCafeDbContext>(options => options.UseInMemoryDatabase(databaseName));
+        services.AddSingleton<IHubContext<AgentHub>>(hub);
+        await using var provider = services.BuildServiceProvider();
+        using (var scope = provider.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+            DeviceNotifications.EnqueueScoped(db, "DEVICE_STATUS_CHANGED", branch, "DeviceStatusChanged", new { deviceId = Guid.NewGuid() });
+            await db.SaveChangesAsync();
+            (await db.NotificationOutbox.SingleAsync()).TargetGroup.Should().Be(AdminRealtime.BranchGroup(branch));
+        }
+
+        var dispatcher = new NotificationOutboxDispatcher(provider, NullLogger<NotificationOutboxDispatcher>.Instance);
+        (await dispatcher.DispatchPendingAsync()).Should().Be(1);
+        hub.LastGroups.Should().BeEquivalentTo([AdminRealtime.GlobalGroup, AdminRealtime.BranchGroup(branch)]);
+        hub.LastGroups.Should().NotContain(AdminRealtime.BranchGroup(otherBranch));
+        (await dispatcher.DispatchPendingAsync()).Should().Be(0);
+    }
+
+    [Fact]
     public async Task CashConfirmation_IsExplicitIdempotentAndAudited()
     {
         var options = new DbContextOptionsBuilder<GamingCafeDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options;
@@ -35,6 +88,31 @@ public class BillingServiceTests
         (await db.SessionPayments.CountAsync()).Should().Be(1);
         (await db.AuditLogs.CountAsync(x => x.Action == "CASH_PAYMENT_CONFIRMED")).Should().Be(1);
         (await db.SessionInvoices.FindAsync(invoice.Id))!.InvoiceStatus.Should().Be("PAID");
+    }
+
+    [Fact]
+    public async Task FailedPaymentReplay_RequiresTheSameAmountAndReason()
+    {
+        var options = new DbContextOptionsBuilder<GamingCafeDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options;
+        await using var db = new GamingCafeDbContext(options);
+        var session = new GamingSession { Id = Guid.NewGuid(), DeviceId = Guid.NewGuid(), SessionStatus = "ACTIVE", PaymentStatus = "PENDING" };
+        var invoice = new SessionInvoice { Id = Guid.NewGuid(), SessionId = session.Id, InvoiceNumber = "FAIL-IDEMPOTENCY", TotalAmount = 100m, InvoiceStatus = "ISSUED" };
+        db.AddRange(session, invoice);
+        await db.SaveChangesAsync();
+        var service = new BillingService(db);
+        var staff = Guid.NewGuid();
+
+        var first = await service.RecordPaymentFailureAsync(invoice.Id, 50m, "failure-key", "Insufficient cash", staff, default);
+        (await service.RecordPaymentFailureAsync(invoice.Id, 50m, "failure-key", "Insufficient cash", staff, default)).Id.Should().Be(first.Id);
+        await FluentActions.Invoking(() => service.RecordPaymentFailureAsync(invoice.Id, 60m, "failure-key", "Insufficient cash", staff, default))
+            .Should().ThrowAsync<InvalidOperationException>();
+        await FluentActions.Invoking(() => service.RecordPaymentFailureAsync(invoice.Id, 50m, "failure-key", "Different reason", staff, default))
+            .Should().ThrowAsync<InvalidOperationException>();
+        await FluentActions.Invoking(() => service.RecordPaymentFailureAsync(invoice.Id, 50m, "long-reason", new string('x', 101), staff, default))
+            .Should().ThrowAsync<ArgumentException>();
+        (await db.SessionPayments.CountAsync()).Should().Be(1);
+        (await db.NotificationOutbox.CountAsync()).Should().Be(1);
+        (await db.AuditLogs.CountAsync()).Should().Be(1);
     }
 
     [Fact]
@@ -317,6 +395,7 @@ public class BillingServiceTests
     {
         public bool ShouldThrow { get; set; }
         public int SendCount { get; private set; }
+        public IReadOnlyList<string> LastGroups { get; private set; } = [];
         public IHubClients Clients => new StubHubClients(this);
         public IGroupManager Groups => throw new NotImplementedException();
 
@@ -328,7 +407,7 @@ public class BillingServiceTests
             public IClientProxy Client(string connectionId) => new StubClientProxy(owner);
             public IClientProxy Clients(IReadOnlyList<string> connectionIds) => new StubClientProxy(owner);
             public IClientProxy GroupExcept(string groupName, IReadOnlyList<string> excludedConnectionIds) => new StubClientProxy(owner);
-            public IClientProxy Groups(IReadOnlyList<string> groupNames) => new StubClientProxy(owner);
+            public IClientProxy Groups(IReadOnlyList<string> groupNames) { owner.LastGroups = groupNames.ToArray(); return new StubClientProxy(owner); }
             public IClientProxy User(string userId) => new StubClientProxy(owner);
             public IClientProxy Users(IReadOnlyList<string> userIds) => new StubClientProxy(owner);
         }

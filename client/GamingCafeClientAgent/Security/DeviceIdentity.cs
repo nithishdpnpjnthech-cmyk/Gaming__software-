@@ -31,6 +31,11 @@ public interface IDeviceIdentityManager
     Task InitializeAsync(bool allowNewIdentity = true);
     Task SaveBackendRegistrationAsync(Guid deviceId, string serverUrl);
     string SignChallenge(string challenge);
+    bool NeedsCertificateRenewal(int thresholdDays = 30) => false;
+    (DeviceIdentityData Candidate, string NewKeyChallengeSignature) CreateRenewalCandidate(string challenge) =>
+        throw new NotSupportedException();
+    Task CommitRenewedIdentityAsync(DeviceIdentityData renewedIdentity) => Task.CompletedTask;
+    Task RotateForReenrollmentAsync() => Task.CompletedTask;
 }
 
 public class DeviceIdentityManager : IDeviceIdentityManager
@@ -272,6 +277,73 @@ public class DeviceIdentityManager : IDeviceIdentityManager
             CryptographicOperations.ZeroMemory(rawBytes);
             File.Delete(temporary);
         }
+    }
+
+    public bool NeedsCertificateRenewal(int thresholdDays = 30)
+    {
+        if (string.IsNullOrWhiteSpace(_identity.CertificateBase64)) return false;
+        try
+        {
+            using var cert = X509CertificateLoader.LoadCertificate(Convert.FromBase64String(_identity.CertificateBase64));
+            return cert.NotAfter.ToUniversalTime() <= DateTime.UtcNow.AddDays(Math.Max(1, thresholdDays));
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public (DeviceIdentityData Candidate, string NewKeyChallengeSignature) CreateRenewalCandidate(string challenge)
+    {
+        if (string.IsNullOrWhiteSpace(challenge))
+            throw new ArgumentException("Challenge is required.", nameof(challenge));
+        if (string.IsNullOrWhiteSpace(_identity.DeviceCode))
+            throw new InvalidOperationException("Cannot rotate an uninitialized device identity.");
+
+        using var rsa = RSA.Create(2048);
+        var certSubject = $"CN=GamingCafe-Device-{_identity.DeviceCode}";
+        var req = new CertificateRequest(
+            new X500DistinguishedName(certSubject),
+            rsa,
+            HashAlgorithmName.SHA256,
+            RSASignaturePadding.Pkcs1);
+        req.CertificateExtensions.Add(
+            new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature | X509KeyUsageFlags.KeyEncipherment, true));
+
+        using var cert = req.CreateSelfSigned(DateTimeOffset.UtcNow.AddHours(-1), DateTimeOffset.UtcNow.AddYears(2));
+        var candidate = new DeviceIdentityData
+        {
+            LocalDeviceId = _identity.LocalDeviceId,
+            DeviceCode = _identity.DeviceCode,
+            Hostname = Environment.MachineName,
+            HardwareFingerprintHash = _identity.HardwareFingerprintHash,
+            CertificateThumbprint = cert.GetCertHashString(HashAlgorithmName.SHA256),
+            CertificateSerialNumber = cert.SerialNumber,
+            CertificateSubject = certSubject,
+            CertificateBase64 = Convert.ToBase64String(cert.RawData),
+            PrivateKeyBase64 = Convert.ToBase64String(rsa.ExportPkcs8PrivateKey()),
+            BackendDeviceId = _identity.BackendDeviceId,
+            BackendServerUrl = _identity.BackendServerUrl
+        };
+        var signature = Convert.ToHexString(rsa.SignData(Encoding.UTF8.GetBytes(challenge),
+            HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1));
+        return (candidate, signature);
+    }
+
+    public async Task CommitRenewedIdentityAsync(DeviceIdentityData renewedIdentity)
+    {
+        Validate(renewedIdentity);
+        if (renewedIdentity.LocalDeviceId != _identity.LocalDeviceId ||
+            !string.Equals(renewedIdentity.DeviceCode, _identity.DeviceCode, StringComparison.Ordinal))
+            throw new InvalidOperationException("Renewed credential identity mismatch.");
+        await PersistIdentityAsync(renewedIdentity, replace: true);
+        _identity = renewedIdentity;
+    }
+
+    public async Task RotateForReenrollmentAsync()
+    {
+        var (candidate, _) = CreateRenewalCandidate("reenroll-" + Guid.NewGuid().ToString("N"));
+        await CommitRenewedIdentityAsync(candidate);
     }
 
     public string SignChallenge(string challenge)

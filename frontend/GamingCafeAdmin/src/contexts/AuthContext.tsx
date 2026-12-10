@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useState, useEffect } from 'react';
-import { apiClient } from '../services/api';
+import { apiClient, logoutBackendSession } from '../services/api';
 import { User } from '../types';
 import { stopSignalR } from '../services/signalr';
 
@@ -28,6 +28,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           setToken(savedToken);
         } catch {
           localStorage.removeItem('gcms_token');
+          localStorage.removeItem('gcms_refresh_token');
+          localStorage.removeItem('gcms_user');
           setToken(null);
           setUser(null);
         }
@@ -40,9 +42,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const login = async (username: string, password: string): Promise<boolean> => {
     try {
       const res = await apiClient.post('/auth/login', { username, password });
-      const { token: jwtToken, user: userData } = res.data;
+      const { token: jwtToken, refreshToken, user: userData } = res.data;
       localStorage.setItem('gcms_token', jwtToken);
+      if (refreshToken) localStorage.setItem('gcms_refresh_token', refreshToken);
       localStorage.setItem('gcms_user', JSON.stringify(userData));
+      if (userData?.branchId) localStorage.setItem('gcms_branch_id', userData.branchId);
       setToken(jwtToken);
       setUser(userData);
       return true;
@@ -52,7 +56,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   const logout = () => {
+    void logoutBackendSession();
     localStorage.removeItem('gcms_token');
+    localStorage.removeItem('gcms_refresh_token');
     localStorage.removeItem('gcms_user');
     // Signing out must not fail or log details because the live connection was already gone.
     void stopSignalR().catch(() => undefined);

@@ -42,6 +42,8 @@ public class AgentHub : Hub, IAgentHubServer
     private readonly GamingCafeDbContext? _db;
     private readonly IGamingSessionService? _sessions;
     private readonly HumanDashboardLifetimeManager? _humanLifetime;
+    private readonly IBranchAccessService? _branchAccess;
+    private readonly AdminConnectionTracker? _adminConnections;
 
     public AgentHub(
         IDeviceRepository deviceRepo,
@@ -53,7 +55,9 @@ public class AgentHub : Hub, IAgentHubServer
         AgentConnections? agentConnections = null,
         GamingCafeDbContext? db = null,
         IGamingSessionService? sessions = null,
-        HumanDashboardLifetimeManager? humanLifetime = null)
+        HumanDashboardLifetimeManager? humanLifetime = null,
+        IBranchAccessService? branchAccess = null,
+        AdminConnectionTracker? adminConnections = null)
     {
         _deviceRepo = deviceRepo;
         _commandRepo = commandRepo;
@@ -65,6 +69,8 @@ public class AgentHub : Hub, IAgentHubServer
         _db = db;
         _sessions = sessions;
         _humanLifetime = humanLifetime;
+        _branchAccess = branchAccess;
+        _adminConnections = adminConnections;
     }
 
     public override async Task OnConnectedAsync()
@@ -133,7 +139,7 @@ public class AgentHub : Hub, IAgentHubServer
             if (transaction != null) await transaction.CommitAsync(Context.ConnectionAborted);
 
             // An authenticated reconnection observes the Agent online, but it
-            // cannot establish whether the previously sent packet caused it.
+            // cannot establish whether a previously sent WAKE packet caused it.
             if (_db != null)
             {
                 var observedAt = DateTime.UtcNow;
@@ -147,13 +153,39 @@ public class AgentHub : Hub, IAgentHubServer
                     wake.ErrorMessage = "Device reconnected after packet dispatch; the packet's effect cannot be verified.";
                     _db.DeviceCommandLogs.Add(new DeviceCommandLog { CommandId = wake.Id, EventType = "UNKNOWN", Details = wake.ErrorMessage, EventTime = observedAt });
                 }
-                if (wakes.Count > 0)
+
+                // A fresh authenticated reconnect after a disruptive power request proves the workstation
+                // is back online and awake, clearing prior SCHEDULED/UNKNOWN power reservations.
+                var reconnectCutoff = observedAt.AddSeconds(-2);
+                var resolvedPower = await _db.DeviceCommands.Where(c => c.DeviceId == deviceId &&
+                    (c.CommandType == "SHUTDOWN" || c.CommandType == "RESTART" || c.CommandType == "SLEEP" || c.CommandType == "HIBERNATE") &&
+                    (c.CommandStatus == "SCHEDULED" || c.CommandStatus == "UNKNOWN") &&
+                    c.ExpiresAt > observedAt &&
+                    (c.DispatchedAt ?? c.RequestedAt) < reconnectCutoff)
+                    .ToListAsync(Context.ConnectionAborted);
+                foreach (var powerCmd in resolvedPower)
+                {
+                    powerCmd.CommandStatus = "SUCCEEDED";
+                    powerCmd.CompletedAt = observedAt;
+                    powerCmd.ErrorMessage = null;
+                    powerCmd.ResultPayload = JsonSerializer.Serialize(new { verifiedOnline = true, reconnectedAtUtc = observedAt });
+                    _db.DeviceCommandLogs.Add(new DeviceCommandLog
+                    {
+                        CommandId = powerCmd.Id,
+                        EventType = "SUCCEEDED",
+                        Details = "Device reconnected online after power operation.",
+                        EventTime = observedAt
+                    });
+                }
+
+                var updatedCommands = wakes.Concat(resolvedPower).ToList();
+                if (updatedCommands.Count > 0)
                 {
                     try
                     {
                         await _db.SaveChangesAsync(Context.ConnectionAborted);
-                        foreach (var wake in wakes)
-                            await Clients.Group("AdminDashboard").SendAsync("CommandAcknowledged", new { CommandId = wake.Id, DeviceId = deviceId });
+                        foreach (var updated in updatedCommands)
+                            await AdminRealtime.SendAsync(Clients, device.BranchId, "CommandAcknowledged", new { CommandId = updated.Id, DeviceId = deviceId }, Context.ConnectionAborted);
                     }
                     catch (DbUpdateConcurrencyException)
                     {
@@ -196,13 +228,14 @@ public class AgentHub : Hub, IAgentHubServer
                     DeviceId = cmd.DeviceId,
                     CommandType = cmd.CommandType,
                     Reason = cmd.Reason,
+                    PayloadJson = cmd.PayloadJson,
                     ExpiresAtUtc = cmd.ExpiresAt
                 });
             }
 
             Context.ConnectionAborted.ThrowIfCancellationRequested();
             _connections.Add(Context.ConnectionId, deviceId, Context.Abort);
-            await Clients.Group("AdminDashboard").SendAsync("DeviceConnected", new
+            await AdminRealtime.SendAsync(Clients, device.BranchId, "DeviceConnected", new
             {
                 deviceId,
                 deviceCode = device.DeviceCode,
@@ -224,22 +257,48 @@ public class AgentHub : Hub, IAgentHubServer
             if (user != null)
                 HumanAuthorization.ApplyAuthoritativeClaims(user, validation.Authority);
 
-            await Groups.AddToGroupAsync(Context.ConnectionId, HumanDashboardLifetimeManager.DashboardGroupName);
-            if (_sessions is not null)
+            if (_branchAccess is null || _adminConnections is null || user is null ||
+                !Guid.TryParse(user.FindFirstValue(ClaimTypes.NameIdentifier) ?? user.FindFirstValue("sub"), out var userId) ||
+                !int.TryParse(user.FindFirstValue("token_version"), out var tokenVersion) ||
+                !Guid.TryParse(user.FindFirstValue("branch_id"), out var tokenBranch) ||
+                !_adminConnections.Add(Context.ConnectionId, userId, Context.Abort))
+                throw new HubException("Branch authorization is unavailable.");
+            try
             {
                 var ct = Context.ConnectionAborted;
-                var active = await _sessions.GetActiveSessionsAsync(ct);
-                await Clients.Caller.SendAsync(ActiveSessionsUpdated, active, ct);
+                // Registration precedes the database check so a concurrent revocation
+                // either aborts this connection or is seen by the check below.
+                var current = await _db.Users.AsNoTracking().Where(u => u.Id == userId)
+                    .Select(u => new { u.IsActive, u.TokenVersion, u.BranchId }).SingleOrDefaultAsync(ct);
+                if (current is null || !current.IsActive || current.TokenVersion != tokenVersion || current.BranchId != tokenBranch)
+                    throw new HubException("Dashboard credentials are no longer valid.");
+                var scope = await _branchAccess.ResolveScopeAsync(user!, null, ct);
+                var group = scope.FilterBranchId is Guid branchId
+                    ? AdminRealtime.BranchGroup(branchId) : AdminRealtime.GlobalGroup;
+                await Groups.AddToGroupAsync(Context.ConnectionId, group, ct);
+                if (_sessions is not null)
+                {
+                    var active = await _sessions.GetActiveSessionsAsync(ct);
+                    if (scope.FilterBranchId is Guid selectedBranch)
+                        active = active.Where(session => session.BranchId == selectedBranch).ToList();
+                    await Clients.Caller.SendAsync(ActiveSessionsUpdated, active, ct);
+                }
+                AdminConnections.TryAdd(Context.ConnectionId, 0);
+                _logger.LogInformation("Admin user {User} joined a branch-authorized dashboard group.", Context.User?.Identity?.Name);
             }
-            AdminConnections.TryAdd(Context.ConnectionId, 0);
-            _logger.LogInformation("Admin user {User} joined AdminDashboard group.", Context.User?.Identity?.Name);
+            catch
+            {
+                _adminConnections.Remove(Context.ConnectionId);
+                _humanLifetime?.Unregister(Context.ConnectionId);
+                throw;
+            }
         }
         else if (_db == null &&
                  (user?.IsInRole("SUPER_ADMIN") == true || user?.IsInRole("ADMIN") == true ||
                   user?.IsInRole("STAFF") == true))
         {
             // Unit-test path without a backing DbContext.
-            await Groups.AddToGroupAsync(Context.ConnectionId, "AdminDashboard");
+            await Groups.AddToGroupAsync(Context.ConnectionId, AdminRealtime.GlobalGroup);
             if (_sessions is not null)
             {
                 var ct = Context.ConnectionAborted;
@@ -262,6 +321,7 @@ public class AgentHub : Hub, IAgentHubServer
     {
         AdminConnections.TryRemove(Context.ConnectionId, out _);
         _humanLifetime?.Unregister(Context.ConnectionId);
+        _adminConnections?.Remove(Context.ConnectionId);
         _agentConnections.Remove(Context.ConnectionId);
         var registered = _connections.Remove(Context.ConnectionId, out var trackedDeviceId);
         var user = Context.User;
@@ -372,7 +432,7 @@ public class AgentHub : Hub, IAgentHubServer
             timestamp = receivedAt
         };
         if (changed)
-            DeviceNotifications.Enqueue(_db, "KIOSK_STATE_UPDATED", "AdminDashboard", "KioskStateUpdated", payload);
+            DeviceNotifications.EnqueueScoped(_db, "KIOSK_STATE_UPDATED", device.BranchId, "KioskStateUpdated", payload);
 
         await _deviceRepo.UpdateAsync(device, ct);
         if (transaction != null) await transaction.CommitAsync(ct);
@@ -393,6 +453,7 @@ public class AgentHub : Hub, IAgentHubServer
             {
                 CommandId = command.Id, DeviceId = command.DeviceId, CommandType = command.CommandType,
                 Reason = command.Reason, ExpiresAtUtc = command.ExpiresAt
+                ,PayloadJson = command.PayloadJson
             }, Context.ConnectionAborted);
         }
     }
@@ -570,13 +631,21 @@ public class AgentHub : Hub, IAgentHubServer
             {
                 deviceId,
                 timestamp = receivedAt,
+                heartbeat.AgentVersion,
                 heartbeat.PowerState,
                 MaintenanceExpiresAtUtc = maintenanceExpiry,
                 heartbeat.CpuUsagePercent,
+                heartbeat.CpuModel,
                 heartbeat.RamUsagePercent,
+                heartbeat.RamTotalMb,
                 heartbeat.DiskUsagePercent,
                 heartbeat.GpuName,
                 heartbeat.GpuUsagePercent,
+                heartbeat.CpuTemperatureCelsius,
+                heartbeat.GpuTemperatureCelsius,
+                heartbeat.WindowsVersion,
+                heartbeat.UptimeSeconds,
+                heartbeat.NetworkConnected,
                 heartbeat.ActiveWindowsUser,
                 ipAddress = remoteIp
             };
@@ -595,7 +664,7 @@ public class AgentHub : Hub, IAgentHubServer
             if (transaction != null) await transaction.CommitAsync(ct);
             state.LastSequence = heartbeat.SequenceNumber;
 
-            await Clients.Group("AdminDashboard").SendAsync("HeartbeatReceived", telemetry, ct);
+            await AdminRealtime.SendAsync(Clients, device.BranchId, "HeartbeatReceived", telemetry, ct);
             return Reply(true, "ACCEPTED");
         }
         finally
@@ -689,7 +758,7 @@ public class AgentHub : Hub, IAgentHubServer
             var extReq = await sessionService.RequestExtensionAsync(request.SessionId, request.AdditionalMinutes);
 
             // Broadcast to Admin Dashboard immediately!
-            await Clients.Group("AdminDashboard").SendAsync("ExtensionRequestReceived", extReq);
+            await AdminRealtime.SendAsync(Clients, session.BranchId, "ExtensionRequestReceived", extReq, Context.ConnectionAborted);
             _logger.LogInformation("Extension request received for Session {SessionId} (+{Minutes}m)", request.SessionId, request.AdditionalMinutes);
         }
     }

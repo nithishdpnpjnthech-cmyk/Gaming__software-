@@ -10,27 +10,22 @@ using System.Net.Sockets;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
-using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Input;
+using GamingCafe.AgentSetup.Services;
 using GamingCafe.Shared.Constants;
 using GamingCafe.Shared.DTOs;
+using Microsoft.Win32;
 
 namespace GamingCafe.AgentSetup.ViewModels;
 
-public class RelayCommand : ICommand
+public class RelayCommand(Action execute, Func<bool>? canExecute = null) : ICommand
 {
-    private readonly Action _execute;
-    private readonly Func<bool>? _canExecute;
-
-    public RelayCommand(Action execute, Func<bool>? canExecute = null)
-    {
-        _execute = execute;
-        _canExecute = canExecute;
-    }
+    private readonly Action _execute = execute;
+    private readonly Func<bool>? _canExecute = canExecute;
 
     public bool CanExecute(object? parameter) => _canExecute == null || _canExecute();
     public void Execute(object? parameter) => _execute();
@@ -48,13 +43,17 @@ public class MainViewModel : INotifyPropertyChanged
     private static readonly string ConfigPath = Path.Combine(StorageDir, "agent_config.json");
 
     private readonly HttpClient _http = new(new HttpClientHandler { AllowAutoRedirect = false })
-        { Timeout = TimeSpan.FromSeconds(5) };
+        { Timeout = TimeSpan.FromSeconds(6) };
 
     public event PropertyChangedEventHandler? PropertyChanged;
     protected void OnPropertyChanged([CallerMemberName] string? name = null)
         => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
 
-    // Wizard Step: 1 = Welcome, 2 = Server, 3 = Device Info, 4 = Register, 5 = Approval, 6 = Complete
+    // Four-stage Setup Flow:
+    // 1 = Welcome & Prerequisites
+    // 2 = Connect, Verify Server TLS, Trust Cert & Register Station
+    // 3 = Install Progress & Service Health Check
+    // 4 = Finish with truthful local/backend status
     private int _currentStep = 1;
     public int CurrentStep
     {
@@ -62,7 +61,6 @@ public class MainViewModel : INotifyPropertyChanged
         set { _currentStep = value; OnPropertyChanged(); UpdateNavState(); }
     }
 
-    // Step 2: Server Config
     private string _serverIp = "127.0.0.1";
     public string ServerIp
     {
@@ -91,14 +89,20 @@ public class MainViewModel : INotifyPropertyChanged
         set { _connectionStatus = value; OnPropertyChanged(); }
     }
 
-    private bool _isConnectionValid = false;
+    private string _certificateStatus = "No custom certificate imported";
+    public string CertificateStatus
+    {
+        get => _certificateStatus;
+        set { _certificateStatus = value; OnPropertyChanged(); }
+    }
+
+    private bool _isConnectionValid;
     public bool IsConnectionValid
     {
         get => _isConnectionValid;
-        set { _isConnectionValid = value; OnPropertyChanged(); }
+        set { _isConnectionValid = value; OnPropertyChanged(); UpdateNavState(); }
     }
 
-    // Step 3: Device Info
     public string MachineName { get; } = Environment.MachineName;
     private string _displayName = Environment.MachineName;
     public string DisplayName
@@ -107,13 +111,16 @@ public class MainViewModel : INotifyPropertyChanged
         set { _displayName = value; OnPropertyChanged(); }
     }
 
+    public string OperatingSystem { get; } = $"{Environment.OSVersion} ({(Environment.Is64BitOperatingSystem ? "64-bit" : "32-bit")})";
+
     private string? _publicKeyPem;
     private string? _hardwareFingerprint;
     private string? _certificateSerial;
     private string? _certificateSubject;
     private NetworkInterfaceDto? _primaryInterface;
     private bool _identityReady;
-    public string OperatingSystem { get; } = $"{Environment.OSVersion} ({(Environment.Is64BitOperatingSystem ? "64-bit" : "32-bit")})";
+    private GamingCafe.ClientAgent.Security.DeviceIdentityManager? _identityManager;
+
     private string _deviceCode = "Generating...";
     public string DeviceCode
     {
@@ -128,14 +135,13 @@ public class MainViewModel : INotifyPropertyChanged
         set { _primaryMac = value; OnPropertyChanged(); }
     }
 
-    private string _thumbprint = "";
+    private string _thumbprint = string.Empty;
     public string Thumbprint
     {
         get => _thumbprint;
         set { _thumbprint = value; OnPropertyChanged(); }
     }
 
-    // Step 4 & 5: Registration & Approval
     private Guid _backendDeviceId = Guid.Empty;
     public Guid BackendDeviceId
     {
@@ -150,14 +156,74 @@ public class MainViewModel : INotifyPropertyChanged
         set { _registrationStatus = value; OnPropertyChanged(); }
     }
 
-    private string _statusMessage = "";
+    private string _statusMessage = string.Empty;
     public string StatusMessage
     {
         get => _statusMessage;
         set { _statusMessage = value; OnPropertyChanged(); }
     }
 
-    private bool _isBusy = false;
+    private string _identityPreservationNotice = string.Empty;
+    public string IdentityPreservationNotice
+    {
+        get => _identityPreservationNotice;
+        set { _identityPreservationNotice = value; OnPropertyChanged(); }
+    }
+
+    private string _installProgressText = "Waiting to start installation...";
+    public string InstallProgressText
+    {
+        get => _installProgressText;
+        set { _installProgressText = value; OnPropertyChanged(); }
+    }
+
+    private string _healthCheckSummary = "Pending installation.";
+    public string HealthCheckSummary
+    {
+        get => _healthCheckSummary;
+        set { _healthCheckSummary = value; OnPropertyChanged(); }
+    }
+
+    private string _maintenancePassword = string.Empty;
+    public string MaintenancePassword
+    {
+        get => _maintenancePassword;
+        set { _maintenancePassword = value; OnPropertyChanged(); }
+    }
+
+    private string _maintenanceHint = "Required to unlock kiosk mode offline for technician maintenance.";
+    public string MaintenanceHint
+    {
+        get => _maintenanceHint;
+        set { _maintenanceHint = value; OnPropertyChanged(); }
+    }
+
+    private bool _needsRecoveryVerification;
+    public bool NeedsRecoveryVerification
+    {
+        get => _needsRecoveryVerification;
+        set { _needsRecoveryVerification = value; OnPropertyChanged(); OnPropertyChanged(nameof(CanFinishStaged)); }
+    }
+
+    private bool _lockScreenActive;
+    public bool LockScreenActive
+    {
+        get => _lockScreenActive;
+        set { _lockScreenActive = value; OnPropertyChanged(); }
+    }
+
+    private CancellationTokenSource? _recoveryWatchCts;
+
+    public bool CanFinishStaged => IsStep3 && NeedsRecoveryVerification && !IsBusy;
+
+    private bool _installSucceeded;
+    public bool InstallSucceeded
+    {
+        get => _installSucceeded;
+        set { _installSucceeded = value; OnPropertyChanged(); UpdateNavState(); }
+    }
+
+    private bool _isBusy;
     public bool IsBusy
     {
         get => _isBusy;
@@ -169,50 +235,14 @@ public class MainViewModel : INotifyPropertyChanged
             UpdateNavState();
         }
     }
+
     public bool CanEdit => !IsBusy;
-
-    // Commands
-    public ICommand NextCommand { get; }
-    public ICommand BackCommand { get; }
-    public ICommand TestConnectionCommand { get; }
-    public ICommand RegisterDeviceCommand { get; }
-    public ICommand CheckApprovalCommand { get; }
-    public ICommand FinishCommand { get; }
-
-    public MainViewModel()
-    {
-        NextCommand = new RelayCommand(NextStep, () => CanGoNext);
-        BackCommand = new RelayCommand(PrevStep, () => CanGoBack);
-        TestConnectionCommand = new RelayCommand(async () => await TestConnectionAsync(), () => !IsBusy);
-        RegisterDeviceCommand = new RelayCommand(async () => await RegisterDeviceAsync(), () => IsStep4 && !IsBusy);
-        CheckApprovalCommand = new RelayCommand(async () => await CheckApprovalStatusAsync(), () => IsStep5 && !IsBusy);
-        FinishCommand = new RelayCommand(FinishSetup);
-
-        LoadInitialData();
-    }
-
-    private void UpdateNavState()
-    {
-        OnPropertyChanged(nameof(CanGoBack));
-        OnPropertyChanged(nameof(CanGoNext));
-        OnPropertyChanged(nameof(IsStep1));
-        OnPropertyChanged(nameof(IsStep2));
-        OnPropertyChanged(nameof(IsStep3));
-        OnPropertyChanged(nameof(IsStep4));
-        OnPropertyChanged(nameof(IsStep5));
-        OnPropertyChanged(nameof(IsStep6));
-        CommandManager.InvalidateRequerySuggested();
-    }
-
-    public bool CanGoBack => CurrentStep > 1 && CurrentStep < 6 && !IsBusy;
-    public bool CanGoNext => CurrentStep < 4 && !IsBusy;
-
     public bool IsStep1 => CurrentStep == 1;
     public bool IsStep2 => CurrentStep == 2;
     public bool IsStep3 => CurrentStep == 3;
     public bool IsStep4 => CurrentStep == 4;
-    public bool IsStep5 => CurrentStep == 5;
-    public bool IsStep6 => CurrentStep == 6;
+    public bool CanGoBack => CurrentStep == 2 && !IsBusy;
+    public bool CanGoNext => CurrentStep == 1 && !IsBusy;
 
     public string BaseUrl
     {
@@ -227,23 +257,80 @@ public class MainViewModel : INotifyPropertyChanged
         }
     }
 
+    public ICommand NextCommand { get; }
+    public ICommand BackCommand { get; }
+    public ICommand ImportCertificateCommand { get; }
+    public ICommand TestConnectionCommand { get; }
+    public ICommand RegisterDeviceCommand { get; }
+    public ICommand CheckApprovalCommand { get; }
+    public ICommand InstallClientCommand { get; }
+    public ICommand GenerateMaintenancePasswordCommand { get; }
+    public ICommand LaunchLockScreenVerifyCommand { get; }
+    public ICommand ActivateKioskProtectionCommand { get; }
+    public ICommand FinishStagedCommand { get; }
+    public ICommand FinishCommand { get; }
+
+    public MainViewModel()
+    {
+        NextCommand = new RelayCommand(() => { if (CanGoNext) CurrentStep = 2; }, () => CanGoNext);
+        BackCommand = new RelayCommand(() => { if (CanGoBack) CurrentStep = 1; }, () => CanGoBack);
+        ImportCertificateCommand = new RelayCommand(ImportPublicCertificate, () => !IsBusy);
+        TestConnectionCommand = new RelayCommand(async () => await TestConnectionAsync(), () => !IsBusy);
+        RegisterDeviceCommand = new RelayCommand(async () => await RegisterDeviceAsync(), () => !IsBusy);
+        CheckApprovalCommand = new RelayCommand(async () => await CheckApprovalStatusAsync(), () => !IsBusy && BackendDeviceId != Guid.Empty);
+        InstallClientCommand = new RelayCommand(async () => await InstallClientAsync(), () => !IsBusy);
+        GenerateMaintenancePasswordCommand = new RelayCommand(GenerateMaintenancePassphrase, () => !IsBusy);
+        LaunchLockScreenVerifyCommand = new RelayCommand(async () => await LaunchLockScreenForVerificationAsync(), () => !IsBusy);
+        ActivateKioskProtectionCommand = new RelayCommand(async () => await ActivateKioskProtectionAsync(), () => !IsBusy);
+        FinishStagedCommand = new RelayCommand(FinishAsStagedOnly, () => CanFinishStaged);
+        FinishCommand = new RelayCommand(FinishSetup, () => !IsBusy);
+
+        LoadInitialData();
+    }
+
+    private void UpdateNavState()
+    {
+        OnPropertyChanged(nameof(CanGoBack));
+        OnPropertyChanged(nameof(CanGoNext));
+        OnPropertyChanged(nameof(IsStep1));
+        OnPropertyChanged(nameof(IsStep2));
+        OnPropertyChanged(nameof(IsStep3));
+        OnPropertyChanged(nameof(IsStep4));
+        OnPropertyChanged(nameof(CanFinishStaged));
+        CommandManager.InvalidateRequerySuggested();
+    }
+
     private void LoadInitialData()
     {
         try
         {
-            Directory.CreateDirectory(StorageDir);
+            if (InstallerService.HasEmbeddedServerTrustCertificate())
+            {
+                var trust = InstallerService.InstallEmbeddedPublicTrustCertificate();
+                if (!trust.Succeeded)
+                    throw new InvalidOperationException(trust.Message);
+                CertificateStatus = trust.Message;
+            }
 
-            // 1. Detect MAC Address
+            Directory.CreateDirectory(StorageDir);
+            bool existingIdentity = File.Exists(Path.Combine(StorageDir, "identity.bin"));
+            IdentityPreservationNotice = existingIdentity
+                ? "Upgrade detected: existing identity.bin and enrollment will be preserved cleanly."
+                : "Fresh install: cryptographic X.509 device identity ready.";
+            bool existingCred = File.Exists(Path.Combine(StorageDir, "maintenance", "credential.bin"));
+            MaintenanceHint = existingCred
+                ? "Existing maintenance credential found (leave blank to keep current password, or enter a new 16+ char password to rotate)."
+                : "Enter or generate a 16+ character emergency maintenance password before activating LockScreen enforcement.";
+
             var nic = NetworkInterface.GetAllNetworkInterfaces()
                 .FirstOrDefault(n => n.OperationalStatus == OperationalStatus.Up &&
                                      n.NetworkInterfaceType != NetworkInterfaceType.Loopback);
             if (nic != null)
             {
                 string mac = nic.GetPhysicalAddress().ToString();
-                if (mac.Length == 12)
-                    PrimaryMac = string.Join(":", Enumerable.Range(0, 6).Select(i => mac.Substring(i * 2, 2)));
-                else
-                    PrimaryMac = mac;
+                PrimaryMac = mac.Length == 12
+                    ? string.Join(":", Enumerable.Range(0, 6).Select(i => mac.Substring(i * 2, 2)))
+                    : mac;
                 if (mac.Length == 12)
                 {
                     _primaryInterface = new NetworkInterfaceDto
@@ -256,6 +343,7 @@ public class MainViewModel : INotifyPropertyChanged
             }
 
             var manager = new GamingCafe.ClientAgent.Security.DeviceIdentityManager();
+            _identityManager = manager;
             bool allowNewIdentity = true;
             if (File.Exists(ConfigPath))
             {
@@ -268,33 +356,32 @@ public class MainViewModel : INotifyPropertyChanged
             DeviceCode = identity.DeviceCode;
             Thumbprint = identity.CertificateThumbprint;
             _hardwareFingerprint = identity.HardwareFingerprintHash;
-            using var certificate = X509CertificateLoader.LoadCertificate(
-                Convert.FromBase64String(identity.CertificateBase64));
+            using var certificate = X509CertificateLoader.LoadCertificate(Convert.FromBase64String(identity.CertificateBase64));
             LoadCertificateDetails(certificate);
-
             _identityReady = true;
 
-            // 3. Load config if exists
             if (File.Exists(ConfigPath))
             {
-                var json = File.ReadAllText(ConfigPath);
-                using var doc = JsonDocument.Parse(json);
+                using var doc = JsonDocument.Parse(File.ReadAllText(ConfigPath));
                 if (doc.RootElement.TryGetProperty("ServerHost", out var h)) ServerIp = h.GetString() ?? ServerIp;
                 if (doc.RootElement.TryGetProperty("ServerPort", out var p) && p.TryGetInt32(out var port))
                     ServerPort = port.ToString();
                 if (doc.RootElement.TryGetProperty("UseHttps", out var s)) UseHttps = s.GetBoolean();
                 if (doc.RootElement.TryGetProperty("DisplayName", out var name)) DisplayName = name.GetString() ?? MachineName;
                 if (doc.RootElement.TryGetProperty("BackendDeviceId", out var b) && b.TryGetGuid(out var bg))
+                {
                     BackendDeviceId = bg;
+                    RegistrationStatus = "REGISTERED";
+                }
             }
         }
         catch (InvalidDataException)
         {
-            StatusMessage = "This Agent identity requires supervised administrator re-enrollment. Preserve the existing files.";
+            StatusMessage = "This Agent identity requires supervised administrator re-enrollment. Existing files were preserved.";
         }
         catch
         {
-            StatusMessage = "Setup could not read or create the local device identity or configuration.";
+            StatusMessage = "Setup could not read existing identity/configuration details.";
         }
     }
 
@@ -311,6 +398,22 @@ public class MainViewModel : INotifyPropertyChanged
         _certificateSubject = certificate.Subject;
     }
 
+    private void ImportPublicCertificate()
+    {
+        var dialog = new OpenFileDialog
+        {
+            Filter = "Public X.509 Certificate (*.cer)|*.cer",
+            Title = "Select Server Public Trust Certificate (.cer)"
+        };
+        if (dialog.ShowDialog() != true) return;
+
+        var (ok, msg, _) = InstallerService.InstallPublicTrustCertificate(dialog.FileName);
+        CertificateStatus = msg;
+        StatusMessage = msg;
+        if (ok)
+            _ = TestConnectionAsync();
+    }
+
     public async Task TestConnectionAsync()
     {
         if (IsBusy) return;
@@ -319,14 +422,14 @@ public class MainViewModel : INotifyPropertyChanged
         {
             ConnectionStatus = "Invalid server address";
             IsConnectionValid = false;
-            StatusMessage = "Enter a valid server hostname or IP address and a port from 1 to 65535.";
+            StatusMessage = "Enter a valid server hostname or IP address and port (1 - 65535).";
             return;
         }
 
         IsBusy = true;
         IsConnectionValid = false;
         ConnectionStatus = "Connecting...";
-        StatusMessage = "Checking the server's HTTPS connection...";
+        StatusMessage = "Verifying DNS, HTTPS TLS chain, and API health...";
 
         try
         {
@@ -335,42 +438,42 @@ public class MainViewModel : INotifyPropertyChanged
             var addresses = await Dns.GetHostAddressesAsync(endpoint.IdnHost, dnsTimeout.Token);
             if (addresses.Length == 0) throw new InvalidOperationException("DNS returned no server addresses.");
 
-            StatusMessage = "Checking the server TCP port...";
             using var tcp = new TcpClient();
             using var tcpTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
             await tcp.ConnectAsync(addresses, endpoint.Port, tcpTimeout.Token);
 
-            StatusMessage = "Checking HTTPS certificate trust and API health...";
             using var health = await _http.GetAsync($"{baseUrl}/api/health");
             var res = health.IsSuccessStatusCode
-                ? await health.Content.ReadFromJsonAsync<ServerHealthResponseDto>() : null;
+                ? await health.Content.ReadFromJsonAsync<ServerHealthResponseDto>()
+                : null;
             if (res is null || !res.DatabaseConnected || res.Status != "Healthy")
-                throw new InvalidOperationException("The HTTPS server responded, but API health or PostgreSQL is unavailable.");
+                throw new InvalidOperationException("Server HTTPS responded, but API health or PostgreSQL is unavailable.");
 
-            StatusMessage = "Checking the SignalR route...";
             using var hub = await _http.PostAsync($"{baseUrl}/hubs/agent/negotiate?negotiateVersion=1", null);
             if (hub.StatusCode != HttpStatusCode.Unauthorized)
-                throw new InvalidOperationException("The SignalR route did not return the expected authentication challenge.");
+                throw new InvalidOperationException("SignalR agent hub check did not return the expected authentication challenge.");
 
-            ConnectionStatus = $"Connected (Server v{res.Version}, DB: OK)";
+            ConnectionStatus = $"Trusted TLS OK (Server v{res.Version}, DB: OK)";
             IsConnectionValid = true;
-            StatusMessage = "HTTPS health and the protected SignalR route verified. The Agent connects after approval.";
+            StatusMessage = "Server TLS certificate, health API, and SignalR route verified cleanly.";
+            if (BackendDeviceId != Guid.Empty)
+                await RefreshApprovalStatusInternalAsync(baseUrl);
         }
         catch (HttpRequestException ex) when (ex.HttpRequestError == HttpRequestError.SecureConnectionError)
         {
-            StatusMessage = "TLS validation failed. Check the server SAN, expiration, and administrator-approved certificate trust.";
+            StatusMessage = "TLS validation failed. Click 'Import Server Public .cer' to trust the LAN server certificate.";
         }
         catch (SocketException ex) when (ex.SocketErrorCode is SocketError.HostNotFound or SocketError.NoData or SocketError.TryAgain)
         {
-            StatusMessage = "The server hostname could not be resolved. Check LAN DNS and use the hostname on the certificate.";
+            StatusMessage = "Server hostname could not be resolved. Verify LAN DNS or enter the server LAN IP.";
         }
         catch (InvalidOperationException ex)
         {
             StatusMessage = ex.Message;
         }
-        catch (Exception ex) when (ex is SocketException or HttpRequestException or OperationCanceledException or JsonException)
+        catch
         {
-            StatusMessage = "Connection test failed. Check the displayed server address, port, and authorized LAN firewall rule.";
+            StatusMessage = "Connection test failed. Verify server host, port, and LAN firewall settings.";
         }
         finally
         {
@@ -381,33 +484,60 @@ public class MainViewModel : INotifyPropertyChanged
 
     public async Task RegisterDeviceAsync()
     {
-        if (IsBusy || !IsStep4) return;
+        if (IsBusy) return;
         var baseUrl = BaseUrl;
         if (baseUrl.Length == 0)
         {
-            StatusMessage = "Go back and enter a valid server hostname or IP address and port.";
+            StatusMessage = "Enter a valid server hostname/IP and port first.";
             return;
         }
 
         var displayName = DisplayName.Trim();
         if (displayName.Length is 0 or > 100)
         {
-            StatusMessage = "Enter a PC display name between 1 and 100 characters.";
+            StatusMessage = "Enter a station display name (1 - 100 characters).";
             return;
         }
 
-        if (!_identityReady || string.IsNullOrWhiteSpace(DeviceCode) || DeviceCode.Length > 50 ||
-            string.IsNullOrWhiteSpace(Thumbprint) || _publicKeyPem is null)
+        if (!_identityReady || string.IsNullOrWhiteSpace(DeviceCode) || _publicKeyPem is null)
         {
-            StatusMessage = "The local device identity is incomplete or invalid. Contact your administrator.";
+            StatusMessage = "Local device identity is incomplete. Run repair/recovery before enrolling.";
             return;
         }
 
         IsBusy = true;
-        StatusMessage = "Submitting secure device registration to backend...";
+        StatusMessage = "Checking server registration state...";
 
         try
         {
+            if (BackendDeviceId != Guid.Empty)
+            {
+                var currentStatus = await PollStatusFromServerAsync(baseUrl);
+                if (currentStatus != null)
+                {
+                    if (currentStatus.RegistrationStatus == RegistrationStatuses.Revoked)
+                    {
+                        RegistrationStatus = RegistrationStatuses.Revoked;
+                        StatusMessage = "This station is REVOKED on the server. Click 'Authorize re-enrollment' on Admin Dashboard first, then click 'Submit Registration'.";
+                        return;
+                    }
+
+                    bool unlockedReenrollment = currentStatus.ReenrollmentAuthorized ||
+                        (currentStatus.RegistrationStatus == RegistrationStatuses.Pending &&
+                         currentStatus.CredentialStatus == CredentialStatuses.Revoked);
+                    if (unlockedReenrollment && _identityManager != null)
+                    {
+                        StatusMessage = "Re-enrollment authorized; generating fresh workstation certificate...";
+                        await _identityManager.RotateForReenrollmentAsync();
+                        var rotated = _identityManager.Identity;
+                        Thumbprint = rotated.CertificateThumbprint;
+                        using var rotatedCert = X509CertificateLoader.LoadCertificate(Convert.FromBase64String(rotated.CertificateBase64));
+                        LoadCertificateDetails(rotatedCert);
+                    }
+                }
+            }
+
+            StatusMessage = "Submitting station registration to server...";
             var regDto = new DeviceRegistrationRequestDto
             {
                 DeviceCode = DeviceCode,
@@ -425,53 +555,30 @@ public class MainViewModel : INotifyPropertyChanged
             using var res = await _http.PostAsJsonAsync($"{baseUrl}/api/devices/register", regDto);
             if (!res.IsSuccessStatusCode)
             {
-                StatusMessage = res.StatusCode switch
-                {
-                    HttpStatusCode.BadRequest => "The server rejected the device details. Check the display name and device identity.",
-                    HttpStatusCode.TooManyRequests => "Too many registration attempts. Wait a minute and try again.",
-                    _ => "The server could not process the registration. Check the server address and try again."
-                };
+                StatusMessage = res.StatusCode == HttpStatusCode.Conflict
+                    ? "Device code is revoked or bound to another key. Click 'Authorize re-enrollment' in Admin Dashboard first, then retry."
+                    : $"Registration failed (HTTP {(int)res.StatusCode}). Verify Server TLS and endpoint.";
                 return;
             }
 
             var body = await res.Content.ReadFromJsonAsync<DeviceRegistrationResponseDto>();
-            if (body is null || body.BackendDeviceId == Guid.Empty ||
-                !string.Equals(body.DeviceCode, DeviceCode, StringComparison.OrdinalIgnoreCase) ||
-                body.RegistrationStatus is not ("PENDING" or "APPROVED"))
+            if (body is null || body.BackendDeviceId == Guid.Empty)
             {
-                StatusMessage = "The server returned an unexpected registration result. Try again or contact your administrator.";
+                StatusMessage = "Unexpected registration response from server.";
                 return;
             }
 
             BackendDeviceId = body.BackendDeviceId;
             RegistrationStatus = body.RegistrationStatus;
             DisplayName = displayName;
-            if (!SaveConfig()) return;
-
-            CurrentStep = 5;
-            StatusMessage = body.RegistrationStatus switch
-            {
-                "APPROVED" => "This device is already approved. Refresh its status to continue setup.",
-                _ when body.Message == "Registration updated. Pending admin approval." =>
-                    "Existing registration updated. Ask an administrator to review this device.",
-                _ => "Registration submitted. Ask an administrator to review this device."
-            };
+            SaveConfig();
+            StatusMessage = body.RegistrationStatus == RegistrationStatuses.Approved
+                ? "Station is approved! Click 'Install & Verify Client' to deploy the service."
+                : "Registration submitted (PENDING). Approve on Admin Dashboard, then click 'Refresh Approval' or 'Install & Verify Client'.";
         }
-        catch (OperationCanceledException)
+        catch
         {
-            StatusMessage = "The registration request timed out. Try again.";
-        }
-        catch (HttpRequestException)
-        {
-            StatusMessage = "Could not reach the registration server. Check your connection and try again.";
-        }
-        catch (JsonException)
-        {
-            StatusMessage = "The server returned an unreadable registration response.";
-        }
-        catch (NotSupportedException)
-        {
-            StatusMessage = "The server returned an unsupported registration response.";
+            StatusMessage = "Could not reach registration endpoint. Verify HTTPS connection and retry.";
         }
         finally
         {
@@ -481,54 +588,336 @@ public class MainViewModel : INotifyPropertyChanged
 
     public async Task CheckApprovalStatusAsync()
     {
-        if (IsBusy || !IsStep5 || BackendDeviceId == Guid.Empty) return;
+        if (IsBusy || BackendDeviceId == Guid.Empty) return;
+        var baseUrl = BaseUrl;
+        if (baseUrl.Length == 0)
+        {
+            StatusMessage = "Enter a valid server hostname/IP and port first.";
+            return;
+        }
 
         IsBusy = true;
-        StatusMessage = "Checking approval status with Admin Server...";
-
+        StatusMessage = "Checking approval status with server...";
         try
         {
-            var url = $"{BaseUrl}/api/devices/status/poll?deviceId={BackendDeviceId}&deviceCode={Uri.EscapeDataString(DeviceCode)}";
-            var status = await _http.GetFromJsonAsync<DeviceApprovalStatusDto>(url);
-
-            if (status is null || status.BackendDeviceId != BackendDeviceId ||
-                !string.Equals(status.DeviceCode, DeviceCode, StringComparison.OrdinalIgnoreCase))
-            {
-                StatusMessage = "The server returned an unexpected approval status. Refresh to try again.";
-                return;
-            }
-
-            RegistrationStatus = status.RegistrationStatus;
-            StatusMessage = status.RegistrationStatus switch
-            {
-                "PENDING" => "This device is waiting for administrator approval.",
-                "REJECTED" => "An administrator rejected this device. Contact your administrator before resubmitting.",
-                "REVOKED" => "This device's approval was revoked. Contact your administrator.",
-                RegistrationStatuses.Approved when status.CredentialStatus == CredentialStatuses.Active =>
-                    "Device approved. Staging the Client Suite...",
-                RegistrationStatuses.Approved =>
-                    "Device approved, but its credential is inactive. Contact your administrator.",
-                "NOT_FOUND" => "The server could not find this registration. Check your settings and register again.",
-                _ => "The server returned an unknown approval status. Refresh to try again."
-            };
-
-            if (status.RegistrationStatus == RegistrationStatuses.Approved &&
-                status.CredentialStatus == CredentialStatuses.Active)
-            {
-                if (await Services.InstallerService.InstallAndStartServiceAsync(ServerIp.Trim(), int.Parse(ServerPort)))
-                    CurrentStep = 6;
-                else
-                    StatusMessage = "Device approved, but staged installation failed. Run the installer from the full Client Suite as a Windows administrator.";
-            }
-        }
-        catch
-        {
-            StatusMessage = "Could not check approval status. Check the connection and try again.";
+            var polled = await RefreshApprovalStatusInternalAsync(baseUrl);
+            if (!polled)
+                StatusMessage = "Could not poll approval status.";
         }
         finally
         {
             IsBusy = false;
         }
+    }
+
+    private async Task<DeviceApprovalStatusDto?> PollStatusFromServerAsync(string baseUrl)
+    {
+        try
+        {
+            var url = $"{baseUrl}/api/devices/status/poll?deviceId={BackendDeviceId}&deviceCode={Uri.EscapeDataString(DeviceCode)}";
+            return await _http.GetFromJsonAsync<DeviceApprovalStatusDto>(url);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private async Task<bool> RefreshApprovalStatusInternalAsync(string baseUrl)
+    {
+        var status = await PollStatusFromServerAsync(baseUrl);
+        if (status == null) return false;
+
+        bool reenrollmentAuthorized = status.ReenrollmentAuthorized ||
+            (status.RegistrationStatus == RegistrationStatuses.Pending &&
+             status.CredentialStatus == CredentialStatuses.Revoked);
+        if (status.RegistrationStatus == RegistrationStatuses.Approved)
+        {
+            RegistrationStatus = status.RegistrationStatus;
+            StatusMessage = "Approved and credential active! Ready to install Client Suite.";
+        }
+        else if (reenrollmentAuthorized)
+        {
+            RegistrationStatus = "REENROLLMENT_AUTHORIZED (PENDING)";
+            StatusMessage = "Controlled re-enrollment authorized by Admin! Click 'Submit Registration' to issue a new station key and request approval.";
+        }
+        else if (status.RegistrationStatus == RegistrationStatuses.Revoked)
+        {
+            RegistrationStatus = status.RegistrationStatus;
+            StatusMessage = "This station is REVOKED. Authorize re-enrollment in Admin Dashboard -> Device Approval -> Rejected and Revoked, then click 'Refresh Approval'.";
+        }
+        else
+        {
+            RegistrationStatus = status.RegistrationStatus;
+            StatusMessage = $"Current server status: {status.RegistrationStatus} (Credential: {status.CredentialStatus}).";
+        }
+
+        return true;
+    }
+
+    public async Task InstallClientAsync()
+    {
+        if (IsBusy) return;
+        if (BaseUrl.Length == 0 || !int.TryParse(ServerPort, out var port))
+        {
+            StatusMessage = "Enter a valid server IP/hostname and HTTPS port before installing.";
+            return;
+        }
+        if (!IsConnectionValid)
+        {
+            StatusMessage = "Verify the trusted HTTPS server connection before installing the Client service.";
+            return;
+        }
+        string pendingMaintPassword = MaintenancePassword;
+        if (!string.IsNullOrEmpty(pendingMaintPassword) && (pendingMaintPassword.Length < 16 || pendingMaintPassword.Length > 128))
+        {
+            StatusMessage = "Maintenance password must contain between 16 and 128 characters (or leave empty if already provisioned).";
+            return;
+        }
+
+        if (!SaveConfig()) return;
+
+        CurrentStep = 3;
+        IsBusy = true;
+        InstallSucceeded = false;
+        NeedsRecoveryVerification = false;
+        StopRecoveryWatch();
+        InstallProgressText = "Preparing single-file installer payload...";
+        HealthCheckSummary = "Installing Client Agent Service and LockScreen Companion...";
+
+        try
+        {
+            var result = await InstallerService.InstallAndVerifyAsync(
+                ServerIp.Trim(),
+                port,
+                msg => InstallProgressText = msg);
+
+            if (!result.Succeeded)
+            {
+                InstallProgressText = result.Summary;
+                HealthCheckSummary = FormatHealthSummary(result.Health ?? InstallerService.ReadClientHealthState());
+                return;
+            }
+
+            if (!string.IsNullOrEmpty(pendingMaintPassword))
+            {
+                InstallProgressText = "Provisioning protected offline maintenance recovery password...";
+                var prov = await InstallerService.ProvisionMaintenancePasswordAsync(pendingMaintPassword);
+                if (!prov.Succeeded)
+                {
+                    InstallProgressText = prov.Message;
+                    HealthCheckSummary = FormatHealthSummary(InstallerService.ReadClientHealthState());
+                    return;
+                }
+                MaintenancePassword = string.Empty;
+                MaintenanceHint = "Maintenance recovery password provisioned and protected cleanly.";
+            }
+
+            var health = InstallerService.ReadClientHealthState();
+            if (!health.EnforcementEnabled)
+            {
+                InstallProgressText = "Requesting Agent service to start LockScreen Companion in console session...";
+                var stagedLaunch = await InstallerService.RequestStagedLockScreenLaunchAsync();
+                if (!stagedLaunch.Succeeded)
+                {
+                    health = InstallerService.ReadClientHealthState();
+                    LockScreenActive = health.LockScreenRunning;
+                    HealthCheckSummary = FormatHealthSummary(health);
+                    NeedsRecoveryVerification = true;
+                    InstallProgressText = $"Client service was installed, but LockScreen staging failed: {stagedLaunch.Message} " +
+                        "Keep the workstation supervised and retry LockScreen verification before treating the installation as operational.";
+                    StartRecoveryWatch();
+                    return;
+                }
+                for (int i = 0; i < 16; i++)
+                {
+                    await Task.Delay(500);
+                    health = InstallerService.ReadClientHealthState();
+                    if (health.LockScreenRunning) break;
+                }
+            }
+            else
+            {
+                for (int i = 0; i < 12; i++)
+                {
+                    health = InstallerService.ReadClientHealthState();
+                    if (health.LockScreenRunning) break;
+                    await Task.Delay(500);
+                }
+            }
+
+            if (BackendDeviceId != Guid.Empty)
+                await RefreshApprovalStatusInternalAsync(BaseUrl);
+
+            LockScreenActive = health.LockScreenRunning;
+            HealthCheckSummary = FormatHealthSummary(health);
+
+            if (health.EnforcementEnabled && health.LockScreenRunning && health.ServiceRunning)
+            {
+                InstallSucceeded = true;
+                InstallProgressText = "Client Suite installed, LockScreen is running in console session, and kiosk protection is active.";
+                CurrentStep = 4;
+            }
+            else if (health.EnforcementEnabled)
+            {
+                NeedsRecoveryVerification = false;
+                InstallSucceeded = true;
+                InstallProgressText = "Service installed with persistent enforcement enabled. Wait a moment for active console desktop login if LockScreen has not appeared yet.";
+                CurrentStep = 4;
+            }
+            else
+            {
+                NeedsRecoveryVerification = true;
+                InstallProgressText = health.LockScreenRunning
+                    ? "LockScreen Companion is running! Test Admin Recovery -> Close & Relock on the LockScreen (or click Activate after testing); kiosk protection activates automatically once recovery completes."
+                    : "Agent service installed in STAGED mode. Launch LockScreen preview, complete Admin Recovery -> Close & Relock, and activate kiosk protection below.";
+                StartRecoveryWatch();
+            }
+        }
+        finally
+        {
+            IsBusy = false;
+            UpdateNavState();
+        }
+    }
+
+    private void GenerateMaintenancePassphrase()
+    {
+        const string alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789!@#$-";
+        var chars = new char[20];
+        var bytes = RandomNumberGenerator.GetBytes(chars.Length);
+        for (int i = 0; i < chars.Length; i++)
+            chars[i] = alphabet[bytes[i] % alphabet.Length];
+        MaintenancePassword = new string(chars);
+        MaintenanceHint = "Generated 20-character recovery passphrase — record it securely before installing!";
+    }
+
+    private async Task LaunchLockScreenForVerificationAsync()
+    {
+        if (IsBusy) return;
+        IsBusy = true;
+        InstallProgressText = "Requesting interactive LockScreen launch for verification...";
+        try
+        {
+            var req = await InstallerService.RequestStagedLockScreenLaunchAsync();
+            if (!req.Succeeded)
+            {
+                InstallProgressText = req.Message;
+                return;
+            }
+            for (int i = 0; i < 16; i++)
+            {
+                await Task.Delay(500);
+                var h = InstallerService.ReadClientHealthState();
+                HealthCheckSummary = FormatHealthSummary(h);
+                if (h.LockScreenRunning)
+                {
+                    LockScreenActive = true;
+                    InstallProgressText = "LockScreen started in interactive console session! Test 'Admin Recovery' on it, unlock with your password, then click 'Close & Relock'.";
+                    return;
+                }
+            }
+            InstallProgressText = "Staged LockScreen launch requested; ensure a Windows user desktop session is active (not RDP disconnect/login screen) and verify Agent logs.";
+        }
+        finally
+        {
+            IsBusy = false;
+            UpdateNavState();
+        }
+    }
+
+    private async Task ActivateKioskProtectionAsync()
+    {
+        if (IsBusy) return;
+        StopRecoveryWatch();
+        IsBusy = true;
+        try
+        {
+            var enable = await InstallerService.EnableVerifiedLockScreenAsync();
+            var h = InstallerService.ReadClientHealthState();
+            HealthCheckSummary = FormatHealthSummary(h);
+            if (!enable.Succeeded)
+            {
+                InstallProgressText = enable.Message + " (Open LockScreen -> Admin Recovery -> Maintenance Password -> Close & Relock first.)";
+                StartRecoveryWatch();
+                return;
+            }
+
+            for (int i = 0; i < 12 && !h.LockScreenRunning; i++)
+            {
+                await Task.Delay(500);
+                h = InstallerService.ReadClientHealthState();
+            }
+            HealthCheckSummary = FormatHealthSummary(h);
+            NeedsRecoveryVerification = false;
+            LockScreenActive = h.LockScreenRunning;
+            InstallSucceeded = true;
+            InstallProgressText = "Recovery verified and persistent LockScreen enforcement activated!";
+            CurrentStep = 4;
+        }
+        finally
+        {
+            IsBusy = false;
+            UpdateNavState();
+        }
+    }
+
+    private void FinishAsStagedOnly()
+    {
+        StopRecoveryWatch();
+        var h = InstallerService.ReadClientHealthState();
+        HealthCheckSummary = FormatHealthSummary(h) + "\nWARNING: Installed in STAGED mode only — kiosk LockScreen enforcement is INACTIVE until recovery verification completes.";
+        InstallProgressText = "Agent installed in staged mode (LockScreen kiosk protection not yet active).";
+        InstallSucceeded = true;
+        CurrentStep = 4;
+    }
+
+    private void StartRecoveryWatch()
+    {
+        StopRecoveryWatch();
+        var cts = new CancellationTokenSource();
+        _recoveryWatchCts = cts;
+        _ = WatchRecoveryCompletionAsync(cts.Token);
+    }
+
+    private void StopRecoveryWatch()
+    {
+        _recoveryWatchCts?.Cancel();
+        _recoveryWatchCts?.Dispose();
+        _recoveryWatchCts = null;
+    }
+
+    private async Task WatchRecoveryCompletionAsync(CancellationToken ct)
+    {
+        try
+        {
+            while (!ct.IsCancellationRequested && IsStep3 && NeedsRecoveryVerification)
+            {
+                await Task.Delay(1500, ct);
+                if (IsBusy) continue;
+                var health = InstallerService.ReadClientHealthState();
+                HealthCheckSummary = FormatHealthSummary(health);
+                LockScreenActive = health.LockScreenRunning;
+                if (health.RecoveryVerified && !health.EnforcementEnabled)
+                {
+                    await ActivateKioskProtectionAsync();
+                    return;
+                }
+            }
+        }
+        catch (OperationCanceledException) { }
+    }
+
+    private string FormatHealthSummary(ClientHealthState health)
+    {
+        string enrollmentNote = BackendDeviceId == Guid.Empty
+            ? "UNREGISTERED"
+            : RegistrationStatus;
+        return
+            $"Agent Version: {health.DeployedAgentVersion ?? "Unknown"}  |  Service Running: {(health.ServiceRunning ? "YES" : "NO")}  |  " +
+            $"LockScreen Running: {(health.LockScreenRunning ? "YES" : "NO")}\n" +
+            $"Server Enrollment: {enrollmentNote}  |  Maintenance Credential: {(health.HasMaintenanceCredential ? "PROVISIONED" : "MISSING")}  |  " +
+            $"Recovery Verified: {(health.RecoveryVerified ? "YES" : "PENDING")}  |  Kiosk Protection: {(health.EnforcementEnabled ? "ACTIVE" : "STAGED OFF")}";
     }
 
     private bool SaveConfig()
@@ -537,38 +926,28 @@ public class MainViewModel : INotifyPropertyChanged
         {
             Directory.CreateDirectory(StorageDir);
             var config = File.Exists(ConfigPath)
-                ? JsonNode.Parse(File.ReadAllText(ConfigPath))?.AsObject() ?? throw new JsonException()
+                ? JsonNode.Parse(File.ReadAllText(ConfigPath))?.AsObject() ?? new JsonObject()
                 : new JsonObject();
             config["ServerHost"] = ServerIp.Trim();
             config["ServerPort"] = int.Parse(ServerPort);
             config["UseHttps"] = UseHttps;
-            config["DisplayName"] = DisplayName;
+            config["DisplayName"] = DisplayName.Trim();
             if (BackendDeviceId != Guid.Empty) config["BackendDeviceId"] = BackendDeviceId.ToString();
 
-            File.WriteAllText(ConfigPath, JsonSerializer.Serialize(config, new JsonSerializerOptions { WriteIndented = true }));
+            Services.AtomicConfigurationWriter.Write(ConfigPath,
+                JsonSerializer.Serialize(config, new JsonSerializerOptions { WriteIndented = true }));
             return true;
         }
         catch
         {
-            StatusMessage = "Registration was received, but setup could not save the local configuration. Check write permissions and retry.";
+            StatusMessage = "Could not save agent_config.json. Run Setup Wizard as Administrator.";
             return false;
         }
     }
 
-    private void NextStep()
-    {
-        if (CanGoNext)
-            CurrentStep++;
-    }
-
-    private void PrevStep()
-    {
-        if (CanGoBack)
-            CurrentStep--;
-    }
-
     private void FinishSetup()
     {
+        StopRecoveryWatch();
         System.Windows.Application.Current.Shutdown();
     }
 }

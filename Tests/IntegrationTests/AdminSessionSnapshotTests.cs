@@ -70,10 +70,11 @@ public sealed class AdminSessionSnapshotTests
                 host.UseSetting("ConnectionStrings:DefaultConnection", isolated.ConnectionString);
                 host.ConfigureServices(services => services.RemoveAll<IHostedService>());
             });
-            var admin = new User { Username = $"snapshot-{Guid.NewGuid():N}", PasswordHash = "unused" };
+            var branch = new Branch { Code = $"SNAP-{Guid.NewGuid():N}"[..18].ToUpperInvariant(), Name = "Snapshot test branch" };
+            var admin = new User { BranchId = branch.Id, Username = $"snapshot-{Guid.NewGuid():N}", PasswordHash = "unused" };
             var devices = Enumerable.Range(0, 3).Select(_ => new Device
             {
-                DeviceCode = $"SNAP-{Guid.NewGuid():N}"[..17], DisplayName = "Snapshot test PC", RegistrationStatus = "APPROVED"
+                BranchId = branch.Id, DeviceCode = $"SNAP-{Guid.NewGuid():N}"[..17], DisplayName = "Snapshot test PC", RegistrationStatus = "APPROVED"
             }).ToArray();
             var destinationThumb = Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N");
             devices[2].Credentials.Add(new DeviceCredential { CertificateThumbprint = destinationThumb, CredentialStatus = "ACTIVE" });
@@ -81,6 +82,7 @@ public sealed class AdminSessionSnapshotTests
             {
                 var db = seed.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
                 await DatabaseTargetGuard.AssertConnectedDatabaseAsync(db, databaseName, settings.Host, settings.Port, settings.Username, ct);
+                db.Branches.Add(branch);
                 db.Users.Add(admin);
                 db.Devices.AddRange(devices);
                 await db.SaveChangesAsync(ct);

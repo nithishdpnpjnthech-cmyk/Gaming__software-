@@ -20,7 +20,13 @@ export function refreshDeviceReview(cache: QueryClient) {
 
 export function deviceReviewError(error: unknown) {
   const status = isAxiosError(error) ? error.response?.status : undefined;
-  if (status === 404 || status === 409) return "This device is no longer available for review. Close this dialog and check the queue.";
+  if (status === 404) return "This device is no longer available for review. Close this dialog and check the queue.";
+  if (status === 409) {
+    const serverMessage = isAxiosError(error)
+      ? (error.response?.data as { message?: string } | undefined)?.message?.trim()
+      : undefined;
+    return serverMessage || "This device is no longer available for review. Close this dialog and check the queue.";
+  }
   if (status === 401) return "Your session expired. Sign in again.";
   if (status === 403) return "You don't have permission to review devices.";
   return undefined;
@@ -35,7 +41,7 @@ export function devicePresenceNotice(isError: boolean, hasSnapshot: boolean) {
 
 export function shouldPollCommand(status: string, expiresAt: string, now = Date.now()) {
   const expiry = Date.parse(expiresAt);
-  return ["PENDING", "DISPATCHED", "SCHEDULED"].includes(status) && Number.isFinite(expiry) && now < expiry + 30_000;
+  return ["PENDING", "DISPATCHED", "ACKNOWLEDGED", "SCHEDULED"].includes(status) && Number.isFinite(expiry) && now < expiry + 30_000;
 }
 
 export function commandDispatchNotice(type: string, status?: string | null, message?: string | null) {
@@ -127,8 +133,8 @@ export const deviceOperations = {
   async review(id: string, decision: "approve" | "reject", enrollmentRevision?: number) {
     return devices.review(id, decision, enrollmentRevision);
   },
-  async dispatch(deviceIds: string[], commandType: string, reason?: string) {
-    const request = { commandType, reason, expirySeconds: 300 };
+  async dispatch(deviceIds: string[], commandType: string, reason?: string, payloadJson?: string) {
+    const request = { commandType, reason, expirySeconds: 300, ...(payloadJson ? { payloadJson } : {}) };
     if (deviceIds.length > 1) return commands.dispatchBulk({ ...request, deviceIds });
 
     const result = await commands.dispatch({ ...request, deviceId: deviceIds[0] });

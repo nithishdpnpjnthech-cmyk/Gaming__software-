@@ -59,17 +59,17 @@ public class DatabaseTargetGuardTests
     [Fact]
     public void SourceDatabase_WhenTargetedAsIsolated_IsRejected()
     {
-        Action actName = () => DatabaseTargetGuard.ValidateTargetDatabaseName("gaming_cafe_db");
-        actName.Should().Throw<InvalidOperationException>().WithMessage("*gaming_cafe_db*");
+        Action actName = () => DatabaseTargetGuard.ValidateTargetDatabaseName("gamingcafe_gcms");
+        actName.Should().Throw<InvalidOperationException>().WithMessage("*gamingcafe_gcms*");
 
         Action actBuild = () => DatabaseTargetGuard.BuildIsolatedConnectionString(
             "Host=localhost;Port=5432;Database=other;Username=postgres;Password=secret",
-            "GAMING_CAFE_DB");
-        actBuild.Should().Throw<InvalidOperationException>().WithMessage("*gaming_cafe_db*");
+            "GAMINGCAFE_GCMS");
+        actBuild.Should().Throw<InvalidOperationException>().WithMessage("*gamingcafe_gcms*");
 
         Action actTest = () => DatabaseTargetGuard.ValidateIsolatedTestConnection(
-            "Host=localhost;Port=5432;Database=gaming_cafe_db;Username=postgres;Password=secret");
-        actTest.Should().Throw<InvalidOperationException>().WithMessage("*gaming_cafe_db*");
+            "Host=localhost;Port=5432;Database=gamingcafe_gcms;Username=postgres;Password=secret");
+        actTest.Should().Throw<InvalidOperationException>().WithMessage("*gamingcafe_gcms*");
     }
 
     [Fact]
@@ -89,7 +89,7 @@ public class DatabaseTargetGuardTests
             missingConn.Should().Throw<InvalidOperationException>();
 
             Environment.SetEnvironmentVariable("GAMINGCAFE_MIGRATIONS_CONNECTION",
-                "Host=localhost;Port=5432;Database=gaming_cafe_db;Username=postgres;Password=secret");
+                "Host=localhost;Port=5432;Database=gamingcafe_gcms;Username=postgres;Password=secret");
             Action staleExpectedMismatch = () => factory.CreateDbContext([]);
             staleExpectedMismatch.Should().Throw<InvalidOperationException>();
 

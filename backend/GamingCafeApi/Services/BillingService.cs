@@ -3,6 +3,7 @@ using System.Text.Json;
 using GamingCafe.Api.Data;
 using GamingCafe.Api.Models;
 using Microsoft.EntityFrameworkCore;
+using GamingCafe.Api.Hubs;
 
 namespace GamingCafe.Api.Services;
 
@@ -13,7 +14,7 @@ public sealed class BillingService(GamingCafeDbContext db)
     public static decimal CollectedTotal(SessionInvoice invoice) =>
         invoice.Payments.Where(p => p.PaymentStatus is "PAID" or "REFUNDED" && !IsLegacyDiscount(p)).Sum(p => p.Amount);
 
-    public async Task<List<SessionInvoice>> ListInvoicesAsync(
+    public async Task<(List<SessionInvoice> Items, int TotalCount)> ListInvoicesPagedAsync(
         int offset,
         int limit,
         CancellationToken ct,
@@ -22,7 +23,8 @@ public sealed class BillingService(GamingCafeDbContext db)
         Guid? customerId = null,
         string? search = null,
         DateTime? fromUtc = null,
-        DateTime? toUtc = null)
+        DateTime? toUtc = null,
+        Guid? branchId = null)
     {
         if (offset < 0 || limit < 1 || limit > 100) throw new ArgumentException("Invalid pagination.");
         var query = db.SessionInvoices.AsNoTracking()
@@ -31,6 +33,9 @@ public sealed class BillingService(GamingCafeDbContext db)
             .Include(x => x.Session)
                 .ThenInclude(s => s!.Device)
             .AsQueryable();
+
+        if (branchId.HasValue)
+            query = query.Where(invoice => invoice.Session != null && invoice.Session.BranchId == branchId.Value);
 
         if (sessionId.HasValue)
             query = query.Where(x => x.SessionId == sessionId.Value);
@@ -68,16 +73,10 @@ public sealed class BillingService(GamingCafeDbContext db)
     }
 
     public async Task<List<SessionInvoice>> ListInvoicesAsync(
-        int offset,
-        int limit,
-        CancellationToken ct,
-        Guid? sessionId = null,
-        string? status = null,
-        Guid? customerId = null,
-        string? search = null,
-        DateTime? fromUtc = null,
-        DateTime? toUtc = null)
-        => (await ListInvoicesPagedAsync(offset, limit, ct, sessionId, status, customerId, search, fromUtc, toUtc)).Items;
+        int offset, int limit, CancellationToken ct, Guid? sessionId = null, string? status = null,
+        Guid? customerId = null, string? search = null, DateTime? fromUtc = null, DateTime? toUtc = null,
+        Guid? branchId = null)
+        => (await ListInvoicesPagedAsync(offset, limit, ct, sessionId, status, customerId, search, fromUtc, toUtc, branchId)).Items;
 
     public Task<SessionInvoice?> GetInvoiceAsync(Guid id, CancellationToken ct) =>
         db.SessionInvoices.AsNoTracking()
@@ -98,7 +97,8 @@ public sealed class BillingService(GamingCafeDbContext db)
         string? paymentMethod = null,
         string? search = null,
         DateTime? fromUtc = null,
-        DateTime? toUtc = null)
+        DateTime? toUtc = null,
+        Guid? branchId = null)
     {
         if (offset < 0 || limit < 1 || limit > 100) throw new ArgumentException("Invalid pagination.");
         var query = db.SessionPayments.AsNoTracking()
@@ -107,6 +107,9 @@ public sealed class BillingService(GamingCafeDbContext db)
             .Include(p => p.Session)
                 .ThenInclude(s => s!.Device)
             .AsQueryable();
+
+        if (branchId.HasValue)
+            query = query.Where(payment => payment.Session != null && payment.Session.BranchId == branchId.Value);
 
         if (invoiceId.HasValue)
             query = query.Where(p => p.InvoiceId == invoiceId.Value);
@@ -264,7 +267,7 @@ public sealed class BillingService(GamingCafeDbContext db)
         db.NotificationOutbox.Add(new NotificationOutbox
         {
             EventType = "PAYMENT_CONFIRMED",
-            TargetGroup = "AdminDashboard",
+            TargetGroup = AdminRealtime.BranchGroup(invoice.Session.BranchId),
             MethodName = "PaymentConfirmed",
             PayloadJson = JsonSerializer.Serialize(new { invoiceId = invoice.Id, sessionId = invoice.SessionId, paymentId = payment.Id, amount, invoiceStatus = invoice.InvoiceStatus, timestamp = now }),
             CreatedAtUtc = now,
@@ -295,11 +298,13 @@ public sealed class BillingService(GamingCafeDbContext db)
     public async Task<SessionPayment> RecordPaymentFailureAsync(Guid invoiceId, decimal amount, string key, string reason, Guid staffId, CancellationToken ct)
     {
         if (staffId == Guid.Empty || amount <= 0 || decimal.Round(amount, 2) != amount ||
-            string.IsNullOrWhiteSpace(key) || key.Length > 128 || string.IsNullOrWhiteSpace(reason))
-            throw new ArgumentException("Staff identity, positive amount, idempotency key, and failure reason are required.");
+            string.IsNullOrWhiteSpace(key) || key.Length > 128 || string.IsNullOrWhiteSpace(reason) || reason.Length > 100)
+            throw new ArgumentException("Staff identity, positive amount with at most two decimals, idempotency key, and a failure reason of at most 100 characters are required.");
 
         return await RecordOnceAsync(key,
-            p => p.InvoiceId == invoiceId && p.PaymentStatus == "FAILED",
+            p => p.InvoiceId == invoiceId && p.Amount == amount && p.PaymentStatus == "FAILED" &&
+                 p.PaymentMethod == "CASH" && p.PaymentType == "INITIAL_PAYMENT" &&
+                 string.Equals(p.PaymentReference, reason.Trim(), StringComparison.Ordinal),
             () => RecordFailureAsync(invoiceId, amount, key, reason, staffId, ct), ct);
     }
 
@@ -342,7 +347,7 @@ public sealed class BillingService(GamingCafeDbContext db)
         db.NotificationOutbox.Add(new NotificationOutbox
         {
             EventType = "PAYMENT_FAILED",
-            TargetGroup = "AdminDashboard",
+            TargetGroup = AdminRealtime.BranchGroup(invoice.Session.BranchId),
             MethodName = "PaymentFailed",
             PayloadJson = JsonSerializer.Serialize(new { invoiceId = invoice.Id, sessionId = invoice.SessionId, amount, reason = trimmedReason, timestamp = now }),
             CreatedAtUtc = now,
@@ -426,7 +431,7 @@ public sealed class BillingService(GamingCafeDbContext db)
         db.NotificationOutbox.Add(new NotificationOutbox
         {
             EventType = "REFUND_CONFIRMED",
-            TargetGroup = "AdminDashboard",
+            TargetGroup = AdminRealtime.BranchGroup(invoice.Session.BranchId),
             MethodName = "RefundConfirmed",
             PayloadJson = JsonSerializer.Serialize(new { invoiceId = invoice.Id, sessionId = invoice.SessionId, paymentId = refund.Id, amount, reason = cleanReason, timestamp = now }),
             CreatedAtUtc = now,
@@ -510,7 +515,7 @@ public sealed class BillingService(GamingCafeDbContext db)
         db.NotificationOutbox.Add(new NotificationOutbox
         {
             EventType = "INVOICE_VOIDED",
-            TargetGroup = "AdminDashboard",
+            TargetGroup = invoice.Session is null ? "AdminDashboard" : AdminRealtime.BranchGroup(invoice.Session.BranchId),
             MethodName = "PaymentFailed",
             PayloadJson = JsonSerializer.Serialize(new { invoiceId = invoice.Id, sessionId = invoice.SessionId, reason = cleanReason, timestamp = now }),
             CreatedAtUtc = now,
@@ -532,4 +537,16 @@ public sealed class BillingService(GamingCafeDbContext db)
 
     private static DateTime EnsureUtc(DateTime dt) =>
         dt.Kind == DateTimeKind.Utc ? dt : dt.Kind == DateTimeKind.Unspecified ? DateTime.SpecifyKind(dt, DateTimeKind.Utc) : dt.ToUniversalTime();
+
+    public Task<SessionPayment> ConfirmWalletPaymentAsync(
+        Guid invoiceId,
+        decimal amount,
+        string key,
+        Guid staffId,
+        CancellationToken ct,
+        bool allowPartial = false)
+    {
+        return Task.FromException<SessionPayment>(
+            new InvalidOperationException("Wallet payments are not available in the current release."));
+    }
 }

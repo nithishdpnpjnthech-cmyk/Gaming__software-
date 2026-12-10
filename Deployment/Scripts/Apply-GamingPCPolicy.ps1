@@ -20,7 +20,7 @@ try {
     }
 
     # 1. Protect Agent Configuration Folder Permissions (Only SYSTEM & Administrators)
-    $dataDir = Path.Combine($env:ProgramData, "GamingCafe")
+    $dataDir = Join-Path $env:ProgramData "GamingCafe"
     if (Test-Path $dataDir) {
         Write-Host "Hardening ACLs on $dataDir..." -ForegroundColor Green
         $acl = Get-Acl $dataDir

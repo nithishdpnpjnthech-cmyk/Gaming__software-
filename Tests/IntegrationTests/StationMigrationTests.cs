@@ -35,6 +35,7 @@ public sealed class StationMigrationTests : IAsyncLifetime
     private const string Admin = "40000000-0000-0000-0000-000000000001";
     private readonly string _schema = $"station_test_{Guid.NewGuid():N}";
     private NpgsqlConnection _db = null!;
+    private string _scratchConnectionString = null!;
 
     public async Task InitializeAsync()
     {
@@ -44,7 +45,8 @@ public sealed class StationMigrationTests : IAsyncLifetime
         Assert.StartsWith("gcms_branch_stage1_test_", config.Database, StringComparison.Ordinal);
         config.Pooling = false;
         config.SearchPath = _schema;
-        _db = new NpgsqlConnection(config.ConnectionString);
+        _scratchConnectionString = config.ConnectionString;
+        _db = new NpgsqlConnection(_scratchConnectionString);
         await _db.OpenAsync();
         await ExecuteAsync(_db, $"CREATE SCHEMA {_schema};");
         foreach (var file in new[] { "01_schema.sql", "04_business_session_schema.sql", "branch_foundation.sql",
@@ -136,8 +138,8 @@ public sealed class StationMigrationTests : IAsyncLifetime
         await ExecuteAsync(_db, $"""
             UPDATE gaming_sessions SET station_id = '{Idle}' WHERE device_id IN ('{Retired}', '{Rejected}')
             """);
-        await using var first = new NpgsqlConnection(_db.ConnectionString);
-        await using var second = new NpgsqlConnection(_db.ConnectionString);
+        await using var first = new NpgsqlConnection(_scratchConnectionString);
+        await using var second = new NpgsqlConnection(_scratchConnectionString);
         await first.OpenAsync();
         await second.OpenAsync();
         await ExecuteAsync(first, $"BEGIN; UPDATE gaming_sessions SET session_status = 'ACTIVE' WHERE device_id = '{Retired}'");
@@ -179,7 +181,7 @@ public sealed class StationMigrationTests : IAsyncLifetime
             """);
         using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(host =>
         {
-            host.UseSetting("ConnectionStrings:DefaultConnection", _db.ConnectionString);
+            host.UseSetting("ConnectionStrings:DefaultConnection", _scratchConnectionString);
             host.UseSetting("Jwt:SecretKey", "StationStageTwoIntegrationTestsOnly_ChangeBeforeDeployment");
             host.ConfigureServices(services => services.RemoveAll<IHostedService>());
         });
@@ -240,7 +242,7 @@ public sealed class StationMigrationTests : IAsyncLifetime
         hub.SetupGet(context => context.Clients).Returns(hubClients.Object);
         using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(host =>
         {
-            host.UseSetting("ConnectionStrings:DefaultConnection", _db.ConnectionString);
+            host.UseSetting("ConnectionStrings:DefaultConnection", _scratchConnectionString);
             host.UseSetting("Jwt:SecretKey", "StationStageTwoIntegrationTestsOnly_ChangeBeforeDeployment");
             host.ConfigureServices(services =>
             {
@@ -295,8 +297,13 @@ public sealed class StationMigrationTests : IAsyncLifetime
             new SessionOperationIdempotency(),
             new DurableSessionCompletionLock(),
             new GamingCafe.Api.Data.Migrations.SessionInvoiceFinalization(),
+            new AuthRefreshAndBranchScope(),
             new SessionEventTypesUnion(),
+            new BranchScopeBusinessModules(),
             new SessionFinalInvoices(),
+            new ApprovedGameLaunchCatalog(),
+            new GameCatalogArtwork(),
+            new UserNotificationsAndCustomerWallets(),
             new HumanSecurityRevision()
         ];
         var options = new DbContextOptionsBuilder<GamingCafeDbContext>().UseNpgsql(_db).Options;
@@ -315,7 +322,7 @@ public sealed class StationMigrationTests : IAsyncLifetime
             """);
         using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(host =>
         {
-            host.UseSetting("ConnectionStrings:DefaultConnection", _db.ConnectionString);
+            host.UseSetting("ConnectionStrings:DefaultConnection", _scratchConnectionString);
             host.UseSetting("Jwt:SecretKey", "StationStageTwoIntegrationTestsOnly_ChangeBeforeDeployment");
             host.ConfigureServices(services => services.RemoveAll<IHostedService>());
         });

@@ -8,7 +8,7 @@ function Expect-Failure([scriptblock]$Action, [string]$Name) {
     Write-Host "PASS $Name"
 }
 
-$base = 'Host=localhost;Port=5432;Database=gaming_cafe_db;Username=postgres;Password=super-secret-pwd'
+$base = 'Host=localhost;Port=5432;Database=gamingcafe_gcms;Username=postgres;Password=super-secret-pwd'
 
 # 1. Missing database name
 Expect-Failure { Assert-SafeDatabaseName -DatabaseName $null } 'missing database name'
@@ -17,8 +17,8 @@ Expect-Failure { Assert-SafeDatabaseName -DatabaseName $null } 'missing database
 Expect-Failure { Assert-SafeDatabaseName -DatabaseName '   ' } 'empty database name'
 
 # 3. Source database supplied as isolated target
-Expect-Failure { Assert-SafeDatabaseName -DatabaseName 'gaming_cafe_db' } 'source database rejected by Assert-SafeDatabaseName'
-Expect-Failure { New-ValidatedDatabaseConnectionString -BaseConnectionString $base -TargetDatabase 'gaming_cafe_db' } 'source database rejected by New-ValidatedDatabaseConnectionString'
+Expect-Failure { Assert-SafeDatabaseName -DatabaseName 'gamingcafe_gcms' } 'source database rejected by Assert-SafeDatabaseName'
+Expect-Failure { New-ValidatedDatabaseConnectionString -BaseConnectionString $base -TargetDatabase 'gamingcafe_gcms' } 'source database rejected by New-ValidatedDatabaseConnectionString'
 
 # 4. Unexpected connection string fallback (null/empty base connection string)
 Expect-Failure { New-ValidatedDatabaseConnectionString -BaseConnectionString $null -TargetDatabase 'k01_isolated_test' } 'null base connection string rejected'

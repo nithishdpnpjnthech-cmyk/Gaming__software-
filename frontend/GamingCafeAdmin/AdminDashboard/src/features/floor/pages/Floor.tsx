@@ -1,7 +1,7 @@
 import { commands } from "../../../../../src/services/commands";
 import { verifySessionAction } from "../../../../../src/services/session-actions";
 import { apiClient } from "../../../../../src/services/api";
-import { arenaApi } from "../../../services/modulesApi";
+import { arenaApi, bookingsApi } from "../../../services/modulesApi";
 import { useSessionAction } from "../../../services/live";
 import { useState, type MouseEvent } from "react";
 import { useNavigate, useParams } from "react-router-dom";
@@ -246,52 +246,21 @@ export function Floor({ data }: { data: Cafe }) {
   }
   function reservationAction(operation: "check-in" | "cancel") {
     const bookingId = selected[0]?.reservation?.id;
-    save(
-      (d) => {
-        const booking = d.bookings.find(
-          (b) => b.id === bookingId && b.state === "Confirmed",
-        );
-        const target = d.stations.find((s) => s.id === id);
-        if (!booking || !target)
-          throw new Error("This reservation has changed.");
-        if (operation === "cancel") {
-          booking.state = "Cancelled";
-          if (target.status === "Reserved") target.status = "Available";
-          return;
-        }
-        const duration = booking.hours ?? 1;
-        if (
-          bookingTime(booking) > Date.now() + 30 * 60000 ||
-          bookingTime(booking) + duration * 3600000 <= Date.now()
-        )
-          throw new Error(
-            "Check-in opens 30 minutes before the reservation and closes when it ends.",
-          );
-        if (
-          d.bookings.some(
-            (b) =>
-              b.id !== booking.id &&
-              b.station === id &&
-              b.state === "Confirmed" &&
-              overlaps(Date.now(), duration, bookingTime(b), b.hours ?? 1),
-          )
-        )
-          throw new Error("Another reservation overlaps this session.");
-        start(
-          d,
-          id,
-          booking.member,
-          duration * 60,
-          "Prepaid",
-          (zoneByStation.get(id)?.rate ?? 0) * duration,
-        );
-        booking.state = "Checked in";
-      },
-      operation === "cancel" ? "Reservation cancelled." : "Player checked in.",
-      () => {
-        if (operation === "check-in") setSlot("");
-      },
-    );
+    if (!bookingId) return;
+    void run(async () => {
+      if (operation === "cancel") {
+        await bookingsApi.cancel(bookingId, "Cancelled from live floor map");
+        notify("Reservation cancelled.");
+      } else {
+        await bookingsApi.convertToSession(bookingId);
+        notify("Player checked in.");
+        setSlot("");
+      }
+      await Promise.all([
+        cache.invalidateQueries({ queryKey: ["bookings"] }),
+        cache.invalidateQueries({ queryKey: ["cafe"] }),
+      ]);
+    });
   }
   return (
     <div className="arena-page stack">

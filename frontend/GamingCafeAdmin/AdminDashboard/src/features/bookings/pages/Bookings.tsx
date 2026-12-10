@@ -5,6 +5,7 @@ import { DataTable, PageHeading } from "../../../../../shared-ui/src/ui";
 import { apiClient } from "../../../../../src/services/api";
 import type { Device } from "../../../../../src/types";
 import { bookingsApi } from "../../../services/modulesApi";
+import { toLocalDateTimeInput } from "../../../services/localDateTime";
 import { readApiError } from "../../../../../src/services/api-error";
 
 interface CustomerOption { id: string; name: string; isActive: boolean; }
@@ -18,7 +19,7 @@ export function Bookings() {
 
   const [customerId, setCustomerId] = useState("");
   const [deviceId, setDeviceId] = useState(() => search.get("deviceId") ?? "");
-  const [startTime, setStartTime] = useState(() => new Date(Date.now() + 3600000).toISOString().slice(0, 16));
+  const [startTime, setStartTime] = useState(() => toLocalDateTimeInput(new Date(Date.now() + 3600000)));
   const [durationMinutes, setDurationMinutes] = useState("60");
   const [notes, setNotes] = useState("");
   const [busy, setBusy] = useState(false);
@@ -67,8 +68,8 @@ export function Bookings() {
           <option value="">Select station</option>
           {(devices.data ?? []).map(d => <option key={d.id} value={d.id}>{d.displayName || d.deviceCode}</option>)}
         </select>
-        <input type="datetime-local" required value={startTime} onChange={e => setStartTime(e.target.value)} />
-        <input type="number" min="15" step="15" required value={durationMinutes} onChange={e => setDurationMinutes(e.target.value)} />
+        <input type="datetime-local" aria-label="Start time" required value={startTime} onChange={e => setStartTime(e.target.value)} />
+        <input type="number" aria-label="Duration in minutes" min="15" step="15" required value={durationMinutes} onChange={e => setDurationMinutes(e.target.value)} />
         <input placeholder="Notes (optional)" value={notes} onChange={e => setNotes(e.target.value)} />
         <button className="primary" disabled={busy || !customerId || !deviceId}>Create booking</button>
       </form>

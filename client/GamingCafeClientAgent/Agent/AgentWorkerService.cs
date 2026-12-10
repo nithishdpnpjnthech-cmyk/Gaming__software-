@@ -28,7 +28,13 @@ public class AgentWorkerService : BackgroundService
     private readonly LockScreen.IInteractiveSessionLauncher? _sessionLauncher;
     private readonly ILogger<AgentWorkerService> _logger;
     private readonly MaintenanceAccess? _maintenance;
+    private readonly IDeviceEnrollmentService _enrollmentService;
+    private readonly IDeviceAuthenticationService _authService;
+    private readonly IHeartbeatService _heartbeatService;
 
+    private readonly Commands.IGameCatalogStore? _gameCatalogStore;
+    private readonly Commands.ICommandRouterService? _commandRouterService;
+    private readonly ISessionSyncService _sessionSyncService = new SessionSyncService();
     private readonly SemaphoreSlim _connectionStatusGate = new(1);
     private AgentBackendConnectionState? _backendConnectionState;
     private HubConnection? _hubConnection;
@@ -36,6 +42,7 @@ public class AgentWorkerService : BackgroundService
     private Func<HubConnection>? _connectionFactory = null;
     private Func<OrderedSessionSnapshotDto, CancellationToken, Task>? _snapshotReceived = null;
     private string? _currentJwtToken;
+    private DateTime _nextGameCatalogRefreshUtc = DateTime.MinValue;
     private DateTimeOffset? _lastMaintenanceNotificationAt;
     private DateTime _tokenExpiresAtUtc = DateTime.MinValue;
     private DeviceEnrollmentSnapshot _enrollment = new(null, null, false);
@@ -50,9 +57,17 @@ public class AgentWorkerService : BackgroundService
     private long _sessionEventVersion;
     private readonly HashSet<Guid> _endedSessions = new();
     private readonly Queue<Guid> _endedSessionOrder = new();
-    private readonly SemaphoreSlim _heartbeatGate = new(1, 1);
-    private string? _heartbeatConnectionId;
-    private long _heartbeatSequence;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<Task, byte> _inFlightHubHandlers = new();
+    private CancellationTokenSource? _companionWatchdogCancellation;
+    private Task? _companionWatchdogTask;
+
+    private void TrackHubHandler(Task task)
+    {
+        if (task.IsCompleted) return;
+        _inFlightHubHandlers.TryAdd(task, 0);
+        _ = task.ContinueWith(t => _inFlightHubHandlers.TryRemove(t, out _),
+            CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+    }
 
     public const string AgentVersion = "1.0.1";
 
@@ -66,7 +81,13 @@ public class AgentWorkerService : BackgroundService
         ILogger<AgentWorkerService> logger,
         LockScreen.IInteractiveSessionLauncher? sessionLauncher = null,
         CommandJournal? commandJournal = null, MaintenanceAccess? maintenance = null,
-        string? orderingStoreDirectory = null)
+        string? orderingStoreDirectory = null,
+        IDeviceEnrollmentService? enrollmentService = null,
+        IDeviceAuthenticationService? authenticationService = null,
+        IHeartbeatService? heartbeatService = null,
+        Commands.IGameCatalogStore? gameCatalogStore = null,
+        Commands.ICommandRouterService? commandRouterService = null,
+        ISessionSyncService? sessionSyncService = null)
     {
         _configStore = configStore;
         _identityManager = identityManager;
@@ -78,10 +99,38 @@ public class AgentWorkerService : BackgroundService
         _logger = logger;
         _sessionLauncher = sessionLauncher;
         _maintenance = maintenance;
+        _enrollmentService = enrollmentService ?? new DeviceEnrollmentService(
+            configStore, identityManager, apiClient, hardwareMonitor, ipcServer,
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<DeviceEnrollmentService>.Instance);
+        _authService = authenticationService ?? new DeviceAuthenticationService(
+            configStore, identityManager, apiClient,
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<DeviceAuthenticationService>.Instance);
+        _heartbeatService = heartbeatService ?? new HeartbeatService(
+            hardwareMonitor, ipcServer,
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<HeartbeatService>.Instance);
+        _gameCatalogStore = gameCatalogStore;
+        _commandRouterService = commandRouterService;
+        if (sessionSyncService != null) _sessionSyncService = sessionSyncService;
         _orderingStore = new LockScreen.SessionOrderingStore(orderingStoreDirectory ?? Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "GamingCafe"));
 
         _ipcServer.OnExtensionRequested += HandleExtensionRequestAsync;
+        _ipcServer.OnReconnectRequested += HandleRecoveryReconnectAsync;
+    }
+
+    private async Task HandleRecoveryReconnectAsync()
+    {
+        try
+        {
+            await _configStore.LoadAsync();
+            _nextGameCatalogRefreshUtc = DateTime.MinValue;
+            await RetireConnectionAsync();
+            _logger.LogInformation("Recovery reconnect triggered; reloaded endpoint {Url}.", _configStore.Config.ServerBaseUrl);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Recovery reconnect handling encountered an error.");
+        }
     }
 
     private async Task HandleExtensionRequestAsync(int additionalMinutes)
@@ -145,7 +194,10 @@ public class AgentWorkerService : BackgroundService
         await PublishConnectionStatusAsync(null, AgentBackendConnectionState.Unavailable);
         await _ipcServer.BroadcastMessageAsync(DeviceEnrollmentSnapshot.MessageType, _enrollment);
         if (_sessionLauncher != null && _maintenance != null)
-            _ = Task.Run(() => RunCompanionWatchdogAsync(stoppingToken), stoppingToken);
+        {
+            _companionWatchdogCancellation = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+            _companionWatchdogTask = RunCompanionWatchdogAsync(_companionWatchdogCancellation.Token);
+        }
 
         _logger.LogInformation("Local Device Identity initialized: Code = {DeviceCode}, Thumbprint = {Thumbprint}",
             _identityManager.Identity.DeviceCode, _identityManager.Identity.CertificateThumbprint);
@@ -224,6 +276,12 @@ public class AgentWorkerService : BackgroundService
                     continue;
                 }
 
+                await _authService.TryRenewCredentialIfNeededAsync(backendDeviceId, stoppingToken);
+                _currentJwtToken = _authService.CurrentToken;
+                _tokenExpiresAtUtc = _authService.TokenExpiresAtUtc;
+
+                await RefreshGameCatalogAsync(stoppingToken);
+
                 // Connect to SignalR
                 await EnsureSignalRConnectedAsync(stoppingToken);
                 retrySeconds = 1;
@@ -234,6 +292,7 @@ public class AgentWorkerService : BackgroundService
                 {
                     await RetireConnectionAsync();
                     await PublishConnectionStatusAsync(null, AgentBackendConnectionState.Disconnected);
+                    _authService.ClearToken();
                     _currentJwtToken = null;
                     await Task.Delay(TimeSpan.FromMilliseconds(Random.Shared.Next(500, 1501)), stoppingToken);
                 }
@@ -244,7 +303,9 @@ public class AgentWorkerService : BackgroundService
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "Unexpected exception in AgentWorkerService main loop. Backing off...");
+                var summary = ServerTlsDiagnostics.TranslateConnectionException(ex);
+                _logger.LogError(ex, "Agent loop connection issue ({Summary}). Backing off...", summary);
+                _authService.ClearToken();
                 _currentJwtToken = null;
                 var delayMs = Random.Shared.Next(retrySeconds * 500, retrySeconds * 1000 + 1);
                 retrySeconds = Math.Min(retrySeconds * 2, 30);
@@ -253,146 +314,30 @@ public class AgentWorkerService : BackgroundService
         }
     }
 
-    private async Task<bool> TryRegisterAsync(CancellationToken ct)
-    {
-        var nics = _hardwareMonitor.GetNetworkInterfaces();
-        var regDto = new DeviceRegistrationRequestDto
-        {
-            DeviceCode = _identityManager.Identity.DeviceCode,
-            DisplayName = _configStore.Config.DisplayName ?? _identityManager.Identity.Hostname,
-            Hostname = _identityManager.Identity.Hostname,
-            HardwareFingerprintHash = _identityManager.Identity.HardwareFingerprintHash,
-            AgentVersion = AgentVersion,
-            CertificateThumbprint = _identityManager.Identity.CertificateThumbprint,
-            CertificateSerialNumber = _identityManager.Identity.CertificateSerialNumber,
-            CertificateSubject = _identityManager.Identity.CertificateSubject,
-            NetworkInterfaces = nics
-        };
-
-        var response = await _apiClient.RegisterDeviceAsync(regDto, ct);
-        if (response != null && response.BackendDeviceId != Guid.Empty)
-        {
-            await _identityManager.SaveBackendRegistrationAsync(response.BackendDeviceId, _configStore.Config.ServerBaseUrl);
-            _configStore.Config.BackendDeviceId = response.BackendDeviceId;
-            await _configStore.SaveAsync(_configStore.Config);
-
-            _logger.LogInformation("Registration completed! Backend DeviceId: {Id}, Status: {Status}",
-                response.BackendDeviceId, response.RegistrationStatus);
-            return true;
-        }
-
-        _logger.LogWarning("Registration failed or backend unavailable. Retrying in 5 seconds...");
-        return false;
-    }
+    private Task<bool> TryRegisterAsync(CancellationToken ct) =>
+        _enrollmentService.TryRegisterAsync(AgentVersion, ct);
 
     private async Task<bool> EnsureApprovedAsync(Guid backendDeviceId, CancellationToken ct)
     {
-        int backoffSeconds = 5;
-        bool revocationLockSent = false;
-        while (!ct.IsCancellationRequested)
+        var approved = await _enrollmentService.EnsureApprovedAsync(backendDeviceId, async () =>
         {
-            var status = await _apiClient.PollApprovalStatusAsync(
-                backendDeviceId, _identityManager.Identity.DeviceCode, ct);
-
-            var snapshot = status is null
-                ? _enrollment with { IsAvailable = false }
-                : new DeviceEnrollmentSnapshot(status.RegistrationStatus, status.CredentialStatus, true);
-
-            if (status != null && snapshot.IsAuthorizationDenied)
-            {
-                _currentJwtToken = null;
-                _tokenExpiresAtUtc = DateTime.MinValue;
-                _activeSessionId = Guid.Empty;
-                await RetireConnectionAsync();
-                await PublishConnectionStatusAsync(null, AgentBackendConnectionState.Disconnected);
-            }
-
-            if (snapshot != _enrollment)
-            {
-                _enrollment = snapshot;
-                await _ipcServer.BroadcastMessageAsync(DeviceEnrollmentSnapshot.MessageType, snapshot);
-            }
-
-            if (status != null)
-            {
-                if (snapshot.IsAuthorized)
-                {
-                    _logger.LogInformation("Device is APPROVED and credentials are ACTIVE!");
-                    return true;
-                }
-
-                if (status.RegistrationStatus == RegistrationStatuses.Rejected ||
-                    status.RegistrationStatus == RegistrationStatuses.Revoked)
-                {
-                    if (status.RegistrationStatus == RegistrationStatuses.Revoked && !revocationLockSent)
-                    {
-                        _currentJwtToken = null;
-                        await _ipcServer.BroadcastMessageAsync("LOCK", new { reason = "Device credential revoked" });
-                        revocationLockSent = true;
-                    }
-                    _logger.LogWarning("Device enrollment was {Status}. Checking again in 30 seconds.", status.RegistrationStatus);
-                    await Task.Delay(30000, ct);
-                    continue;
-                }
-
-                _logger.LogInformation("Device enrollment status: {Status}. Waiting for Admin Approval...", status.RegistrationStatus);
-            }
-            else
-            {
-                _logger.LogWarning("Unable to contact backend to verify approval status.");
-                await PublishConnectionStatusAsync(_hubConnection, AgentBackendConnectionState.Disconnected);
-            }
-
-            // Exponential backoff capped at 30 seconds
-            await Task.Delay(TimeSpan.FromSeconds(backoffSeconds), ct);
-            backoffSeconds = Math.Min(backoffSeconds * 2, 30);
-        }
-
-        return false;
+            _authService.ClearToken();
+            _currentJwtToken = null;
+            _tokenExpiresAtUtc = DateTime.MinValue;
+            _activeSessionId = Guid.Empty;
+            await RetireConnectionAsync();
+            await PublishConnectionStatusAsync(null, AgentBackendConnectionState.Disconnected);
+        }, ct, AgentVersion);
+        _enrollment = _enrollmentService.CurrentEnrollment;
+        return approved;
     }
 
     private async Task<bool> EnsureAuthenticatedAsync(Guid backendDeviceId, CancellationToken ct)
     {
-        // Check if existing token is valid and not close to expiration
-        if (!string.IsNullOrEmpty(_currentJwtToken) &&
-            DateTime.UtcNow.AddSeconds(_configStore.Config.TokenRefreshMarginSeconds) < _tokenExpiresAtUtc)
-        {
-            return true;
-        }
-
-        _logger.LogInformation("Requesting device authentication challenge...");
-        var challenge = await _apiClient.RequestChallengeAsync(
-            backendDeviceId, _identityManager.Identity.DeviceCode, _identityManager.Identity.CertificateThumbprint, ct);
-
-        if (challenge == null)
-        {
-            _logger.LogWarning("Failed to obtain challenge from backend.");
-            return false;
-        }
-
-        string signature = _identityManager.SignChallenge(challenge.Challenge);
-
-        var authRequest = new DeviceAuthRequestDto
-        {
-            DeviceId = backendDeviceId,
-            DeviceCode = _identityManager.Identity.DeviceCode,
-            CertificateThumbprint = _identityManager.Identity.CertificateThumbprint,
-            Challenge = challenge.Challenge,
-            ChallengeSignature = signature,
-            CertificateBase64 = _identityManager.Identity.CertificateBase64
-        };
-
-        var authResponse = await _apiClient.AuthenticateDeviceAsync(authRequest, ct);
-        if (authResponse != null && !string.IsNullOrEmpty(authResponse.AccessToken))
-        {
-            _currentJwtToken = authResponse.AccessToken;
-            _tokenExpiresAtUtc = DateTime.UtcNow.AddSeconds(authResponse.ExpiresInSeconds);
-            _logger.LogInformation("Device authenticated successfully! JWT issued. Expiry: {Expiry}s", authResponse.ExpiresInSeconds);
-            return true;
-        }
-
-        _logger.LogWarning("Device authentication failed with backend.");
-        return false;
+        var ok = await _authService.EnsureAuthenticatedAsync(backendDeviceId, ct);
+        _currentJwtToken = _authService.CurrentToken;
+        _tokenExpiresAtUtc = _authService.TokenExpiresAtUtc;
+        return ok;
     }
 
     private async Task EnsureSignalRConnectedAsync(CancellationToken ct)
@@ -490,8 +435,16 @@ public class AgentWorkerService : BackgroundService
         {
             if (!string.Equals(cmd.CommandType, CommandTypes.GetStatus, StringComparison.OrdinalIgnoreCase))
                 return await _commandExecutor.ExecuteCommandAsync(cmd);
-            var result = new CommandAckDto { CommandId = cmd.CommandId, DeviceId = cmd.DeviceId, ExecutedAtUtc = DateTime.UtcNow,
-                ResultPayload = BuildStatusObservation(cmd.DeviceId, connection) };
+            var lockObservation = _ipcServer.GetObservation();
+            var result = new CommandAckDto
+            {
+                CommandId = cmd.CommandId,
+                DeviceId = cmd.DeviceId,
+                ObservedKioskState = lockObservation.State,
+                ObservedAtUtc = lockObservation.ObservedAtUtc,
+                ExecutedAtUtc = DateTime.UtcNow,
+                ResultPayload = BuildStatusObservation(cmd.DeviceId, connection)
+            };
             try
             {
                 bool accepted = await SendHeartbeatAsync(connection, cmd.DeviceId, ct);
@@ -507,8 +460,20 @@ public class AgentWorkerService : BackgroundService
             return result;
         }
 
-        connection.On<DeviceCommandDto>("ReceiveCommand", async cmd =>
+        connection.On<DeviceCommandDto>("ReceiveCommand", cmd =>
         {
+            var work = HandleReceiveCommandAsync(cmd);
+            TrackHubHandler(work);
+            return work;
+        });
+
+        async Task HandleReceiveCommandAsync(DeviceCommandDto cmd)
+        {
+            if (_configStore.Config.BackendDeviceId is not Guid deviceId || deviceId == Guid.Empty || cmd.DeviceId != deviceId)
+            {
+                _logger.LogWarning("Ignoring command {CommandId} for a different or unconfigured device.", cmd.CommandId);
+                return;
+            }
             if (!string.Equals(cmd.CommandType, CommandTypes.Unlock, StringComparison.OrdinalIgnoreCase))
             {
                 await HandleCommandAsync(cmd, () => ExecuteOrdinaryCommandAsync(cmd));
@@ -520,14 +485,21 @@ public class AgentWorkerService : BackgroundService
             await _sessionGate.WaitAsync(ct);
             try { await HandleCommandAsync(cmd, () => ExecuteOrdinaryCommandAsync(cmd)); }
             finally { _sessionGate.Release(); }
+        }
+
+        connection.On<SessionCompletionLockDto>("ReceiveSessionCompletionLock", cmd =>
+        {
+            var work = HandleCompletionLockAsync(cmd);
+            TrackHubHandler(work);
+            return work;
         });
 
-        connection.On<SessionCompletionLockDto>("ReceiveSessionCompletionLock", async cmd =>
+        async Task HandleCompletionLockAsync(SessionCompletionLockDto cmd)
         {
             var ack = await ExecuteCompletionLockAsync(connection, cmd, ct);
             if (ack != null)
                 await DeliverAckAsync(connection, ack);
-        });
+        }
 
         // Gaming Session lifecycle notifications
         connection.On<ClientSessionNotificationDto>("SessionCreated", session => ReconcileNotificationAsync(connection, session, ct));
@@ -565,7 +537,11 @@ public class AgentWorkerService : BackgroundService
             _logger.LogInformation("DeviceMaintenanceChanged received: isMaintenance={IsMaintenance}, reason={Reason}", isMaintenance, reason);
             if (isMaintenance && _activeSessionId == Guid.Empty)
             {
-                await _ipcServer.BroadcastMessageAsync("LOCK", new { reason });
+                await _ipcServer.TryEnterRemoteMaintenanceAsync(reason);
+            }
+            else if (!isMaintenance && _activeSessionId == Guid.Empty)
+            {
+                await _ipcServer.ExitRemoteMaintenanceAsync(reason);
             }
         }));
 
@@ -946,6 +922,11 @@ public class AgentWorkerService : BackgroundService
 
     private async Task RequestCommandReplayAsync(HubConnection connection, CancellationToken ct)
     {
+        if (_commandRouterService != null)
+        {
+            await _commandRouterService.RequestCommandReplayAsync(connection, ct);
+            return;
+        }
         try { await connection.InvokeAsync("ReplayOutstandingCommands", ct); }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex) { _logger.LogWarning(ex, "Could not request outstanding commands."); }
@@ -968,8 +949,7 @@ public class AgentWorkerService : BackgroundService
     }
 
     internal static bool ShouldReconcileNotification(Guid? deviceId, ClientSessionNotificationDto? notification) =>
-        deviceId is Guid expected && expected != Guid.Empty && notification != null &&
-        notification.DeviceId == expected && notification.SessionId != Guid.Empty;
+        SessionSyncService.ShouldReconcileNotificationStatic(deviceId, notification);
 
     private async Task RecoverSessionAsync(HubConnection connection, CancellationToken ct)
     {
@@ -1162,6 +1142,12 @@ public class AgentWorkerService : BackgroundService
         }
 
         if (connection != null) await connection.DisposeAsync();
+        var activeHandlers = _inFlightHubHandlers.Keys.ToArray();
+        if (activeHandlers.Length > 0)
+        {
+            try { await Task.WhenAll(activeHandlers).WaitAsync(TimeSpan.FromSeconds(5)); }
+            catch { /* Best-effort drain on shutdown/disconnect. */ }
+        }
     }
 
     private async Task RunHeartbeatLoopAsync(Guid backendDeviceId, CancellationToken ct)
@@ -1193,6 +1179,8 @@ public class AgentWorkerService : BackgroundService
                 // ordered state so a committed end/transfer is reconciled even
                 // when its notification was not delivered.
                 await RecoverSessionAsync(_hubConnection, ct);
+                if (DateTime.UtcNow >= _nextGameCatalogRefreshUtc)
+                    await RefreshGameCatalogAsync(ct);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (Exception ex)
@@ -1214,6 +1202,32 @@ public class AgentWorkerService : BackgroundService
             disconnected.AdminLinkConnected = false;
     }
 
+    private async Task RefreshGameCatalogAsync(CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(_currentJwtToken)) return;
+        try
+        {
+            // Catalog data is authenticated device-to-server data. The
+            // interactive client independently validates every path and ID
+            // before showing or launching anything.
+            var games = await _apiClient.GetApprovedGamesAsync(_currentJwtToken, ct);
+            if (games is not null)
+            {
+                _gameCatalogStore?.Replace(games);
+                await _ipcServer.BroadcastMessageAsync("GAME_CATALOG", games);
+            }
+            _nextGameCatalogRefreshUtc = DateTime.UtcNow.AddMinutes(5);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex)
+        {
+            // Catalog refresh failure must not interrupt session telemetry or
+            // replace the last known catalog with an untrusted empty result.
+            _nextGameCatalogRefreshUtc = DateTime.UtcNow.AddMinutes(1);
+            _logger.LogWarning("Unable to refresh the approved game catalog: {Message}", ex.Message);
+        }
+    }
+
     private async Task SyncMaintenanceAuditAsync(HubConnection connection, MaintenanceAccess maintenance, CancellationToken ct)
     {
         try
@@ -1231,35 +1245,8 @@ public class AgentWorkerService : BackgroundService
         }
     }
 
-    private async Task<bool> SendHeartbeatAsync(HubConnection connection, Guid deviceId, CancellationToken ct)
-    {
-        await _heartbeatGate.WaitAsync(ct);
-        try
-        {
-            var connectionId = connection.ConnectionId;
-            if (connection.State != HubConnectionState.Connected || string.IsNullOrWhiteSpace(connectionId)) return false;
-            if (_heartbeatConnectionId != connectionId)
-            {
-                _heartbeatConnectionId = connectionId;
-                _heartbeatSequence = 0;
-            }
-            var heartbeat = _hardwareMonitor.CollectTelemetry(deviceId, AgentVersion);
-            heartbeat.MaintenanceExpiresAtUtc = _maintenance?.ExpiresAtUtc;
-            heartbeat.ConnectionId = connectionId;
-            heartbeat.SequenceNumber = checked(++_heartbeatSequence);
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeout.CancelAfter(TimeSpan.FromSeconds(10));
-            var ack = await connection.InvokeAsync<HeartbeatAckDto>("SendHeartbeat", heartbeat, timeout.Token);
-            if (IsAcceptedHeartbeat(heartbeat.SequenceNumber, ack))
-            {
-                try { await connection.InvokeAsync("ReportKioskState", _ipcServer.GetObservation().State, timeout.Token); }
-                catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
-                { _logger.LogWarning("Unable to report current LockScreen observation: {ErrorType}", ex.GetType().Name); }
-            }
-            return IsAcceptedHeartbeat(heartbeat.SequenceNumber, ack);
-        }
-        finally { _heartbeatGate.Release(); }
-    }
+    private Task<bool> SendHeartbeatAsync(HubConnection connection, Guid deviceId, CancellationToken ct) =>
+        _heartbeatService.SendHeartbeatAsync(connection, deviceId, AgentVersion, _maintenance, ct);
 
     internal static bool IsAcceptedHeartbeat(long sequence, HeartbeatAckDto? ack) =>
         ack is { Accepted: true } && ack.SequenceNumber == sequence;
@@ -1296,18 +1283,23 @@ public class AgentWorkerService : BackgroundService
         {
             try
             {
-                if (MaintenanceAccess.IsEnforcementEnabled() && _sessionLauncher != null)
+                if ((MaintenanceAccess.IsEnforcementEnabled() || MaintenanceAccess.ShouldKeepSetupCompanionRunning()) && _sessionLauncher != null)
                 {
                     _sessionLauncher.EnsureCompanionRunning();
-                    var processId = _ipcServer.GetConnectedCompanionProcessId();
+                    var processId = _ipcServer.GetConnectedCompanionProcessId() ?? _sessionLauncher.GetTrustedCompanionProcessId();
                     var result = await _ipcServer.ProbeUiAsync(TimeSpan.FromSeconds(3), ct);
-                    if (policy.ShouldRestart(result, Environment.TickCount64) && processId is int pid &&
-                        _ipcServer.GetConnectedCompanionProcessId() == pid)
+                    if (policy.ShouldRestart(result, Environment.TickCount64) && processId is int pid)
                     {
-                        _logger.LogWarning("LockScreen dispatcher did not respond; enforcement remains unknown while recovery is attempted.");
+                        _logger.LogWarning("LockScreen companion health is {ProbeResult}; enforcement remains unknown while recovery is attempted.", result);
                         if (_sessionLauncher.StopUnresponsiveCompanion(pid))
                             _sessionLauncher.EnsureCompanionRunning();
                     }
+                }
+                else if (_sessionLauncher != null && MaintenanceAccess.ConsumeStagedLaunchRequest())
+                {
+                    _logger.LogInformation("Launching staged LockScreen companion for setup verification in interactive session.");
+                    if (_sessionLauncher.EnsureCompanionRunning())
+                        await _ipcServer.BroadcastMessageAsync("RECOVERY_STATUS", new { recoveryRequired = true });
                 }
             }
             catch (Exception ex)
@@ -1328,6 +1320,28 @@ public class AgentWorkerService : BackgroundService
 
     private async Task CleanupAsync()
     {
+        var watchdogCancellation = _companionWatchdogCancellation;
+        var watchdogTask = _companionWatchdogTask;
+        _companionWatchdogCancellation = null;
+        _companionWatchdogTask = null;
+        if (watchdogCancellation != null)
+        {
+            watchdogCancellation.Cancel();
+            try
+            {
+                if (watchdogTask != null)
+                    await watchdogTask;
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Companion watchdog ended unexpectedly during Agent shutdown.");
+            }
+            finally
+            {
+                watchdogCancellation.Dispose();
+            }
+        }
         _ipcServer.Stop();
         try { await RetireConnectionAsync(); }
         catch (Exception ex) { _logger.LogDebug(ex, "Failed to dispose the Agent hub during shutdown."); }

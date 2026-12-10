@@ -1,6 +1,7 @@
 using System.Text;
 using GamingCafe.Api.Data;
 using GamingCafe.Api.Models;
+using GamingCafe.Api.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
@@ -10,13 +11,20 @@ namespace GamingCafe.Api.Controllers;
 [ApiController]
 [Route("api/reports")]
 [Authorize(Roles = "SUPER_ADMIN,ADMIN")]
-public sealed class ReportsController(GamingCafeDbContext db) : ControllerBase
+public sealed class ReportsController(
+    GamingCafeDbContext db,
+    IBranchAccessService? branchAccess = null,
+    ReportingAndAnalyticsService? analytics = null) : ControllerBase
 {
     [Authorize(Roles = "SUPER_ADMIN,ADMIN")]
     [HttpGet("branches")]
     public async Task<IActionResult> GetBranches(CancellationToken ct = default)
     {
-        var branches = await db.Branches.AsNoTracking()
+        var scope = branchAccess != null ? await branchAccess.ResolveScopeAsync(User, null, ct) : null;
+        var query = db.Branches.AsNoTracking();
+        if (scope?.FilterBranchId is { } filterBranchId)
+            query = query.Where(branch => branch.Id == filterBranchId);
+        var branches = await query
             .OrderBy(b => b.Name)
             .Select(b => new
             {
@@ -50,6 +58,30 @@ public sealed class ReportsController(GamingCafeDbContext db) : ControllerBase
         return Ok(branches);
     }
 
+    [HttpGet("analytics")]
+    public async Task<IActionResult> GetAnalytics(
+        [FromQuery] string range = "week", [FromQuery] DateTime? fromUtc = null,
+        [FromQuery] DateTime? toUtc = null, [FromQuery] Guid? branchId = null, CancellationToken ct = default)
+    {
+        var scope = branchAccess != null ? await branchAccess.ResolveScopeAsync(User, branchId, ct) : null;
+        var service = analytics ?? new ReportingAndAnalyticsService(db);
+        return Ok(await service.BuildAnalyticsAsync(range, fromUtc, toUtc, scope?.FilterBranchId ?? branchId, ct));
+    }
+
+    [HttpGet("export/finance.csv")]
+    public async Task<IActionResult> ExportFinanceCsv(
+        [FromQuery] string range = "month", [FromQuery] DateTime? fromUtc = null,
+        [FromQuery] DateTime? toUtc = null, [FromQuery] Guid? branchId = null, CancellationToken ct = default)
+    {
+        var scope = branchAccess != null ? await branchAccess.ResolveScopeAsync(User, branchId, ct) : null;
+        var service = analytics ?? new ReportingAndAnalyticsService(db);
+        var report = await service.BuildAnalyticsAsync(range, fromUtc, toUtc, scope?.FilterBranchId ?? branchId, ct);
+        var csv = new StringBuilder("Date,SessionRevenue,PosRevenue,WalletTopUps,Expenses,Refunds,NetCashFlow,SessionsCount\n");
+        foreach (var row in report.Series)
+            csv.AppendLine($"{row.Date},{row.SessionRevenue:F2},{row.PosRevenue:F2},{row.WalletTopUps:F2},{row.Expenses:F2},{row.Refunds:F2},{row.NetCashFlow:F2},{row.SessionsCount}");
+        return File(Encoding.UTF8.GetBytes(csv.ToString()), "text/csv", $"gcms-finance-{DateTime.UtcNow:yyyyMMdd}.csv");
+    }
+
     [Authorize(Roles = "SUPER_ADMIN,ADMIN")]
     [HttpGet("summary")]
     public async Task<IActionResult> GetSummary(
@@ -59,6 +91,8 @@ public sealed class ReportsController(GamingCafeDbContext db) : ControllerBase
         [FromQuery] DateTime? toUtc = null,
         CancellationToken ct = default)
     {
+        if (branchAccess != null)
+            branchId = (await branchAccess.ResolveScopeAsync(User, branchId, ct)).FilterBranchId ?? branchId;
         if (!TryResolveWindow(range, fromUtc, toUtc, out var since, out var until, out var days, out var error))
             return BadRequest(new { message = error });
 
@@ -386,6 +420,8 @@ public sealed class ReportsController(GamingCafeDbContext db) : ControllerBase
         [FromQuery] DateTime? toUtc = null,
         CancellationToken ct = default)
     {
+        if (branchAccess != null)
+            branchId = (await branchAccess.ResolveScopeAsync(User, branchId, ct)).FilterBranchId ?? branchId;
         var fallbackRange = days <= 1 ? "day" : days <= 7 ? "week" : "month";
         if (!TryResolveWindow(fallbackRange, fromUtc, toUtc, out var since, out var until, out _, out var error, Math.Clamp(days, 1, 365)))
             return BadRequest(new { message = error });

@@ -4,6 +4,8 @@ using System.Security.Claims;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
+using GamingCafe.Api.Data;
 using GamingCafe.Api.Interfaces;
 using GamingCafe.Api.Services;
 using GamingCafe.Shared.DTOs;
@@ -16,10 +18,42 @@ namespace GamingCafe.Api.Controllers;
 public class SessionsController : ControllerBase
 {
     private readonly IGamingSessionService _sessionService;
+    private readonly GamingCafeDbContext? _db;
+    private readonly IBranchAccessService? _branchAccess;
+    private readonly ReceiptService? _receiptService;
 
-    public SessionsController(IGamingSessionService sessionService)
+    public SessionsController(
+        IGamingSessionService sessionService,
+        GamingCafeDbContext? db = null,
+        IBranchAccessService? branchAccess = null,
+        ReceiptService? receiptService = null)
     {
         _sessionService = sessionService;
+        _db = db;
+        _branchAccess = branchAccess;
+        _receiptService = receiptService;
+    }
+
+    private async Task EnsureSessionBranchAsync(Guid sessionId, CancellationToken ct)
+    {
+        if (_db == null || _branchAccess == null) return;
+        var branchId = await _db.GamingSessions.AsNoTracking()
+            .Where(s => s.Id == sessionId)
+            .Select(s => (Guid?)s.BranchId)
+            .FirstOrDefaultAsync(ct);
+        if (branchId.HasValue)
+            await _branchAccess.EnsureEntityBranchAsync(User, branchId.Value, null, ct);
+    }
+
+    private async Task EnsureDeviceBranchAsync(Guid deviceId, CancellationToken ct)
+    {
+        if (_db == null || _branchAccess == null) return;
+        var branchId = await _db.Devices.AsNoTracking()
+            .Where(d => d.Id == deviceId)
+            .Select(d => (Guid?)d.BranchId)
+            .FirstOrDefaultAsync(ct);
+        if (branchId.HasValue)
+            await _branchAccess.EnsureEntityBranchAsync(User, branchId.Value, null, ct);
     }
 
     private Guid GetCurrentUserId()
@@ -35,6 +69,17 @@ public class SessionsController : ControllerBase
     {
         try
         {
+            var ct = HttpContext?.RequestAborted ?? default;
+            if (request.StationId is Guid stationId && _db != null && _branchAccess != null)
+            {
+                var stBranch = await _db.Stations.AsNoTracking().Where(s => s.Id == stationId).Select(s => (Guid?)s.BranchId).FirstOrDefaultAsync(ct);
+                if (stBranch.HasValue) await _branchAccess.EnsureEntityBranchAsync(User, stBranch.Value, null, ct);
+            }
+            else if (request.DeviceId != Guid.Empty)
+            {
+                await EnsureDeviceBranchAsync(request.DeviceId, ct);
+            }
+
             var adminId = GetCurrentUserId();
             var session = await _sessionService.StartSessionAsync(request, adminId);
             return Ok(session);
@@ -65,6 +110,19 @@ public class SessionsController : ControllerBase
     public async Task<ActionResult<List<GamingSessionDto>>> GetAllSessions([FromQuery] string? status, [FromQuery] int limit = 100)
     {
         var sessions = await _sessionService.GetAllSessionsAsync(status, limit);
+        if (_db != null && _branchAccess != null)
+        {
+            var scope = await _branchAccess.ResolveScopeAsync(User, null, HttpContext?.RequestAborted ?? default);
+            if (scope.FilterBranchId is { } branchId && sessions.Count > 0)
+            {
+                var ids = sessions.Select(s => s.Id).ToHashSet();
+                var allowedIds = (await _db.GamingSessions.AsNoTracking()
+                    .Where(s => ids.Contains(s.Id) && s.BranchId == branchId)
+                    .Select(s => s.Id)
+                    .ToListAsync(HttpContext?.RequestAborted ?? default)).ToHashSet();
+                sessions = sessions.Where(s => allowedIds.Contains(s.Id)).ToList();
+            }
+        }
         return Ok(sessions);
     }
 
@@ -72,12 +130,26 @@ public class SessionsController : ControllerBase
     public async Task<ActionResult<List<GamingSessionDto>>> GetActiveSessions()
     {
         var sessions = await _sessionService.GetActiveSessionsAsync();
+        if (_db != null && _branchAccess != null)
+        {
+            var scope = await _branchAccess.ResolveScopeAsync(User, null, HttpContext?.RequestAborted ?? default);
+            if (scope.FilterBranchId is { } branchId && sessions.Count > 0)
+            {
+                var ids = sessions.Select(s => s.Id).ToHashSet();
+                var allowedIds = (await _db.GamingSessions.AsNoTracking()
+                    .Where(s => ids.Contains(s.Id) && s.BranchId == branchId)
+                    .Select(s => s.Id)
+                    .ToListAsync(HttpContext?.RequestAborted ?? default)).ToHashSet();
+                sessions = sessions.Where(s => allowedIds.Contains(s.Id)).ToList();
+            }
+        }
         return Ok(sessions);
     }
 
     [HttpGet("{id:guid}")]
     public async Task<ActionResult<GamingSessionDto>> GetSessionById(Guid id)
     {
+        await EnsureSessionBranchAsync(id, HttpContext?.RequestAborted ?? default);
         var session = await _sessionService.GetSessionByIdAsync(id);
         if (session == null) return NotFound(new { message = "Session not found." });
         return Ok(session);
@@ -86,6 +158,7 @@ public class SessionsController : ControllerBase
     [HttpGet("device/{deviceId:guid}/active")]
     public async Task<ActionResult<GamingSessionDto>> GetActiveSessionForDevice(Guid deviceId)
     {
+        await EnsureDeviceBranchAsync(deviceId, HttpContext?.RequestAborted ?? default);
         var session = await _sessionService.GetActiveSessionForDeviceAsync(deviceId);
         if (session == null) return NotFound(new { message = "No active session on this device." });
         return Ok(session);
@@ -95,6 +168,7 @@ public class SessionsController : ControllerBase
     [SessionIdempotency("pause")]
     public async Task<ActionResult<GamingSessionDto>> PauseSession(Guid id)
     {
+        await EnsureSessionBranchAsync(id, HttpContext?.RequestAborted ?? default);
         try
         {
             var adminId = GetCurrentUserId();
@@ -119,6 +193,7 @@ public class SessionsController : ControllerBase
     [SessionIdempotency("resume")]
     public async Task<ActionResult<GamingSessionDto>> ResumeSession(Guid id)
     {
+        await EnsureSessionBranchAsync(id, HttpContext?.RequestAborted ?? default);
         try
         {
             var adminId = GetCurrentUserId();
@@ -143,6 +218,7 @@ public class SessionsController : ControllerBase
     [SessionIdempotency("extend")]
     public async Task<ActionResult<GamingSessionDto>> ExtendSession(Guid id, [FromBody] ExtendSessionRequestDto request)
     {
+        await EnsureSessionBranchAsync(id, HttpContext?.RequestAborted ?? default);
         try
         {
             var adminId = GetCurrentUserId();
@@ -175,6 +251,7 @@ public class SessionsController : ControllerBase
     [SessionIdempotency("end")]
     public async Task<ActionResult<GamingSessionDto>> EndSession(Guid id, [FromQuery] string reason = "ADMIN_ENDED")
     {
+        await EnsureSessionBranchAsync(id, HttpContext?.RequestAborted ?? default);
         try
         {
             var adminId = GetCurrentUserId();
@@ -191,11 +268,27 @@ public class SessionsController : ControllerBase
         }
     }
 
+    [HttpGet("{id:guid}/receipt")]
+    public async Task<IActionResult> GetSessionReceipt(Guid id, CancellationToken ct)
+    {
+        if (_db == null || _receiptService == null) return NotFound();
+        await EnsureSessionBranchAsync(id, ct);
+        var invoiceId = await _db.SessionInvoices.AsNoTracking()
+            .Where(i => i.SessionId == id)
+            .OrderByDescending(i => i.CreatedAtUtc)
+            .Select(i => (Guid?)i.Id)
+            .FirstOrDefaultAsync(ct);
+        if (!invoiceId.HasValue) return NotFound(new { message = "No invoice found for session." });
+        var receipt = await _receiptService.BuildSessionInvoiceReceiptAsync(invoiceId.Value, ct);
+        return receipt == null ? NotFound() : Ok(receipt);
+    }
+
     [Authorize(Roles = "SUPER_ADMIN,ADMIN")]
     [HttpPost("{id:guid}/cancel")]
     [SessionIdempotency("cancel")]
     public async Task<ActionResult<GamingSessionDto>> CancelSession(Guid id, [FromQuery] string reason = "ADMIN_CANCELLED")
     {
+        await EnsureSessionBranchAsync(id, HttpContext?.RequestAborted ?? default);
         try
         {
             var adminId = GetCurrentUserId();
@@ -220,6 +313,7 @@ public class SessionsController : ControllerBase
     [HttpPost("{id:guid}/discount")]
     public async Task<ActionResult<GamingSessionDto>> ApplyDiscount(Guid id, [FromBody] ApplyDiscountRequestDto request)
     {
+        await EnsureSessionBranchAsync(id, HttpContext?.RequestAborted ?? default);
         try
         {
             var adminId = GetCurrentUserId();
@@ -250,6 +344,7 @@ public class SessionsController : ControllerBase
     [HttpGet("{id:guid}/events")]
     public async Task<ActionResult<List<SessionEventDto>>> GetSessionEvents(Guid id)
     {
+        await EnsureSessionBranchAsync(id, HttpContext?.RequestAborted ?? default);
         var events = await _sessionService.GetSessionEventsAsync(id);
         return Ok(events);
     }
@@ -324,6 +419,7 @@ public class SessionsController : ControllerBase
     [HttpPost("{id:guid}/extension-requests")]
     public async Task<ActionResult<SessionExtensionRequestDto>> RequestExtension(Guid id, [FromBody] ClientExtensionRequestDto request)
     {
+        await EnsureSessionBranchAsync(id, HttpContext?.RequestAborted ?? default);
         try
         {
             var result = await _sessionService.RequestExtensionAsync(id, request.AdditionalMinutes);
@@ -355,6 +451,19 @@ public class SessionsController : ControllerBase
     public async Task<ActionResult<List<SessionExtensionRequestDto>>> GetPendingExtensionRequests()
     {
         var requests = await _sessionService.GetPendingExtensionRequestsAsync();
+        if (_db != null && _branchAccess != null)
+        {
+            var scope = await _branchAccess.ResolveScopeAsync(User, null, HttpContext?.RequestAborted ?? default);
+            if (scope.FilterBranchId is { } branchId && requests.Count > 0)
+            {
+                var ids = requests.Select(r => r.SessionId).ToHashSet();
+                var allowedIds = (await _db.GamingSessions.AsNoTracking()
+                    .Where(s => ids.Contains(s.Id) && s.BranchId == branchId)
+                    .Select(s => s.Id)
+                    .ToListAsync(HttpContext?.RequestAborted ?? default)).ToHashSet();
+                requests = requests.Where(r => allowedIds.Contains(r.SessionId)).ToList();
+            }
+        }
         return Ok(requests);
     }
 
@@ -362,6 +471,15 @@ public class SessionsController : ControllerBase
     [HttpPost("extension-requests/{requestId:guid}/review")]
     public async Task<ActionResult<SessionExtensionRequestDto>> ReviewExtensionRequest(Guid requestId, [FromBody] ReviewExtensionRequestDto review)
     {
+        if (_db != null && _branchAccess != null)
+        {
+            var extBranch = await _db.SessionExtensionRequests.AsNoTracking()
+                .Where(e => e.Id == requestId)
+                .Select(e => e.Session != null ? (Guid?)e.Session.BranchId : null)
+                .FirstOrDefaultAsync(HttpContext?.RequestAborted ?? default);
+            if (extBranch.HasValue)
+                await _branchAccess.EnsureEntityBranchAsync(User, extBranch.Value, null, HttpContext?.RequestAborted ?? default);
+        }
         try
         {
             var adminId = GetCurrentUserId();

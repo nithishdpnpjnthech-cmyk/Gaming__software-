@@ -105,8 +105,26 @@ export interface GameDto {
   title: string;
   category: string;
   publisher?: string | null;
+  artworkDataUri?: string | null;
   isAvailable: boolean;
-  supportedDevices: { deviceId: string; device?: { displayName: string; deviceCode: string } }[];
+  supportedDevices: { deviceId: string; executablePath?: string | null; workingDirectory?: string | null; launchArgumentsJson?: string | null; device?: { displayName: string; deviceCode: string } }[];
+}
+
+export interface GameDeviceLaunchInput {
+  deviceId: string;
+  executablePath?: string;
+  workingDirectory?: string;
+  launchArguments?: string[];
+}
+
+export interface SaveGameInput {
+  title: string;
+  category: string;
+  publisher?: string;
+  artworkDataUri?: string;
+  isAvailable: boolean;
+  deviceIds: string[];
+  deviceLaunches: GameDeviceLaunchInput[];
 }
 
 export interface TournamentParticipantDto {
@@ -218,9 +236,9 @@ export const bookingsApi = {
 export const gamesApi = {
   list: (params?: { search?: string; category?: string; availableOnly?: boolean }) =>
     apiClient.get<GameDto[]>("/games", { params }).then(r => r.data),
-  create: (payload: { title: string; category: string; publisher?: string; isAvailable: boolean; deviceIds: string[] }) =>
+  create: (payload: SaveGameInput) =>
     apiClient.post<GameDto>("/games", payload).then(r => r.data),
-  update: (id: string, payload: { title: string; category: string; publisher?: string; isAvailable: boolean; deviceIds: string[] }) =>
+  update: (id: string, payload: SaveGameInput) =>
     apiClient.put<GameDto>(`/games/${id}`, payload).then(r => r.data),
 };
 

@@ -102,7 +102,7 @@ public class PricingPostgreSqlIntegrationTests : IClassFixture<WebApplicationFac
     {
         using var scope = _factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
-        var keys = new[] { BillingSettingKeys.TaxPercent, BillingSettingKeys.TaxMethod };
+        var keys = new[] { BillingSettingKeys.TaxPercent, BillingSettingKeys.TaxMethod, BillingSettingKeys.QuoteValidityMinutes };
         var saved = await db.SystemSettings.AsNoTracking().Where(s => keys.Contains(s.SettingKey)).ToListAsync();
         db.SystemSettings.RemoveRange(await db.SystemSettings.Where(s => keys.Contains(s.SettingKey)).ToListAsync());
         await db.SaveChangesAsync();
@@ -114,6 +114,8 @@ public class PricingPostgreSqlIntegrationTests : IClassFixture<WebApplicationFac
             var client = _factory.CreateClient();
             client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
 
+            // Quote validity is checked first; configure it so the missing tax settings are what is reported.
+            (await client.PutAsJsonAsync($"/api/settings/{BillingSettingKeys.QuoteValidityMinutes}", "10")).StatusCode.Should().Be(HttpStatusCode.OK);
             var quote = await client.GetAsync("/api/sessions/calculate-price?pricingType=HOURLY&durationMinutes=60");
             quote.StatusCode.Should().Be(HttpStatusCode.Conflict);
             var body = await quote.Content.ReadFromJsonAsync<JsonElement>();
@@ -156,11 +158,11 @@ public class PricingPostgreSqlIntegrationTests : IClassFixture<WebApplicationFac
             }
 
             // STAFF & ADMIN cannot mutate tax settings
-            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", jwt.GenerateUserToken(actor, ["ADMIN"], []));
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", await IntegrationTestUser.TokenAsync(db, jwt, actor, "ADMIN"));
             (await client.PutAsJsonAsync($"/api/settings/{BillingSettingKeys.TaxPercent}", "12.5")).StatusCode.Should().Be(HttpStatusCode.Forbidden);
 
             // SUPER_ADMIN updates tax settings and quote updates live
-            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", jwt.GenerateUserToken(actor, ["SUPER_ADMIN"], []));
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", await IntegrationTestUser.TokenAsync(db, jwt, actor, "SUPER_ADMIN"));
             (await client.PutAsJsonAsync($"/api/settings/{BillingSettingKeys.TaxPercent}", "12.5")).StatusCode.Should().Be(HttpStatusCode.OK);
             (await client.PutAsJsonAsync($"/api/settings/{BillingSettingKeys.TaxMethod}", "\"EXCLUSIVE\"")).StatusCode.Should().Be(HttpStatusCode.OK);
             (await client.PutAsJsonAsync($"/api/settings/{BillingSettingKeys.QuoteValidityMinutes}", "20")).StatusCode.Should().Be(HttpStatusCode.OK);
@@ -193,12 +195,12 @@ public class PricingPostgreSqlIntegrationTests : IClassFixture<WebApplicationFac
         var actor = await IntegrationTestUser.CreateAsync(db);
         var client = _factory.CreateClient();
 
-        var keys = new[] { "max_pending_devices", BillingSettingKeys.TaxPercent, BillingSettingKeys.TaxMethod };
+        var keys = new[] { "max_pending_devices", BillingSettingKeys.TaxPercent, BillingSettingKeys.TaxMethod, BillingSettingKeys.QuoteValidityMinutes };
         var savedSettings = await db.SystemSettings.AsNoTracking().Where(s => keys.Contains(s.SettingKey)).ToListAsync();
         try
         {
             // STAFF blocked by K04 RBAC on Pricing, Audit, Reports Summary/CSV, and Settings PUT
-            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", jwt.GenerateUserToken(actor, ["STAFF"], []));
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", await IntegrationTestUser.TokenAsync(db, jwt, actor, "STAFF"));
             (await client.GetAsync("/api/pricing/rates")).StatusCode.Should().Be(HttpStatusCode.Forbidden);
             (await client.GetAsync("/api/devices/logs/audit")).StatusCode.Should().Be(HttpStatusCode.Forbidden);
             (await client.GetAsync("/api/reports/summary?range=week")).StatusCode.Should().Be(HttpStatusCode.Forbidden);
@@ -206,7 +208,7 @@ public class PricingPostgreSqlIntegrationTests : IClassFixture<WebApplicationFac
             (await client.PutAsJsonAsync("/api/settings/max_pending_devices", "30")).StatusCode.Should().Be(HttpStatusCode.Forbidden);
 
             // ADMIN blocked on global settings PUT, permitted on Pricing, Audit, and Reports
-            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", jwt.GenerateUserToken(actor, ["ADMIN"], []));
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", await IntegrationTestUser.TokenAsync(db, jwt, actor, "ADMIN"));
             (await client.PutAsJsonAsync("/api/settings/max_pending_devices", "30")).StatusCode.Should().Be(HttpStatusCode.Forbidden);
 
             var rateName = $"VIP-{Guid.NewGuid():N}"[..16];
@@ -217,10 +219,11 @@ public class PricingPostgreSqlIntegrationTests : IClassFixture<WebApplicationFac
             createdRate.HourlyRate.Should().Be(180m);
 
             // SUPER_ADMIN updates persisted policy + tax rules, then live calculate-price uses selected rateId + persisted tax
-            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", jwt.GenerateUserToken(actor, ["SUPER_ADMIN"], []));
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", await IntegrationTestUser.TokenAsync(db, jwt, actor, "SUPER_ADMIN"));
             (await client.PutAsJsonAsync("/api/settings/max_pending_devices", "35")).StatusCode.Should().Be(HttpStatusCode.OK);
             (await client.PutAsJsonAsync($"/api/settings/{BillingSettingKeys.TaxPercent}", "10")).StatusCode.Should().Be(HttpStatusCode.OK);
             (await client.PutAsJsonAsync($"/api/settings/{BillingSettingKeys.TaxMethod}", "\"EXCLUSIVE\"")).StatusCode.Should().Be(HttpStatusCode.OK);
+            (await client.PutAsJsonAsync($"/api/settings/{BillingSettingKeys.QuoteValidityMinutes}", "10")).StatusCode.Should().Be(HttpStatusCode.OK);
 
             var quoteResp = await client.GetAsync($"/api/sessions/calculate-price?pricingType=HOURLY&durationMinutes=60&rateId={createdRate.Id}");
             quoteResp.StatusCode.Should().Be(HttpStatusCode.OK);
@@ -296,9 +299,9 @@ public class PricingPostgreSqlIntegrationTests : IClassFixture<WebApplicationFac
         await db.SaveChangesAsync();
 
         var ownerClient = _factory.CreateClient();
-        ownerClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", jwt.GenerateUserToken(owner, ["SUPER_ADMIN"], []));
+        ownerClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", await IntegrationTestUser.TokenAsync(db, jwt, owner, "SUPER_ADMIN"));
         var staffClient = _factory.CreateClient();
-        staffClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", jwt.GenerateUserToken(staff, ["STAFF"], []));
+        staffClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", await IntegrationTestUser.TokenAsync(db, jwt, staff, "STAFF"));
 
         var keys = new[]
         {

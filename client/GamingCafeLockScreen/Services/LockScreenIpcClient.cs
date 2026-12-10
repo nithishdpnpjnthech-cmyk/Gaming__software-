@@ -19,8 +19,10 @@ public class LockScreenIpcClient : IDisposable
     public const int MaxMessageBytes = 16 * 1024;
     private readonly string _pipeName;
     private readonly object _writeLock = new();
+    private readonly object _lifecycleLock = new();
     private readonly SemaphoreSlim _sendGate = new(1, 1);
     private CancellationTokenSource? _cts;
+    private Task? _clientLoopTask;
     private NamedPipeClientStream? _pipe;
     private StreamWriter? _writer;
 
@@ -36,17 +38,31 @@ public class LockScreenIpcClient : IDisposable
 
     public void Start()
     {
-        if (_cts != null) return;
-        _cts = new CancellationTokenSource();
-        var token = _cts.Token;
-        Task.Run(() => ClientLoopAsync(token));
+        lock (_lifecycleLock)
+        {
+            if (_clientLoopTask is { IsCompleted: false }) return;
+            _cts?.Dispose();
+            var cancellation = new CancellationTokenSource();
+            _cts = cancellation;
+            _clientLoopTask = Task.Run(() => ClientLoopAsync(cancellation.Token));
+            _ = _clientLoopTask.ContinueWith(task =>
+            {
+                _ = task.Exception;
+                cancellation.Dispose();
+            }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        }
     }
 
     public void Stop()
     {
-        _cts?.Cancel();
+        CancellationTokenSource? cancellation;
+        lock (_lifecycleLock)
+        {
+            cancellation = _cts;
+            _cts = null;
+        }
+        cancellation?.Cancel();
         CleanupPipe();
-        _cts = null;
     }
 
     public void Reconnect()
@@ -102,9 +118,10 @@ public class LockScreenIpcClient : IDisposable
 
         while (!ct.IsCancellationRequested)
         {
+            NamedPipeClientStream? pipe = null;
             try
             {
-                using var pipe = new NamedPipeClientStream(".", _pipeName,
+                pipe = new NamedPipeClientStream(".", _pipeName,
                     PipeAccessRights.ReadWrite | PipeAccessRights.Synchronize | PipeAccessRights.ReadPermissions,
                     PipeOptions.Asynchronous,
                     TokenImpersonationLevel.Identification, HandleInheritability.None);
@@ -121,7 +138,7 @@ public class LockScreenIpcClient : IDisposable
                 }
 
                 backoffMs = 1000;
-                OnConnectionChanged?.Invoke(true);
+                NotifyConnectionChanged(true);
 
                 using var reader = new StreamReader(pipe, Encoding.UTF8, false, 4096, leaveOpen: true);
                 while (!ct.IsCancellationRequested && pipe.IsConnected)
@@ -136,21 +153,7 @@ public class LockScreenIpcClient : IDisposable
                         if (msg != null && !string.IsNullOrWhiteSpace(msg.MessageType))
                         {
                             if (msg.CorrelationId.HasValue)
-                            {
-                                bool succeeded = false;
-                                try
-                                {
-                                    if (OnCommandReceived is { } handler)
-                                        succeeded = await handler(msg);
-                                }
-                                catch { succeeded = false; }
-                                var observation = succeeded ? ObservationProvider?.Invoke(msg) : null;
-                                await SendMessageAsync(new LockScreenIpcMessage
-                                {
-                                    MessageType = "COMMAND_RESULT", CorrelationId = msg.CorrelationId,
-                                    Succeeded = succeeded, Observation = observation
-                                });
-                            }
+                                await HandleCorrelatedCommandAsync(msg);
                             else OnMessageReceived?.Invoke(msg);
                         }
                     }
@@ -170,8 +173,9 @@ public class LockScreenIpcClient : IDisposable
             }
             finally
             {
-                OnConnectionChanged?.Invoke(false);
-                CleanupPipe();
+                NotifyConnectionChanged(false);
+                CleanupPipe(pipe);
+                try { pipe?.Dispose(); } catch { }
             }
 
             try
@@ -183,6 +187,64 @@ public class LockScreenIpcClient : IDisposable
             {
                 break;
             }
+        }
+    }
+
+    private async Task HandleCorrelatedCommandAsync(LockScreenIpcMessage message)
+    {
+        bool succeeded = false;
+        string? error = null;
+        LockScreenObservationSnapshot? observation = null;
+        try
+        {
+            if (OnCommandReceived is { } handler)
+                succeeded = await handler(message);
+            else
+                error = "No LockScreen command handler is registered.";
+
+            if (succeeded && ObservationProvider != null)
+            {
+                try
+                {
+                    observation = ObservationProvider(message);
+                }
+                catch (Exception ex)
+                {
+                    // A state change without a usable UI observation cannot be
+                    // confirmed as an executed protection command.
+                    succeeded = false;
+                    error = $"LockScreen observation fault: {ex.GetType().Name}.";
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            succeeded = false;
+            error = $"LockScreen command handler fault: {ex.GetType().Name}.";
+        }
+
+        if (!succeeded && error == null)
+            error = "LockScreen rejected the requested state transition.";
+
+        var sent = await SendMessageAsync(new LockScreenIpcMessage
+        {
+            MessageType = "COMMAND_RESULT",
+            CorrelationId = message.CorrelationId,
+            Succeeded = succeeded,
+            ErrorMessage = error,
+            Observation = observation
+        });
+        if (!sent)
+            Reconnect();
+    }
+
+    private void NotifyConnectionChanged(bool connected)
+    {
+        if (OnConnectionChanged is not { } handlers) return;
+        foreach (Action<bool> handler in handlers.GetInvocationList())
+        {
+            try { handler(connected); }
+            catch { /* A closing WPF window must not fault the IPC reconnect loop. */ }
         }
     }
 
@@ -208,14 +270,17 @@ public class LockScreenIpcClient : IDisposable
         return null;
     }
 
-    private void CleanupPipe()
+    private void CleanupPipe(NamedPipeClientStream? expectedPipe = null)
     {
         lock (_writeLock)
         {
-            try { _pipe?.Dispose(); } catch { }
+            if (expectedPipe != null && !ReferenceEquals(_pipe, expectedPipe)) return;
+            var pipe = _pipe;
+            var writer = _writer;
             _pipe = null;
-            try { _writer?.Dispose(); } catch { }
             _writer = null;
+            try { writer?.Dispose(); } catch { }
+            try { pipe?.Dispose(); } catch { }
         }
     }
 

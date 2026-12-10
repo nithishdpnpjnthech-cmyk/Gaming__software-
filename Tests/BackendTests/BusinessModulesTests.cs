@@ -20,6 +20,39 @@ public class BusinessModulesTests
     }
 
     [Fact]
+    public async Task ExpenseCreation_RejectsFractionalCentsWithoutRecordingAnExpense()
+    {
+        await using var db = CreateDb();
+        var service = new ExpenseService(db);
+        var staff = Guid.NewGuid();
+        var category = await service.CreateCategoryAsync("Utilities", staff);
+        await FluentActions.Invoking(() => service.CreateExpenseAsync(category.Id, 0.001m, "Water", DateTime.UtcNow, staff))
+            .Should().ThrowAsync<ArgumentException>();
+        (await db.Expenses.CountAsync()).Should().Be(0);
+        (await service.CreateExpenseAsync(category.Id, 10.25m, "Water", DateTime.UtcNow, staff)).Amount.Should().Be(10.25m);
+    }
+
+    [Fact]
+    public async Task CashDrawer_RejectsFractionalCentsWithoutChangingTheLedger()
+    {
+        await using var db = CreateDb();
+        var user = new User { Username = $"cash-{Guid.NewGuid():N}", PasswordHash = "unused" };
+        db.Users.Add(user);
+        await db.SaveChangesAsync();
+        var svc = new CashDrawerService(db);
+        await FluentActions.Invoking(() => svc.OpenShiftAsync(100.001m, null, user.Id)).Should().ThrowAsync<ArgumentException>();
+        (await db.CashDrawerShifts.CountAsync()).Should().Be(0);
+        var shift = await svc.OpenShiftAsync(100.01m, null, user.Id);
+        await FluentActions.Invoking(() => svc.RecordMovementAsync(shift.Id, "ADDITION", 0.001m, "Float", user.Id)).Should().ThrowAsync<ArgumentException>();
+        await FluentActions.Invoking(() => svc.CloseShiftAsync(shift.Id, 100.005m, null, user.Id)).Should().ThrowAsync<ArgumentException>();
+        (await db.CashDrawerMovements.CountAsync()).Should().Be(0);
+        (await db.CashDrawerShifts.FindAsync(shift.Id))!.Status.Should().Be("OPEN");
+        var closed = await svc.CloseShiftAsync(shift.Id, 100.01m, null, user.Id);
+        closed.ExpectedClosingCash.Should().Be(100.01m);
+        closed.Discrepancy.Should().Be(0m);
+    }
+
+    [Fact]
     public async Task CashDrawer_OpenMoveClose_PreventsDuplicateAndTracksDiscrepancy()
     {
         await using var db = CreateDb();
@@ -80,6 +113,82 @@ public class BusinessModulesTests
         summary.TotalCashReceived.Should().Be(320m);
         summary.TotalCashRefunded.Should().Be(200m);
         summary.ExpectedNetCash.Should().Be(670m);
+    }
+
+    [Fact]
+    public async Task CashDrawer_CloseShift_IncludesInShiftCashPosOrders_AndDeductsCrossShiftCashRefunds()
+    {
+        await using var db = CreateDb();
+        var user = new User { Id = Guid.NewGuid(), Username = "cashier2", Email = "c2@test.local", PasswordHash = "x" };
+        db.Users.Add(user);
+
+        var svc = new CashDrawerService(db);
+        var shiftOpenedEarlier = DateTime.UtcNow.AddMinutes(-10);
+        // Prior-shift cash order cancelled inside current shift should be deducted from expected cash
+        db.PosOrders.Add(new PosOrder
+        {
+            Id = Guid.NewGuid(),
+            OrderNumber = "POS-PRIOR-1",
+            TotalAmount = 75m,
+            PaymentMethod = "CASH",
+            PaymentStatus = "CANCELLED",
+            CreatedByUserId = user.Id,
+            CancelledByUserId = user.Id,
+            CancellationReason = "Refunded during next shift",
+            CreatedAtUtc = shiftOpenedEarlier.AddHours(-2),
+            CancelledAtUtc = shiftOpenedEarlier.AddMinutes(5)
+        });
+        // In-shift paid cash order (+120)
+        db.PosOrders.Add(new PosOrder
+        {
+            Id = Guid.NewGuid(),
+            OrderNumber = "POS-INSHIFT-CASH",
+            TotalAmount = 120m,
+            PaymentMethod = "CASH",
+            PaymentStatus = "PAID",
+            CreatedByUserId = user.Id,
+            CreatedAtUtc = shiftOpenedEarlier.AddMinutes(2)
+        });
+        // In-shift paid UPI order must NOT change physical cash drawer expected balance
+        db.PosOrders.Add(new PosOrder
+        {
+            Id = Guid.NewGuid(),
+            OrderNumber = "POS-INSHIFT-UPI",
+            TotalAmount = 250m,
+            PaymentMethod = "UPI",
+            PaymentStatus = "PAID",
+            CreatedByUserId = user.Id,
+            CreatedAtUtc = shiftOpenedEarlier.AddMinutes(3)
+        });
+        // In-shift cancelled cash order has net 0 impact
+        db.PosOrders.Add(new PosOrder
+        {
+            Id = Guid.NewGuid(),
+            OrderNumber = "POS-INSHIFT-CANCEL",
+            TotalAmount = 40m,
+            PaymentMethod = "CASH",
+            PaymentStatus = "CANCELLED",
+            CreatedByUserId = user.Id,
+            CancelledByUserId = user.Id,
+            CreatedAtUtc = shiftOpenedEarlier.AddMinutes(4),
+            CancelledAtUtc = shiftOpenedEarlier.AddMinutes(6)
+        });
+
+        var shift = new CashDrawerShift
+        {
+            Id = Guid.NewGuid(),
+            OpenedByUserId = user.Id,
+            OpenedAtUtc = shiftOpenedEarlier,
+            OpeningBalance = 500m,
+            Status = "OPEN"
+        };
+        db.CashDrawerShifts.Add(shift);
+        await db.SaveChangesAsync();
+
+        // Expected: 500 opening + 120 in-shift cash POS - 75 prior-shift cash refund = 545
+        var closed = await svc.CloseShiftAsync(shift.Id, 545m, "Shift reconciled", user.Id);
+        closed.ExpectedClosingCash.Should().Be(545m);
+        closed.Discrepancy.Should().Be(0m);
     }
 
     [Fact]
@@ -175,6 +284,15 @@ public class BusinessModulesTests
         var toDevice = new Device { Id = Guid.NewGuid(), DeviceCode = "PC-B", DisplayName = "PC B", RegistrationStatus = "APPROVED" };
         var session = new GamingSession { Id = Guid.NewGuid(), DeviceId = fromDevice.Id, CustomerName = "Gamer", SessionStatus = "ACTIVE", AllocatedDurationMinutes = 60, EndTimeUtc = DateTime.UtcNow.AddMinutes(45) };
         db.Devices.AddRange(fromDevice, toDevice);
+        db.Stations.Add(new Station
+        {
+            Id = Guid.NewGuid(),
+            BranchId = toDevice.BranchId,
+            Code = "PC-B",
+            DisplayName = "PC B",
+            IsActive = true,
+            DeviceId = toDevice.Id
+        });
         db.GamingSessions.Add(session);
         await db.SaveChangesAsync();
 
@@ -195,6 +313,48 @@ public class BusinessModulesTests
 
         var okMsg = await arena.SendPlayerMessageAsync(toDevice.Id, "Enjoy PC B!", staff);
         okMsg.DeliveryStatus.Should().Be("DELIVERED");
+    }
+
+    [Fact]
+    public async Task ArenaActions_TransferRejectsUnassignedOrReservedDestinationBeforeChangingSession()
+    {
+        await using var db = CreateDb();
+        var staff = Guid.NewGuid();
+        var source = new Device { Id = Guid.NewGuid(), DeviceCode = "PC-SOURCE", DisplayName = "Source", RegistrationStatus = "APPROVED" };
+        var target = new Device { Id = Guid.NewGuid(), DeviceCode = "PC-TARGET", DisplayName = "Target", RegistrationStatus = "APPROVED" };
+        var session = new GamingSession { Id = Guid.NewGuid(), DeviceId = source.Id, CustomerName = "Gamer", SessionStatus = "ACTIVE", AllocatedDurationMinutes = 60, EndTimeUtc = DateTime.UtcNow.AddMinutes(45) };
+        db.AddRange(source, target, session);
+        await db.SaveChangesAsync();
+
+        var tracker = new DeviceConnectionTracker();
+        tracker.Add("target", target.Id);
+        var arena = new ArenaActionsService(db, new NoopHubContext(), tracker);
+
+        await FluentActions.Invoking(() => arena.TransferSessionAsync(session.Id, target.Id, "Move", staff))
+            .Should().ThrowAsync<InvalidOperationException>().WithMessage("*assigned to an active station*");
+        (await db.GamingSessions.FindAsync(session.Id))!.DeviceId.Should().Be(source.Id);
+
+        db.Stations.Add(new Station
+        {
+            Id = Guid.NewGuid(),
+            BranchId = target.BranchId,
+            Code = "PC-TARGET",
+            DisplayName = "Target",
+            IsActive = true,
+            DeviceId = target.Id
+        });
+        db.GamingSessions.Add(new GamingSession
+        {
+            Id = Guid.NewGuid(),
+            DeviceId = target.Id,
+            CustomerName = "Reserved Player",
+            SessionStatus = "CREATED"
+        });
+        await db.SaveChangesAsync();
+
+        await FluentActions.Invoking(() => arena.TransferSessionAsync(session.Id, target.Id, "Move", staff))
+            .Should().ThrowAsync<InvalidOperationException>().WithMessage("*active, paused, or reserved*");
+        (await db.GamingSessions.FindAsync(session.Id))!.DeviceId.Should().Be(source.Id);
     }
 
     private sealed class StubSessionService : IGamingSessionService

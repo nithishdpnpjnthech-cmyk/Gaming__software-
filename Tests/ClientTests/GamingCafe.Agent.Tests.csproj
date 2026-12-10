@@ -22,6 +22,8 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="..\..\client\GamingCafeAgentSetup\Services\AtomicConfigurationWriter.cs" Link="Setup\AtomicConfigurationWriter.cs" />
+    <Compile Include="..\..\client\GamingCafeAgentSetup\Services\InstallerService.cs" Link="Setup\InstallerService.cs" />
     <ProjectReference Include="..\..\client\GamingCafeClientAgent\GamingCafe.ClientAgent.csproj" />
     <ProjectReference Include="..\..\client\GamingCafeLockScreen\GamingCafe.LockScreen.csproj" />
   </ItemGroup>

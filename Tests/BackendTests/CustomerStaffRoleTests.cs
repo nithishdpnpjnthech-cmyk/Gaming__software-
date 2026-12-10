@@ -17,6 +17,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Moq;
 using Xunit;
 
 namespace GamingCafe.Api.Tests;
@@ -42,7 +43,7 @@ public class CustomerStaffRoleTests
     {
         var claims = new List<Claim> { new(ClaimTypes.NameIdentifier, actorId.ToString()) };
         claims.AddRange(roles.Select(r => new Claim(ClaimTypes.Role, r)));
-        return new UsersController(db)
+        return new UsersController(db, Mock.Of<IAuthService>(), new BranchAccessService(db))
         {
             ControllerContext = new ControllerContext
             {
@@ -109,7 +110,7 @@ public class CustomerStaffRoleTests
         var cashier = await db.Users.Include(u => u.UserRoles).SingleAsync(u => u.Username == "cashier1");
 
         // ADMIN cannot edit SUPER_ADMIN or promote STAFF to ADMIN
-        var editOwner = await adminCtrl.Update(owner.Id, new UsersController.UpdateUserRequest("hack@cafe.test", null, null));
+        var editOwner = await adminCtrl.Update(owner.Id, new UsersController.UpdateUserRequest(null, "hack@cafe.test", null, null, null));
         (editOwner as ObjectResult)!.StatusCode.Should().Be(StatusCodes.Status403Forbidden);
 
         var promoteByAdmin = await adminCtrl.AssignRoles(cashier.Id, new UsersController.AssignRolesRequest(["ADMIN"]));
@@ -170,7 +171,19 @@ public class CustomerStaffRoleTests
         (await settingsCtrl.SetSetting("max_pending_devices", "0")).Should().BeOfType<BadRequestObjectResult>();
         (await settingsCtrl.SetSetting("max_pending_devices", "40")).Should().BeOfType<OkObjectResult>();
 
-        var logsCtrl = new DeviceLogsController(logRepo);
+        var logsCtrl = new DeviceLogsController(logRepo, db, new BranchAccessService(db))
+        {
+            ControllerContext = new ControllerContext
+            {
+                HttpContext = new DefaultHttpContext
+                {
+                    User = new ClaimsPrincipal(new ClaimsIdentity([
+                        new Claim(ClaimTypes.NameIdentifier, actor.Id.ToString()),
+                        new Claim(ClaimTypes.Role, "SUPER_ADMIN")
+                    ], "Test"))
+                }
+            }
+        };
         (await logsCtrl.GetAuditLogs(limit: 500)).Should().BeOfType<BadRequestObjectResult>();
         var filtered = await logsCtrl.GetAuditLogs(limit: 10, offset: 0, targetType: "SystemSetting", search: "max_pending_devices");
         var ok = filtered.Should().BeOfType<OkObjectResult>().Subject;

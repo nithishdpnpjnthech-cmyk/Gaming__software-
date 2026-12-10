@@ -34,3 +34,47 @@ Expect-Failure { Assert-LanCertificate $noKey 'ROOPESH' $ip } 'missing private k
 $expired = New-TestCertificate 'ROOPESH' $ip.GetAddressBytes(); $expired.NotAfter = (Get-Date).AddDays(-1)
 Expect-Failure { Assert-LanCertificate $expired 'ROOPESH' $ip } 'expired'
 Expect-Failure { Get-LanSanNames ([byte[]](0x30, 0x03, 0x87, 0x04, 0x01)) } 'malformed SAN'
+$fingerprint = '0123456789abcdef0123456789abcdef01234567'
+if ((Get-LanCertificateThumbprint ('  ' + $fingerprint + ' ')) -ne $fingerprint.ToUpperInvariant()) { throw 'Thumbprint was not normalized.' }
+Expect-Failure { Get-LanCertificateThumbprint '..\Root\certificate' } 'unsafe certificate thumbprint'
+Expect-Failure { Get-LanCertificateThumbprint ('Z' * 40) } 'invalid certificate thumbprint'
+$reference = [datetime]::SpecifyKind([datetime]'2026-12-08T12:00:00', [DateTimeKind]::Utc)
+if (-not (Test-LanCertificateRenewalNeeded -ExpiresAt $reference.AddDays(30) -Now $reference) -or
+    (Test-LanCertificateRenewalNeeded -ExpiresAt $reference.AddDays(30).AddSeconds(1) -Now $reference)) {
+    throw 'Certificate renewal warning threshold is incorrect.'
+}
+
+function Export-Certificate {
+    param($Cert, [string]$FilePath)
+    [IO.File]::WriteAllText($FilePath, 'public certificate')
+}
+$testDir = Join-Path ([IO.Path]::GetTempPath()) ('gcms-cert-export-' + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $testDir | Out-Null
+try {
+    $target = Join-Path $testDir 'server.cer'
+    Export-LanCertificateSafely -Certificate $good -Destination $target
+    if ([IO.File]::ReadAllText($target) -ne 'public certificate') { throw 'Certificate was not published.' }
+    Expect-Failure { Export-LanCertificateSafely -Certificate $good -Destination $target } 'existing certificate preserved'
+    if ([IO.File]::ReadAllText($target) -ne 'public certificate') { throw 'An existing certificate was changed.' }
+    # Simulate another writer winning after the initial check. Its file must survive.
+    function Export-Certificate {
+        param($Cert, [string]$FilePath)
+        [IO.File]::WriteAllText($FilePath, 'new certificate')
+        [IO.File]::WriteAllText($target, 'other writer')
+    }
+    [IO.File]::Delete($target)
+    Expect-Failure { Export-LanCertificateSafely -Certificate $good -Destination $target } 'certificate export collision'
+    if ([IO.File]::ReadAllText($target) -ne 'other writer') { throw 'Concurrent certificate was overwritten.' }
+    if (@(Get-ChildItem -LiteralPath $testDir -Filter '.gcms-certificate-*.tmp' -Force).Count -ne 0) { throw 'Temporary certificate export was not cleaned up.' }
+    [IO.File]::Delete($target)
+    function Export-Certificate {
+        param($Cert, [string]$FilePath)
+        [IO.File]::WriteAllText($FilePath, 'partial export')
+        throw 'Simulated certificate export error.'
+    }
+    Expect-Failure { Export-LanCertificateSafely -Certificate $good -Destination $target } 'failed export cleanup'
+    if ([IO.File]::Exists($target) -or @(Get-ChildItem -LiteralPath $testDir -Filter '.gcms-certificate-*.tmp' -Force).Count -ne 0) { throw 'Failed export left a published or temporary certificate.' }
+} finally {
+    if ([IO.File]::Exists($target)) { [IO.File]::Delete($target) }
+    [IO.Directory]::Delete($testDir)
+}

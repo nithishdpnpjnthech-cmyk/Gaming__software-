@@ -7,7 +7,8 @@ namespace GamingCafe.Api.Data;
 
 internal static partial class DatabaseTargetGuard
 {
-    public const string SourceDatabaseName = "gaming_cafe_db";
+    // Keep destructive/rehearsal tooling from ever treating the active production database as isolated.
+    public const string SourceDatabaseName = "gamingcafe_gcms";
 
     [GeneratedRegex("^[A-Za-z0-9_]+$", RegexOptions.CultureInvariant)]
     private static partial Regex SafeDatabaseIdentifierRegex();

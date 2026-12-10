@@ -2,7 +2,7 @@ import { useAuth } from '../contexts/AuthContext';
 import { apiMessage } from '../services/api-error';
 import { NotImplementedError, routes } from '../services/routes';
 import React, { useEffect, useState } from 'react';
-import { devices as deviceService } from '../services/devices';
+import { devices as deviceService, type StationAssignment } from '../services/devices';
 import { apiClient } from '../services/api';
 import { commands as commandService } from '../services/commands';
 import { Device } from '../types';
@@ -22,6 +22,7 @@ export const DevicesPage: React.FC = () => {
   const { user } = useAuth();
   const canManage = user?.roles.some(role => role === 'ADMIN' || role === 'SUPER_ADMIN');
   const [devices, setDevices] = useState<Device[]>([]);
+  const [stations, setStations] = useState<StationAssignment[]>([]);
   const [search, setSearch] = useState('');
   const [selectedDevice, setSelectedDevice] = useState<Device | null>(null);
   const [isActionLoading, setIsActionLoading] = useState(false);
@@ -31,7 +32,9 @@ export const DevicesPage: React.FC = () => {
 
   const fetchDevices = async () => {
     try {
-      setDevices(await deviceService.list());
+      const [loadedDevices, loadedStations] = await Promise.all([deviceService.list(), deviceService.stations()]);
+      setDevices(loadedDevices);
+      setStations(loadedStations);
       setLoadError('');
     } catch {
       setLoadError('Could not refresh devices. Previously loaded status may be stale.');
@@ -77,6 +80,40 @@ export const DevicesPage: React.FC = () => {
       setSelectedDevice(null);
     } catch (err) {
       setMessage(`Failed to revoke device: ${apiMessage(err)}`);
+    } finally {
+      setIsActionLoading(false);
+    }
+  };
+
+  const handleAuthorizeReenrollment = async (device: Device) => {
+    if (!window.confirm(`Authorize controlled re-enrollment for ${device.deviceCode}? The Client Agent must submit a replacement certificate before this device can be approved again.`)) return;
+
+    setIsActionLoading(true);
+    setMessage('');
+    try {
+      const result = await deviceService.authorizeReenrollment(device.id);
+      setMessage(result.message);
+      await fetchDevices();
+      await openDetails(device.id);
+    } catch (err: any) {
+      setMessage(`Could not authorize re-enrollment: ${err.response?.data?.message || err.message}`);
+    } finally {
+      setIsActionLoading(false);
+    }
+  };
+
+  const handleApprovePendingEnrollment = async (device: Device) => {
+    if (!window.confirm(`Approve the pending enrollment for ${device.deviceCode}?`)) return;
+
+    setIsActionLoading(true);
+    setMessage('');
+    try {
+      await deviceService.review(device.id, 'approve', device.enrollmentRevision);
+      setMessage('Device approved. Its recorded station will be restored only if it is still unassigned.');
+      await fetchDevices();
+      await openDetails(device.id);
+    } catch (err: any) {
+      setMessage(`Could not approve enrollment: ${err.response?.data?.message || err.message}`);
     } finally {
       setIsActionLoading(false);
     }
@@ -129,6 +166,57 @@ export const DevicesPage: React.FC = () => {
     } finally {
       setIsActionLoading(false);
     }
+  };
+
+  const assignedStation = (deviceId: string) => stations.find(station => station.deviceId === deviceId) ?? null;
+
+  const changeStationAssignment = async (device: Device, stationId: string) => {
+    const current = assignedStation(device.id);
+    if (current?.id === stationId) return;
+    if (current) {
+      setMessage(`Unassign ${current.displayName} (${current.code}) before assigning a different station. This prevents a failed reassignment from losing the existing association.`);
+      return;
+    }
+    setIsActionLoading(true);
+    setMessage('');
+    try {
+      await deviceService.assignStation(stationId, device.id);
+      setMessage('Station assignment updated. Refresh the session page before starting a session.');
+      await fetchDevices();
+      setSelectedDevice(currentDevice => currentDevice?.id === device.id ? { ...currentDevice } : currentDevice);
+    } catch (err: any) {
+      setMessage(`Station assignment was not changed: ${err.response?.data?.message || err.message}`);
+    } finally {
+      setIsActionLoading(false);
+    }
+  };
+
+  const unlinkStationAssignment = async (device: Device) => {
+    const current = assignedStation(device.id);
+    if (!current) return;
+    if (!window.confirm(`Unassign ${device.deviceCode} from ${current.displayName} (${current.code})? The device will not be ready for gaming sessions until another active station is assigned.`)) return;
+
+    setIsActionLoading(true);
+    setMessage('');
+    try {
+      await deviceService.assignStation(current.id, null);
+      setMessage('Station assignment removed. Choose a new unassigned station to complete the reassignment.');
+      await fetchDevices();
+    } catch (err: any) {
+      setMessage(`Station assignment was not changed: ${err.response?.data?.message || err.message}`);
+    } finally {
+      setIsActionLoading(false);
+    }
+  };
+
+  const restoreStationAssignment = async (device: Device) => {
+    const candidate = stations.find(station => station.branchId === device.branchId && station.deviceId === null && station.code === device.deviceCode);
+    if (!candidate) {
+      setMessage('No safe prior-station candidate was found. Choose an unassigned station explicitly.');
+      return;
+    }
+    if (!window.confirm(`Restore ${device.deviceCode} to station ${candidate.displayName} (${candidate.code})?`)) return;
+    await changeStationAssignment(device, candidate.id);
   };
 
   const filtered = devices.filter(
@@ -198,7 +286,7 @@ export const DevicesPage: React.FC = () => {
                         <Monitor className="w-4 h-4 text-slate-400" />
                         <span>{device.deviceCode}<small className="block font-normal text-slate-400">{device.id}</small></span>
                       </td>
-                      <td className="px-5 py-4 font-medium text-white">{device.displayName}</td>
+                      <td className="px-5 py-4 font-medium text-white">{assignedStation(device.id)?.displayName || 'Unassigned'}<small className="block font-mono text-slate-500">{assignedStation(device.id)?.code || 'Assign in device details'}</small></td>
                       <td className="px-5 py-4 font-mono text-slate-400">
                         {device.status?.lastIpAddress || '—'}
                       </td>
@@ -328,13 +416,6 @@ export const DevicesPage: React.FC = () => {
       </div>
 
       {/* Details Modal */}
-      {canManage && (
-        <div className="space-y-1 text-xs text-slate-400">
-          {routes.assignStation === null && <p>Station assignment: {new NotImplementedError('assignStation').message}</p>}
-          {routes.deleteDevice === null && <p>Device deletion: {new NotImplementedError('deleteDevice').message}</p>}
-        </div>
-      )}
-
       {selectedDevice && (
         <div className="fixed inset-0 bg-slate-950/80 backdrop-blur-sm z-50 flex items-center justify-center p-4">
           <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-2xl w-full p-6 space-y-5 shadow-2xl">
@@ -379,6 +460,40 @@ export const DevicesPage: React.FC = () => {
                 <span className="text-slate-500 block mb-1">Agent Version:</span>
                 <span className="font-mono text-emerald-400">{selectedDevice.agentVersion ? 'v' + selectedDevice.agentVersion : 'Unknown'}</span>
               </div>
+            </div>
+
+            <div className="bg-slate-950 p-3.5 rounded-lg border border-slate-800 space-y-3 text-xs">
+              <h4 className="font-semibold text-white">Gaming session readiness</h4>
+              {(() => {
+                const station = assignedStation(selectedDevice.id);
+                const ready = selectedDevice.registrationStatus === 'APPROVED' && selectedDevice.isOnline === true && !selectedDevice.isMaintenance && station?.isActive === true;
+                return <>
+                  <p>Agent connected: <strong className={selectedDevice.isOnline ? 'text-emerald-400' : 'text-rose-400'}>{selectedDevice.isOnline ? 'Yes' : 'No'}</strong></p>
+                  <p>Device approved: <strong className={selectedDevice.registrationStatus === 'APPROVED' ? 'text-emerald-400' : 'text-rose-400'}>{selectedDevice.registrationStatus === 'APPROVED' ? 'Yes' : 'No'}</strong></p>
+                  <p>Station assigned: <strong className={station ? 'text-emerald-400' : 'text-rose-400'}>{station ? `${station.displayName} (${station.code})` : 'No'}</strong></p>
+                  <p>Station active: <strong className={station?.isActive ? 'text-emerald-400' : 'text-rose-400'}>{station?.isActive ? 'Yes' : 'No'}</strong></p>
+                  <p>Ready for gaming sessions: <strong className={ready ? 'text-emerald-400' : 'text-amber-400'}>{ready ? 'Yes' : 'No — complete the failed checks above.'}</strong></p>
+                </>;
+              })()}
+              {canManage && selectedDevice.registrationStatus === 'APPROVED' && (
+                <div className="flex flex-wrap gap-2 pt-2">
+                  <select aria-label="Station assignment" disabled={isActionLoading} value={assignedStation(selectedDevice.id)?.id || ''}
+                    onChange={event => { if (event.target.value) void changeStationAssignment(selectedDevice, event.target.value); }}
+                    className="bg-slate-900 border border-slate-700 rounded px-2 py-1 text-white">
+                    <option value="">Choose an unassigned station…</option>
+                    {stations.filter(station => station.branchId === selectedDevice.branchId && (station.deviceId === null || station.deviceId === selectedDevice.id))
+                      .map(station => <option key={station.id} value={station.id}>{station.displayName} ({station.code}){station.isActive ? '' : ' — inactive'}</option>)}
+                  </select>
+                  {!assignedStation(selectedDevice.id) && <button type="button" disabled={isActionLoading} onClick={() => void restoreStationAssignment(selectedDevice)} className="rounded border border-emerald-600 px-2 py-1 text-emerald-300">Restore prior station</button>}
+                  {assignedStation(selectedDevice.id) && <button type="button" disabled={isActionLoading} onClick={() => void unlinkStationAssignment(selectedDevice)} className="rounded border border-amber-600 px-2 py-1 text-amber-300">Unassign station</button>}
+                </div>
+              )}
+              {canManage && (selectedDevice.registrationStatus === 'REVOKED' || selectedDevice.registrationStatus === 'REJECTED') && (
+                <button type="button" disabled={isActionLoading} onClick={() => void handleAuthorizeReenrollment(selectedDevice)} className="mt-2 rounded border border-amber-600 px-2 py-1 text-xs text-amber-300">Authorize re-enrollment</button>
+              )}
+              {canManage && selectedDevice.registrationStatus === 'PENDING' && selectedDevice.hasPendingCredential && (
+                <button type="button" disabled={isActionLoading} onClick={() => void handleApprovePendingEnrollment(selectedDevice)} className="mt-2 rounded border border-emerald-600 px-2 py-1 text-xs text-emerald-300">Approve pending enrollment</button>
+              )}
             </div>
 
             {/* Network Interfaces */}

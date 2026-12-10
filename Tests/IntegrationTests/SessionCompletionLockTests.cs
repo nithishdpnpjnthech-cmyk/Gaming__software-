@@ -437,7 +437,7 @@ public sealed class SessionCompletionLockTests : IAsyncLifetime
         Assert.Contains("exhausted", exhausted.ErrorMessage);
         Assert.Equal(5, _deliveries.Count);
         Assert.True(await db.NotificationOutbox.AnyAsync(outcome => outcome.EventType == "SESSION_COMPLETION_LOCK_OUTCOME" &&
-            outcome.TargetGroup == "AdminDashboard"));
+            outcome.TargetGroup.StartsWith("AdminBranch:")));
     }
 
     [Fact]

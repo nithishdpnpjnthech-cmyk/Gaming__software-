@@ -5,10 +5,10 @@
         xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
         xmlns:vm="clr-namespace:GamingCafe.AgentSetup.ViewModels"
         mc:Ignorable="d"
-        Title="Gaming Cafe Client Setup Wizard" 
-        Height="620" Width="820"
+        Title="GCMS Client Installer (GCMS-Client-Setup)"
+        Height="640" Width="840"
         WindowStartupLocation="CenterScreen"
-        Background="#0F172A" Foreground="#F8FAFC"
+        Background="#0B0D12" Foreground="#F1F5F9"
         FontFamily="Segoe UI" FontSize="14">
 
     <Window.DataContext>
@@ -17,10 +17,10 @@
 
     <Window.Resources>
         <BooleanToVisibilityConverter x:Key="BoolToVis" />
-        
+
         <Style TargetType="Button">
-            <Setter Property="Background" Value="#2563EB"/>
-            <Setter Property="Foreground" Value="White"/>
+            <Setter Property="Background" Value="#E11D48"/>
+            <Setter Property="Foreground" Value="#F1F5F9"/>
             <Setter Property="Padding" Value="14,8"/>
             <Setter Property="BorderThickness" Value="0"/>
             <Setter Property="FontWeight" Value="SemiBold"/>
@@ -28,9 +28,7 @@
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="Button">
-                        <Border Background="{TemplateBinding Background}" 
-                                CornerRadius="6" 
-                                Padding="{TemplateBinding Padding}">
+                        <Border Background="{TemplateBinding Background}" CornerRadius="8" Padding="{TemplateBinding Padding}">
                             <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
                         </Border>
                     </ControlTemplate>
@@ -38,26 +36,26 @@
             </Setter>
             <Style.Triggers>
                 <Trigger Property="IsMouseOver" Value="True">
-                    <Setter Property="Background" Value="#1D4ED8"/>
+                    <Setter Property="Background" Value="#F43F5E"/>
                 </Trigger>
                 <Trigger Property="IsEnabled" Value="False">
-                    <Setter Property="Background" Value="#334155"/>
+                    <Setter Property="Background" Value="#262F42"/>
                     <Setter Property="Foreground" Value="#94A3B8"/>
                 </Trigger>
             </Style.Triggers>
         </Style>
 
         <Style TargetType="TextBox">
-            <Setter Property="Background" Value="#1E293B"/>
-            <Setter Property="Foreground" Value="#F8FAFC"/>
-            <Setter Property="BorderBrush" Value="#475569"/>
+            <Setter Property="Background" Value="#151922"/>
+            <Setter Property="Foreground" Value="#F1F5F9"/>
+            <Setter Property="BorderBrush" Value="#262F42"/>
             <Setter Property="BorderThickness" Value="1"/>
             <Setter Property="Padding" Value="10,8"/>
-            <Setter Property="CaretBrush" Value="#38BDF8"/>
+            <Setter Property="CaretBrush" Value="#E11D48"/>
         </Style>
     </Window.Resources>
 
-    <Grid Margin="28">
+    <Grid Margin="28" Background="#0B0D12">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="*"/>
@@ -65,167 +63,156 @@
         </Grid.RowDefinitions>
 
         <!-- Header -->
-        <Border Grid.Row="0" BorderBrush="#334155" BorderThickness="0,0,0,1" Padding="0,0,0,16">
+        <Border Grid.Row="0" BorderBrush="#262F42" BorderThickness="0,0,0,1" Padding="0,0,0,16">
             <Grid>
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*"/>
                     <ColumnDefinition Width="Auto"/>
                 </Grid.ColumnDefinitions>
-                <StackPanel>
-                    <TextBlock Text="Gaming Cafe Client Agent" FontSize="22" FontWeight="Bold" Foreground="#38BDF8"/>
-                    <TextBlock Text="Enterprise Gaming PC LAN Connection Wizard" FontSize="13" Foreground="#94A3B8" Margin="0,4,0,0"/>
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <Border Width="40" Height="40" CornerRadius="10" Background="#26E11D48" BorderBrush="#E11D48" BorderThickness="1.5" Margin="0,0,12,0">
+                        <TextBlock Text="GC" FontWeight="Black" FontSize="15" Foreground="#F1F5F9" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                    </Border>
+                    <StackPanel>
+                        <TextBlock Text="Gaming Cafe Client Setup" FontSize="21" FontWeight="Bold" Foreground="#F1F5F9"/>
+                        <TextBlock Text="Single-EXE Installer • TLS Trust, Enrollment &amp; Service Health Verification" FontSize="12.5" Foreground="#94A3B8" Margin="0,2,0,0"/>
+                    </StackPanel>
                 </StackPanel>
-                <Border Grid.Column="1" Background="#1E293B" CornerRadius="16" Padding="14,6">
-                    <TextBlock Text="{Binding CurrentStep, StringFormat='Step {0} of 6'}" FontWeight="SemiBold" Foreground="#38BDF8"/>
+                <Border Grid.Column="1" Background="#151922" BorderBrush="#262F42" BorderThickness="1" CornerRadius="14" Padding="14,6" VerticalAlignment="Center">
+                    <TextBlock Text="{Binding CurrentStep, StringFormat='Step {0} of 4'}" FontWeight="SemiBold" Foreground="#22C55E"/>
                 </Border>
             </Grid>
         </Border>
 
-        <!-- Body Wizard Content -->
-        <Grid Grid.Row="1" Margin="0,24,0,24">
+        <!-- Body four-stage content -->
+        <Grid Grid.Row="1" Margin="0,20,0,20">
 
-            <!-- STEP 1: WELCOME -->
+            <!-- SCREEN 1: WELCOME -->
             <StackPanel Visibility="{Binding IsStep1, Converter={StaticResource BoolToVis}}" VerticalAlignment="Center">
-                <TextBlock Text="Welcome to Gaming Cafe Client Setup" FontSize="26" FontWeight="Bold" Margin="0,0,0,12"/>
-                <TextBlock Text="This setup wizard will securely link this gaming station to your central Gaming Cafe Management Server over your local LAN." 
-                           TextWrapping="Wrap" Foreground="#CBD5E1" LineHeight="22" Margin="0,0,0,20"/>
+                <TextBlock Text="Welcome to GCMS Client Installer" FontSize="24" FontWeight="Bold" Margin="0,0,0,10"/>
+                <TextBlock Text="This installer deploys or upgrades the Gaming Cafe Client Agent Service and LockScreen Companion onto this gaming PC while preserving device identity."
+                           TextWrapping="Wrap" Foreground="#94A3B8" LineHeight="22" Margin="0,0,0,18"/>
 
-                <Border Background="#1E293B" CornerRadius="8" Padding="18" Margin="0,0,0,24" BorderBrush="#334155" BorderThickness="1">
+                <Border Background="#151922" CornerRadius="12" Padding="20" Margin="0,0,0,16" BorderBrush="#262F42" BorderThickness="1">
                     <StackPanel>
-                        <TextBlock Text="Automatic Setup Highlights:" FontWeight="Bold" Foreground="#38BDF8" Margin="0,0,0,8"/>
-                        <TextBlock Text="• Zero manual configuration files or registry editing required." Foreground="#CBD5E1" Margin="0,2"/>
-                        <TextBlock Text="• Generates local X.509 device identity certificate with hardware binding." Foreground="#CBD5E1" Margin="0,2"/>
-                        <TextBlock Text="• Runs seamlessly in background as an automatic Windows Service." Foreground="#CBD5E1" Margin="0,2"/>
-                        <TextBlock Text="• Low-overhead 5-second real-time SignalR heartbeat and telemetry." Foreground="#CBD5E1" Margin="0,2"/>
+                        <TextBlock Text="Verified Workstation Pre-Flight" FontWeight="Bold" Foreground="#22C55E" Margin="0,0,0,10"/>
+                        <TextBlock Text="{Binding MachineName, StringFormat='• Station Computer: {0}'}" Foreground="#F1F5F9" Margin="0,3"/>
+                        <TextBlock Text="{Binding DeviceCode, StringFormat='• Hardware Device Code: {0}'}" Foreground="#F1F5F9" Margin="0,3"/>
+                        <TextBlock Text="{Binding PrimaryMac, StringFormat='• Primary MAC Address: {0}'}" Foreground="#F1F5F9" Margin="0,3"/>
+                        <TextBlock Text="{Binding IdentityPreservationNotice, StringFormat='• {0}'}" Foreground="#F59E0B" Margin="0,6,0,0" TextWrapping="Wrap"/>
                     </StackPanel>
                 </Border>
-                <TextBlock Text="Click Next to configure the Server Address." Foreground="#94A3B8"/>
+
+                <TextBlock Text="Click Next to configure the central server HTTPS address, import public trust certificate, and verify TLS." Foreground="#94A3B8"/>
             </StackPanel>
 
-            <!-- STEP 2: SERVER CONFIGURATION -->
-            <StackPanel Visibility="{Binding IsStep2, Converter={StaticResource BoolToVis}}" VerticalAlignment="Center">
-                <TextBlock Text="Server Configuration" FontSize="22" FontWeight="Bold" Margin="0,0,0,6"/>
-                <TextBlock Text="Enter the IP address and port of your central Gaming Cafe Management Server." Foreground="#94A3B8" Margin="0,0,0,20"/>
+            <!-- SCREEN 2: CONNECT & VERIFY SERVER TLS + ENROLLMENT -->
+            <ScrollViewer Visibility="{Binding IsStep2, Converter={StaticResource BoolToVis}}" VerticalScrollBarVisibility="Auto">
+                <StackPanel VerticalAlignment="Center">
+                    <TextBlock Text="Connect, Verify Server TLS &amp; Register" FontSize="22" FontWeight="Bold" Margin="0,0,0,6"/>
+                    <TextBlock Text="Configure HTTPS endpoint details, import the server's public .cer trust file if needed, and verify connectivity before installing." Foreground="#94A3B8" Margin="0,0,0,16" TextWrapping="Wrap"/>
 
-                <Grid Margin="0,0,0,14">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="3*"/>
-                        <ColumnDefinition Width="16"/>
-                        <ColumnDefinition Width="1*"/>
-                    </Grid.ColumnDefinitions>
-                    <StackPanel Grid.Column="0">
-                        <TextBlock Text="Server IP Address or Hostname:" Margin="0,0,0,6" Foreground="#CBD5E1"/>
-                        <TextBox Text="{Binding ServerIp, UpdateSourceTrigger=PropertyChanged}" IsEnabled="{Binding CanEdit}"/>
-                    </StackPanel>
-                    <StackPanel Grid.Column="2">
-                        <TextBlock Text="Port (Default 5022):" Margin="0,0,0,6" Foreground="#CBD5E1"/>
-                        <TextBox Text="{Binding ServerPort, UpdateSourceTrigger=PropertyChanged}" IsEnabled="{Binding CanEdit}"/>
-                    </StackPanel>
-                </Grid>
-
-                <CheckBox Content="Enable HTTPS (TLS Encryption)" IsChecked="{Binding UseHttps}" IsEnabled="{Binding CanEdit}" Foreground="#CBD5E1" Margin="0,0,0,16"/>
-
-                <StackPanel Orientation="Horizontal" Margin="0,0,0,16">
-                    <Button Content="Test Connection" Command="{Binding TestConnectionCommand}" Background="#0284C7"/>
-                    <Border Background="#1E293B" CornerRadius="6" Padding="12,8" Margin="12,0,0,0" BorderBrush="#334155" BorderThickness="1">
-                        <TextBlock Text="{Binding ConnectionStatus}" Foreground="#CBD5E1" FontWeight="SemiBold"/>
-                    </Border>
-                </StackPanel>
-
-                <TextBlock Text="{Binding StatusMessage}" Foreground="#38BDF8" TextWrapping="Wrap"/>
-            </StackPanel>
-
-            <!-- STEP 3: DEVICE INFORMATION -->
-            <StackPanel Visibility="{Binding IsStep3, Converter={StaticResource BoolToVis}}" VerticalAlignment="Center">
-                <TextBlock Text="Device Identity &amp; Hardware Details" FontSize="22" FontWeight="Bold" Margin="0,0,0,6"/>
-                <TextBlock Text="This PC's unique identity has been generated and cryptographically bound to this hardware." Foreground="#94A3B8" Margin="0,0,0,20"/>
-
-                <Border Background="#1E293B" CornerRadius="8" Padding="18" BorderBrush="#334155" BorderThickness="1">
-                    <Grid>
-                        <Grid.RowDefinitions>
-                            <RowDefinition Height="Auto"/>
-                            <RowDefinition Height="Auto"/>
-                            <RowDefinition Height="Auto"/>
-                            <RowDefinition Height="Auto"/>
-                            <RowDefinition Height="Auto"/>
-                        </Grid.RowDefinitions>
+                    <Grid Margin="0,0,0,12">
                         <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="200"/>
+                            <ColumnDefinition Width="2*"/>
+                            <ColumnDefinition Width="12"/>
                             <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="12"/>
+                            <ColumnDefinition Width="2*"/>
                         </Grid.ColumnDefinitions>
-
-                        <TextBlock Grid.Row="0" Grid.Column="0" Text="Computer Name:" Foreground="#94A3B8" Margin="0,4"/>
-                        <TextBlock Grid.Row="0" Grid.Column="1" Text="{Binding MachineName}" FontWeight="Bold" Foreground="#F8FAFC" Margin="0,4"/>
-
-                        <TextBlock Grid.Row="1" Grid.Column="0" Text="Device Code:" Foreground="#94A3B8" Margin="0,4"/>
-                        <TextBlock Grid.Row="1" Grid.Column="1" Text="{Binding DeviceCode}" FontWeight="Bold" Foreground="#38BDF8" Margin="0,4"/>
-
-                        <TextBlock Grid.Row="2" Grid.Column="0" Text="Primary MAC Address:" Foreground="#94A3B8" Margin="0,4"/>
-                        <TextBlock Grid.Row="2" Grid.Column="1" Text="{Binding PrimaryMac}" Foreground="#F8FAFC" Margin="0,4"/>
-
-                        <TextBlock Grid.Row="3" Grid.Column="0" Text="Operating System:" Foreground="#94A3B8" Margin="0,4"/>
-                        <TextBlock Grid.Row="3" Grid.Column="1" Text="{Binding OperatingSystem}" Foreground="#F8FAFC" Margin="0,4"/>
-
-                        <TextBlock Grid.Row="4" Grid.Column="0" Text="X.509 Certificate Thumbprint:" Foreground="#94A3B8" Margin="0,4"/>
-                        <TextBlock Grid.Row="4" Grid.Column="1" Text="{Binding Thumbprint}" Foreground="#A855F7" TextWrapping="Wrap" Margin="0,4"/>
+                        <StackPanel Grid.Column="0">
+                            <TextBlock Text="Server IP / Hostname:" Margin="0,0,0,4" Foreground="#94A3B8" FontSize="12"/>
+                            <TextBox Text="{Binding ServerIp, UpdateSourceTrigger=PropertyChanged}" IsEnabled="{Binding CanEdit}"/>
+                        </StackPanel>
+                        <StackPanel Grid.Column="2">
+                            <TextBlock Text="HTTPS Port:" Margin="0,0,0,4" Foreground="#94A3B8" FontSize="12"/>
+                            <TextBox Text="{Binding ServerPort, UpdateSourceTrigger=PropertyChanged}" IsEnabled="{Binding CanEdit}"/>
+                        </StackPanel>
+                        <StackPanel Grid.Column="4">
+                            <TextBlock Text="Station Display Name:" Margin="0,0,0,4" Foreground="#94A3B8" FontSize="12"/>
+                            <TextBox Text="{Binding DisplayName, UpdateSourceTrigger=PropertyChanged}" IsEnabled="{Binding CanEdit}"/>
+                        </StackPanel>
                     </Grid>
+
+                    <Border Background="#151922" BorderBrush="#262F42" BorderThickness="1" CornerRadius="10" Padding="14" Margin="0,0,0,12">
+                        <StackPanel>
+                            <TextBlock Text="TLS Certificate Trust &amp; Connectivity" FontWeight="SemiBold" Foreground="#F1F5F9" Margin="0,0,0,8"/>
+                            <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
+                                <Button Content="Import Server Public .cer" Command="{Binding ImportCertificateCommand}" Background="#1C2230" Margin="0,0,8,0"/>
+                                <Button Content="Test HTTPS &amp; Verify TLS" Command="{Binding TestConnectionCommand}" Background="#1C2230"/>
+                            </StackPanel>
+                            <TextBlock Text="{Binding CertificateStatus}" Foreground="#94A3B8" FontSize="12" TextWrapping="Wrap"/>
+                            <TextBlock Text="{Binding ConnectionStatus}" Foreground="#22C55E" FontWeight="SemiBold" FontSize="12.5" Margin="0,4,0,0"/>
+                        </StackPanel>
+                    </Border>
+
+                    <Border Background="#151922" BorderBrush="#262F42" BorderThickness="1" CornerRadius="10" Padding="14" Margin="0,0,0,10">
+                        <StackPanel>
+                            <TextBlock Text="Station Enrollment Status" FontWeight="SemiBold" Foreground="#F1F5F9" Margin="0,0,0,8"/>
+                            <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
+                                <Button Content="Submit Registration" Command="{Binding RegisterDeviceCommand}" Background="#1C2230" Margin="0,0,8,0"/>
+                                <Button Content="Refresh Approval" Command="{Binding CheckApprovalCommand}" Background="#1C2230"/>
+                            </StackPanel>
+                            <TextBlock Text="{Binding RegistrationStatus, StringFormat='Status: {0}'}" Foreground="#F59E0B" FontWeight="SemiBold" FontSize="12.5"/>
+                        </StackPanel>
+                    </Border>
+
+                    <Border Background="#151922" BorderBrush="#262F42" BorderThickness="1" CornerRadius="10" Padding="14" Margin="0,0,0,10">
+                        <StackPanel>
+                            <TextBlock Text="Emergency Maintenance Recovery Password (16+ chars)" FontWeight="SemiBold" Foreground="#F1F5F9" Margin="0,0,0,6"/>
+                            <DockPanel Margin="0,0,0,6">
+                                <Button DockPanel.Dock="Right" Content="Generate 20-Char Key" Command="{Binding GenerateMaintenancePasswordCommand}" Background="#1C2230" Margin="8,0,0,0"/>
+                                <TextBox Text="{Binding MaintenancePassword, UpdateSourceTrigger=PropertyChanged}" IsEnabled="{Binding CanEdit}" FontFamily="Consolas"/>
+                            </DockPanel>
+                            <TextBlock Text="{Binding MaintenanceHint}" Foreground="#94A3B8" FontSize="11.5" TextWrapping="Wrap"/>
+                        </StackPanel>
+                    </Border>
+
+                    <TextBlock Text="{Binding StatusMessage}" Foreground="#F1F5F9" TextWrapping="Wrap" FontSize="12.5"/>
+                </StackPanel>
+            </ScrollViewer>
+
+            <!-- SCREEN 3: INSTALL PROGRESS & HEALTH CHECK -->
+            <StackPanel Visibility="{Binding IsStep3, Converter={StaticResource BoolToVis}}" VerticalAlignment="Center">
+                <TextBlock Text="Installation Progress &amp; Service Health" FontSize="24" FontWeight="Bold" Margin="0,0,0,10"/>
+                <TextBlock Text="{Binding InstallProgressText}" TextWrapping="Wrap" Foreground="#22C55E" FontWeight="SemiBold" FontSize="14" Margin="0,0,0,18"/>
+
+                <Border Background="#151922" BorderBrush="#262F42" BorderThickness="1" CornerRadius="12" Padding="20" Margin="0,0,0,18">
+                    <StackPanel>
+                        <TextBlock Text="Post-Install Health Summary" FontWeight="Bold" Foreground="#F1F5F9" Margin="0,0,0,8"/>
+                        <TextBlock Text="{Binding HealthCheckSummary}" Foreground="#94A3B8" TextWrapping="Wrap" FontSize="13"/>
+                    </StackPanel>
                 </Border>
+
+                <StackPanel Orientation="Horizontal">
+                    <Button Content="Retry Install" Command="{Binding InstallClientCommand}" Background="#1C2230" Margin="0,0,8,0"/>
+                    <Button Content="Launch LockScreen Preview" Command="{Binding LaunchLockScreenVerifyCommand}"
+                            Visibility="{Binding NeedsRecoveryVerification, Converter={StaticResource BoolToVis}}" Background="#1C2230" Margin="0,0,8,0"/>
+                    <Button Content="Verify Recovery &amp; Activate Kiosk" Command="{Binding ActivateKioskProtectionCommand}"
+                            Visibility="{Binding NeedsRecoveryVerification, Converter={StaticResource BoolToVis}}" Margin="0,0,8,0"/>
+                    <Button Content="Continue Staged (Keep Inactive)" Command="{Binding FinishStagedCommand}"
+                            Visibility="{Binding NeedsRecoveryVerification, Converter={StaticResource BoolToVis}}" Background="#1C2230"/>
+                </StackPanel>
             </StackPanel>
 
-            <!-- STEP 4: REGISTRATION -->
+            <!-- SCREEN 4: FINISH -->
             <StackPanel Visibility="{Binding IsStep4, Converter={StaticResource BoolToVis}}" VerticalAlignment="Center">
-                <TextBlock Text="Register This Gaming PC" FontSize="22" FontWeight="Bold" Margin="0,0,0,6"/>
-                <TextBlock Text="Register this station with the configured management server to initiate secure approval." Foreground="#94A3B8" Margin="0,0,0,20"/>
-
-                <Border Background="#1E293B" CornerRadius="8" Padding="18" Margin="0,0,0,20" BorderBrush="#334155" BorderThickness="1">
+                <TextBlock Text="Client Setup Complete" FontSize="24" FontWeight="Bold" Margin="0,0,0,10"/>
+                <TextBlock Text="The local installation and Windows service checks have completed." Foreground="#22C55E" FontWeight="SemiBold" Margin="0,0,0,18"/>
+                <Border Background="#151922" BorderBrush="#262F42" BorderThickness="1" CornerRadius="12" Padding="20">
                     <StackPanel>
-                        <TextBlock Text="Target Server:" Foreground="#94A3B8" Margin="0,0,0,4"/>
-                        <TextBlock Text="{Binding BaseUrl}" FontWeight="Bold" Margin="0,0,0,12"/>
-
-                        <Label Content="_PC display name (required)" Target="{Binding ElementName=DisplayNameInput}"
-                               Foreground="#CBD5E1" Padding="0" Margin="0,0,0,4"/>
-                        <TextBox x:Name="DisplayNameInput" Text="{Binding DisplayName, UpdateSourceTrigger=PropertyChanged}"
-                                 IsEnabled="{Binding CanEdit}" Margin="0,0,0,12"/>
-
-                        <TextBlock Text="Device Identification:" Foreground="#94A3B8" Margin="0,0,0,4"/>
-                        <TextBlock Text="{Binding DeviceCode}" FontWeight="Bold" Foreground="#38BDF8" Margin="0,0,0,16"/>
-
-                        <Button Content="Submit Device Registration" Command="{Binding RegisterDeviceCommand}" Background="#10B981" HorizontalAlignment="Left"/>
+                        <TextBlock Text="Final Status" FontWeight="Bold" Foreground="#F1F5F9" Margin="0,0,0,8"/>
+                        <TextBlock Text="{Binding HealthCheckSummary}" Foreground="#94A3B8" TextWrapping="Wrap" FontSize="13"/>
+                        <TextBlock Text="{Binding ConnectionStatus}" Foreground="#22C55E" FontWeight="SemiBold" Margin="0,12,0,0"/>
+                        <TextBlock Text="{Binding RegistrationStatus, StringFormat='Device registration: {0}'}" Foreground="#F59E0B" Margin="0,4,0,0"/>
                     </StackPanel>
                 </Border>
-
-                <TextBlock Text="{Binding StatusMessage}" Foreground="#38BDF8" TextWrapping="Wrap"/>
-            </StackPanel>
-
-            <!-- STEP 5: APPROVAL -->
-            <StackPanel Visibility="{Binding IsStep5, Converter={StaticResource BoolToVis}}" VerticalAlignment="Center">
-                <TextBlock Text="Device Approval" FontSize="22" FontWeight="Bold" Margin="0,0,0,6"/>
-                <TextBlock Text="Refresh to check the current registration status and continue once approved." Foreground="#94A3B8" Margin="0,0,0,20"/>
-
-                <Border Background="#1E293B" CornerRadius="8" Padding="20" Margin="0,0,0,20" BorderBrush="#334155" BorderThickness="1">
-                    <StackPanel>
-                        <TextBlock Text="Current Approval Status:" Foreground="#94A3B8" Margin="0,0,0,4"/>
-                        <TextBlock Text="{Binding RegistrationStatus}" FontSize="24" FontWeight="Bold" Foreground="#F59E0B" Margin="0,0,0,8"/>
-
-                        <TextBlock Text="{Binding BackendDeviceId, StringFormat='Backend Assigned Device ID: {0}'}" Foreground="#94A3B8" Margin="0,0,0,16"/>
-
-                        <Button Content="Refresh Approval Status" Command="{Binding CheckApprovalCommand}" Background="#0284C7" HorizontalAlignment="Left"/>
-                    </StackPanel>
-                </Border>
-
-                <TextBlock Text="{Binding StatusMessage}" Foreground="#38BDF8" TextWrapping="Wrap"/>
-            </StackPanel>
-
-            <!-- STEP 6: COMPLETION -->
-            <StackPanel Visibility="{Binding IsStep6, Converter={StaticResource BoolToVis}}" VerticalAlignment="Center">
-                <TextBlock Text="Client Suite staged" FontSize="26" FontWeight="Bold" Foreground="#10B981" Margin="0,0,0,6"/>
-                <TextBlock Text="Provision the maintenance password and verify recovery before enabling persistent Lock Screen enforcement." TextWrapping="Wrap" Foreground="#CBD5E1"/>
             </StackPanel>
 
         </Grid>
 
-        <!-- Navigation Buttons -->
-        <Border Grid.Row="2" BorderBrush="#334155" BorderThickness="0,1,0,0" Padding="0,16,0,0">
+        <!-- Navigation Footer -->
+        <Border Grid.Row="2" BorderBrush="#262F42" BorderThickness="0,1,0,0" Padding="0,16,0,0">
             <Grid>
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="Auto"/>
@@ -233,18 +220,18 @@
                     <ColumnDefinition Width="Auto"/>
                 </Grid.ColumnDefinitions>
 
-                <Button Grid.Column="0" Content="Back" Command="{Binding BackCommand}" 
-                        IsEnabled="{Binding CanGoBack}" 
-                        Background="#334155" Margin="0,0,10,0"/>
+                <Button Grid.Column="0" Content="Back" Command="{Binding BackCommand}"
+                        IsEnabled="{Binding CanGoBack}" Background="#1C2230" Margin="0,0,10,0"/>
 
                 <StackPanel Grid.Column="2" Orientation="Horizontal">
-                    <Button Content="Next" Command="{Binding NextCommand}" 
-                            Visibility="{Binding CanGoNext, Converter={StaticResource BoolToVis}}"
-                            Background="#2563EB" Margin="10,0,0,0"/>
+                    <Button Content="Next" Command="{Binding NextCommand}"
+                            Visibility="{Binding CanGoNext, Converter={StaticResource BoolToVis}}" Margin="10,0,0,0"/>
 
-                    <Button Content="Finish &amp; Close" Command="{Binding FinishCommand}" 
-                            Visibility="{Binding IsStep6, Converter={StaticResource BoolToVis}}"
-                            Background="#10B981" Margin="10,0,0,0"/>
+                    <Button Content="Install &amp; Verify Client" Command="{Binding InstallClientCommand}"
+                            Visibility="{Binding IsStep2, Converter={StaticResource BoolToVis}}" Margin="10,0,0,0"/>
+
+                    <Button Content="Finish &amp; Close" Command="{Binding FinishCommand}"
+                            Visibility="{Binding IsStep4, Converter={StaticResource BoolToVis}}" Background="#22C55E" Margin="10,0,0,0"/>
                 </StackPanel>
             </Grid>
         </Border>

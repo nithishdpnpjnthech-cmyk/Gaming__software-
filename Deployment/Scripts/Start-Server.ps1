@@ -1,6 +1,9 @@
 # Start-Server.ps1 - Starts GamingCafe-RC1 Server
 [CmdletBinding()]
-param([switch]$Foreground)
+param(
+    [switch]$Foreground,
+    [string]$ServiceName = "GamingCafeServer"
+)
 
 $ErrorActionPreference = "Stop"
 $serverDir = Split-Path -Parent $PSScriptRoot
@@ -20,6 +23,16 @@ $rawCfg = Get-Content $configPath -Raw
 if ($rawCfg -match "\{\{.*\}\}" -or $rawCfg -match "ReplaceInProduction") {
     Write-Error "appsettings.json still contains template placeholders. Re-run Install-Server.ps1 -ForceOverwriteConfig."
     exit 1
+}
+
+$service = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+if ($service -and -not $Foreground) {
+    if ($service.Status -ne 'Running') {
+        Start-Service -Name $ServiceName
+        $service.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Running, [TimeSpan]::FromSeconds(30))
+    }
+    Write-Host "[OK] Windows service '$ServiceName' is running." -ForegroundColor Green
+    exit 0
 }
 
 $existing = Get-Process -Name "GamingCafe.Api" -ErrorAction SilentlyContinue

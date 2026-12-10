@@ -7,8 +7,14 @@ namespace GamingCafe.Shared.Contracts;
 public interface IAgentHubClient
 {
     Task ReceiveCommand(DeviceCommandDto command);
+    Task ReceiveSessionCompletionLock(SessionCompletionLockDto command);
     Task RequestHeartbeat();
     Task ForceDisconnect(string reason);
+    Task DeviceRevoked(object payload);
+    Task DeviceEnrollmentChanged(object payload);
+    Task DeviceMaintenanceChanged(object payload);
+    Task ExtensionReviewed(ExtensionReviewNotificationDto notification);
+    Task PlayerMessage(object payload);
     Task SessionCreated(ClientSessionNotificationDto session);
     Task SessionStarted(ClientSessionNotificationDto session);
     Task SessionUpdated(ClientSessionNotificationDto session);

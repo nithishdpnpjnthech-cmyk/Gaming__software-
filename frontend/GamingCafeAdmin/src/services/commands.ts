@@ -7,6 +7,7 @@ interface DispatchRequest {
   commandType: string;
   reason?: string;
   expirySeconds?: number;
+  payloadJson?: string;
 }
 
 type DispatchResult = Pick<DeviceCommand, 'deviceId' | 'commandType' | 'commandStatus' | 'requestedAt' | 'expiresAt'> & {

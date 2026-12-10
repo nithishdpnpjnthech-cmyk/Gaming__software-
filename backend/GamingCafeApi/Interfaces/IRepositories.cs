@@ -47,6 +47,8 @@ public interface ICommandRepository
     Task<List<DeviceCommand>> GetUnresolvedCommandsForDeviceAsync(Guid deviceId, CancellationToken ct = default);
     Task AddCommandAsync(DeviceCommand command, CancellationToken ct = default);
     Task AddPowerCommandReservationAsync(DeviceCommand command, DeviceCommandLog log, AuditLog auditLog, CancellationToken ct = default);
+    Task<GamingCafe.Shared.DTOs.MaintenanceLeaseDto> AcquireMaintenanceLeaseAsync(Guid deviceId, Guid adminUserId, string purpose, int durationMinutes, CancellationToken ct = default);
+    Task<bool> ReleaseMaintenanceLeaseAsync(Guid deviceId, Guid? leaseId, Guid adminUserId, CancellationToken ct = default);
     Task<bool> MarkDispatchedAsync(DeviceCommand command, CancellationToken ct = default);
     Task<bool> CompleteCommandAsync(DeviceCommand command, DeviceCommandLog log, CancellationToken ct = default);
     Task AddCommandLogAsync(DeviceCommandLog log, CancellationToken ct = default);
@@ -58,7 +60,7 @@ public interface ILogRepository
     Task<List<AuditLog>> GetAuditLogsAsync(int limit = 100, CancellationToken ct = default);
     Task<List<AuditLog>> QueryAuditLogsAsync(int offset, int limit, string? action, string? targetType, string? search, DateTime? fromUtc, DateTime? toUtc, CancellationToken ct = default);
     Task AddSecurityEventAsync(SecurityEvent securityEvent, CancellationToken ct = default);
-    Task<List<SecurityEvent>> GetSecurityEventsAsync(int limit = 100, CancellationToken ct = default);
+    Task<List<SecurityEvent>> GetSecurityEventsAsync(int limit = 100, CancellationToken ct = default, Guid? branchId = null);
     Task AddAgentLogsAsync(IEnumerable<AgentLog> logs, CancellationToken ct = default);
     Task<List<AgentLog>> GetAgentLogsByDeviceIdAsync(Guid deviceId, int limit = 100, CancellationToken ct = default);
 }

@@ -9,6 +9,11 @@ public class LockScreenIpcMessage
     public string? PayloadJson { get; set; }
     public Guid? CorrelationId { get; set; }
     public bool? Succeeded { get; set; }
+    // A concise, non-sensitive explanation for a correlated command refusal.
+    // This travels only over the authenticated local pipe and is persisted by
+    // the Agent as command evidence; never place credentials or raw exception
+    // messages here.
+    public string? ErrorMessage { get; set; }
     public LockScreenObservationSnapshot? Observation { get; set; }
     public DateTime TimestampUtc { get; set; } = DateTime.UtcNow;
     public Guid RequestId { get; set; }

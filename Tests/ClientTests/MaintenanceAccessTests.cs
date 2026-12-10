@@ -18,6 +18,14 @@ namespace GamingCafe.Agent.Tests;
 
 public class MaintenanceAccessTests
 {
+    [Fact]
+    public void PersistentEnforcementMarker_FailsClosedWhenItsContentsAreInvalid()
+    {
+        MaintenanceAccess.ShouldEnforceLockScreen(markerPresent: false, markerValid: false).Should().BeFalse();
+        MaintenanceAccess.ShouldEnforceLockScreen(markerPresent: true, markerValid: true).Should().BeTrue();
+        MaintenanceAccess.ShouldEnforceLockScreen(markerPresent: true, markerValid: false).Should().BeTrue();
+    }
+
     [Theory]
     [InlineData("PAUSED")]
     [InlineData("EXPIRED")]
@@ -198,6 +206,33 @@ public class MaintenanceAccessTests
     }
 
     [Fact]
+    public void SetupStoragePreflight_RejectsUntrustedAclWithoutRemovingExistingProtectionMarkers()
+    {
+        var directory = Directory.CreateTempSubdirectory("gcms-setup-preflight-");
+        try
+        {
+            var store = Directory.CreateDirectory(Path.Combine(directory.FullName, "maintenance"));
+            var enforcement = Path.Combine(store.FullName, "enforcement.json");
+            var recovery = Path.Combine(store.FullName, "recovery-test.json");
+            File.WriteAllText(enforcement, "enforcement sentinel");
+            File.WriteAllText(recovery, "recovery sentinel");
+
+            var security = directory.GetAccessControl();
+            security.AddAccessRule(new FileSystemAccessRule(
+                new SecurityIdentifier(WellKnownSidType.WorldSid, null),
+                FileSystemRights.Read, AccessControlType.Allow));
+            directory.SetAccessControl(security);
+
+            Action check = () => MaintenanceAccess.ValidateSetupStorageAt(directory.FullName);
+            check.Should().Throw<IOException>();
+            File.ReadAllText(enforcement).Should().Be("enforcement sentinel");
+            File.ReadAllText(recovery).Should().Be("recovery sentinel");
+            Directory.Exists(Path.Combine(store.FullName, "outbox")).Should().BeFalse();
+        }
+        finally { directory.Delete(true); }
+    }
+
+    [Fact]
     public void StorageFailure_DeniesMaintenanceWithoutCreatingLease()
     {
         var config = new Mock<IAgentConfigurationStore>();
@@ -248,6 +283,45 @@ public class MaintenanceAccessTests
             var validate = typeof(MaintenanceAccess).GetMethod("ValidateDirectorySecurity", BindingFlags.Static | BindingFlags.NonPublic)!;
             Action check = () => validate.Invoke(null, [badAcl]);
             check.Should().Throw<TargetInvocationException>().WithInnerException<IOException>();
+        }
+        finally { directory.Delete(true); }
+    }
+
+    [Fact]
+    public void SetupProvisioningStagedLaunchAndEnforcement_RequireVerifiedRecoveryFirst()
+    {
+        var directory = Directory.CreateTempSubdirectory("gcms-maint-setup-");
+        var store = Path.Combine(directory.FullName, "maintenance");
+        void Ensure() { Directory.CreateDirectory(store); Directory.CreateDirectory(Path.Combine(store, "outbox")); }
+        Ensure();
+        try
+        {
+            MaintenanceAccess.ProvisionPasswordAt(directory.FullName, "short").Should().BeFalse();
+            MaintenanceAccess.ProvisionPasswordAt(directory.FullName, "Setup-Valid-Maintenance-Pass-123").Should().BeTrue();
+            MaintenanceAccess.ShouldKeepSetupCompanionRunningAt(directory.FullName).Should().BeTrue(
+                "a provisioned recovery credential must keep the setup companion launchable after a reboot");
+
+            // Staged launch flag can be consumed once cleanly
+            MaintenanceAccess.RequestStagedLaunchAt(directory.FullName, TimeSpan.FromMinutes(5));
+            MaintenanceAccess.ConsumeStagedLaunchRequestAt(directory.FullName).Should().BeTrue();
+            MaintenanceAccess.ConsumeStagedLaunchRequestAt(directory.FullName).Should().BeFalse();
+
+            // Must refuse to enable enforcement until MANUAL_RELOCK writes matching recovery-test.json
+            MaintenanceAccess.EnableEnforcementFromSetupAt(directory.FullName).Should().BeFalse();
+            File.Exists(Path.Combine(store, "enforcement.json")).Should().BeFalse();
+
+            var cfg = new Mock<IAgentConfigurationStore>();
+            cfg.SetupGet(x => x.Config).Returns(new AgentConfig { BackendDeviceId = Guid.NewGuid(), MaintenanceTimeoutMinutes = 5 });
+            var id = new Mock<IDeviceIdentityManager>();
+            id.SetupGet(x => x.Identity).Returns(new DeviceIdentityData { LocalDeviceId = Guid.NewGuid(), DeviceCode = "PC-SETUP" });
+            var access = new MaintenanceAccess(cfg.Object, id.Object, NullLogger<MaintenanceAccess>.Instance, directory.FullName, Ensure);
+            access.Authenticate("Setup-Valid-Maintenance-Pass-123").Should().NotBeNull();
+            access.End("MANUAL_RELOCK");
+
+            MaintenanceAccess.EnableEnforcementFromSetupAt(directory.FullName).Should().BeTrue();
+            File.Exists(Path.Combine(store, "enforcement.json")).Should().BeTrue();
+            MaintenanceAccess.ShouldKeepSetupCompanionRunningAt(directory.FullName).Should().BeFalse(
+                "verified persistent enforcement replaces setup-only companion persistence");
         }
         finally { directory.Delete(true); }
     }

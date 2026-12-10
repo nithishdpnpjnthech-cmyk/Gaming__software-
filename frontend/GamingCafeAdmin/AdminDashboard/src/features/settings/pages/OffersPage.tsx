@@ -2,6 +2,7 @@ import { useState, type FormEvent } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { DataTable, PageHeading } from "../../../../../shared-ui/src/ui";
 import { offersApi } from "../../../services/modulesApi";
+import { toLocalDateTimeInput } from "../../../services/localDateTime";
 import { readApiError } from "../../../../../src/services/api-error";
 
 export function OffersPage() {
@@ -11,8 +12,8 @@ export function OffersPage() {
   const [code, setCode] = useState("");
   const [discountType, setDiscountType] = useState<"PERCENTAGE" | "FIXED">("PERCENTAGE");
   const [discountValue, setDiscountValue] = useState("10");
-  const [validFrom, setValidFrom] = useState(() => new Date().toISOString().slice(0, 16));
-  const [validTo, setValidTo] = useState(() => new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 16));
+  const [validFrom, setValidFrom] = useState(() => toLocalDateTimeInput(new Date()));
+  const [validTo, setValidTo] = useState(() => toLocalDateTimeInput(new Date(Date.now() + 30 * 86400000)));
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
 

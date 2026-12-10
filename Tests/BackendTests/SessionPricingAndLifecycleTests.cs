@@ -16,6 +16,27 @@ namespace GamingCafe.Api.Tests;
 
 public class SessionPricingAndLifecycleTests
 {
+    [Fact]
+    public async Task StartSession_RejectsCrossBranchCustomerAndExcludedWalletPayment()
+    {
+        var (db, pricing, sessions, devices, commands, logs) = CreateContext();
+        var device = new Device { Id = Guid.NewGuid(), BranchId = Guid.NewGuid(), DeviceCode = "BRANCH-PC", DisplayName = "PC", RegistrationStatus = "APPROVED" };
+        var customer = new Customer { Id = Guid.NewGuid(), BranchId = Guid.NewGuid(), Name = "Customer", IsActive = true };
+        db.Devices.Add(device);
+        db.Customers.Add(customer);
+        await db.SaveChangesAsync();
+        var service = new GamingSessionService(sessions, devices, pricing, logs, new DeviceCommandService(commands, devices, logs));
+        var request = new Shared.DTOs.StartSessionRequestDto { DeviceId = device.Id, CustomerId = customer.Id, DurationMinutes = 60, PricingType = "HOURLY" };
+
+        await FluentActions.Invoking(() => service.StartSessionAsync(request, Guid.NewGuid()))
+            .Should().ThrowAsync<InvalidOperationException>().WithMessage("*same branch*");
+        request.CustomerId = null;
+        request.PaymentMethod = "WALLET";
+        await FluentActions.Invoking(() => service.StartSessionAsync(request, Guid.NewGuid()))
+            .Should().ThrowAsync<ArgumentException>().WithMessage("*supported payment method*");
+        db.GamingSessions.Should().BeEmpty();
+    }
+
     private (GamingCafeDbContext, PricingEngine, SessionRepository, DeviceRepository, CommandRepository, LogRepository) CreateContext(bool seedRate = true)
     {
         var options = new DbContextOptionsBuilder<GamingCafeDbContext>()
@@ -832,7 +853,7 @@ public class SessionPricingAndLifecycleTests
         db.SessionRates.Add(vipRate);
         db.Devices.Add(device);
         db.Users.Add(admin);
-        db.SystemSettings.Add(new SystemSetting { SettingKey = "billing.quote_validity_minutes", SettingValue = "15" });
+        (await db.SystemSettings.FindAsync(BillingSettingKeys.QuoteValidityMinutes))!.SettingValue = "15"; // the shared fixture already seeds this key
         await db.SaveChangesAsync();
 
         var sessionService = CreateSigningService(db, pricingEngine, sessionRepo, deviceRepo, cmdRepo, logRepo);
@@ -863,12 +884,6 @@ public class SessionPricingAndLifecycleTests
             QuoteReference = quote.QuoteReference
         }, admin.Id)).Should().ThrowAsync<GamingCafe.Api.Interfaces.SessionConflictException>().WithMessage("*Refresh the quote*");
 
-        var quote = await sessionService.CreateQuoteAsync(new Shared.DTOs.CreateQuoteRequestDto
-        {
-            PricingType = "HOURLY",
-            DurationMinutes = 60,
-            DiscountAmount = 0m
-        }, admin.Id);
         quote.QuoteId.Should().NotBeNull();
 
         // Unknown quote id rejected
@@ -905,7 +920,8 @@ public class SessionPricingAndLifecycleTests
             PricingType = "HOURLY",
             RateId = vipRate.Id,
             DurationMinutes = 60,
-            QuoteId = expired.QuoteId
+            QuoteId = expiredQuote.QuoteId,
+            QuoteReference = expiredQuote.QuoteReference
         }, admin.Id)).Should().ThrowAsync<InvalidOperationException>().WithMessage("*expired*");
 
         // Valid quote succeeds with backend rate and persists invoice
@@ -916,7 +932,8 @@ public class SessionPricingAndLifecycleTests
             PricingType = "HOURLY",
             RateId = vipRate.Id,
             DurationMinutes = 60,
-            QuoteId = quote.QuoteId
+            QuoteId = quote.QuoteId,
+            QuoteReference = quote.QuoteReference
         }, admin.Id);
         started.TotalAmount.Should().Be(120m);
         (await sessionRepo.GetInvoicesForSessionAsync(started.Id)).Should().ContainSingle(i => i.TotalAmount == 120m && i.InvoiceStatus == "ISSUED");

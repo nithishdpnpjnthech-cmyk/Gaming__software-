@@ -23,8 +23,8 @@ function Assert-SafeDatabaseName {
         throw "Database target name '$trimmed' contains unsafe characters."
     }
 
-    if (-not $AllowSourceDatabase -and $trimmed -ieq 'gaming_cafe_db') {
-        throw "Refusing to target protected source database 'gaming_cafe_db' for isolated operation."
+    if (-not $AllowSourceDatabase -and $trimmed -ieq 'gamingcafe_gcms') {
+        throw "Refusing to target protected source database 'gamingcafe_gcms' for isolated operation."
     }
 
     return $trimmed

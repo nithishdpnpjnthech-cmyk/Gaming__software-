@@ -172,7 +172,8 @@ public sealed class M03TransactionRollbackTests
         string token;
         using (var scope = factory.Services.CreateScope())
             token = scope.ServiceProvider.GetRequiredService<IJwtTokenService>()
-                .GenerateUserToken(new User { Id = M03Database.AdminUserId, Username = "m03_admin" }, new[] { "SUPER_ADMIN" }, Array.Empty<string>());
+                .GenerateUserToken(scope.ServiceProvider.GetRequiredService<GamingCafe.Api.Data.GamingCafeDbContext>().Users.AsNoTracking()
+                    .Single(u => u.Id == M03Database.AdminUserId), new[] { "SUPER_ADMIN" }, Array.Empty<string>());
         using var client = factory.CreateClient();
         client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
 

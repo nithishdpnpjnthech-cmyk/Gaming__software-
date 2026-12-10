@@ -27,4 +27,9 @@
     <ProjectReference Include="..\..\backend\GamingCafeApi\GamingCafe.Api.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- Coverage for the deferred membership and wallet module ships with that module. -->
+    <Compile Remove="Phase3BusinessOpsTests.cs" />
+  </ItemGroup>
+
 </Project>

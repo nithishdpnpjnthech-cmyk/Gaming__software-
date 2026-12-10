@@ -15,7 +15,7 @@ public class DatabaseTargetGuardTests
         FluentActions.Invoking(() => DatabaseTargetGuard.ValidateIsolatedTestConnection(null))
             .Should().Throw<InvalidOperationException>();
         FluentActions.Invoking(() => DatabaseTargetGuard.ValidateIsolatedTestConnection(
-                "Host=localhost;Port=5432;Database=gaming_cafe_db;Username=postgres;Password=secret"))
+                "Host=localhost;Port=5432;Database=gamingcafe_gcms;Username=postgres;Password=secret"))
             .Should().Throw<InvalidOperationException>();
         FluentActions.Invoking(() => DatabaseTargetGuard.ResolveMigrationsConnection(
                 "Host=localhost;Port=5432;Database=k01_wrong;Username=postgres;Password=secret",

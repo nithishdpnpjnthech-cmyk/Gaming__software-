@@ -42,11 +42,8 @@ public class Tasks11To14PostgreSqlTests : IClassFixture<WebApplicationFactory<Pr
         db.Database.IsNpgsql().Should().BeTrue();
 
         var adminRole = await db.Roles.FirstAsync(r => r.Code == "ADMIN");
-        var userA = await IntegrationTestUser.CreateAsync(db);
-        var userB = await IntegrationTestUser.CreateAsync(db);
-        db.UserRoles.AddRange(
-            new UserRole { UserId = userA.Id, RoleId = adminRole.Id },
-            new UserRole { UserId = userB.Id, RoleId = adminRole.Id });
+        var userA = await IntegrationTestUser.CreateAsync(db, "ADMIN");
+        var userB = await IntegrationTestUser.CreateAsync(db, "ADMIN");
 
         var outbox = new NotificationOutbox
         {
@@ -94,11 +91,8 @@ public class Tasks11To14PostgreSqlTests : IClassFixture<WebApplicationFactory<Pr
 
         var adminRole = await db.Roles.FirstAsync(r => r.Code == "ADMIN");
         var staffRole = await db.Roles.FirstAsync(r => r.Code == "STAFF");
-        var adminUser = await IntegrationTestUser.CreateAsync(db);
-        var staffUser = await IntegrationTestUser.CreateAsync(db);
-        db.UserRoles.AddRange(
-            new UserRole { UserId = adminUser.Id, RoleId = adminRole.Id },
-            new UserRole { UserId = staffUser.Id, RoleId = staffRole.Id });
+        var adminUser = await IntegrationTestUser.CreateAsync(db, "ADMIN");
+        var staffUser = await IntegrationTestUser.CreateAsync(db, "STAFF");
 
         var cat = new PosCategory { Id = Guid.NewGuid(), Name = $"Cat-{Guid.NewGuid():N}"[..16], IsActive = true };
         var prod = new PosProduct { Id = Guid.NewGuid(), CategoryId = cat.Id, Name = "Water Bottle", SellingPrice = 30m, StockQuantity = 10, IsAvailable = true };
@@ -147,11 +141,8 @@ public class Tasks11To14PostgreSqlTests : IClassFixture<WebApplicationFactory<Pr
 
         var adminRole = await db.Roles.FirstAsync(r => r.Code == "ADMIN");
         var staffRole = await db.Roles.FirstAsync(r => r.Code == "STAFF");
-        var adminUser = await IntegrationTestUser.CreateAsync(db);
-        var staffUser = await IntegrationTestUser.CreateAsync(db);
-        db.UserRoles.AddRange(
-            new UserRole { UserId = adminUser.Id, RoleId = adminRole.Id },
-            new UserRole { UserId = staffUser.Id, RoleId = staffRole.Id });
+        var adminUser = await IntegrationTestUser.CreateAsync(db, "ADMIN");
+        var staffUser = await IntegrationTestUser.CreateAsync(db, "STAFF");
 
         var customer = new Customer
         {
@@ -249,15 +240,10 @@ public class Tasks11To14PostgreSqlTests : IClassFixture<WebApplicationFactory<Pr
         var adminRole = await db.Roles.FirstAsync(r => r.Code == "ADMIN");
         var staffRole = await db.Roles.FirstAsync(r => r.Code == "STAFF");
 
-        var super1 = await IntegrationTestUser.CreateAsync(db);
-        var super2 = await IntegrationTestUser.CreateAsync(db);
-        var adminUser = await IntegrationTestUser.CreateAsync(db);
-        var staffUser = await IntegrationTestUser.CreateAsync(db);
-        db.UserRoles.AddRange(
-            new UserRole { UserId = super1.Id, RoleId = superRole.Id },
-            new UserRole { UserId = super2.Id, RoleId = superRole.Id },
-            new UserRole { UserId = adminUser.Id, RoleId = adminRole.Id },
-            new UserRole { UserId = staffUser.Id, RoleId = staffRole.Id });
+        var super1 = await IntegrationTestUser.CreateAsync(db, "SUPER_ADMIN");
+        var super2 = await IntegrationTestUser.CreateAsync(db, "SUPER_ADMIN");
+        var adminUser = await IntegrationTestUser.CreateAsync(db, "ADMIN");
+        var staffUser = await IntegrationTestUser.CreateAsync(db, "STAFF");
         await db.SaveChangesAsync();
 
         var superClient = ClientFor(_factory, jwt, super1, "SUPER_ADMIN");
@@ -343,15 +329,10 @@ public class Tasks11To14PostgreSqlTests : IClassFixture<WebApplicationFactory<Pr
         var adminRole = await db.Roles.FirstAsync(r => r.Code == "ADMIN");
         var staffRole = await db.Roles.FirstAsync(r => r.Code == "STAFF");
 
-        var owner = await IntegrationTestUser.CreateAsync(db);
-        var manager = await IntegrationTestUser.CreateAsync(db);
-        var staffA = await IntegrationTestUser.CreateAsync(db);
-        var staffB = await IntegrationTestUser.CreateAsync(db);
-        db.UserRoles.AddRange(
-            new UserRole { UserId = owner.Id, RoleId = superRole.Id },
-            new UserRole { UserId = manager.Id, RoleId = adminRole.Id },
-            new UserRole { UserId = staffA.Id, RoleId = staffRole.Id },
-            new UserRole { UserId = staffB.Id, RoleId = staffRole.Id });
+        var owner = await IntegrationTestUser.CreateAsync(db, "SUPER_ADMIN");
+        var manager = await IntegrationTestUser.CreateAsync(db, "ADMIN");
+        var staffA = await IntegrationTestUser.CreateAsync(db, "STAFF");
+        var staffB = await IntegrationTestUser.CreateAsync(db, "STAFF");
 
         var device = new Device { Id = Guid.NewGuid(), DeviceCode = $"PCA04-{Guid.NewGuid():N}"[..12], DisplayName = "A04 Rig", RegistrationStatus = "APPROVED" };
         db.Devices.Add(device);
@@ -475,13 +456,9 @@ public class Tasks11To14PostgreSqlTests : IClassFixture<WebApplicationFactory<Pr
         var adminRole = await db.Roles.FirstAsync(r => r.Code == "ADMIN");
         var staffRole = await db.Roles.FirstAsync(r => r.Code == "STAFF");
 
-        var owner = await IntegrationTestUser.CreateAsync(db);
-        var manager = await IntegrationTestUser.CreateAsync(db);
-        var cashier = await IntegrationTestUser.CreateAsync(db);
-        db.UserRoles.AddRange(
-            new UserRole { UserId = owner.Id, RoleId = superRole.Id },
-            new UserRole { UserId = manager.Id, RoleId = adminRole.Id },
-            new UserRole { UserId = cashier.Id, RoleId = staffRole.Id });
+        var owner = await IntegrationTestUser.CreateAsync(db, "SUPER_ADMIN");
+        var manager = await IntegrationTestUser.CreateAsync(db, "ADMIN");
+        var cashier = await IntegrationTestUser.CreateAsync(db, "STAFF");
 
         var pendingDevice = new Device
         {

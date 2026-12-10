@@ -50,7 +50,7 @@ export interface Member {
   phone: string;
   wallet: number;
   points: number;
-  tier: "Bronze" | "Silver" | "Gold";
+  tier: string;
   banned: boolean;
   joined: number;
 }

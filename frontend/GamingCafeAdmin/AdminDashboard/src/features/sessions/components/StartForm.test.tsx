@@ -74,4 +74,19 @@ describe("session start pricing", () => {
     });
     expect(screen.getByRole("button", { name: "Start session" })).toBeDisabled();
   });
+
+  it("blocks session start when an approved station is unassigned or has an active UNKNOWN power command", async () => {
+    vi.mocked(apiClient.get).mockImplementation(async (path: string) => {
+      if (path === "/devices/pc-2") return { data: { id: "pc-2", registrationStatus: "APPROVED", isOnline: true, isMaintenance: false } };
+      if (path === "/stations") return { data: [{ id: "pc-2", deviceId: null, isActive: true }] };
+      if (path === "/sessions/calculate-price") return { data: { totalAmount: 100 } };
+      return { data: [] };
+    });
+    const cafe = seed();
+    cafe.stations = [{ id: "pc-2", name: "PC-02", type: "PC", status: "Available" }];
+    cafe.sessions = [];
+    render(<QueryClientProvider client={new QueryClient()}><MemoryRouter><StartForm data={cafe} close={() => {}} /></MemoryRouter></QueryClientProvider>);
+    expect(await screen.findByText(/not assigned to an active station/i)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Start session" })).toBeDisabled();
+  });
 });

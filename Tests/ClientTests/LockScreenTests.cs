@@ -746,6 +746,48 @@ public class LockScreenTests
     }
 
     [Fact]
+    public async Task CommandRequestOutcome_PreservesCompanionRejectionReason()
+    {
+        var pipeName = $"GamingCafe_IPC_Test_{Guid.NewGuid():N}";
+        using var server = new LockScreenIpcServer(NullLogger<LockScreenIpcServer>.Instance, pipeName, serviceSession: false);
+        using var client = new LockScreenIpcClient(pipeName);
+        var connected = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.OnConnectionChanged += value => { if (value) connected.TrySetResult(true); };
+        client.OnCommandReceived += _ => Task.FromResult(false);
+        server.Start();
+        client.Start();
+        await connected.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await Task.Delay(100);
+
+        var outcome = await server.RequestCommandOutcomeAsync("LOCK", null, TimeSpan.FromSeconds(2));
+        outcome.Accepted.Should().BeFalse();
+        outcome.Failure.Should().Be(LockScreenCommandFailure.RejectedByCompanion);
+        outcome.Detail.Should().Be("LockScreen rejected the requested state transition.");
+    }
+
+    [Fact]
+    public async Task CommandRequestOutcome_ReturnsCorrelatedFailureWhenObservationCaptureFaults()
+    {
+        var pipeName = $"GamingCafe_IPC_Test_{Guid.NewGuid():N}";
+        using var server = new LockScreenIpcServer(NullLogger<LockScreenIpcServer>.Instance, pipeName, serviceSession: false);
+        using var client = new LockScreenIpcClient(pipeName);
+        var connected = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.OnConnectionChanged += value => { if (value) connected.TrySetResult(true); };
+        client.OnCommandReceived += _ => Task.FromResult(true);
+        client.ObservationProvider = _ => throw new InvalidOperationException("simulated UI observation fault");
+        server.Start();
+        client.Start();
+        await connected.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await Task.Delay(100);
+
+        var outcome = await server.RequestCommandOutcomeAsync("LOCK", null, TimeSpan.FromSeconds(2));
+
+        outcome.Accepted.Should().BeFalse();
+        outcome.Failure.Should().Be(LockScreenCommandFailure.RejectedByCompanion);
+        outcome.Detail.Should().Be("LockScreen observation fault: InvalidOperationException.");
+    }
+
+    [Fact]
     public async Task AdministrativeLock_SurvivesRecoverySnapshot_AndRejectsExpiredEntitlement()
     {
         var pipeName = $"GamingCafe_IPC_Test_{Guid.NewGuid():N}";

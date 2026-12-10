@@ -1,0 +1,174 @@
+<Window x:Class="GamingCafe.LockScreen.RecoveryCenterWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="GCMS Administrator Recovery Center"
+        Width="860" Height="640"
+        ResizeMode="CanMinimize"
+        WindowStartupLocation="CenterOwner"
+        ShowInTaskbar="False"
+        Topmost="True"
+        Background="#0B0D12">
+
+    <Grid Margin="20" Background="#0B0D12">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <!-- Header -->
+        <DockPanel Grid.Row="0" Margin="0,0,0,14">
+            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                <Border x:Name="AuthBadge" Background="#26F59E0B" BorderBrush="#F59E0B" BorderThickness="1" CornerRadius="8" Padding="10,4" Margin="0,0,8,0">
+                    <TextBlock x:Name="TxtAuthBadge" Text="AUTH REQUIRED" FontSize="11" FontWeight="Bold" Foreground="#F59E0B" />
+                </Border>
+                <Button Content="Close &amp; Relock" Click="BtnRelockAndClose_Click" Style="{StaticResource SecondaryDarkButtonStyle}" Padding="12,6" FontSize="11.5" />
+            </StackPanel>
+            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                <Border Width="38" Height="38" CornerRadius="8" Background="#26E11D48" BorderBrush="#E11D48" BorderThickness="1.5" Margin="0,0,12,0">
+                    <TextBlock Text="RC" FontWeight="Black" FontSize="14" Foreground="#F1F5F9" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                </Border>
+                <StackPanel>
+                    <TextBlock Text="Administrator Recovery Center" FontSize="19" FontWeight="Bold" Foreground="#F1F5F9" />
+                    <TextBlock x:Name="TxtHeaderSub" Text="Ctrl+Alt+Shift+F12 • Authenticated station diagnostics and recovery" FontSize="11.5" Foreground="#94A3B8" />
+                </StackPanel>
+            </StackPanel>
+        </DockPanel>
+
+        <!-- Step 1: Fail-Closed Technician / Admin Auth Gate -->
+        <Border x:Name="AuthGatePanel" Grid.Row="1" Background="#151922" BorderBrush="#262F42" BorderThickness="1.5" CornerRadius="14" Padding="32" MaxWidth="460" VerticalAlignment="Center" HorizontalAlignment="Center">
+            <StackPanel>
+                <TextBlock Text="Operator Authentication Required" FontSize="18" FontWeight="Bold" Foreground="#F1F5F9" Margin="0,0,0,6" />
+                <TextBlock Text="Enter the provisioned Maintenance Password (or launch elevated Windows Administrator tools) to unlock recovery controls."
+                           Foreground="#94A3B8" FontSize="12.5" TextWrapping="Wrap" Margin="0,0,0,16" />
+                <TextBlock Text="Maintenance Password" Foreground="#F1F5F9" FontWeight="SemiBold" Margin="0,0,0,6" />
+                <PasswordBox x:Name="TxtAuthPassword" Padding="10,8" Background="#0B0D12" Foreground="#F1F5F9" BorderBrush="#262F42" BorderThickness="1" MaxLength="128" Margin="0,0,0,12" />
+                <TextBlock x:Name="TxtAuthError" Foreground="#E11D48" TextWrapping="Wrap" Margin="0,0,0,12" Visibility="Collapsed" />
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                    <Button Content="Cancel" Click="BtnCloseOnly_Click" Style="{StaticResource SecondaryDarkButtonStyle}" Margin="0,0,8,0" />
+                    <Button x:Name="BtnAuthenticate" Content="Unlock Recovery Controls" Click="BtnAuthenticate_Click" Style="{StaticResource PrimaryCtaButtonStyle}" />
+                </StackPanel>
+            </StackPanel>
+        </Border>
+
+        <!-- Step 2: Authenticated Recovery Console Tabs -->
+        <TabControl x:Name="RecoveryTabs" Grid.Row="1" Visibility="Collapsed" Background="#0B0D12" BorderBrush="#262F42" Foreground="#F1F5F9">
+            <!-- Tab 1: Server & TLS Recovery -->
+            <TabItem Header="Server &amp; TLS">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="14">
+                    <StackPanel>
+                        <Border Background="#151922" BorderBrush="#262F42" BorderThickness="1" CornerRadius="10" Padding="16" Margin="0,0,0,12">
+                            <StackPanel>
+                                <TextBlock Text="Server Address &amp; Connection Recovery" FontSize="15" FontWeight="Bold" Foreground="#F1F5F9" Margin="0,0,0,10" />
+                                <Grid Margin="0,0,0,10">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="2*" />
+                                        <ColumnDefinition Width="12" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0">
+                                        <TextBlock Text="Server IP / Hostname" FontSize="11.5" Foreground="#94A3B8" Margin="0,0,0,4" />
+                                        <TextBox x:Name="TxtServerHost" Padding="8,6" Background="#0B0D12" Foreground="#F1F5F9" BorderBrush="#262F42" />
+                                    </StackPanel>
+                                    <StackPanel Grid.Column="2">
+                                        <TextBlock Text="HTTPS Port" FontSize="11.5" Foreground="#94A3B8" Margin="0,0,0,4" />
+                                        <TextBox x:Name="TxtServerPort" Text="5022" Padding="8,6" Background="#0B0D12" Foreground="#F1F5F9" BorderBrush="#262F42" />
+                                    </StackPanel>
+                                </Grid>
+                                <StackPanel Orientation="Horizontal" Margin="0,4,0,10">
+                                    <Button Content="Test HTTPS Connection" Click="BtnTestConnection_Click" Style="{StaticResource SecondaryDarkButtonStyle}" Margin="0,0,8,0" />
+                                    <Button Content="Save Server Address" Click="BtnSaveEndpoint_Click" Style="{StaticResource PrimaryCtaButtonStyle}" Margin="0,0,8,0" />
+                                    <Button Content="Reconnect Agent Now" Click="BtnReconnectAgent_Click" Style="{StaticResource SecondaryDarkButtonStyle}" />
+                                </StackPanel>
+                                <TextBlock x:Name="TxtServerDiagnostics" Foreground="#94A3B8" TextWrapping="Wrap" FontSize="12" />
+                            </StackPanel>
+                        </Border>
+
+                        <Border Background="#151922" BorderBrush="#262F42" BorderThickness="1" CornerRadius="10" Padding="16">
+                            <StackPanel>
+                                <TextBlock Text="Public Certificate Trust &amp; Service Repair" FontSize="15" FontWeight="Bold" Foreground="#F1F5F9" Margin="0,0,0,6" />
+                                <TextBlock Text="Import ONLY the public .cer trust certificate from the server. Private keys are strictly rejected." Foreground="#94A3B8" FontSize="12" TextWrapping="Wrap" Margin="0,0,0,10" />
+                                <StackPanel Orientation="Horizontal">
+                                    <Button Content="Import Public .cer Trust Cert" Click="BtnImportCert_Click" Style="{StaticResource SecondaryDarkButtonStyle}" Margin="0,0,8,0" />
+                                    <Button Content="Restart Client Agent Service" Click="BtnRestartService_Click" Style="{StaticResource SecondaryDarkButtonStyle}" />
+                                </StackPanel>
+                                <TextBlock x:Name="TxtCertStatus" Foreground="#94A3B8" TextWrapping="Wrap" FontSize="12" Margin="0,8,0,0" />
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+
+            <!-- Tab 2: Game Installation Mode -->
+            <TabItem Header="Game Installation Mode">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="14">
+                    <StackPanel>
+                        <Border Background="#151922" BorderBrush="#262F42" BorderThickness="1" CornerRadius="10" Padding="16" Margin="0,0,0,12">
+                            <StackPanel>
+                                <TextBlock Text="Time-Bounded Game Installation Mode" FontSize="15" FontWeight="Bold" Foreground="#F1F5F9" Margin="0,0,0,6" />
+                                <TextBlock Text="Temporarily enters maintenance protection so administrators can install or patch games and detect executables, then restores full kiosk protection." Foreground="#94A3B8" FontSize="12" TextWrapping="Wrap" Margin="0,0,0,10" />
+                                <StackPanel Orientation="Horizontal">
+                                    <Button Content="Enter Game Install Mode" Click="BtnEnterInstallMode_Click" Style="{StaticResource PrimaryCtaButtonStyle}" Margin="0,0,8,0" />
+                                    <Button Content="Scan Folder for Game .exe" Click="BtnScanGames_Click" Style="{StaticResource SecondaryDarkButtonStyle}" Margin="0,0,8,0" />
+                                    <Button Content="Restore Kiosk Lock" Click="BtnExitInstallMode_Click" Style="{StaticResource SecondaryDarkButtonStyle}" />
+                                </StackPanel>
+                                <TextBlock x:Name="TxtInstallModeStatus" Foreground="#22C55E" FontSize="12" TextWrapping="Wrap" Margin="0,8,0,0" />
+                            </StackPanel>
+                        </Border>
+
+                        <Border Background="#151922" BorderBrush="#262F42" BorderThickness="1" CornerRadius="10" Padding="16">
+                            <StackPanel>
+                                <TextBlock Text="Detected Local Game Executables" FontSize="14" FontWeight="SemiBold" Foreground="#F1F5F9" Margin="0,0,0,8" />
+                                <ListBox x:Name="DetectedGamesList" Height="190" Background="#0B0D12" Foreground="#F1F5F9" BorderBrush="#262F42" />
+                                <Button Content="Copy Selected Executable Metadata (JSON)" Click="BtnCopyGameJson_Click" Style="{StaticResource SecondaryDarkButtonStyle}" HorizontalAlignment="Left" Margin="0,10,0,0" />
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+
+            <!-- Tab 3: Enrollment & Update Recovery -->
+            <TabItem Header="Identity &amp; Updates">
+                <StackPanel Margin="14">
+                    <Border Background="#151922" BorderBrush="#262F42" BorderThickness="1" CornerRadius="10" Padding="16" Margin="0,0,0,12">
+                        <StackPanel>
+                            <TextBlock Text="Station Identity &amp; Authorized Re-Enrollment" FontSize="15" FontWeight="Bold" Foreground="#F1F5F9" Margin="0,0,0,6" />
+                            <TextBlock x:Name="TxtIdentitySummary" Foreground="#94A3B8" TextWrapping="Wrap" FontSize="12.5" Margin="0,0,0,10" />
+                            <StackPanel Orientation="Horizontal">
+                                <Button Content="Backup &amp; Reset Identity for Re-Enrollment" Click="BtnResetEnrollment_Click" Style="{StaticResource PrimaryCtaButtonStyle}" Margin="0,0,8,0" />
+                                <Button Content="Clear Failed Update Staging" Click="BtnClearUpdate_Click" Style="{StaticResource SecondaryDarkButtonStyle}" />
+                            </StackPanel>
+                            <TextBlock x:Name="TxtIdentityActionStatus" Foreground="#F59E0B" FontSize="12" TextWrapping="Wrap" Margin="0,10,0,0" />
+                        </StackPanel>
+                    </Border>
+
+                    <Border Background="#151922" BorderBrush="#262F42" BorderThickness="1" CornerRadius="10" Padding="16">
+                        <StackPanel>
+                            <TextBlock Text="Companion Exit (Elevated Administrator Only)" FontSize="15" FontWeight="Bold" Foreground="#F1F5F9" Margin="0,0,0,6" />
+                            <TextBlock Text="Exits the interactive LockScreen companion cleanly after Windows Administrator confirmation." Foreground="#94A3B8" FontSize="12" Margin="0,0,0,10" />
+                            <Button x:Name="BtnExitCompanion" Content="Exit LockScreen Companion" Click="BtnExitCompanion_Click" Style="{StaticResource SecondaryDarkButtonStyle}" HorizontalAlignment="Left" />
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+            </TabItem>
+
+            <!-- Tab 4: Diagnostics & Bundle Export -->
+            <TabItem Header="Offline &amp; Diagnostics">
+                <StackPanel Margin="14">
+                    <Border Background="#151922" BorderBrush="#262F42" BorderThickness="1" CornerRadius="10" Padding="16">
+                        <StackPanel>
+                            <TextBlock Text="Sanitized Support Diagnostic Export" FontSize="15" FontWeight="Bold" Foreground="#F1F5F9" Margin="0,0,0,6" />
+                            <TextBlock Text="Exports redacted configuration, service status, and recent agent log tails into a ZIP file. Identity credentials, private keys, and tokens are strictly excluded."
+                                       Foreground="#94A3B8" FontSize="12" TextWrapping="Wrap" Margin="0,0,0,12" />
+                            <Button Content="Export Diagnostic Bundle (.zip)" Click="BtnExportDiagnostics_Click" Style="{StaticResource PrimaryCtaButtonStyle}" HorizontalAlignment="Left" />
+                            <TextBlock x:Name="TxtDiagStatus" Foreground="#22C55E" FontSize="12" TextWrapping="Wrap" Margin="0,10,0,0" />
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+            </TabItem>
+        </TabControl>
+
+        <!-- Footer status -->
+        <TextBlock x:Name="TxtFooterStatus" Grid.Row="2" Text="Ready" Foreground="#94A3B8" FontSize="11.5" Margin="0,10,0,0" />
+    </Grid>
+</Window>

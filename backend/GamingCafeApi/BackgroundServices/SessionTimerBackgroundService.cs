@@ -8,6 +8,8 @@ using Microsoft.Extensions.Logging;
 using GamingCafe.Api.Hubs;
 using GamingCafe.Api.Services;
 using GamingCafe.Shared.DTOs;
+using GamingCafe.Api.Data;
+using Microsoft.EntityFrameworkCore;
 
 namespace GamingCafe.Api.BackgroundServices;
 
@@ -50,6 +52,17 @@ public class SessionTimerBackgroundService : BackgroundService
                 // An idle snapshot repairs stale membership even if no active
                 // snapshot was sent between a start and a completion.
                 await hubContext.Clients.Group("AdminDashboard").SendAsync(AgentHub.ActiveSessionsUpdated, activeSessions, stoppingToken);
+
+                // Send an empty snapshot too, so each branch can clear sessions
+                // that ended without ever receiving another branch's data.
+                var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+                var branches = await db.Branches.AsNoTracking().Select(b => b.Id).ToListAsync(stoppingToken);
+                foreach (var branch in branches)
+                {
+                    var scopedSessions = activeSessions.Where(s => s.BranchId == branch).ToList();
+                    await hubContext.Clients.Group(AdminRealtime.BranchGroup(branch))
+                        .SendAsync(AgentHub.ActiveSessionsUpdated, scopedSessions, stoppingToken);
+                }
 
                 foreach (var session in activeSessions)
                 {

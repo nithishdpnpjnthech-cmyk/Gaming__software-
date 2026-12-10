@@ -1,3 +1,4 @@
+using GamingCafe.Api.Authentication;
 using GamingCafe.Api.Data;
 using GamingCafe.Api.Models;
 using Microsoft.EntityFrameworkCore;
@@ -44,5 +45,22 @@ internal static class IntegrationTestUser
         }
 
         await db.Entry(user).ReloadAsync(ct);
+    }
+
+    /// <summary>
+    /// Roles are authoritative from the database, so a token that merely claims a role is not enough:
+    /// make the database agree with the role being exercised, then issue the token.
+    /// </summary>
+    public static async Task<string> TokenAsync(GamingCafeDbContext db, IJwtTokenService jwt, User user, string roleCode)
+    {
+        user = await db.Users.SingleAsync(u => u.Id == user.Id);
+        var current = await db.UserRoles.Where(ur => ur.UserId == user.Id).Include(ur => ur.Role).ToListAsync();
+        if (!(current.Count == 1 && current[0].Role?.Code == roleCode))
+        {
+            db.UserRoles.RemoveRange(current);
+            await db.SaveChangesAsync();
+            await AttachRoleAsync(db, user, roleCode);
+        }
+        return jwt.GenerateUserToken(user, [roleCode], []);
     }
 }

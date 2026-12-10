@@ -15,10 +15,26 @@ public static class CommandTypes
     public const string ResumeSession = "RESUME_SESSION";
     public const string EndSession = "END_SESSION";
     public const string UpdateSessionTimer = "UPDATE_SESSION_TIMER";
+    public const string LaunchGame = "LAUNCH_GAME";
+    public const string PlayerMessage = "PLAYER_MESSAGE";
+    public const string EnterMaintenance = "ENTER_MAINTENANCE";
+    public const string ExitMaintenance = "EXIT_MAINTENANCE";
+    public const string RefreshConfiguration = "REFRESH_CONFIGURATION";
+    public const string CloseApprovedApplication = "CLOSE_APPROVED_APPLICATION";
+    public const string UpdateClient = "UPDATE_CLIENT";
+
+    public const string WakeOnLan = "WAKE_ON_LAN";
+
+    public static string Normalize(string? commandType)
+    {
+        var normalized = (commandType ?? string.Empty).Trim().ToUpperInvariant();
+        return normalized == WakeOnLan ? Wake : normalized;
+    }
 
     public static readonly string[] AllowedCommands = [
         Wake, Shutdown, Restart, Sleep, Hibernate, Lock, Unlock, GetStatus,
-        StartSession, PauseSession, ResumeSession, EndSession, UpdateSessionTimer
+        StartSession, PauseSession, ResumeSession, EndSession, UpdateSessionTimer, LaunchGame,
+        PlayerMessage, EnterMaintenance, ExitMaintenance, RefreshConfiguration, CloseApprovedApplication, UpdateClient
     ];
 }
 

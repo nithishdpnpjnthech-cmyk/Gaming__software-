@@ -56,10 +56,11 @@ export function useStartSessionCheck(deviceId: string) {
     queryKey: ['start-session-check', deviceId],
     enabled: !!deviceId,
     queryFn: async () => {
-      const [device, active, history] = await Promise.all([
+      const [device, active, history, stationsRes] = await Promise.all([
         devices.get(deviceId),
         readActiveSessions(),
         commands.history(deviceId, stateLimit),
+        apiClient.get<Array<{ id: string; deviceId: string | null; isActive: boolean }>>('/stations').catch(() => ({ data: null })),
       ]);
       if (device?.id !== deviceId || typeof device.isOnline !== 'boolean' || typeof device.isMaintenance !== 'boolean' ||
         typeof device.registrationStatus !== 'string' || !Array.isArray(history) || history.some(command =>
@@ -69,9 +70,19 @@ export function useStartSessionCheck(deviceId: string) {
       if (device.registrationStatus !== 'APPROVED' || !device.isOnline || device.isMaintenance) {
         return 'Start requires an approved, online station that is out of maintenance.';
       }
+      if (Array.isArray(stationsRes.data) && stationsRes.data.length > 0 &&
+        !stationsRes.data.some(s => s && s.isActive && s.deviceId === deviceId)) {
+        return 'This approved PC is not assigned to an active station. Assign it to a station in Devices before starting a session.';
+      }
       if (active.some(session => session.deviceId === deviceId)) return 'This station already has an active or paused session.';
-      const pending = history.find(command => isDisruptivePowerCommand(command.commandType) && unresolvedPowerStatuses.has(command.commandStatus));
-      if (pending) return `A ${pending.commandType} command is ${pending.commandStatus}. Wait for the server to report its outcome before starting.`;
+      const pending = history.find(command => isDisruptivePowerCommand(command.commandType) &&
+        (unresolvedPowerStatuses.has(command.commandStatus) ||
+          (command.commandStatus === 'UNKNOWN' && (!command.expiresAt || Date.parse(command.expiresAt) > Date.now()))));
+      if (pending) {
+        return pending.commandStatus === 'UNKNOWN'
+          ? `A recent ${pending.commandType} command has an unconfirmed (UNKNOWN) outcome. Wait for expiry or run Refresh status in Remote Commands if the PC is awake.`
+          : `A ${pending.commandType} command is ${pending.commandStatus}. Wait for the server to report its outcome before starting.`;
+      }
       // A full result can hide older reservations because this endpoint has no cursor or status filter.
       if (history.length >= stateLimit) return 'Command history reached its result limit. Start eligibility could not be verified.';
       return null;

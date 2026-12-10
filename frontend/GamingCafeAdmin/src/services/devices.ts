@@ -5,6 +5,7 @@ import { NotImplementedError, routes } from './routes';
 export interface PendingDevice {
   id: string;
   enrollmentRevision: number;
+  awaitingClientReenrollment?: boolean;
   deviceCode: string;
   displayName: string;
   hostname: string | null;
@@ -16,6 +17,15 @@ export interface PendingDevice {
     interfaceName: string | null;
     ipAddress: string | null;
   }>;
+}
+
+export interface StationAssignment {
+  id: string;
+  branchId: string;
+  code: string;
+  displayName: string;
+  isActive: boolean;
+  deviceId: string | null;
 }
 
 interface DeviceDetail extends Device {
@@ -49,10 +59,25 @@ export const devices = {
   async revoke(id: string) {
     return (await apiClient.post(routes.revokeDevice(id))).data;
   },
+  async authorizeReenrollment(id: string) {
+    return (await apiClient.post<{
+      deviceId: string;
+      deviceCode: string;
+      registrationStatus: string;
+      enrollmentRevision: number;
+      message: string;
+    }>(routes.authorizeReenrollment(id))).data;
+  },
   async rename(id: string, displayName: string) {
     return (await apiClient.patch<{ id: string; displayName: string }>(
       routes.renameDevice(id), JSON.stringify(displayName),
     )).data;
+  },
+  async stations() {
+    return (await apiClient.get<StationAssignment[]>(routes.stations)).data;
+  },
+  async assignStation(stationId: string, deviceId: string | null) {
+    return (await apiClient.put<StationAssignment>(routes.assignStation(stationId), { deviceId })).data;
   },
   async auditLog(
     limitOrParams:
@@ -85,6 +110,5 @@ export const devices = {
   async securityEvents(limit: number) {
     return (await apiClient.get<SecurityEvent[]>(routes.securityEvents, { params: { limit } })).data;
   },
-  async assignStation() { throw new NotImplementedError('assignStation'); },
   async delete() { throw new NotImplementedError('deleteDevice'); },
 };

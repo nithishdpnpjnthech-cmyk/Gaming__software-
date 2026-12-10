@@ -12,6 +12,8 @@ namespace GamingCafe.Api.Authentication;
 
 public interface IJwtTokenService
 {
+    int UserTokenExpiryMinutes { get; }
+    int RefreshTokenExpiryDays { get; }
     string GenerateUserToken(User user, IEnumerable<string> roles, IEnumerable<string> permissions);
     string GenerateDeviceToken(Device device, string thumbprint);
     ClaimsPrincipal? ValidateToken(string token);
@@ -25,6 +27,10 @@ public class JwtTokenService : IJwtTokenService
     private readonly string _audience;
     private readonly int _userExpiryMinutes;
     private readonly int _deviceExpiryMinutes;
+    private readonly int _refreshExpiryDays;
+
+    public int UserTokenExpiryMinutes => _userExpiryMinutes;
+    public int RefreshTokenExpiryDays => _refreshExpiryDays;
 
     public JwtTokenService(IConfiguration config)
     {
@@ -33,8 +39,9 @@ public class JwtTokenService : IJwtTokenService
         _key = Encoding.UTF8.GetBytes(secret);
         _issuer = _config["Jwt:Issuer"] ?? "GamingCafeServer";
         _audience = _config["Jwt:Audience"] ?? "GamingCafeClients";
-        _userExpiryMinutes = int.TryParse(_config["Jwt:UserTokenExpiryMinutes"], out var u) ? u : 480;
+        _userExpiryMinutes = int.TryParse(_config["Jwt:UserTokenExpiryMinutes"], out var u) ? u : 30;
         _deviceExpiryMinutes = int.TryParse(_config["Jwt:DeviceTokenExpiryMinutes"], out var d) ? d : 60;
+        _refreshExpiryDays = int.TryParse(_config["Jwt:RefreshTokenExpiryDays"], out var r) && r > 0 ? r : 7;
     }
 
     public string GenerateUserToken(User user, IEnumerable<string> roles, IEnumerable<string> permissions)
@@ -45,7 +52,9 @@ public class JwtTokenService : IJwtTokenService
             new(JwtRegisteredClaimNames.UniqueName, user.Username),
             new(ClaimTypes.Name, user.Username),
             new("token_type", "user"),
-            new("security_revision", user.SecurityRevision.ToString(CultureInfo.InvariantCulture))
+            new("security_revision", user.SecurityRevision.ToString(CultureInfo.InvariantCulture)),
+            new("token_version", user.TokenVersion.ToString(CultureInfo.InvariantCulture)),
+            new("branch_id", user.BranchId.ToString("D"))
         };
 
         if (!string.IsNullOrEmpty(user.Email))

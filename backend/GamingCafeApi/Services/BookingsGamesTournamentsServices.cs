@@ -8,9 +8,10 @@ namespace GamingCafe.Api.Services;
 
 public sealed class BookingService(GamingCafeDbContext db, IGamingSessionService sessionService)
 {
-    public async Task<List<StationBooking>> ListBookingsAsync(string? status, DateTime? fromUtc, DateTime? toUtc, CancellationToken ct = default)
+    public async Task<List<StationBooking>> ListBookingsAsync(string? status, DateTime? fromUtc, DateTime? toUtc, CancellationToken ct = default, Guid? branchId = null)
     {
         var query = db.StationBookings.AsNoTracking().Include(b => b.Customer).Include(b => b.Device).AsQueryable();
+        if (branchId.HasValue) query = query.Where(b => b.BranchId == branchId.Value);
         if (!string.IsNullOrWhiteSpace(status)) query = query.Where(b => b.Status == status.Trim().ToUpperInvariant());
         if (fromUtc.HasValue) query = query.Where(b => b.EndTimeUtc >= fromUtc.Value);
         if (toUtc.HasValue) query = query.Where(b => b.StartTimeUtc <= toUtc.Value);
@@ -23,10 +24,12 @@ public sealed class BookingService(GamingCafeDbContext db, IGamingSessionService
         var start = startTimeUtc.Kind == DateTimeKind.Utc ? startTimeUtc : startTimeUtc.ToUniversalTime();
         var end = start.AddMinutes(durationMinutes);
 
-        if (!await db.Customers.AnyAsync(c => c.Id == customerId && c.IsActive, ct))
-            throw new KeyNotFoundException("Active customer not found.");
+        var customer = await db.Customers.FirstOrDefaultAsync(c => c.Id == customerId && c.IsActive, ct)
+            ?? throw new KeyNotFoundException("Active customer not found.");
         var device = await db.Devices.FirstOrDefaultAsync(d => d.Id == deviceId && d.RegistrationStatus == "APPROVED", ct)
             ?? throw new KeyNotFoundException("Approved gaming station not found.");
+        if (customer.BranchId != device.BranchId)
+            throw new InvalidOperationException("Customer and gaming station must belong to the same branch.");
         if (device.IsMaintenance)
             throw new InvalidOperationException("Station is in maintenance mode.");
 
@@ -41,6 +44,7 @@ public sealed class BookingService(GamingCafeDbContext db, IGamingSessionService
         var booking = new StationBooking
         {
             Id = Guid.NewGuid(),
+            BranchId = device.BranchId,
             CustomerId = customerId,
             DeviceId = deviceId,
             StartTimeUtc = start,
@@ -120,11 +124,24 @@ public sealed class BookingService(GamingCafeDbContext db, IGamingSessionService
     }
 }
 
+public sealed record GameDeviceLaunch(Guid DeviceId, string? ExecutablePath, string? WorkingDirectory, List<string>? LaunchArguments);
+
 public sealed class GameLibraryService(GamingCafeDbContext db)
 {
-    public async Task<List<Game>> ListGamesAsync(string? search, string? category, bool? availableOnly, CancellationToken ct = default)
+    public async Task<List<Game>> ListGamesAsync(string? search, string? category, bool? availableOnly, CancellationToken ct = default, Guid? branchId = null)
     {
-        var query = db.Games.AsNoTracking().Include(g => g.SupportedDevices).ThenInclude(gd => gd.Device).AsQueryable();
+        IQueryable<Game> query = db.Games.AsNoTracking();
+        if (branchId.HasValue)
+        {
+            var targetBranch = branchId.Value;
+            query = query.Where(g => g.SupportedDevices.Any(gd => gd.Device!.BranchId == targetBranch))
+                .Include(g => g.SupportedDevices.Where(gd => gd.Device!.BranchId == targetBranch))
+                .ThenInclude(gd => gd.Device);
+        }
+        else
+        {
+            query = query.Include(g => g.SupportedDevices).ThenInclude(gd => gd.Device);
+        }
         if (!string.IsNullOrWhiteSpace(search))
         {
             var term = search.Trim().ToLower();
@@ -135,7 +152,8 @@ public sealed class GameLibraryService(GamingCafeDbContext db)
         return await query.OrderBy(g => g.Title).Take(200).ToListAsync(ct);
     }
 
-    public async Task<Game> CreateGameAsync(string title, string category, string? publisher, bool isAvailable, List<Guid> deviceIds, Guid userId, CancellationToken ct = default)
+    public async Task<Game> CreateGameAsync(string title, string category, string? publisher, bool isAvailable, List<Guid> deviceIds, Guid userId,
+        IReadOnlyCollection<GameDeviceLaunch>? deviceLaunches = null, string? artworkDataUri = null, CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(title) || string.IsNullOrWhiteSpace(category))
             throw new ArgumentException("Game title and category are required.");
@@ -147,14 +165,15 @@ public sealed class GameLibraryService(GamingCafeDbContext db)
             Title = title.Trim(),
             Category = category.Trim(),
             Publisher = string.IsNullOrWhiteSpace(publisher) ? null : publisher.Trim(),
+            ArtworkDataUri = NormalizeArtworkDataUri(artworkDataUri),
             IsAvailable = isAvailable,
             CreatedAtUtc = now,
             UpdatedAtUtc = now
         };
-        foreach (var dId in (deviceIds ?? []).Distinct())
+        var assignments = await ResolveApprovedDevicesAsync(deviceIds, ct);
+        foreach (var dId in assignments)
         {
-            if (await db.Devices.AnyAsync(d => d.Id == dId && d.RegistrationStatus == "APPROVED", ct))
-                game.SupportedDevices.Add(new GameDevice { GameId = game.Id, DeviceId = dId });
+            game.SupportedDevices.Add(BuildAssignment(game.Id, dId, deviceLaunches));
         }
         db.Games.Add(game);
         db.AuditLogs.Add(new AuditLog { UserId = userId, Action = "GAME_CREATED", TargetType = "Game", TargetId = game.Id, Details = JsonSerializer.Serialize(new { game.Title, game.Category }), OccurredAt = now });
@@ -162,7 +181,8 @@ public sealed class GameLibraryService(GamingCafeDbContext db)
         return game;
     }
 
-    public async Task<Game> UpdateGameAsync(Guid gameId, string title, string category, string? publisher, bool isAvailable, List<Guid> deviceIds, Guid userId, CancellationToken ct = default)
+    public async Task<Game> UpdateGameAsync(Guid gameId, string title, string category, string? publisher, bool isAvailable, List<Guid> deviceIds, Guid userId,
+        IReadOnlyCollection<GameDeviceLaunch>? deviceLaunches = null, string? artworkDataUri = null, CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(title) || string.IsNullOrWhiteSpace(category))
             throw new ArgumentException("Game title and category are required.");
@@ -172,19 +192,113 @@ public sealed class GameLibraryService(GamingCafeDbContext db)
         game.Title = title.Trim();
         game.Category = category.Trim();
         game.Publisher = string.IsNullOrWhiteSpace(publisher) ? null : publisher.Trim();
+        game.ArtworkDataUri = NormalizeArtworkDataUri(artworkDataUri);
         game.IsAvailable = isAvailable;
         game.UpdatedAtUtc = DateTime.UtcNow;
 
+        var assignments = await ResolveApprovedDevicesAsync(deviceIds, ct);
         db.GameDevices.RemoveRange(game.SupportedDevices);
-        foreach (var dId in (deviceIds ?? []).Distinct())
+        foreach (var dId in assignments)
         {
-            if (await db.Devices.AnyAsync(d => d.Id == dId && d.RegistrationStatus == "APPROVED", ct))
-                db.GameDevices.Add(new GameDevice { GameId = game.Id, DeviceId = dId });
+            db.GameDevices.Add(BuildAssignment(game.Id, dId, deviceLaunches));
         }
 
         db.AuditLogs.Add(new AuditLog { UserId = userId, Action = "GAME_UPDATED", TargetType = "Game", TargetId = game.Id, OccurredAt = game.UpdatedAtUtc });
         await db.SaveChangesAsync(ct);
         return game;
+    }
+
+    private async Task<Guid[]> ResolveApprovedDevicesAsync(IEnumerable<Guid>? deviceIds, CancellationToken ct)
+    {
+        var ids = (deviceIds ?? []).Distinct().ToArray();
+        if (ids.Any(id => id == Guid.Empty)) throw new ArgumentException("Game assignments contain an invalid gaming PC.");
+        if (ids.Length == 0) return [];
+
+        var approvedIds = await db.Devices.AsNoTracking()
+            .Where(device => ids.Contains(device.Id) && device.RegistrationStatus == "APPROVED")
+            .Select(device => device.Id)
+            .ToListAsync(ct);
+        if (approvedIds.Count != ids.Length)
+            throw new ArgumentException("Every selected gaming PC must exist and be approved.");
+        return ids;
+    }
+
+    private static GameDevice BuildAssignment(Guid gameId, Guid deviceId, IReadOnlyCollection<GameDeviceLaunch>? settings)
+    {
+        var launch = settings?.SingleOrDefault(x => x.DeviceId == deviceId);
+        if (launch is null || string.IsNullOrWhiteSpace(launch.ExecutablePath))
+            return new GameDevice { GameId = gameId, DeviceId = deviceId };
+
+        var executable = ValidateWindowsExecutable(launch.ExecutablePath, "Executable path");
+        var workingDirectory = string.IsNullOrWhiteSpace(launch.WorkingDirectory)
+            ? Path.GetDirectoryName(executable)!
+            : ValidateWindowsDirectory(launch.WorkingDirectory, "Working directory");
+        var arguments = launch.LaunchArguments ?? [];
+        if (arguments.Count > 32 || arguments.Any(a => string.IsNullOrWhiteSpace(a) || a.Length > 256) || arguments.Sum(a => a.Length) > 2048)
+            throw new ArgumentException("Approved launch arguments are invalid.");
+
+        return new GameDevice
+        {
+            GameId = gameId,
+            DeviceId = deviceId,
+            ExecutablePath = executable,
+            WorkingDirectory = workingDirectory,
+            LaunchArgumentsJson = JsonSerializer.Serialize(arguments)
+        };
+    }
+
+    private static string? NormalizeArtworkDataUri(string? artworkDataUri)
+    {
+        if (string.IsNullOrWhiteSpace(artworkDataUri)) return null;
+        var value = artworkDataUri.Trim();
+        const string png = "data:image/png;base64,";
+        const string jpeg = "data:image/jpeg;base64,";
+        const string webp = "data:image/webp;base64,";
+        if (!(value.StartsWith(png, StringComparison.OrdinalIgnoreCase) ||
+              value.StartsWith(jpeg, StringComparison.OrdinalIgnoreCase) ||
+              value.StartsWith(webp, StringComparison.OrdinalIgnoreCase)) || value.Length > 1_400_000)
+            throw new ArgumentException("Artwork must be a PNG, JPEG, or WebP image smaller than 1 MB.");
+
+        try
+        {
+            var encoded = value[(value.IndexOf(',') + 1)..];
+            var bytes = Convert.FromBase64String(encoded);
+            if (bytes.Length is < 16 or > 1_000_000 || !HasExpectedArtworkHeader(value, bytes))
+                throw new ArgumentException("Artwork must be a PNG, JPEG, or WebP image smaller than 1 MB.");
+        }
+        catch (FormatException)
+        {
+            throw new ArgumentException("Artwork is not valid base64 image data.");
+        }
+        return value;
+    }
+
+    private static bool HasExpectedArtworkHeader(string dataUri, byte[] bytes)
+    {
+        if (dataUri.StartsWith("data:image/png", StringComparison.OrdinalIgnoreCase))
+            return bytes.AsSpan().StartsWith(new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A });
+        if (dataUri.StartsWith("data:image/jpeg", StringComparison.OrdinalIgnoreCase))
+            return bytes.AsSpan().StartsWith(new byte[] { 0xFF, 0xD8, 0xFF });
+        return bytes.AsSpan().StartsWith("RIFF"u8) && bytes.AsSpan(8).StartsWith("WEBP"u8);
+    }
+
+    private static string ValidateWindowsExecutable(string path, string label)
+    {
+        var normalized = ValidateWindowsPath(path, label);
+        if (!normalized.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException($"{label} must reference an .exe file.");
+        return normalized;
+    }
+
+    private static string ValidateWindowsDirectory(string path, string label) => ValidateWindowsPath(path, label);
+
+    private static string ValidateWindowsPath(string path, string label)
+    {
+        var value = path.Trim();
+        if (value.Length is < 4 or > 1024 || value.StartsWith("\\\\", StringComparison.Ordinal) || value.Contains('\0') ||
+            !char.IsAsciiLetter(value[0]) || value[1] != ':' || value[2] is not ('\\' or '/') || value.AsSpan(2).Contains(':'))
+            throw new ArgumentException($"{label} must be an absolute local Windows path.");
+        return value.Replace('/', '\\');
     }
 }
 
