@@ -160,6 +160,7 @@ builder.Services.AddScoped<ISystemSettingsRepository, SystemSettingsRepository>(
 builder.Services.AddScoped<ISessionRepository, SessionRepository>();
 
 builder.Services.AddSingleton<IJwtTokenService, JwtTokenService>();
+builder.Services.AddSingleton(new DeviceProofPolicy(builder.Configuration));
 builder.Services.AddScoped<IAuthService, AuthService>();
 builder.Services.AddScoped<IDeviceService, DeviceService>();
 builder.Services.AddSingleton<IWakeOnLanSender, UdpWakeOnLanSender>();

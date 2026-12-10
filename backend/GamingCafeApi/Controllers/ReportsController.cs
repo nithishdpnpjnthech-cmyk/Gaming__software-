@@ -374,7 +374,9 @@ public sealed class ReportsController(GamingCafeDbContext db) : ControllerBase
                 n.MethodName,
                 n.Status,
                 n.AttemptCount,
-                n.LastError,
+                LastError = n.LastError == null ? null
+                    : n.LastError == "Invalid notification payload." ? "Invalid notification payload."
+                    : "Notification delivery failed.",
                 n.CreatedAtUtc,
                 n.DeliveredAtUtc
             })

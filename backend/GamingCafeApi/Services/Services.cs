@@ -38,22 +38,25 @@ public class AuthService : IAuthService
     private readonly ILogRepository _logRepo;
     private readonly IJwtTokenService _jwtService;
     private readonly TimeProvider _clock;
+    private readonly DeviceProofPolicy? _deviceProofPolicy;
 
-    // Challenge cache: Key = DeviceId, Value = (Challenge, Expiry)
-    private static readonly ConcurrentDictionary<Guid, (string Challenge, string Thumbprint, DateTime Expiry)> _challenges = new();
+    private readonly record struct PendingDeviceChallenge(string Challenge, string Thumbprint, DateTime Expiry, bool UseRsaPss);
+    private static readonly ConcurrentDictionary<Guid, PendingDeviceChallenge> _challenges = new();
 
     public AuthService(
         IUserRepository userRepo,
         IDeviceRepository deviceRepo,
         ILogRepository logRepo,
         IJwtTokenService jwtService,
-        TimeProvider? clock = null)
+        TimeProvider? clock = null,
+        DeviceProofPolicy? deviceProofPolicy = null)
     {
         _userRepo = userRepo;
         _deviceRepo = deviceRepo;
         _logRepo = logRepo;
         _jwtService = jwtService;
         _clock = clock ?? TimeProvider.System;
+        _deviceProofPolicy = deviceProofPolicy;
     }
 
     public async Task<(string Token, User User, List<string> Roles, List<string> Permissions)?> LoginUserAsync(
@@ -140,12 +143,14 @@ public class AuthService : IAuthService
                 _challenges.TryRemove(pending);
         }
 
-        _challenges[device.Id] = (challengeHex, credential.CertificateThumbprint, expiry);
+        var useRsaPss = _deviceProofPolicy?.RequiresRsaPss(device.Id) == true;
+        _challenges[device.Id] = new PendingDeviceChallenge(challengeHex, credential.CertificateThumbprint, expiry, useRsaPss);
 
         return new DeviceAuthChallengeResponseDto
         {
             Challenge = challengeHex,
-            ExpiresAtUtc = expiry
+            ExpiresAtUtc = expiry,
+            SignatureAlgorithm = useRsaPss ? DeviceAuthChallengeResponseDto.RsaPssSha256 : null
         };
     }
 
@@ -196,6 +201,7 @@ public class AuthService : IAuthService
         // Validate Challenge
         if (!_challenges.TryGetValue(device.Id, out var cached) ||
             cached.Expiry <= _clock.GetUtcNow().UtcDateTime ||
+            cached.UseRsaPss != (_deviceProofPolicy?.RequiresRsaPss(device.Id) == true) ||
             !string.Equals(cached.Thumbprint, credential.CertificateThumbprint, StringComparison.Ordinal) ||
             !string.Equals(cached.Challenge, request.Challenge, StringComparison.Ordinal))
         {
@@ -210,7 +216,7 @@ public class AuthService : IAuthService
         }
 
         // Validate Signature
-        bool signatureValid = VerifyChallengeSignature(request, credential.CertificateThumbprint);
+        bool signatureValid = VerifyChallengeSignature(request, credential.CertificateThumbprint, cached.UseRsaPss);
         if (!signatureValid)
         {
             await _logRepo.AddSecurityEventAsync(new SecurityEvent
@@ -224,7 +230,7 @@ public class AuthService : IAuthService
         }
 
         if (cached.Expiry <= _clock.GetUtcNow().UtcDateTime ||
-            !_challenges.TryRemove(new KeyValuePair<Guid, (string, string, DateTime)>(device.Id, cached)))
+            !_challenges.TryRemove(new KeyValuePair<Guid, PendingDeviceChallenge>(device.Id, cached)))
         {
             await _logRepo.AddSecurityEventAsync(new SecurityEvent
             {
@@ -256,7 +262,7 @@ public class AuthService : IAuthService
         };
     }
 
-    private static bool VerifyChallengeSignature(DeviceAuthRequestDto request, string thumbprint)
+    private static bool VerifyChallengeSignature(DeviceAuthRequestDto request, string thumbprint, bool useRsaPss)
     {
         if (request.CertificateBase64 is not { Length: > 0 and <= 8192 } ||
             request.ChallengeSignature is not { Length: > 0 and <= 2048 } ||
@@ -275,7 +281,7 @@ public class AuthService : IAuthService
             using var key = cert.GetRSAPublicKey();
             return key is { KeySize: >= 2048 } &&
                 key.VerifyData(Encoding.UTF8.GetBytes(request.Challenge), Convert.FromHexString(request.ChallengeSignature),
-                    HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+                    HashAlgorithmName.SHA256, useRsaPss ? RSASignaturePadding.Pss : RSASignaturePadding.Pkcs1);
         }
         catch (Exception ex) when (ex is CryptographicException or FormatException)
         {

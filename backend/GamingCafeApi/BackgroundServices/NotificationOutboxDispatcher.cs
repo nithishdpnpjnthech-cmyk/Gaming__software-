@@ -88,7 +88,8 @@ public sealed class NotificationOutboxDispatcher : BackgroundService
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {
                 item.AttemptCount++;
-                item.LastError = ex.Message.Length > 500 ? ex.Message[..500] : ex.Message;
+                // This field is persisted outside the redacting log sink.
+                item.LastError = ex is JsonException ? "Invalid notification payload." : "Notification delivery failed.";
                 if (item.AttemptCount >= item.MaxAttempts)
                 {
                     item.Status = "FAILED";
