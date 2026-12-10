@@ -136,6 +136,11 @@ export function Food({ data }: { data?: Cafe }) {
     setBusy(true); setMessage(""); setError("");
     try {
       const order = await posApi.createOrder(request);
+      if (order?.id?.toLowerCase() !== request.requestId.toLowerCase() || !order?.orderNumber
+        || !Number.isFinite(order.totalAmount) || order.totalAmount !== request.expectedTotal
+        || (order.paymentStatus !== "PAID" && order.paymentStatus !== "CANCELLED")) {
+        throw new Error("The server did not confirm the POS order.");
+      }
       setCart({});
       storePendingOrder(pendingKey, null);
       setPending(null);
@@ -162,8 +167,12 @@ export function Food({ data }: { data?: Cafe }) {
     if (!reason?.trim()) return;
     setBusy(true); setMessage(""); setError("");
     try {
-      await posApi.cancelOrder(id, reason.trim());
+      const order = await posApi.cancelOrder(id, reason.trim());
       await refresh();
+      if (order?.id !== id || order.paymentStatus !== "CANCELLED") {
+        setError("Order cancellation could not be confirmed. Review refreshed order history before retrying.");
+        return;
+      }
       setMessage("Order cancelled and stock restored.");
     } catch (err) { setError(readApiError(err).message); }
     finally { setBusy(false); }

@@ -134,7 +134,10 @@ describe("Server-backed business modules", () => {
       items: [{ productId: "p1", productName: "Tea", quantity: 1, unitPrice: 13, lineTotal: 13 }],
       totalAmount: 13,
     });
-    vi.mocked(posApi.createOrder).mockRejectedValueOnce(new Error("Connection lost")).mockResolvedValueOnce(order);
+    vi.mocked(posApi.createOrder)
+      .mockRejectedValueOnce(new Error("Connection lost"))
+      .mockResolvedValueOnce({ ...order, orderNumber: "" })
+      .mockImplementationOnce(async ({ requestId }) => ({ ...order, id: requestId }));
     const { unmount } = wrap(<Food />);
 
     const quantity = await screen.findByRole("spinbutton", { name: "Quantity for Tea" });
@@ -153,8 +156,12 @@ describe("Server-backed business modules", () => {
     unmount();
     wrap(<Food />);
     fireEvent.click(await screen.findByRole("button", { name: "Retry POS order" }));
-    await waitFor(() => expect(posApi.createOrder).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText(/server did not confirm the POS order/i)).toBeInTheDocument();
+    expect(screen.queryByText(/POS-123 · PAID/)).toBeNull();
+    fireEvent.click(await screen.findByRole("button", { name: "Retry POS order" }));
+    await waitFor(() => expect(posApi.createOrder).toHaveBeenCalledTimes(3));
     expect(vi.mocked(posApi.createOrder).mock.calls[1][0]).toEqual(vi.mocked(posApi.createOrder).mock.calls[0][0]);
+    expect(vi.mocked(posApi.createOrder).mock.calls[2][0]).toEqual(vi.mocked(posApi.createOrder).mock.calls[0][0]);
     expect(vi.mocked(posApi.createOrder).mock.calls[0][0].expectedTotal).toBe(13);
     expect(await screen.findByText(/POS-123 · PAID/)).toBeInTheDocument();
     expect(await screen.findByText("Out of stock")).toBeInTheDocument();
@@ -194,6 +201,28 @@ describe("Server-backed business modules", () => {
       fireEvent.click(screen.getByRole("button", { name: "Restock" }));
       expect(await screen.findByText("Inventory updated.")).toBeInTheDocument();
       expect(posApi.updateProduct).toHaveBeenCalledExactlyOnceWith("p1", { restockDelta: 3, reason: "Manual restock" });
+    } finally {
+      prompt.mockRestore();
+    }
+  });
+
+  it("requires a cancelled order in the response before reporting restored stock", async () => {
+    const order = {
+      id: "o1", orderNumber: "POS-CANCEL", totalAmount: 12, paymentStatus: "PAID" as const,
+      paymentMethod: "CASH", createdAtUtc: "2026-12-10T12:00:00Z", items: [],
+    };
+    vi.mocked(posApi.categories).mockResolvedValue([]);
+    vi.mocked(posApi.products).mockResolvedValue([]);
+    vi.mocked(posApi.movements).mockResolvedValue([]);
+    vi.mocked(posApi.orders).mockResolvedValue([order]);
+    vi.mocked(posApi.cancelOrder).mockResolvedValueOnce(order);
+    const prompt = vi.spyOn(window, "prompt").mockReturnValue("Customer cancelled");
+    try {
+      wrap(<Food />);
+      fireEvent.click(await screen.findByRole("button", { name: "Cancel" }));
+      expect(await screen.findByText(/Order cancellation could not be confirmed/)).toBeInTheDocument();
+      expect(screen.queryByText("Order cancelled and stock restored.")).toBeNull();
+      expect(posApi.cancelOrder).toHaveBeenCalledExactlyOnceWith("o1", "Customer cancelled");
     } finally {
       prompt.mockRestore();
     }
@@ -359,7 +388,15 @@ describe("Server-backed business modules", () => {
     // Attempting submit while station is unavailable blocks create call and alerts operator
     fireEvent.change(screen.getByLabelText("Customer"), { target: { value: "cust-1" } });
     fireEvent.click(screen.getByRole("button", { name: "Create booking" }));
-    await waitFor(() => expect(bookingsApi.create).not.toHaveBeenCalled());
+    await waitFor(() => expect(screen.getByRole("button", { name: "Create booking" })).toBeEnabled());
+    expect(bookingsApi.create).not.toHaveBeenCalled();
+
+    vi.mocked(bookingsApi.availability).mockResolvedValueOnce({
+      startTimeUtc: startIso, endTimeUtc: endIso, durationMinutes: 60, stations: [],
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create booking" }));
+    expect(await screen.findByText(/Availability could not be confirmed/)).toBeInTheDocument();
+    expect(bookingsApi.create).not.toHaveBeenCalled();
 
     // Edit existing booking when availability check excluding self passes
     vi.mocked(bookingsApi.availability).mockResolvedValue({

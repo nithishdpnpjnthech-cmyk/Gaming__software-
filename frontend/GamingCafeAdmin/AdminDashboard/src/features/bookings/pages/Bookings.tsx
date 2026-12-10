@@ -196,7 +196,11 @@ export function Bookings() {
         ...(editingId ? { excludeBookingId: editingId } : {}),
       });
       const stationCheck = liveCheck?.stations?.find(s => s.deviceId === deviceId);
-      if (stationCheck && !stationCheck.available) {
+      if (!stationCheck || typeof stationCheck.available !== "boolean") {
+        setErrorMessage("Availability could not be confirmed for the selected station. Try again.");
+        return;
+      }
+      if (!stationCheck.available) {
         setConflictSlots(stationCheck.conflicts ?? []);
         setErrorMessage(stationCheck.unavailableReason || "Selected station is unavailable for this slot.");
         return;
