@@ -17,6 +17,8 @@ namespace GamingCafe.IntegrationTests;
 /// </summary>
 public sealed class NotificationInboxConcurrencyTests
 {
+    private const int MaxScenarioAttempts = 5;
+
     [Fact]
     public async Task Sync_WhenARivalLinksAnEarlierRowFirst_StillLinksTheLaterRow()
     {
@@ -27,47 +29,66 @@ public sealed class NotificationInboxConcurrencyTests
 
         await using var seed = new GamingCafeDbContext(options);
         var recipient = await IntegrationTestUser.CreateAsync(seed, "ADMIN");
-        var earlier = NewOutboxRow(DateTime.UtcNow.AddSeconds(-2));
-        var later = NewOutboxRow(DateTime.UtcNow);
-        seed.NotificationOutbox.AddRange(earlier, later);
-        await seed.SaveChangesAsync();
+        var createdOutboxIds = new List<Guid>();
+        var conflictProvoked = false;
 
         try
         {
-            // Just before the sync under test writes, a rival sync commits the notification for the EARLIER row.
-            // The sync's batch now violates the unique index on that row, and used to be thrown away entirely.
-            var rival = new RivalWriter(async () =>
+            // The database is shared with every other test host, and any of them may sync (and so link our rows) between
+            // our seeding and our sync. When that happens the conflict this test is about never occurs, so the scenario is
+            // simply repeated with fresh rows until it does.
+            for (var attempt = 1; attempt <= MaxScenarioAttempts && !conflictProvoked; attempt++)
             {
-                await using var other = new GamingCafeDbContext(options);
-                other.UserNotifications.Add(new UserNotification
-                {
-                    RecipientUserId = recipient.Id,
-                    SourceOutboxId = earlier.Id,
-                    Title = "rival",
-                    Message = "linked first by another request",
-                    NotificationType = earlier.EventType,
-                    CreatedAtUtc = earlier.CreatedAtUtc
-                });
-                await other.SaveChangesAsync();
-            });
-            var syncOptions = new DbContextOptionsBuilder<GamingCafeDbContext>()
-                .UseNpgsql(connection.ConnectionString).AddInterceptors(rival).Options;
-            await using (var syncDb = new GamingCafeDbContext(syncOptions))
-                await new NotificationService(syncDb).SyncPendingOutboxToInboxAsync();
+                var earlier = NewOutboxRow(DateTime.UtcNow.AddSeconds(-2));
+                var later = NewOutboxRow(DateTime.UtcNow);
+                createdOutboxIds.AddRange([earlier.Id, later.Id]);
+                seed.NotificationOutbox.AddRange(earlier, later);
+                await seed.SaveChangesAsync();
 
-            rival.Fired.Should().BeTrue("the test must actually provoke the conflict it is about");
-            var linked = await seed.UserNotifications.AsNoTracking()
-                .Where(n => n.RecipientUserId == recipient.Id)
-                .Select(n => n.SourceOutboxId)
-                .ToListAsync();
-            linked.Should().BeEquivalentTo(new Guid?[] { earlier.Id, later.Id },
-                "a lost race on one outbox row must not drop the notification for another");
+                // Just before the sync under test writes, a rival sync commits the notification for the EARLIER row.
+                // The sync's batch now violates the unique index on that row, and used to be thrown away entirely.
+                var rival = new RivalWriter(async () =>
+                {
+                    await using var other = new GamingCafeDbContext(options);
+                    other.UserNotifications.Add(new UserNotification
+                    {
+                        RecipientUserId = recipient.Id,
+                        SourceOutboxId = earlier.Id,
+                        Title = "rival",
+                        Message = "linked first by another request",
+                        NotificationType = earlier.EventType,
+                        CreatedAtUtc = earlier.CreatedAtUtc
+                    });
+                    try { await other.SaveChangesAsync(); }
+                    catch (DbUpdateException ex) when (ex.InnerException is PostgresException { SqlState: PostgresErrorCodes.UniqueViolation })
+                    {
+                        // A concurrent sync from another test host linked this row first: the same situation, one step earlier.
+                    }
+                });
+                var syncOptions = new DbContextOptionsBuilder<GamingCafeDbContext>()
+                    .UseNpgsql(connection.ConnectionString).AddInterceptors(rival).Options;
+                await using (var syncDb = new GamingCafeDbContext(syncOptions))
+                    await new NotificationService(syncDb).SyncPendingOutboxToInboxAsync();
+
+                // Other tests' outbox rows may be linked in the same sync, so check that OURS are, not that they are the only ones.
+                var linked = await seed.UserNotifications.AsNoTracking()
+                    .Where(n => n.RecipientUserId == recipient.Id)
+                    .Select(n => n.SourceOutboxId)
+                    .ToListAsync();
+                linked.Should().Contain(new Guid?[] { earlier.Id, later.Id },
+                    "a lost race on one outbox row must not drop the notification for another");
+
+                conflictProvoked = rival.Fired;
+            }
+
+            conflictProvoked.Should().BeTrue(
+                $"the scenario must actually reach the sync's write within {MaxScenarioAttempts} attempts, otherwise this test proves nothing");
         }
         finally
         {
             await using var cleanup = new GamingCafeDbContext(options);
             await cleanup.UserNotifications.Where(n => n.RecipientUserId == recipient.Id).ExecuteDeleteAsync();
-            await cleanup.NotificationOutbox.Where(o => o.Id == earlier.Id || o.Id == later.Id).ExecuteDeleteAsync();
+            await cleanup.NotificationOutbox.Where(o => createdOutboxIds.Contains(o.Id)).ExecuteDeleteAsync();
             await cleanup.UserRoles.Where(ur => ur.UserId == recipient.Id).ExecuteDeleteAsync();
             await cleanup.Users.Where(u => u.Id == recipient.Id).ExecuteDeleteAsync();
         }
