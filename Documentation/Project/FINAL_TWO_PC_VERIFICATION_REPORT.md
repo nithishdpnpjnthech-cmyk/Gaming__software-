@@ -20,7 +20,7 @@ This report distinguishes code review and local automated coverage from executio
 ## Required release-gate sequence
 
 1. Install a compatible .NET 10 SDK and PostgreSQL client tooling on a controlled build host. Create a new, isolated PostgreSQL database; do not use or reset a development database.
-2. Build with `Deployment\Scripts\Build-ProductionRelease.ps1 -OutputDirectory Release\GamingCafe-two-pc-20261202-r3`. The directory must not already exist.
+2. Build with `Scripts\Deployment\Scripts\Build-ProductionRelease.ps1 -OutputDirectory Release\GamingCafe-two-pc-20261202-r3`. The directory must not already exist.
 3. Confirm the generated `SHA256SUMS.txt`, migration bundle, Server, Agent, Lock Screen and Setup executables. Confirm the package has neither `02_seeds.sql` nor `appsettings.Development.json`.
 4. Explicitly apply the migration bundle to the isolated database with `SSL Mode=VerifyFull`; verify tables, indexes, outbox and maintenance schema; then start the backend and run health/readiness and PostgreSQL integration checks.
 5. On physical PC 1 and PC 2, follow the installation guide and acceptance checklist. Record certificate SAN/trust validation, HTTPS request, authenticated SignalR negotiation, an actual WSS upgrade, accepted heartbeats, interruption/recovery, revocation and server-restart recovery.

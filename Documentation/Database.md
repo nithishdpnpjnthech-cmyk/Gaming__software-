@@ -87,7 +87,7 @@ erDiagram
 
 ## 3. Performance Indexes & Partitions
 
-The database script in `Database/Scripts/01_schema.sql` establishes covering indexes on high-query paths:
+The database script in `Scripts/Database/Scripts/01_schema.sql` establishes covering indexes on high-query paths:
 - `idx_devices_code` on `devices(device_code)`
 - `idx_devices_status` on `devices(registration_status)`
 - `idx_device_heartbeats_device_time` on `device_heartbeats(device_id, received_at DESC)`

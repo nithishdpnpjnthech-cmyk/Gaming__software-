@@ -9,8 +9,8 @@
 - **Network**: Dedicated gigabit router/switch with static DHCP reservations for Server PC and all Gaming PCs, firewall rules allowing TCP `5022` (HTTPS + SignalR) inbound on Server PC only, and PostgreSQL (`5432`) bound to localhost only.
 
 ## 2. Pre-Deployment Server Setup Checklist
-- [ ] Run `Deployment\Scripts\Configure-LanTls.ps1` on the Server PC to generate/bind the LAN TLS certificate and trust it on Admin + Gaming PCs.
-- [ ] Create `gamingcafe_gcms` database with `Database\Scripts\01_schema.sql`, `Database\Seeds\02_seeds.sql`, and migrations `04`–`08` (verify `gcms_app` role least-privilege grants).
+- [ ] Run `Scripts\Deployment\Scripts\Configure-LanTls.ps1` on the Server PC to generate/bind the LAN TLS certificate and trust it on Admin + Gaming PCs.
+- [ ] Create `gamingcafe_gcms` database with `Scripts\Database\Scripts\01_schema.sql`, `Scripts\Database\Seeds\02_seeds.sql`, and migrations `04`–`08` (verify `gcms_app` role least-privilege grants).
 - [ ] Configure `appsettings.Production.json` with strong JWT secret (>= 32 chars), `ConnectionStrings:DefaultConnection`, `Cors:AllowedOrigins` (Admin PC / Server LAN origin), and `DefaultAdmin` credentials rotated immediately after first login.
 - [ ] Verify `Backup-Database.ps1` runs via Windows Task Scheduler (daily) and test `Restore-Database.ps1` on a scratch DB before go-live.
 - [ ] Start `GamingCafe.Api` and verify `https://<server-lan-ip>:5022/api/health` returns `Healthy` from the Admin PC.

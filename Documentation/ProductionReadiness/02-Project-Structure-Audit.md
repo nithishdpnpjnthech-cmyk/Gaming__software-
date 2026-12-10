@@ -16,7 +16,7 @@ Gaming_cafe/
 ├── GamingCafe.slnx                   # Modern XML solution file (duplicate)
 ├── nuget.config
 ├── README.md
-├── Database/
+├── Scripts/Database/
 │   ├── README.md
 │   ├── Backup/                       # Empty directory
 │   ├── Scripts/
@@ -26,7 +26,7 @@ Gaming_cafe/
 │   │   └── 04_business_session_schema_rollback.sql
 │   └── Seeds/
 │       └── 02_seeds.sql
-├── Deployment/
+├── Scripts/Deployment/
 │   ├── Certificates/                 # Empty
 │   ├── Client/                       # Empty
 │   ├── Documentation/                # Empty
@@ -57,7 +57,7 @@ Gaming_cafe/
 │   └── Server/
 │       ├── BuildHost-net472/         # Stray Roslyn/MSBuild design-time artifact
 │       ├── BuildHost-netcore/        # Stray Roslyn/MSBuild design-time artifact
-│       ├── Database/                 # Synced SQL scripts & seeds
+│       ├── Scripts/Database/                 # Synced SQL scripts & seeds
 │       ├── GamingCafe.Api.exe        # 117.5 MB binary (duplicate #1)
 │       ├── GamingCafe.Server.exe     # 117.4 MB binary (duplicate #2)
 │       ├── GamingCafe.Api.pdb, GamingCafe.Shared.pdb
@@ -90,11 +90,11 @@ Gaming_cafe/
 | **Duplicate & Stale Server Binaries** | `Release/Server/` contains both `GamingCafe.Api.exe` (117.5 MB) and `GamingCafe.Server.exe` (117.4 MB). `Start-Server.ps1` runs `GamingCafe.Server.exe`, while `web.config` points to `GamingCafe.Api.exe`. Both predate Phase 21 edits. | Operators can easily launch an outdated binary or configure firewall rules against the wrong executable. |
 | **Build Artifacts in `Release/Server/`** | `BuildHost-net472/`, `BuildHost-netcore/`, and `.pdb` debug symbols are inside `Release/Server/`. | Bloats deployment footprint and exposes internal symbol metadata. |
 | **Stale Multi-Version Bundles in `Release/AdminDashboard/assets/`** | Contains 3 sets of hashed JS/CSS bundles (`index-CWZPtfMn.css`, `index-CXLWZRgs.css`, `index-Dfda1g3x.css`, etc.). | Indicates incremental copies without cleaning target folder first. |
-| **Build Artifacts Inside `src/`** | `client/GamingCafeClientAgent/publish/` (76.9 MB) is stored under `src/` and embedded via relative path into `GamingCafe.AgentSetup.csproj`. | Pollutes source tree; breaks if `ClientAgent` wasn't pre-published to that folder before building `AgentSetup`. |
-| **Sensitive/Default Secrets in Repo** | `Release/Server/appsettings.json` and `backend/GamingCafeApi/appsettings.json` contain plaintext DB password `postgres` and placeholder JWT `SecretKey`. | Critical security exposure if deployed as-is or pushed to a remote repository. |
+| **Build Artifacts Inside `src/`** | `Client/Agent/publish/` (76.9 MB) is stored under `src/` and embedded via relative path into `GamingCafe.AgentSetup.csproj`. | Pollutes source tree; breaks if `ClientAgent` wasn't pre-published to that folder before building `AgentSetup`. |
+| **Sensitive/Default Secrets in Repo** | `Release/Server/appsettings.json` and `Backend/appsettings.json` contain plaintext DB password `postgres` and placeholder JWT `SecretKey`. | Critical security exposure if deployed as-is or pushed to a remote repository. |
 | **Suppressed Security Warnings** | `Directory.Build.props` sets `<NoWarn>$(NoWarn);NU1901;NU1902;NU1903;NU1904</NoWarn>`. | Silences known NuGet CVE vulnerability advisories during build. |
 | **Production Dependency on InMemory EF** | `GamingCafe.Api.csproj` includes `Microsoft.EntityFrameworkCore.InMemory` and `Program.cs` has a `UseInMemoryDatabase` flag. | Increases production attack/misconfiguration surface if `UseInMemoryDatabase: true` is accidentally set. |
 | **Incorrect Separation of Concerns** | `CustomerOverlayWindow.xaml` (kiosk/customer session overlay) is placed inside `GamingCafe.AgentSetup` (the one-time installer wizard). | Cannot run independently as a lightweight interactive desktop companion without bundling the 216 MB installer. |
-| **Unused / Empty Scaffolding** | `client/GamingCafeClientShared/Class1.cs`, 4× `Tests/*/UnitTest1.cs`, 8 empty folders in `backend/GamingCafeApi/`, and 4 empty folders in `Deployment/`. | Creates false impression of implemented modules (e.g., `HealthChecks/`, `Validators/`, `Migrations/`, `Authorization/`). |
-| **Legacy Conflicting SQL Script** | `Database/Scripts/03_session_schema.sql` coexists alongside `04_business_session_schema.sql`. | Running `03` before `04` causes `session_transactions` table-vs-view collision. |
+| **Unused / Empty Scaffolding** | `Client/Shared/Class1.cs`, 4× `Tests/*/UnitTest1.cs`, 8 empty folders in `Backend/`, and 4 empty folders in `Scripts/Deployment/`. | Creates false impression of implemented modules (e.g., `HealthChecks/`, `Validators/`, `Migrations/`, `Authorization/`). |
+| **Legacy Conflicting SQL Script** | `Scripts/Database/Scripts/03_session_schema.sql` coexists alongside `04_business_session_schema.sql`. | Running `03` before `04` causes `session_transactions` table-vs-view collision. |
 | **Circular Project Dependencies** | **None found.** Dependency graph is acyclic: `Shared` <- (`Api`, `ClientAgent`, `AgentSetup`). | Clean dependency direction. |

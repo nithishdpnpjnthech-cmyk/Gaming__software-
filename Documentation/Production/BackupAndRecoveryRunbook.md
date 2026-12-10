@@ -13,10 +13,10 @@ Recovery objectives are **PENDING APPROVAL** by the project lead:
 
 | Script | Purpose |
 |---|---|
-| `Deployment/Scripts/Backup-Database.ps1` | Takes a custom-format `pg_dump` with a UTC file name. Writes `.sha256` and `.dump.log` files, verifies the archive with `pg_restore --list`, exports roles without passwords (`.globals.sql`) and applies retention. |
-| `Deployment/Scripts/Restore-Database.ps1` | Verifies the mandatory checksum and the archive. By default it creates a **new** database and refuses an existing one. Replacing an existing database needs `-ReplaceExistingDatabase` and a typed confirmation. The restore runs in a single transaction. |
-| `Deployment/Scripts/Grant-ApplicationRole.ps1` | Creates `gcms_app` if missing (login, not superuser) and grants least privilege, including default privileges. It never sets a password. |
-| `Tools/Database/Invoke-IsolatedBackupRestoreDrill.ps1` | Repeatable drill: backup, restore into a new database, a 29-section source/restore reconciliation, constraint probes and application-role readiness. Run it only against an isolated test server. |
+| `Scripts/Deployment/Scripts/Backup-Database.ps1` | Takes a custom-format `pg_dump` with a UTC file name. Writes `.sha256` and `.dump.log` files, verifies the archive with `pg_restore --list`, exports roles without passwords (`.globals.sql`) and applies retention. |
+| `Scripts/Deployment/Scripts/Restore-Database.ps1` | Verifies the mandatory checksum and the archive. By default it creates a **new** database and refuses an existing one. Replacing an existing database needs `-ReplaceExistingDatabase` and a typed confirmation. The restore runs in a single transaction. |
+| `Scripts/Deployment/Scripts/Grant-ApplicationRole.ps1` | Creates `gcms_app` if missing (login, not superuser) and grants least privilege, including default privileges. It never sets a password. |
+| `Scripts/Tools/Database/Invoke-IsolatedBackupRestoreDrill.ps1` | Repeatable drill: backup, restore into a new database, a 29-section source/restore reconciliation, constraint probes and application-role readiness. Run it only against an isolated test server. |
 
 No script accepts a password argument. Supply credentials through a `pgpass.conf` file that belongs to the service account, or through `PGPASSWORD` set by the operator in their own session.
 
@@ -89,7 +89,7 @@ ORDER BY g.start_time_utc;
 Run on an isolated test server only. The target name must contain `restore` or `drill`, and must not exist yet:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File Tools\Database\Invoke-IsolatedBackupRestoreDrill.ps1 -DbPort <port> -DbUser <admin> -SourceDatabase <test_source> -RestoreDatabase <new_restore_db> -OutputDir <evidence_dir> -AppRole gcms_app -ExpectedMigration <latest_migration_id>
+powershell -ExecutionPolicy Bypass -File Scripts\Tools\Database\Invoke-IsolatedBackupRestoreDrill.ps1 -DbPort <port> -DbUser <admin> -SourceDatabase <test_source> -RestoreDatabase <new_restore_db> -OutputDir <evidence_dir> -AppRole gcms_app -ExpectedMigration <latest_migration_id>
 ```
 
 Success means `Drill finished: PASS (0 failed check(s))`. The evidence directory holds `summary.md`, `summary.json`, every log and the backup with its checksum.

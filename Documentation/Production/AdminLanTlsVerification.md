@@ -15,20 +15,20 @@ The Windows Personal store contains `CN=PJN2026017`, thumbprint `55385C595A5E3DB
 Use PowerShell 7.5 or later for certificate provisioning. Inspect under the account intended to run the backend.
 
 ~~~powershell
-pwsh -NoProfile -File .\Deployment\Scripts\Set-LanTlsCertificate.ps1 -Mode Inspect
+pwsh -NoProfile -File .\Scripts\Deployment\Scripts\Set-LanTlsCertificate.ps1 -Mode Inspect
 ~~~
 
 If the certificate is suitable and the backend account can use its private key, export the public certificate from an elevated console. Use the Certificates MMC snap-in for Local Computer, Personal, Manage Private Keys to grant Read only to the chosen backend process account. If a usable certificate is absent, an administrator may add `-CreateDevelopmentCertificate` to authorize a short-lived certificate with a non-exportable key. `-Elevate` requests normal UAC elevation. Omit `-IncludeIpSan` for hostname-based access across networks.
 
 ~~~powershell
-.\Deployment\Scripts\Set-LanTlsCertificate.ps1 -Mode Provision -ServerName PJN2026017 -PublicCertificate .\PJN2026017.cer
+.\Scripts\Deployment\Scripts\Set-LanTlsCertificate.ps1 -Mode Provision -ServerName PJN2026017 -PublicCertificate .\PJN2026017.cer
 ~~~
 
 For a self-signed development certificate, transfer the public CER and independently confirm the SHA-256 fingerprint before granting trust. Run this separately on the Admin PC and each authorized Agent PC where trust is needed. For managed CA certificates, use the approved CA distribution process instead.
 
 ~~~powershell
 $VerifiedFingerprint = Read-Host 'Verified SHA-256 certificate fingerprint'
-.\Deployment\Scripts\Set-LanTlsCertificate.ps1 -Mode Trust -ServerName PJN2026017 `
+.\Scripts\Deployment\Scripts\Set-LanTlsCertificate.ps1 -Mode Trust -ServerName PJN2026017 `
     -PublicCertificate .\PJN2026017.cer -ExpectedSha256 $VerifiedFingerprint -ApproveMachineTrust
 ~~~
 
@@ -36,8 +36,8 @@ After trust and private-key access are verified, start the backend in the foregr
 
 ~~~powershell
 $Thumbprint = Read-Host 'Verified Windows certificate thumbprint'
-.\Deployment\Scripts\Start-DevelopmentLanServer.ps1 -Thumbprint $Thumbprint -ServerName PJN2026017 `
-    -EnvironmentFile .\backend\GamingCafeApi\.env
+.\Scripts\Deployment\Scripts\Start-DevelopmentLanServer.ps1 -Thumbprint $Thumbprint -ServerName PJN2026017 `
+    -EnvironmentFile .\Backend\.env
 Invoke-RestMethod 'https://PJN2026017:5022/api/health'
 ~~~
 
@@ -48,7 +48,7 @@ Run the health command in a second shell. Expect `Healthy` and `databaseConnecte
 When authorized by the firewall owner, apply from an elevated console with the exact executable actually serving HTTPS. A source run using the DLL is hosted by `dotnet.exe`; prefer the published `GamingCafe.Api.exe` for a narrowly scoped program rule. Start with `-WhatIf` to preview the change. Review old rules for the same port with the network owner.
 
 ~~~powershell
-.\Deployment\Firewall\Configure-Firewall.ps1 -Port 5022 -ServerBinaryPath $ServerExe `
+.\Scripts\Deployment\Firewall\Configure-Firewall.ps1 -Port 5022 -ServerBinaryPath $ServerExe `
     -InterfaceAlias 'WiFi' -RemoteAddress '192.168.1.0/24' -ApproveFirewallChange -WhatIf
 ~~~
 
@@ -72,16 +72,16 @@ Use DHCP reservation and LAN DNS where available. Update the DNS record to the c
 
 | Path | Change |
 |---|---|
-| `backend/GamingCafeApi/Hosting/LanTls.cs` | Validate environment, selected store certificate, dates, Server Authentication EKU, SAN, signing access and chain before configuring the pin-selected listener. Production uses online revocation checking. |
-| `backend/GamingCafeApi/GamingCafe.Api.csproj`, `Tests/BackendTests/LanTlsTests.cs` | Add direct certificate validation regression cases using ephemeral keys and no trust-store changes. |
-| `backend/GamingCafeApi/Program.cs` | Check database and JWT configuration, preserve Production HTTPS requirements, configure LAN HTTPS, and report bind failures. |
-| `backend/GamingCafeApi/BackgroundServices/ServerStartup.cs` | Wait for successful host startup before workers access scoped services. |
-| `backend/GamingCafeApi/BackgroundServices/SessionTimerBackgroundService.cs`, `DeviceTimeoutBackgroundService.cs` | Use async scopes and cancellation-aware startup. Timer cadence and session calculations remain unchanged. |
-| `client/GamingCafeAgentSetup/ViewModels/MainViewModel.cs` | Diagnose DNS, TCP, TLS, health and SignalR route failures. Preserve unrelated settings when saving. |
-| `client/GamingCafeClientAgent/Configuration/AgentConfig.cs` | Round trip unrecognized settings when the Agent saves its registration configuration. |
-| `Deployment/Scripts/Set-LanTlsCertificate.ps1` | Inspect and reuse certificates, gate generation and machine trust, validate the supplied fingerprint, and export public material. |
-| `Deployment/Scripts/Start-DevelopmentLanServer.ps1`, `Set-AgentEndpoint.ps1` | Launch the source backend and update a station endpoint without embedding an IP in source. |
-| `Deployment/Scripts/Install-Server.ps1`, `Start-Server.ps1`, `Deployment/Firewall/Configure-Firewall.ps1` | Make local firewall changes explicit and scoped. Report early packaged-server exits. |
+| `Backend/Hosting/LanTls.cs` | Validate environment, selected store certificate, dates, Server Authentication EKU, SAN, signing access and chain before configuring the pin-selected listener. Production uses online revocation checking. |
+| `Backend/GamingCafe.Api.csproj`, `Backend/Tests/BackendTests/LanTlsTests.cs` | Add direct certificate validation regression cases using ephemeral keys and no trust-store changes. |
+| `Backend/Program.cs` | Check database and JWT configuration, preserve Production HTTPS requirements, configure LAN HTTPS, and report bind failures. |
+| `Backend/BackgroundServices/ServerStartup.cs` | Wait for successful host startup before workers access scoped services. |
+| `Backend/BackgroundServices/SessionTimerBackgroundService.cs`, `DeviceTimeoutBackgroundService.cs` | Use async scopes and cancellation-aware startup. Timer cadence and session calculations remain unchanged. |
+| `Client/Setup/ViewModels/MainViewModel.cs` | Diagnose DNS, TCP, TLS, health and SignalR route failures. Preserve unrelated settings when saving. |
+| `Client/Agent/Configuration/AgentConfig.cs` | Round trip unrecognized settings when the Agent saves its registration configuration. |
+| `Scripts/Deployment/Scripts/Set-LanTlsCertificate.ps1` | Inspect and reuse certificates, gate generation and machine trust, validate the supplied fingerprint, and export public material. |
+| `Scripts/Deployment/Scripts/Start-DevelopmentLanServer.ps1`, `Set-AgentEndpoint.ps1` | Launch the source backend and update a station endpoint without embedding an IP in source. |
+| `Scripts/Deployment/Scripts/Install-Server.ps1`, `Start-Server.ps1`, `Scripts/Deployment/Firewall/Configure-Firewall.ps1` | Make local firewall changes explicit and scoped. Report early packaged-server exits. |
 | `Documentation/Production/LANDeploymentGuide.md`, `AdminLanTlsVerification.md` | Deployment and verification instructions. |
 
 For production, use a managed CA and organization-controlled DNS name, private keys with narrowly scoped service-account access, and a documented renewal and revocation process. Keep separate server TLS and Agent identity credentials. Rotate the configured thumbprint after obtaining a new approved server certificate and validate the served chain before rollout. Production database TLS still requires `VerifyFull`. [Microsoft Kestrel endpoint configuration](https://learn.microsoft.com/aspnet/core/fundamentals/servers/kestrel/endpoints?view=aspnetcore-10.0).
@@ -115,8 +115,8 @@ $cer = 'C:\GamingCafe\Certificates\PJN2026017.cer'
 Get-PfxCertificate -FilePath $cer | Select-Object Subject, Issuer, Thumbprint, NotAfter, HasPrivateKey
 Get-FileHash -LiteralPath $cer -Algorithm SHA256
 $approvedHash = Read-Host 'Independently verified SHA-256 fingerprint'
-pwsh -NoProfile -File .\Deployment\Scripts\Set-LanTlsCertificate.ps1 -Mode Trust -ServerName PJN2026017 -PublicCertificate $cer -ExpectedSha256 $approvedHash -ApproveMachineTrust
-pwsh -NoProfile -File .\Deployment\Scripts\Set-LanTlsCertificate.ps1 -Mode Inspect
+pwsh -NoProfile -File .\Scripts\Deployment\Scripts\Set-LanTlsCertificate.ps1 -Mode Trust -ServerName PJN2026017 -PublicCertificate $cer -ExpectedSha256 $approvedHash -ApproveMachineTrust
+pwsh -NoProfile -File .\Scripts\Deployment\Scripts\Set-LanTlsCertificate.ps1 -Mode Inspect
 ~~~
 
 After any authorized minimum key ACL change, repeat **Inspect under the account that will actually run the backend**. Expect both `Trusted` and `PrivateKeyUsable` to be `True`. Confirm the configured database is the approved development database before starting a backend whose hosted workers can process session data. Start on loopback first. Before allowing a LAN bind, resolve the observed broad local rule with the firewall owner.
@@ -124,7 +124,7 @@ After any authorized minimum key ACL change, repeat **Inspect under the account 
 ~~~powershell
 $thumbprint = '55385C595A5E3DB46415BD6299075B2C87619D48'
 $env:Kestrel__Endpoints__Https__Certificate__AllowInvalid = 'false'
-.\Deployment\Scripts\Start-DevelopmentLanServer.ps1 -ServerName PJN2026017 -Thumbprint $thumbprint -ListenAddress 127.0.0.1 -EnvironmentFile .\backend\GamingCafeApi\.env
+.\Scripts\Deployment\Scripts\Start-DevelopmentLanServer.ps1 -ServerName PJN2026017 -Thumbprint $thumbprint -ListenAddress 127.0.0.1 -EnvironmentFile .\Backend\.env
 ~~~
 
 In a second console, record the listener and the actual response.
@@ -142,7 +142,7 @@ For the controlled firewall change, record each existing rule’s internal `Name
 Get-NetFirewallRule -PolicyStore PersistentStore -DisplayName 'GamingCafe Backend Port 5022','GamingCafe Backend TCP 5022','GamingCafe-RC1 Server (TCP 5022)' |
     Select-Object Name, DisplayName, Enabled, Profile, PolicyStoreSourceType
 $serverExe = Read-Host 'Exact published GamingCafe.Api.exe path'
-.\Deployment\Firewall\Configure-Firewall.ps1 -ServerBinaryPath $serverExe -Port 5022 -InterfaceAlias 'WiFi' -RemoteAddress '192.168.1.0/24' -Profile Private -ApproveFirewallChange -WhatIf
+.\Scripts\Deployment\Firewall\Configure-Firewall.ps1 -ServerBinaryPath $serverExe -Port 5022 -InterfaceAlias 'WiFi' -RemoteAddress '192.168.1.0/24' -Profile Private -ApproveFirewallChange -WhatIf
 ~~~
 
 When approved, apply the checked command without `-WhatIf`. Confirm the effective policy, then start the exact executable covered by the approved rule on the intended interface. Test from the allowed guest network and a separate unauthorized test network. Check the dashboard in a browser served over the intended HTTPS origin. Use authorized test accounts for login and role checks. Record browser HTTPS status, authenticated WebSocket upgrade and live device updates. Keep authorization headers, query tokens, cookie values and request bodies out of evidence.
@@ -255,10 +255,10 @@ $thumb = '55385C595A5E3DB46415BD6299075B2C87619D48'
 $public = Get-PfxCertificate -FilePath $cer
 if ((Get-FileHash -LiteralPath $cer -Algorithm SHA256).Hash -ne $sha -or
     $public.Thumbprint -ne $thumb -or $public.HasPrivateKey) { throw 'Certificate differs from the approved public certificate.' }
-.\Deployment\Scripts\Set-LanTlsCertificate.ps1 -Mode Trust -ServerName PJN2026017 -PublicCertificate $cer -ExpectedSha256 $sha -ApproveMachineTrust
+.\Scripts\Deployment\Scripts\Set-LanTlsCertificate.ps1 -Mode Trust -ServerName PJN2026017 -PublicCertificate $cer -ExpectedSha256 $sha -ApproveMachineTrust
 ~~~
 
-In the normal window, run `.\Deployment\Scripts\Set-LanTlsCertificate.ps1 -Mode Inspect` from the repository. If `PrivateKeyUsable` remains false, use **certlm.msc → Personal → Certificates → CN=PJN2026017 → All Tasks → Manage Private Keys** in the administrator session. Select the certificate by the thumbprint above. Record the prior ACL. Add the exact normal account returned by `whoami` with **Read** only. Repeat Inspect from that normal account and return the two result flags. For rollback, remove only the newly added account access and, if this operation added it, remove the exact certificate from `Cert:\LocalMachine\Root`. Leave the Personal-store certificate in place.
+In the normal window, run `.\Scripts\Deployment\Scripts\Set-LanTlsCertificate.ps1 -Mode Inspect` from the repository. If `PrivateKeyUsable` remains false, use **certlm.msc → Personal → Certificates → CN=PJN2026017 → All Tasks → Manage Private Keys** in the administrator session. Select the certificate by the thumbprint above. Record the prior ACL. Add the exact normal account returned by `whoami` with **Read** only. Repeat Inspect from that normal account and return the two result flags. For rollback, remove only the newly added account access and, if this operation added it, remove the exact certificate from `Cert:\LocalMachine\Root`. Leave the Personal-store certificate in place.
 
 ### Scoped firewall backup and rollback
 
@@ -281,7 +281,7 @@ Verify all selected rules are the approved Gaming Café TCP 5022 rules. Use the 
 
 ~~~powershell
 $serverExe = Read-Host 'Exact verified GamingCafe.Api.exe path'
-.\Deployment\Firewall\Configure-Firewall.ps1 -ServerBinaryPath $serverExe -Port 5022 -InterfaceAlias 'WiFi' -RemoteAddress '192.168.1.0/24' -Profile Private -ApproveFirewallChange -WhatIf
+.\Scripts\Deployment\Firewall\Configure-Firewall.ps1 -ServerBinaryPath $serverExe -Port 5022 -InterfaceAlias 'WiFi' -RemoteAddress '192.168.1.0/24' -Profile Private -ApproveFirewallChange -WhatIf
 ~~~
 
 After review, rerun without `-WhatIf` and disable the individually verified local legacy rule IDs with `Disable-NetFirewallRule -PolicyStore PersistentStore -Name <verified-rule-id>`. Recheck effective policy before starting the backend on the LAN. Roll back only these changes using the stored file. If an existing managed rule is present before setup, retain its settings and review that rule separately before modifying it.
@@ -318,7 +318,7 @@ User-reported evidence confirms the elevated Admin console imported the existing
 
 Prepared a custom-format `pg_dump` backup of `gaming_cafe_db` in Git-ignored `.local/db-backups/gaming_cafe_db-pre-06-20261201-211710.dump`. The archive is 82,806 bytes and has SHA-256 `57B0DACF29341DB9361E6307931777E8A8DA25C3566ABFCEC73BA7825A700065`. The PostgreSQL archive manifest identified the target database and contained 174 TOC entries. `pg_restore -f NUL` read the complete archive successfully without connecting to a database. The backup contains database data and should stay local.
 
-Migration `Database/Scripts/06_maintenance_access.sql` has SHA-256 `307F27049ED11CC607518ACC992C5C8613D58367A1EBDB4152D2AB58CC4CEECF`. It is transactional. Its changes add only the nullable column and the audit table with its composite key. **No schema changes were applied.** After explicit target and migration approval, use the selected database, enforce `ON_ERROR_STOP`, verify the column, table and constraint in the catalog, then start against that same database. Avoid supplying the mismatched repository dotenv file when launching from User Secrets. Keep the backup. If migration execution fails before commit, PostgreSQL rolls back the transaction. After a successful commit, a rollback that removes the audit table or column could discard new maintenance records and requires separate review.
+Migration `Scripts/Database/Scripts/06_maintenance_access.sql` has SHA-256 `307F27049ED11CC607518ACC992C5C8613D58367A1EBDB4152D2AB58CC4CEECF`. It is transactional. Its changes add only the nullable column and the audit table with its composite key. **No schema changes were applied.** After explicit target and migration approval, use the selected database, enforce `ON_ERROR_STOP`, verify the column, table and constraint in the catalog, then start against that same database. Avoid supplying the mismatched repository dotenv file when launching from User Secrets. Keep the backup. If migration execution fails before commit, PostgreSQL rolls back the transaction. After a successful commit, a rollback that removes the audit table or column could discard new maintenance records and requires separate review.
 
 ### Live acceptance status after the user’s manual actions
 
@@ -341,10 +341,10 @@ The workspace source and database schemas were left unchanged. The new artifacts
 ### Development database and configuration
 
 - Revalidated the pre-migration backup `.local/db-backups/gaming_cafe_db-pre-06-20261201-211710.dump` against SHA-256 `57B0DACF29341DB9361E6307931777E8A8DA25C3566ABFCEC73BA7825A700065` and reread it to `NUL` using `pg_restore`. Confirmed the SQL file hash before execution.
-- Authenticated to `gaming_cafe_db` at `127.0.0.1:5432` in `public` and verified no other database sessions were connected for the change. Ran `Database/Scripts/06_maintenance_access.sql` through `psql -X -w -d gaming_cafe_db -v ON_ERROR_STOP=1 -f` using the script’s `BEGIN` and `COMMIT`, a bounded lock wait, and a fixed public search path. PostgreSQL returned `BEGIN`, `ALTER TABLE`, `CREATE TABLE`, `COMMIT`.
+- Authenticated to `gaming_cafe_db` at `127.0.0.1:5432` in `public` and verified no other database sessions were connected for the change. Ran `Scripts/Database/Scripts/06_maintenance_access.sql` through `psql -X -w -d gaming_cafe_db -v ON_ERROR_STOP=1 -f` using the script’s `BEGIN` and `COMMIT`, a bounded lock wait, and a fixed public search path. PostgreSQL returned `BEGIN`, `ALTER TABLE`, `CREATE TABLE`, `COMMIT`.
 - Verified the nullable `device_status.maintenance_expires_at_utc timestamptz` column, all five required non-null audit columns, the primary key `(device_id, event_id)`, and its valid unique B-tree index. Pre- and post-migration row counts and content fingerprints matched for all 26 existing public tables, omitting only the new column. The two existing status rows have null expiry. The new audit table has zero rows.
 - Repeated the migration twice on disposable `maintenance_current` on port 55486. Both executions committed and skipped the already present objects. The deployment migration was applied once to the development database.
-- Changed only the database-name value in the Git-ignored local `backend/GamingCafeApi/.env`. Verified all other bytes were preserved. An authenticated query using the corrected dotenv reached `gaming_cafe_db`. Development User Secrets already reference the same database and remained unchanged. `gamingcafe_` was untouched and still lacks the two application tables checked. No production configuration was edited.
+- Changed only the database-name value in the Git-ignored local `Backend/.env`. Verified all other bytes were preserved. An authenticated query using the corrected dotenv reached `gaming_cafe_db`. Development User Secrets already reference the same database and remained unchanged. `gamingcafe_` was untouched and still lacks the two application tables checked. No production configuration was edited.
 - Fixed the Agent endpoint helper’s atomic replacement. PowerShell marshalled the previous `$null` backup argument as an empty path and the replacement threw. Passing `[NullString]::Value` succeeded. A disposable JSON fixture verified endpoint replacement preserved the device ID, maintenance timeout and unrelated settings.
 
 ### Admin and Agent observations
@@ -356,17 +356,17 @@ On the Admin PC, run from the **normal backend account** in PowerShell 7:
 ~~~powershell
 Set-Location 'C:\Users\Personal\Desktop\Gaming__software-'
 whoami
-.\Deployment\Scripts\Set-LanTlsCertificate.ps1 -Mode Inspect
-.\Deployment\Scripts\Start-DevelopmentLanServer.ps1 -ServerName PJN2026017 `
+.\Scripts\Deployment\Scripts\Set-LanTlsCertificate.ps1 -Mode Inspect
+.\Scripts\Deployment\Scripts\Start-DevelopmentLanServer.ps1 -ServerName PJN2026017 `
     -Thumbprint 55385C595A5E3DB46415BD6299075B2C87619D48 `
-    -ListenAddress 127.0.0.1 -EnvironmentFile .\backend\GamingCafeApi\.env
+    -ListenAddress 127.0.0.1 -EnvironmentFile .\Backend\.env
 ~~~
 
 If key access fails, use the recorded Admin private-key ACL procedure for the intended account and run Inspect again. In a second window run the certificate-validated health probe. Inspect worker startup and repeated loop logs separately because a healthy database connection does not prove the workers can query the schema.
 
 ~~~powershell
 curl.exe --noproxy '*' --resolve 'PJN2026017:5022:127.0.0.1' -sS -i --max-time 10 https://PJN2026017:5022/api/health
-Get-ChildItem .\backend\GamingCafeApi\logs\server-*.log |
+Get-ChildItem .\Backend\logs\server-*.log |
     Sort-Object LastWriteTime -Descending | Select-Object -First 1 |
     Select-String -Pattern 'SessionTimerBackgroundService|DeviceTimeoutBackgroundService|42703' |
     Select-Object -Last 20
@@ -596,7 +596,7 @@ Only this report and Git-ignored handoff artifacts were written. No application 
 ### Actual results
 
 - The operator reported that VMware guest `karthik` at `192.168.1.17` reached the Admin TCP and HTTPS endpoint, verified public certificate trust, and installed the Agent. The service is reported `Automatic` and `Stopped`. The guest's service configuration, error code, and logs have not been received yet. VMware still requires authorization for guest commands even though the VM is running.
-- The live Admin endpoint `https://PJN2026017:5022/api/health` returned HTTP 200. `/operations.html` returned HTTP 200 with `text/html` and exactly matched the SHA-256 of the built operations page. The page's two JavaScript assets and CSS returned HTTP 200. The active static web root is `frontend/GamingCafeAdmin/dist`. The anonymous `/api/devices` response was HTTP 401 as expected. Open `https://PJN2026017:5022/operations.html#/login` with an existing authorized Admin account, then use `#/approvals` or `#/devices`. Signed-in access remains an operator check. There is no evidence of a missing frontend asset or backend routing defect.
+- The live Admin endpoint `https://PJN2026017:5022/api/health` returned HTTP 200. `/operations.html` returned HTTP 200 with `text/html` and exactly matched the SHA-256 of the built operations page. The page's two JavaScript assets and CSS returned HTTP 200. The active static web root is `Frontend/dist`. The anonymous `/api/devices` response was HTTP 401 as expected. Open `https://PJN2026017:5022/operations.html#/login` with an existing authorized Admin account, then use `#/approvals` or `#/devices`. Signed-in access remains an operator check. There is no evidence of a missing frontend asset or backend routing defect.
 - An empty registration request to the live endpoint returned HTTP 400 without creating a record. A read-only query of `gaming_cafe_db` found zero device rows with hostname `karthik` and zero heartbeats from `192.168.1.17`. No live guest registration or authenticated SignalR session can be inferred yet.
 
 ### Registration and startup path

@@ -1,0 +1,38 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UseWPF>true</UseWPF>
+    <RuntimeIdentifiers>win-x64</RuntimeIdentifiers>
+    <AssemblyName>GamingCafeAgentSetup-x64</AssemblyName>
+    <PublishSingleFile Condition="'$(RuntimeIdentifier)' != ''">true</PublishSingleFile>
+    <SelfContained Condition="'$(RuntimeIdentifier)' != ''">true</SelfContained>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="..\Agent\Security\DeviceIdentity.cs" Link="Security\DeviceIdentity.cs" />
+    <ProjectReference Include="..\Shared\GamingCafe.Shared.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="$(ClientPayloadZip)"
+                      LogicalName="GamingCafe.ClientPayload.zip"
+                      Condition="'$(ClientPayloadZip)' != '' and Exists('$(ClientPayloadZip)')" />
+    <EmbeddedResource Include="$(ServerPublicCertificatePath)"
+                      LogicalName="GamingCafe.ServerPublicTrust.cer"
+                      Condition="'$(ServerPublicCertificatePath)' != '' and Exists('$(ServerPublicCertificatePath)')" />
+  </ItemGroup>
+
+  <Target Name="RequireWindowsX64ForPublish" BeforeTargets="ComputeFilesToPublish">
+    <Error Condition="'$(RuntimeIdentifier)' != 'win-x64'"
+           Text="Publish the x64 Setup Wizard with -r win-x64." />
+  </Target>
+
+</Project>

@@ -18,7 +18,7 @@ The heartbeat contract now requires the current SignalR connection ID and a posi
 - **Client Agent (`GamingCafe.ClientAgent`)**: Windows Worker Service running in Session 0 (`LocalSystem`) with Named Pipe IPC (`GamingCafe_IPC`) and a Session 0 -> interactive user session launcher.
 - **Lock Screen Companion (`GamingCafe.LockScreen`)**: Separate .NET 10 WPF desktop companion supporting `LOCKED`, `ACTIVE` (top-right HUD), `PAUSED`, and `EXPIRED` states.
 - **Setup Wizard (`GamingCafe.AgentSetup`)**: WPF MVVM single-file installer.
-- **Modern Admin Dashboard (`frontend/GamingCafeAdmin`)**: React 18 + TypeScript + Vite + Tailwind CSS dashboard with real-time station metrics, session management, approval workflows, remote power management, and audit logging.
+- **Modern Admin Dashboard (`Frontend`)**: React 18 + TypeScript + Vite + Tailwind CSS dashboard with real-time station metrics, session management, approval workflows, remote power management, and audit logging.
 
 ---
 
@@ -26,22 +26,23 @@ The heartbeat contract now requires the current SignalR connection ID and a posi
 
 ```text
 Gaming__software-/
-  backend/GamingCafeApi/       ASP.NET Core Web API
-  client/
-    GamingCafeClientAgent/     Windows Service
-    GamingCafeLockScreen/      WPF Lock Screen
-    GamingCafeAgentSetup/      WPF Setup Wizard
-    GamingCafeClientShared/    Shared DTOs and contracts
-  frontend/GamingCafeAdmin/   React admin console
-  Database/                   SQL schema, patches, and seeds
-  Deployment/                 Publishing, installation, and firewall scripts
-  Documentation/              Architecture and operations guides
-  Tests/
-    BackendTests/
-    ClientTests/
-    IntegrationTests/
-    SecurityTests/
-  GamingCafe.slnx
+  Backend/                    ASP.NET Core Web API (project files directly in this folder)
+    Tests/                    BackendTests, IntegrationTests, SecurityTests
+  Frontend/                   React admin console (Vite + TypeScript)
+  Client/
+    Agent/                    Windows Service (GamingCafeClientAgent)
+    LockScreen/               WPF Lock Screen
+    Setup/                    WPF Setup Wizard
+    Shared/                   Shared DTOs and contracts
+    Tests/                    Agent / LockScreen / installer tests
+  Release/                    Release output (empty in git; filled by the build scripts)
+  Documentation/              Architecture and operations guides (old reports in Archive/)
+  Scripts/
+    Database/                 SQL schema, patches, and seeds
+    Deployment/               Publishing, installation, and firewall scripts
+    Tools/                    Developer and operations tools
+    Tests/                    PowerShell script tests
+  GamingCafe.slnx             Solution
 ```
 
 ---
@@ -53,13 +54,13 @@ Use the .NET 10 SDK, PostgreSQL, and Node.js with npm. The full solution include
 ### 1. Database Setup
 ```bash
 psql -U postgres -d postgres -c "CREATE DATABASE gamingcafe_gcms;"
-psql -U postgres -d gamingcafe_gcms -f Database/Scripts/01_schema.sql
-psql -U postgres -d gamingcafe_gcms -f Database/Seeds/02_seeds.sql
-psql -U postgres -d gamingcafe_gcms -f Database/Scripts/04_business_session_schema.sql
-psql -U postgres -d gamingcafe_gcms -f Database/Scripts/05_command_types_patch.sql
-psql -U postgres -d gamingcafe_gcms -f Database/Scripts/06_remove_tax_default.sql
-psql -U postgres -d gamingcafe_gcms -f Database/Scripts/07_invoice_tax_snapshot.sql
-psql -U postgres -d gamingcafe_gcms -f Database/Scripts/08_notification_outbox_and_maintenance.sql
+psql -U postgres -d gamingcafe_gcms -f Scripts/Database/Scripts/01_schema.sql
+psql -U postgres -d gamingcafe_gcms -f Scripts/Database/Seeds/02_seeds.sql
+psql -U postgres -d gamingcafe_gcms -f Scripts/Database/Scripts/04_business_session_schema.sql
+psql -U postgres -d gamingcafe_gcms -f Scripts/Database/Scripts/05_command_types_patch.sql
+psql -U postgres -d gamingcafe_gcms -f Scripts/Database/Scripts/06_remove_tax_default.sql
+psql -U postgres -d gamingcafe_gcms -f Scripts/Database/Scripts/07_invoice_tax_snapshot.sql
+psql -U postgres -d gamingcafe_gcms -f Scripts/Database/Scripts/08_notification_outbox_and_maintenance.sql
 ```
 
 Apply scripts `06` through `08` before running the updated API against an existing database. Run them as the table owner or a database administrator. Scripts `06` and `07` preserve existing invoice data, and earlier invoices have no recorded tax-rate snapshot. Script `08` adds the notification outbox and device maintenance and kiosk state fields. The cash workflow supports explicit confirmation of the full remaining amount only. Refunds and payment failures are not complete.
@@ -75,23 +76,23 @@ The Gaming Floor dashboard at the site root is the single staff entry; all opera
 
 ### 3. Frontend Build
 ```powershell
-cd frontend\GamingCafeAdmin
+cd Frontend
 npm ci
 npm run build
 ```
 
 ### 4. Configuration
-Use `.env.example` as a reference for the backend PostgreSQL and JWT settings. Set those values in the API process environment or use `dotnet user-secrets`. For the dashboard API URL, copy `frontend/GamingCafeAdmin/.env.example` to `frontend/GamingCafeAdmin/.env.local`. See `Deployment/README.md` for server and client deployment scripts.
+Use `.env.example` as a reference for the backend PostgreSQL and JWT settings. Set those values in the API process environment or use `dotnet user-secrets`. For the dashboard API URL, copy `Frontend/.env.example` to `Frontend/.env.local`. See `Scripts/Deployment/README.md` for server and client deployment scripts.
 
-Start the API with `dotnet run --project backend/GamingCafeApi` and the dashboard with `npm run dev` from `frontend/GamingCafeAdmin`. In development the API listens on `http://localhost:5268` (check `http://localhost:5268/api/health`); the Vite dev server on `http://localhost:5173` proxies `/api` and `/hubs` to it.
+Start the API with `dotnet run --project Backend` and the dashboard with `npm run dev` from `Frontend`. In development the API listens on `http://localhost:5268` (check `http://localhost:5268/api/health`); the Vite dev server on `http://localhost:5173` proxies `/api` and `/hubs` to it.
 
 #### Network ports and URLs
 
 | Environment | API / SignalR | Configured in |
 |---|---|---|
-| Development (`dotnet run`, `http` profile) | `http://localhost:5268`, hub `/hubs/agent` | `backend/GamingCafeApi/Properties/launchSettings.json`, Vite proxy (`VITE_DEV_PROXY_TARGET`) |
+| Development (`dotnet run`, `http` profile) | `http://localhost:5268`, hub `/hubs/agent` | `Backend/Properties/launchSettings.json`, Vite proxy (`VITE_DEV_PROXY_TARGET`) |
 | Development with HTTPS (`dotnet run --launch-profile https`) | `https://localhost:7071` | `launchSettings.json` |
-| Production / café LAN | `https://<server LAN IP>:5022` (HTTPS only) | `Install-Server.ps1 -ServerPort`, `Deployment/Templates/appsettings.template.json`, firewall rule from `Configure-Firewall.ps1 -Port 5022` |
+| Production / café LAN | `https://<server LAN IP>:5022` (HTTPS only) | `Install-Server.ps1 -ServerPort`, `Scripts/Deployment/Templates/appsettings.template.json`, firewall rule from `Configure-Firewall.ps1 -Port 5022` |
 | Client Agent | `https://<ServerHost>:<ServerPort>` and `/hubs/agent` | `C:ProgramDataGamingCafeagent_config.json` (written by the setup wizard; default port 5022) |
 
 The Client Agent only connects over HTTPS and validates the server certificate, so it cannot use the development HTTP port 5268. To test an agent against a development API, run the API with the `https` profile on a machine whose certificate the agent PC trusts, and set `ServerPort` to 7071. The agent must run as the `GamingCafeClientAgent` Windows Service (LocalSystem) or from an elevated prompt, because its identity store in `C:ProgramDataGamingCafe` is restricted to SYSTEM and Administrators.
@@ -101,6 +102,6 @@ The Client Agent only connects over HTTPS and validates the server certificate, 
 Run these commands from the repository root. The wizard embeds the published client agent.
 
 ```powershell
-dotnet publish client/GamingCafeClientAgent -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o client/GamingCafeClientAgent/publish
-dotnet publish client/GamingCafeAgentSetup -c Release -r win-x64
+dotnet publish Client/Agent -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o Client/Agent/publish
+dotnet publish Client/Setup -c Release -r win-x64
 ```

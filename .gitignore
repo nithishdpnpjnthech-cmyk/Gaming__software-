@@ -68,8 +68,10 @@ logs/
 *.seed
 *.stackdump
 
-## Database backups and dumps (keep Database/Scripts/ and Database/Seeds/)
-Database/Backup/
+## Database backups and dumps (keep Scripts/Database/Scripts/ and Scripts/Database/Seeds/)
+**/Database/Backup/
+**/gamingcafe_gcms_backup_*.sql
+**/GCMS_PendingMigration_Review.sql
 *.bak
 *.backup
 *.dump
@@ -83,9 +85,10 @@ Database/Backup/
 Thumbs.db
 Desktop.ini
 
-## Generated release and publish outputs (keep source-controlled Deployment/ scripts & Documentation/)
-Release/
-**/Release/
+## Generated release and publish outputs (Release/ stays empty in git: only .gitkeep is tracked)
+/Release/*
+!/Release/.gitkeep
+/*/**/Release/
 *.zip
 *.7z
 *.rar

@@ -1,12 +1,12 @@
 # 01 — Complete Implementation Inventory
 
 **Audit Date**: 2026-11-30  
-**Scope**: Full-stack evidence-based feature trace across Backend (`GamingCafe.Api`), Client Agent (`GamingCafe.ClientAgent`), Kiosk / Setup (`GamingCafe.AgentSetup`), and Admin Frontend (`frontend/GamingCafeAdmin`).
+**Scope**: Full-stack evidence-based feature trace across Backend (`GamingCafe.Api`), Client Agent (`GamingCafe.ClientAgent`), Kiosk / Setup (`GamingCafe.AgentSetup`), and Admin Frontend (`Frontend`).
 **Status Legend**: `IMPLEMENTED` | `PARTIALLY IMPLEMENTED` | `NOT IMPLEMENTED` | `IMPLEMENTED BUT DEFECTIVE` | `NOT VERIFIED` | `BLOCKED BY BUSINESS DECISION`
 
 ---
 
-## 1. Backend (`backend/GamingCafeApi`)
+## 1. Backend (`Backend`)
 
 | Feature | Status | Source File, Class & Method | API Endpoint / Hub | Relevant Test | Evidence & Notes |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -33,7 +33,7 @@
 
 ---
 
-## 2. Client Agent (`client/GamingCafeClientAgent`)
+## 2. Client Agent (`Client/Agent`)
 
 | Feature | Status | Source File, Class & Method | Relevant Test | Evidence & Notes |
 | :--- | :--- | :--- | :--- | :--- |
@@ -52,7 +52,7 @@
 
 ---
 
-## 3. Kiosk & Interactive Overlay (`client/GamingCafeAgentSetup`)
+## 3. Kiosk & Interactive Overlay (`Client/Setup`)
 
 | Feature | Status | Source File, Class & Method | Evidence & Notes |
 | :--- | :--- | :--- | :--- |
@@ -64,7 +64,7 @@
 
 ---
 
-## 4. Admin Frontend (`frontend/GamingCafeAdmin/src`)
+## 4. Admin Frontend (`Frontend/src`)
 
 | Feature / Page | Status | Source File | Backend Endpoint Used | Notes |
 | :--- | :--- | :--- | :--- | :--- |

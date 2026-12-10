@@ -1,5 +1,5 @@
 # Frontend integration audit
-The active deployment input is frontend/GamingCafeAdmin. The solution contains the read-only API, Windows Agent, Lock Screen, Setup and shared projects with four .NET test projects. Database scripts and deployment assets are independent of the attached archive.
+The active deployment input is Frontend. The solution contains the read-only API, Windows Agent, Lock Screen, Setup and shared projects with four .NET test projects. Database scripts and deployment assets are independent of the attached archive.
 The archive supplies AdminDashboard source with an overview, floor, session, billing, bookings, food, members, games, staff, reports, tournaments, notifications, design system, settings and operations views. Its bundled dependencies and built output are generated files.
 Import only the dashboard source and assets. Reuse the existing API and SignalR client. Keep current operational screens accessible during migration.
 
@@ -24,13 +24,13 @@ Import only the dashboard source and assets. Reuse the existing API and SignalR 
 
 ## Layout and cleanup
 
-The Vite package at `frontend/GamingCafeAdmin` builds the AdminDashboard (Gaming Floor shell) as the single staff entry. The operational screens in `src/pages` are mounted inside it; `operations.html` is only a redirect for old links. The shared UI library supplies the original styling and assets. Install frontend dependencies at this package root. The archive also contains independent browser Client and Kiosk demo applications. They are distinct from the existing Windows Agent and Lock Screen and are not included in this admin rollout. No database scripts, API source, Windows source, or test source were changed as part of this integration.
+The Vite package at `Frontend` builds the AdminDashboard (Gaming Floor shell) as the single staff entry. The operational screens in `src/pages` are mounted inside it; `operations.html` is only a redirect for old links. The shared UI library supplies the original styling and assets. Install frontend dependencies at this package root. The archive also contains independent browser Client and Kiosk demo applications. They are distinct from the existing Windows Agent and Lock Screen and are not included in this admin rollout. No database scripts, API source, Windows source, or test source were changed as part of this integration.
 
 The archive's compiled assets, dependency trees and unrelated projects were excluded from the import. Existing screen source remains necessary for operational capabilities still missing in the attached UI. Generated directories in the workspace were retained pending ownership and runtime checks. The npm installation reported three dependency advisories. Review the lockfile and advisories before a public production release.
 
 ## Running and deploying
 
-Use the dedicated database and server commands in Repository-Recovery-Verification.md. Set `VITE_API_BASE_URL` in `frontend/GamingCafeAdmin/.env.local` for the actual API origin. Run `npm ci`, then `npm run dev` or `npm run build` from that directory. Serve the contents of `dist` with history fallback to `index.html` for all routes; `operations.html` is a static redirect file. The existing Publish-GamingCafe.ps1 script collects this build as the Admin component.
+Use the dedicated database and server commands in Repository-Recovery-Verification.md. Set `VITE_API_BASE_URL` in `Frontend/.env.local` for the actual API origin. Run `npm ci`, then `npm run dev` or `npm run build` from that directory. Serve the contents of `dist` with history fallback to `index.html` for all routes; `operations.html` is a static redirect file. The existing Publish-GamingCafe.ps1 script collects this build as the Admin component.
 
 ## Verification
 

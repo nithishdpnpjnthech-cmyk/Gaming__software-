@@ -8,15 +8,15 @@ The existing solution had five application projects, four xUnit projects, and 12
 
 ```text
 Gaming__software-/
-  backend/GamingCafeApi/
+  Backend/
   client/
     GamingCafeClientAgent/
     GamingCafeLockScreen/
     GamingCafeAgentSetup/
     GamingCafeClientShared/
-  frontend/GamingCafeAdmin/
-  Database/{Scripts,Seeds}/
-  Deployment/{Scripts,Templates,Firewall}/
+  Frontend/
+  Scripts/Database/{Scripts,Seeds}/
+  Scripts/Deployment/{Scripts,Templates,Firewall}/
   Documentation/
   Tests/
     BackendTests/
@@ -84,10 +84,10 @@ No SQL source files or existing databases were changed. The schema, seed, busine
 From the repository root, configure a dedicated PostgreSQL database. The following commands apply the schema and development seeds to that database. Use a separately configured test database when running integration tests.
 
 ```powershell
-psql -v ON_ERROR_STOP=1 -d gamingcafe_gcms -f Database/Scripts/01_schema.sql
-psql -v ON_ERROR_STOP=1 -d gamingcafe_gcms -f Database/Seeds/02_seeds.sql
-psql -v ON_ERROR_STOP=1 -d gamingcafe_gcms -f Database/Scripts/04_business_session_schema.sql
-psql -v ON_ERROR_STOP=1 -d gamingcafe_gcms -f Database/Scripts/05_command_types_patch.sql
+psql -v ON_ERROR_STOP=1 -d gamingcafe_gcms -f Scripts/Database/Scripts/01_schema.sql
+psql -v ON_ERROR_STOP=1 -d gamingcafe_gcms -f Scripts/Database/Seeds/02_seeds.sql
+psql -v ON_ERROR_STOP=1 -d gamingcafe_gcms -f Scripts/Database/Scripts/04_business_session_schema.sql
+psql -v ON_ERROR_STOP=1 -d gamingcafe_gcms -f Scripts/Database/Scripts/05_command_types_patch.sql
 ```
 
 Set `ConnectionStrings__DefaultConnection` and `Jwt__SecretKey` in the API and test shells through environment variables or configure development user secrets. The checked-in examples document the keys. ASP.NET Core reads environment variables directly.
@@ -95,13 +95,13 @@ Set `ConnectionStrings__DefaultConnection` and `Jwt__SecretKey` in the API and t
 ```powershell
 dotnet build GamingCafe.slnx -m:1
 dotnet test GamingCafe.slnx --no-build -m:1
-dotnet run --project backend/GamingCafeApi
+dotnet run --project Backend
 ```
 
-In another shell, set the frontend API address in `frontend/GamingCafeAdmin/.env.local`, then run the console.
+In another shell, set the frontend API address in `Frontend/.env.local`, then run the console.
 
 ```powershell
-Set-Location frontend/GamingCafeAdmin
+Set-Location Frontend
 npm ci
 npm run dev
 ```
@@ -109,7 +109,7 @@ npm run dev
 Build an x64 release from the repository root after installing the frontend dependencies.
 
 ```powershell
-.\Deployment\Scripts\Publish-GamingCafe.ps1 -OutputDirectory .local/release
+.\Scripts\Deployment\Scripts\Publish-GamingCafe.ps1 -OutputDirectory .local/release
 ```
 
 The release contains `Server`, `Agent`, `LockScreen`, `Setup`, and `Admin` outputs together with deployment scripts, templates, firewall scripts and database bootstrap SQL. The Setup Wizard embeds the Agent. The separate Client Suite installation script deploys the Agent and Lock Screen together. Elevated installer execution, HTTPS configuration and service behavior need validation on the target Windows machines.
