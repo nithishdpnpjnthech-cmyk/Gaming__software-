@@ -179,7 +179,11 @@ public sealed class AdminSessionSnapshotTests
 
             var expiring = await StartAsync(devices[0]);
             using var timerHost = new WebApplicationFactory<Program>().WithWebHostBuilder(host =>
-                host.UseSetting("ConnectionStrings:DefaultConnection", isolated.ConnectionString));
+            {
+                host.UseSetting("ConnectionStrings:DefaultConnection", isolated.ConnectionString);
+                // This test exercises the real periodic timer, which the test assembly disables by default.
+                host.UseSetting("BackgroundServices:SessionTimer:Enabled", "true");
+            });
             await using var timerConnection = Connect(jwt.GenerateUserToken(admin, ["ADMIN"], []), timerHost);
             var periodic = Channel.CreateUnbounded<List<GamingSessionDto>>();
             using var timerListener = timerConnection.On<List<GamingSessionDto>>("ActiveSessionsUpdated",

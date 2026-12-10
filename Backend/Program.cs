@@ -200,7 +200,10 @@ builder.Services.AddSingleton<LanCertificateService>();
 builder.Services.AddScoped<DatabaseSchemaCompatibility>();
 builder.Services.AddHostedService<DatabaseSchemaStartupGuard>();
 builder.Services.AddHostedService<DeviceTimeoutBackgroundService>();
-builder.Services.AddHostedService<GamingCafe.Api.BackgroundServices.SessionTimerBackgroundService>();
+// On by default. Hosts that share one database (integration tests) switch it off so one host's timer
+// cannot complete sessions another host is in the middle of exercising.
+if (builder.Configuration.GetValue("BackgroundServices:SessionTimer:Enabled", true))
+    builder.Services.AddHostedService<GamingCafe.Api.BackgroundServices.SessionTimerBackgroundService>();
 builder.Services.AddHostedService<CommandLifecycleBackgroundService>();
 builder.Services.AddSingleton<SessionCompletionLockDispatcher>();
 builder.Services.AddHostedService<NotificationOutboxDispatcher>();
