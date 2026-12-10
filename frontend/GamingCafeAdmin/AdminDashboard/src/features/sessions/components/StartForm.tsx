@@ -51,7 +51,7 @@ export function StartForm({
   const selectedPackage = packageList.find(p => p.id === packageId);
   const effectiveMinutes = pricingType === "PACKAGE" && selectedPackage ? selectedPackage.durationMinutes : minutes;
   const quote = useQuery({
-    queryKey: ["session-quote", pricingType, packageId, rateId, effectiveMinutes],
+    queryKey: ["session-quote", selected?.id, pricingType, packageId, rateId, effectiveMinutes],
     enabled: Number.isInteger(effectiveMinutes) && effectiveMinutes >= 1 && effectiveMinutes <= 720 && (pricingType !== "PACKAGE" || !!packageId),
     retry: false,
     refetchOnWindowFocus: false,
@@ -59,6 +59,7 @@ export function StartForm({
       params: {
         pricingType,
         durationMinutes: effectiveMinutes,
+        deviceId: selected?.id,
         packageId: packageId || undefined,
         rateId: pricingType === "HOURLY" && rateId ? rateId : undefined,
       },
@@ -101,6 +102,18 @@ export function StartForm({
         const member = data.members.find(m => m.id === String(v.member));
         try {
           await startCheck.verify();
+          const selectedQuote = member
+            ? (await apiClient.get<PriceQuote>("/sessions/calculate-price", { params: {
+              pricingType, durationMinutes: effectiveMinutes, deviceId: selected.id, customerId: member.id,
+              packageId: packageId || undefined,
+              rateId: pricingType === "HOURLY" && rateId ? rateId : undefined,
+            } })).data
+            : quote.data;
+          if (selectedQuote.totalAmount !== quote.data.totalAmount) {
+            await quote.refetch();
+            setCheckError("The quoted total changed. Review the updated quote before starting.");
+            return;
+          }
           await act("/sessions/start", {
             deviceId: selected.id,
             customerId: member?.id,
@@ -109,7 +122,8 @@ export function StartForm({
             pricingType,
             rateId: pricingType === "HOURLY" && rateId ? rateId : null,
             packageId: pricingType === "PACKAGE" ? packageId : null,
-            quoteReference: quote.data.quoteReference ?? null,
+            quoteId: selectedQuote.quoteId ?? null,
+            quoteReference: selectedQuote.quoteReference ?? null,
             paymentMethod: String(v.payment),
           }, close);
         } catch (error) {

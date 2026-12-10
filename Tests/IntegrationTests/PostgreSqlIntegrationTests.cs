@@ -58,7 +58,7 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
         var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
         var jwt = scope.ServiceProvider.GetRequiredService<IJwtTokenService>();
         var deviceId = Guid.NewGuid(); var firstId = Guid.NewGuid(); var secondId = Guid.NewGuid(); var thirdId = Guid.NewGuid();
-        var adminId = Guid.Parse("00000000-0000-0000-0000-000000000100");
+        var adminId = (await IntegrationTestUser.CreateAsync(db, ct)).Id;
         var localId = Guid.NewGuid(); var thumb = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
         var device = new Device { Id = deviceId, DeviceCode = $"ORDER-{deviceId:N}"[..15], DisplayName = "Ordering test", RegistrationStatus = "APPROVED",
             Credentials = [new DeviceCredential { CertificateThumbprint = thumb, CredentialStatus = "ACTIVE" }] };
@@ -561,7 +561,7 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
 
         try
         {
-            var adminUser = new User { Id = Guid.NewGuid(), Username = "maintenance-test" };
+            var adminUser = await IntegrationTestUser.CreateAsync(db, "ADMIN", timeout.Token);
             await using var admin = Connect(jwt.GenerateUserToken(adminUser, ["ADMIN"], []));
             await using var agent = Connect(jwt.GenerateDeviceToken(device, thumbprint));
             await admin.StartAsync(timeout.Token);
@@ -647,7 +647,7 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
         using var seed = _factory.Services.CreateScope();
         var db = seed.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
         var deviceId = Guid.NewGuid();
-        var adminId = Guid.Parse("00000000-0000-0000-0000-000000000100");
+        var adminId = (await IntegrationTestUser.CreateAsync(db)).Id;
         db.Devices.Add(new Device { Id = deviceId, DeviceCode = $"RACE-{deviceId:N}"[..15],
             DisplayName = "Lifecycle race", RegistrationStatus = "APPROVED" });
         await db.SaveChangesAsync();
@@ -986,13 +986,14 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
     {
         using var client = _factory.CreateClient();
         using var scope = _factory.Services.CreateScope();
-        var jwt = scope.ServiceProvider.GetRequiredService<IJwtTokenService>();
         var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
-        var admin = await IntegrationTestUser.CreateAsync(db);
+        var jwt = scope.ServiceProvider.GetRequiredService<IJwtTokenService>();
+        var admin = await IntegrationTestUser.CreateAsync(db, "SUPER_ADMIN");
+        var staff = await IntegrationTestUser.CreateAsync(db, "STAFF");
         var request = new SaveCustomerRequest($"Customer {Guid.NewGuid():N}", "+91 9876543210", "customer@example.test");
 
         (await client.GetAsync("/api/customers")).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
-        client.DefaultRequestHeaders.Authorization = new("Bearer", jwt.GenerateUserToken(admin, ["STAFF"], []));
+        client.DefaultRequestHeaders.Authorization = new("Bearer", jwt.GenerateUserToken(staff, ["STAFF"], []));
         (await client.PostAsJsonAsync("/api/customers", request)).StatusCode.Should().Be(HttpStatusCode.Forbidden);
 
         client.DefaultRequestHeaders.Authorization = new("Bearer", jwt.GenerateUserToken(admin, ["SUPER_ADMIN"], []));
@@ -1002,7 +1003,7 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
 
         var updated = await client.PutAsJsonAsync($"/api/customers/{customer.Id}", request with { IsActive = false });
         updated.StatusCode.Should().Be(HttpStatusCode.OK);
-        client.DefaultRequestHeaders.Authorization = new("Bearer", jwt.GenerateUserToken(admin, ["STAFF"], []));
+        client.DefaultRequestHeaders.Authorization = new("Bearer", jwt.GenerateUserToken(staff, ["STAFF"], []));
         var matches = await client.GetFromJsonAsync<List<CustomerDto>>($"/api/customers?search={Uri.EscapeDataString(customer.CustomerCode)}");
         matches.Should().ContainSingle(c => c.Id == customer.Id && !c.IsActive);
         var sessions = await client.GetFromJsonAsync<List<CustomerSessionDto>>($"/api/customers/{customer.Id}/sessions");
@@ -1200,7 +1201,7 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
         var previousTax = await settings.GetSettingValueAsync("billing.tax_percent");
         await settings.SetSettingValueAsync("billing.tax_percent", "18");
         await settings.SetSettingValueAsync("billing.tax_method", "\"INCLUSIVE\"");
-        var adminId = Guid.Parse("00000000-0000-0000-0000-000000000100");
+        var adminId = (await IntegrationTestUser.CreateAsync(db, ct)).Id;
         var deviceId = Guid.NewGuid();
         var localId = Guid.NewGuid();
         var thumb = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
@@ -1318,7 +1319,7 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
         var previousTax2 = await settings.GetSettingValueAsync("billing.tax_percent");
         await settings.SetSettingValueAsync("billing.tax_percent", "18");
         await settings.SetSettingValueAsync("billing.tax_method", "\"INCLUSIVE\"");
-        var adminId = Guid.Parse("00000000-0000-0000-0000-000000000100");
+        var adminId = (await IntegrationTestUser.CreateAsync(db, ct)).Id;
         var deviceId = Guid.NewGuid();
         var thumb = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
 

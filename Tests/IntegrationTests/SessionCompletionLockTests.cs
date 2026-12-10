@@ -71,6 +71,7 @@ public sealed class SessionCompletionLockTests : IAsyncLifetime
         _device = new Device { DeviceCode = $"LK-{Guid.NewGuid():N}"[..18], DisplayName = "Lock retry PC", RegistrationStatus = "APPROVED" };
         db.AddRange(_admin, _device);
         await db.SaveChangesAsync();
+        await IntegrationTestUser.AttachRoleAsync(db, _admin, "ADMIN");
         await scope.ServiceProvider.GetRequiredService<ISystemSettingsRepository>().SetSettingValueAsync("billing.tax_percent", "18");
         await scope.ServiceProvider.GetRequiredService<ISystemSettingsRepository>().SetSettingValueAsync("billing.tax_method", "\"INCLUSIVE\"");
     }
@@ -591,7 +592,8 @@ public sealed class SessionCompletionLockTests : IAsyncLifetime
         using var anonymous = _factory.CreateClient();
         using var staff = _factory.CreateClient();
         var jwt = _factory.Services.GetRequiredService<IJwtTokenService>();
-        staff.DefaultRequestHeaders.Authorization = new("Bearer", jwt.GenerateUserToken(_admin, ["STAFF"], []));
+        var staffUser = await IntegrationTestUser.CreateAsync(db, "STAFF");
+        staff.DefaultRequestHeaders.Authorization = new("Bearer", jwt.GenerateUserToken(staffUser, ["STAFF"], []));
         var body = new { amount = invoice.TotalAmount, idempotencyKey = Guid.NewGuid().ToString() };
         using var noPayment = await anonymous.PostAsJsonAsync($"/api/billing/invoices/{invoice.Id}/cash-confirmations", body);
         using var noRefund = await staff.PostAsJsonAsync($"/api/billing/invoices/{invoice.Id}/cash-refunds", body);

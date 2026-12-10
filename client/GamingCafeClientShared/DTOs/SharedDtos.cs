@@ -184,6 +184,8 @@ public class CreateQuoteRequestDto
     public int DurationMinutes { get; set; }
     public Guid? RateId { get; set; }
     public Guid? PackageId { get; set; }
+    public Guid? RateId { get; set; }
+    public Guid? DeviceId { get; set; }
     public decimal DiscountAmount { get; set; }
     public Guid? CustomerId { get; set; }
 }
@@ -271,7 +273,6 @@ public class SessionRateDto
 {
     public Guid Id { get; set; }
     public string Name { get; set; } = string.Empty;
-    public string? Description { get; set; }
     public decimal HourlyRate { get; set; }
     public decimal? WeekendRate { get; set; }
     public decimal? PeakRate { get; set; }
@@ -307,6 +308,9 @@ public class PriceCalculationResultDto
     public string? CustomerType { get; set; }
     public DateTime CalculatedAtUtc { get; set; }
     public Guid? QuoteId { get; set; }
+    public string? QuoteReference { get; set; }
+    public DateTime QuotedAtUtc => CalculatedAtUtc;
+    public string TaxPolicy => FormattableString.Invariant($"Tax {TaxMethod.ToLowerInvariant()} ({GstPercentage:0.##}%)");
     public DateTime? QuoteExpiresAtUtc { get; set; }
 }
 

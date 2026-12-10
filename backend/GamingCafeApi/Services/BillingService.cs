@@ -13,7 +13,7 @@ public sealed class BillingService(GamingCafeDbContext db)
     public static decimal CollectedTotal(SessionInvoice invoice) =>
         invoice.Payments.Where(p => p.PaymentStatus is "PAID" or "REFUNDED" && !IsLegacyDiscount(p)).Sum(p => p.Amount);
 
-    public async Task<(List<SessionInvoice> Items, int TotalCount)> ListInvoicesPagedAsync(
+    public async Task<List<SessionInvoice>> ListInvoicesAsync(
         int offset,
         int limit,
         CancellationToken ct,
@@ -199,11 +199,16 @@ public sealed class BillingService(GamingCafeDbContext db)
 
     private async Task<SessionPayment> RecordCashAsync(Guid invoiceId, decimal amount, string key, Guid staffId, bool allowPartial, string? reference, CancellationToken ct)
     {
-        await using var tx = db.Database.IsNpgsql() && db.Database.CurrentTransaction == null
-            ? await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, ct)
-            : null;
         var cleanRef = string.IsNullOrWhiteSpace(reference) ? null : reference.Trim();
         var boundedRef = cleanRef != null && cleanRef.Length > 100 ? cleanRef[..100] : cleanRef;
+
+        await using var tx = db.Database.IsNpgsql()
+            && db.Database.CurrentTransaction == null
+            && System.Transactions.TransactionsDatabaseFacadeExtensions.GetEnlistedTransaction(db.Database) == null
+            && System.Transactions.Transaction.Current == null
+            ? await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, ct)
+            : null;
+
         var invoice = await db.SessionInvoices.Include(x => x.Payments).Include(x => x.Session)
             .FirstOrDefaultAsync(x => x.Id == invoiceId, ct) ?? throw new KeyNotFoundException("Invoice not found.");
         if (invoice.InvoiceStatus is not ("ISSUED" or "PARTIALLY_PAID") || invoice.Session == null || invoice.Session.SessionStatus == "CANCELLED")
@@ -366,9 +371,13 @@ public sealed class BillingService(GamingCafeDbContext db)
 
     private async Task<SessionPayment> RecordCashRefundAsync(Guid invoiceId, decimal amount, string key, Guid adminId, string? reason, string? reference, CancellationToken ct)
     {
-        await using var tx = db.Database.IsNpgsql() && db.Database.CurrentTransaction == null
+        await using var tx = db.Database.IsNpgsql()
+            && db.Database.CurrentTransaction == null
+            && System.Transactions.TransactionsDatabaseFacadeExtensions.GetEnlistedTransaction(db.Database) == null
+            && System.Transactions.Transaction.Current == null
             ? await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, ct)
             : null;
+
         var invoice = await db.SessionInvoices.Include(x => x.Payments).Include(x => x.Session)
             .FirstOrDefaultAsync(x => x.Id == invoiceId, ct) ?? throw new KeyNotFoundException("Invoice not found.");
         if (invoice.InvoiceStatus is not ("PAID" or "PARTIALLY_PAID") || invoice.Session == null)

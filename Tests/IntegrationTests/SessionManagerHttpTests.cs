@@ -25,7 +25,7 @@ public sealed class SessionManagerHttpTests(WebApplicationFactory<Program> facto
         using var client = factory.CreateClient();
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
-        var user = await IntegrationTestUser.CreateAsync(db);
+        var user = await IntegrationTestUser.CreateAsync(db, role);
         var device = new Device
         {
             DeviceCode = $"A02-{Guid.NewGuid():N}",
@@ -50,7 +50,7 @@ public sealed class SessionManagerHttpTests(WebApplicationFactory<Program> facto
         {
             using var forbidden = await client.PostAsJsonAsync(sessions + "/start", request);
             Assert.Equal(HttpStatusCode.Forbidden, forbidden.StatusCode);
-            var manager = await IntegrationTestUser.CreateAsync(db);
+            var manager = await IntegrationTestUser.CreateAsync(db, "ADMIN");
             client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer",
                 tokens.GenerateUserToken(manager, ["ADMIN"], []));
         }
@@ -125,8 +125,8 @@ public sealed class SessionManagerHttpTests(WebApplicationFactory<Program> facto
         using var staffClient = factory.CreateClient();
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
-        var admin = await IntegrationTestUser.CreateAsync(db);
-        var staff = await IntegrationTestUser.CreateAsync(db);
+        var admin = await IntegrationTestUser.CreateAsync(db, "ADMIN");
+        var staff = await IntegrationTestUser.CreateAsync(db, "STAFF");
         var device = new Device
         {
             DeviceCode = $"A02-EDGE-{Guid.NewGuid():N}"[..20],
@@ -233,10 +233,10 @@ public sealed class SessionManagerHttpTests(WebApplicationFactory<Program> facto
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
         var admin = await IntegrationTestUser.CreateAsync(db);
-        var settingsRepo = new SystemSettingsRepository(db);
-        await settingsRepo.SetSettingValueAsync("billing.tax_percent", "18");
-        await settingsRepo.SetSettingValueAsync("billing.tax_method", "\"INCLUSIVE\"");
-        await settingsRepo.SetSettingValueAsync("billing.quote_validity_minutes", "15");
+        var settings = new SystemSettingsRepository(db);
+        await settings.SetSettingValueAsync("billing.tax_percent", "18");
+        await settings.SetSettingValueAsync("billing.tax_method", "\"INCLUSIVE\"");
+        await settings.SetSettingValueAsync("billing.zero_tax_approved", "false");
 
         var customer = new Customer
         {
@@ -276,20 +276,11 @@ public sealed class SessionManagerHttpTests(WebApplicationFactory<Program> facto
         var rates = await client.GetFromJsonAsync<SessionRateDto[]>("/api/sessions/rates");
         Assert.Contains(rates!, r => r.Id == vipRate.Id && r.HourlyRate == 200m);
 
-        var preview = await client.GetFromJsonAsync<PriceCalculationResultDto>(
-            $"/api/sessions/calculate-price?pricingType=HOURLY&durationMinutes=60&rateId={vipRate.Id}&discount=20");
-        Assert.NotNull(preview);
-        Assert.Equal(180m, preview!.TotalAmount);
-
-        using var quoteRes = await client.PostAsJsonAsync("/api/sessions/quotes", new CreateQuoteRequestDto
-        {
-            CustomerId = customer.Id,
-            PricingType = "HOURLY",
-            DurationMinutes = 60,
-            DiscountAmount = 20m
-        });
-        quoteRes.EnsureSuccessStatusCode();
-        var quote = await quoteRes.Content.ReadFromJsonAsync<PriceCalculationResultDto>();
+        await settings.SetSettingValueAsync("billing.quote_validity_minutes", "5");
+        using var quoteResponse = await client.GetAsync(
+            $"/api/sessions/calculate-price?pricingType=HOURLY&durationMinutes=60&rateId={vipRate.Id}&discount=20&deviceId={device.Id}&customerId={customer.Id}");
+        Assert.True(quoteResponse.IsSuccessStatusCode, await quoteResponse.Content.ReadAsStringAsync());
+        var quote = await quoteResponse.Content.ReadFromJsonAsync<PriceCalculationResultDto>();
         Assert.NotNull(quote);
         Assert.NotNull(quote!.QuoteId);
         Assert.True(quote.QuoteExpiresAtUtc > quote.CalculatedAtUtc);
@@ -333,7 +324,8 @@ public sealed class SessionManagerHttpTests(WebApplicationFactory<Program> facto
             RateId = vipRate.Id,
             DurationMinutes = 60,
             DiscountAmount = 20m,
-            QuoteId = quote.QuoteId
+            QuoteId = quote.QuoteId,
+            QuoteReference = quote.QuoteReference
         });
         startRes.EnsureSuccessStatusCode();
         var started = Assert.IsType<GamingSessionDto>(await startRes.Content.ReadFromJsonAsync<GamingSessionDto>());
@@ -399,7 +391,7 @@ public sealed class SessionManagerHttpTests(WebApplicationFactory<Program> facto
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
         var admin = await IntegrationTestUser.CreateAsync(db);
-        var staff = await IntegrationTestUser.CreateAsync(db);
+        var staff = await IntegrationTestUser.CreateAsync(db, "STAFF");
         await new SystemSettingsRepository(db).SetSettingValueAsync("billing.tax_percent", "18");
 
         var customer = new Customer { Id = Guid.NewGuid(), CustomerCode = $"C-{Guid.NewGuid():N}"[..10], Name = "Concurrency Player", IsActive = true };

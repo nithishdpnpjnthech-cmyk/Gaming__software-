@@ -41,6 +41,7 @@ public sealed class ObservedLockRecoveryTests : IAsyncLifetime
 {
     private WebApplicationFactory<Program> _factory = null!;
     private User _admin = null!;
+    private User _staff = null!;
     private Device _device = null!;
     private string _thumbprint = null!;
 
@@ -60,6 +61,7 @@ public sealed class ObservedLockRecoveryTests : IAsyncLifetime
         await DatabaseTargetGuard.AssertConnectedDatabaseAsync(db, expected!, target.Host, target.Port, target.Username);
 
         _admin = new User { Username = $"obs-{Guid.NewGuid():N}", PasswordHash = "unused" };
+        _staff = new User { Username = $"obs-staff-{Guid.NewGuid():N}", PasswordHash = "unused" };
         _thumbprint = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
         _device = new Device
         {
@@ -73,8 +75,10 @@ public sealed class ObservedLockRecoveryTests : IAsyncLifetime
             CertificateThumbprint = _thumbprint,
             CredentialStatus = CredentialStatuses.Active
         });
-        db.AddRange(_admin, _device);
+        db.AddRange(_admin, _staff, _device);
         await db.SaveChangesAsync();
+        await IntegrationTestUser.AttachRoleAsync(db, _admin, "ADMIN");
+        await IntegrationTestUser.AttachRoleAsync(db, _staff, "STAFF");
         await scope.ServiceProvider.GetRequiredService<ISystemSettingsRepository>().SetSettingValueAsync("billing.tax_percent", "18");
         await scope.ServiceProvider.GetRequiredService<ISystemSettingsRepository>().SetSettingValueAsync("billing.tax_method", "\"INCLUSIVE\"");
     }
@@ -132,7 +136,7 @@ public sealed class ObservedLockRecoveryTests : IAsyncLifetime
 
         // Admin sees LOCK_PENDING before dispatch
         using var adminHttp = CreateUserClient(_admin, "ADMIN");
-        using var staffHttp = CreateUserClient(_admin, "STAFF");
+        using var staffHttp = CreateUserClient(_staff, "STAFF");
         using var deviceHttp = CreateDeviceClient(_device, _thumbprint);
         using var anonHttp = _factory.CreateClient();
 
@@ -522,26 +526,20 @@ public sealed class ObservedLockRecoveryTests : IAsyncLifetime
                 System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.SetValue(worker, agentConn);
 
             var session2 = await StartSessionAsync(_device.Id, ct);
+            var delivered = new TaskCompletionSource<SessionCompletionLockDto>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var subscription = agentConn.On<SessionCompletionLockDto>(SessionCompletionLockDispatcher.MethodName, command =>
+            {
+                if (command.SessionId == session2.Id)
+                    delivered.TrySetResult(command);
+            });
             await UseSessionsAsync(s => s.EndSessionAsync(session2.Id, _admin.Id, "AGENT_WORKER_END", ct));
             await NewDispatcher().DispatchDueAsync(ct);
-
-            long lock2Rev;
-            Guid lock2Id;
-            using (var scope = _factory.Services.CreateScope())
-            {
-                var c2 = await scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>().DeviceCommands
-                    .AsNoTracking().SingleAsync(c => c.CompletionSessionId == session2.Id, ct);
-                lock2Id = c2.Id;
-                lock2Rev = c2.CompletionDeviceRevision!.Value;
-            }
-
+            var completion = await delivered.Task.WaitAsync(ct);
+            Assert.True(completion.SessionRevision is > 0);
+            var lock2Id = completion.CommandId;
             var executeMethod = typeof(AgentWorkerService).GetMethod("ExecuteCompletionLockAsync",
                 System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
-            var ack = await (Task<CommandAckDto?>)executeMethod.Invoke(worker, [agentConn, new SessionCompletionLockDto
-            {
-                CommandId = lock2Id, DeviceId = _device.Id, SessionId = session2.Id, DeviceRevision = lock2Rev,
-                CommandType = CommandTypes.Lock, Reason = "Session completed", ExpiresAtUtc = DateTime.UtcNow.AddMinutes(10)
-            }, ct])!;
+            var ack = await (Task<CommandAckDto?>)executeMethod.Invoke(worker, [agentConn, completion, ct])!;
 
             Assert.NotNull(ack);
             Assert.Equal("SUCCEEDED", ack!.Status);

@@ -27,20 +27,21 @@ public class K01DeviceLifecycleTests(WebApplicationFactory<Program> factory)
         using var staff = factory.CreateClient();
         using var deviceClient = factory.CreateClient();
         var jwt = factory.Services.GetRequiredService<IJwtTokenService>();
-        var user = new User { Username = $"k01-{Guid.NewGuid():N}", PasswordHash = "test-token-only" };
+        User user;
+        User staffUser;
         using (var scope = factory.Services.CreateScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
             Assert.True(db.Database.IsNpgsql());
-            db.Users.Add(user);
-            await db.SaveChangesAsync(ct);
+            user = await IntegrationTestUser.CreateAsync(db, "ADMIN", ct);
+            staffUser = await IntegrationTestUser.CreateAsync(db, "STAFF", ct);
         }
 
         Assert.Equal(HttpStatusCode.OK, (await anonymous.GetAsync("/api/health/ready", ct)).StatusCode);
         var adminToken = jwt.GenerateUserToken(user, ["ADMIN"], []);
         admin.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", adminToken);
         staff.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer",
-            jwt.GenerateUserToken(user, ["STAFF"], []));
+            jwt.GenerateUserToken(staffUser, ["STAFF"], []));
         var request = new DeviceRegistrationRequestDto
         {
             DeviceCode = $"K01-{Guid.NewGuid():N}",

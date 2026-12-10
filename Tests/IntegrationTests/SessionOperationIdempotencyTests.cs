@@ -27,15 +27,16 @@ public sealed class SessionOperationIdempotencyTests
     private readonly ConcurrentQueue<string> _signals = new();
     private readonly User _admin = MakeUser();
     private readonly User _other = MakeUser();
+    private readonly User _staff = MakeUser();
 
     [Fact]
     public async Task AllOperationsReplayOriginalResponsesAcrossIndependentAndRecreatedHosts()
     {
         using var first = CreateHost();
         using var independent = CreateHost();
+        var (device, secondDevice) = await SeedAsync(first);
         using var client = CreateClient(first, _admin);
         using var parallelClient = CreateClient(independent, _admin);
-        var (device, secondDevice) = await SeedAsync(first);
         var start = StartBody(device);
         var startKey = Key();
         var pauseKey = Key();
@@ -117,8 +118,8 @@ public sealed class SessionOperationIdempotencyTests
     public async Task LostResponseBodyReplaysTheCommittedPayload()
     {
         using var factory = CreateHost();
-        using var client = CreateClient(factory, _admin);
         var (device, _) = await SeedAsync(factory);
+        using var client = CreateClient(factory, _admin);
         var key = Key();
         var body = StartBody(device);
         using (var request = new HttpRequestMessage(HttpMethod.Post, "/api/sessions/start"))
@@ -144,11 +145,11 @@ public sealed class SessionOperationIdempotencyTests
     public async Task ConflictsAndAuthorizationAreEnforcedBeforeReplay()
     {
         using var factory = CreateHost();
+        var (device, secondDevice) = await SeedAsync(factory);
         using var admin = CreateClient(factory, _admin);
         using var other = CreateClient(factory, _other);
-        using var staff = CreateClient(factory, _admin, "STAFF");
+        using var staff = CreateClient(factory, _staff, "STAFF");
         using var anonymous = factory.CreateClient();
-        var (device, secondDevice) = await SeedAsync(factory);
         var body = StartBody(device);
         var key = Key();
         foreach (var invalid in new[] { "bad,key", "has space", new string('a', 129) })
@@ -180,9 +181,9 @@ public sealed class SessionOperationIdempotencyTests
     {
         using var factory = CreateHost();
         using var independent = CreateHost();
+        var (device, _) = await SeedAsync(factory);
         using var first = CreateClient(factory, _admin);
         using var second = CreateClient(independent, _admin);
-        var (device, _) = await SeedAsync(factory);
         var key = Key();
         var body = StartBody(device);
         var different = StartBody(device);
@@ -206,8 +207,8 @@ public sealed class SessionOperationIdempotencyTests
     public async Task CommitFailureRollsBackStartAndExtensionAndAllowsRetry()
     {
         using var factory = CreateHost();
-        using var client = CreateClient(factory, _admin);
         var (device, _) = await SeedAsync(factory);
+        using var client = CreateClient(factory, _admin);
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
         const string startKey = "task3-force-start-failure";
@@ -307,8 +308,11 @@ public sealed class SessionOperationIdempotencyTests
             DeviceCode = $"T3-{Guid.NewGuid():N}"[..18], DisplayName = "Task 3 PC", RegistrationStatus = "APPROVED"
         }).ToArray();
         db.Devices.AddRange(devices);
-        db.Users.AddRange(_admin, _other);
+        db.Users.AddRange(_admin, _other, _staff);
         await db.SaveChangesAsync();
+        await IntegrationTestUser.AttachRoleAsync(db, _admin, "ADMIN");
+        await IntegrationTestUser.AttachRoleAsync(db, _other, "ADMIN");
+        await IntegrationTestUser.AttachRoleAsync(db, _staff, "STAFF");
         var settings = scope.ServiceProvider.GetRequiredService<ISystemSettingsRepository>();
         await settings.SetSettingValueAsync("billing.tax_percent", "18");
         await settings.SetSettingValueAsync("billing.tax_method", "\"INCLUSIVE\"");

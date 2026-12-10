@@ -8,7 +8,8 @@ using FluentAssertions;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.DependencyInjection;
 using GamingCafe.Api.Authentication;
-using GamingCafe.Api.Models;
+using GamingCafe.Api.Data;
+using GamingCafe.Api.Interfaces;
 using Xunit;
 
 namespace GamingCafe.IntegrationTests;
@@ -29,8 +30,19 @@ public class InMemoryDevModeAuthTests : IClassFixture<WebApplicationFactory<Prog
         using var scope = _factory.Services.CreateScope();
         scope.ServiceProvider.GetRequiredService<Microsoft.Extensions.Configuration.IConfiguration>()["Jwt:SecretKey"]
             .Should().StartWith("GamingCafeTestOnly", "this test must exercise the development fallback key");
+        var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+        var fixtureUser = await IntegrationTestUser.CreateAsync(db);
+        var users = scope.ServiceProvider.GetRequiredService<IUserRepository>();
+        var user = await users.GetByIdAsync(fixtureUser.Id);
+        user.Should().NotBeNull();
+        user!.IsActive.Should().BeTrue();
+        var roles = user.UserRoles.Select(assignment => assignment.Role!.Code).ToArray();
+        roles.Should().Contain("ADMIN");
+        var permissions = await users.GetUserPermissionsAsync(user.Id);
+        permissions.Should().Contain("devices:read");
+
         var jwt = scope.ServiceProvider.GetRequiredService<IJwtTokenService>();
-        var token = jwt.GenerateUserToken(new User { Id = Guid.NewGuid(), Username = "dev-admin" }, new[] { "ADMIN" }, Array.Empty<string>());
+        var token = jwt.GenerateUserToken(user, roles, permissions);
         var http = _factory.CreateClient();
         http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
         (await http.GetAsync("/api/devices")).StatusCode.Should().Be(HttpStatusCode.OK);

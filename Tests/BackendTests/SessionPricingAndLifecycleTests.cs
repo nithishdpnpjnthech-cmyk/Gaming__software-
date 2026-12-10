@@ -2,6 +2,7 @@ using System;
 using System.Threading.Tasks;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 using Microsoft.AspNetCore.SignalR;
 using Moq;
 using GamingCafe.Api.Hubs;
@@ -23,6 +24,7 @@ public class SessionPricingAndLifecycleTests
         var db = new GamingCafeDbContext(options);
         // Test fixture values only (not approved business values). The original engine was tax-inclusive.
         db.SystemSettings.Add(new SystemSetting { SettingKey = "billing.tax_percent", SettingValue = "18" });
+        db.SystemSettings.Add(new SystemSetting { SettingKey = BillingSettingKeys.QuoteValidityMinutes, SettingValue = "5" });
         db.SystemSettings.Add(new SystemSetting { SettingKey = "billing.tax_method", SettingValue = "\"INCLUSIVE\"" });
         db.SaveChanges();
         if (seedRate)
@@ -760,7 +762,7 @@ public class SessionPricingAndLifecycleTests
     [Fact]
     public async Task PricingEngine_SelectsRequestedRateAndIncludesSignedQuoteMetadata()
     {
-        var (db, pricingEngine, _, _, _, _) = CreateContext();
+        var (db, pricingEngine, sessionRepo, deviceRepo, cmdRepo, logRepo) = CreateContext();
         var vipRate = new SessionRate
         {
             Id = Guid.NewGuid(),
@@ -779,7 +781,12 @@ public class SessionPricingAndLifecycleTests
         db.SessionRates.AddRange(vipRate, disabledRate);
         await db.SaveChangesAsync();
 
-        var quote = await pricingEngine.CalculateSessionPriceAsync("HOURLY", 60, null, 10m, DateTime.UtcNow, default, vipRate.Id);
+        var service = CreateSigningService(db, pricingEngine, sessionRepo, deviceRepo, cmdRepo, logRepo);
+        var quote = await service.CreateQuoteAsync(new Shared.DTOs.CreateQuoteRequestDto
+        {
+            PricingType = "HOURLY", DurationMinutes = 60, DiscountAmount = 10m, RateId = vipRate.Id
+        }, Guid.Empty);
+        quote.QuoteId.Should().NotBeNull();
         quote.AppliedRateName.Should().Be("VIP RTX 4090");
         quote.RateDescription.Should().Be("Flagship 240Hz station");
         quote.BaseAmount.Should().Be(150m);
@@ -799,7 +806,6 @@ public class SessionPricingAndLifecycleTests
     public async Task StartSession_ValidatesSignedQuoteAndRejectsTamperedExpiredOrChangedRates()
     {
         var (db, pricingEngine, sessionRepo, deviceRepo, cmdRepo, logRepo) = CreateContext();
-        var cmdService = new DeviceCommandService(cmdRepo, deviceRepo, logRepo, sessions: sessionRepo);
         var vipRate = new SessionRate
         {
             Id = Guid.NewGuid(),
@@ -829,12 +835,33 @@ public class SessionPricingAndLifecycleTests
         db.SystemSettings.Add(new SystemSetting { SettingKey = "billing.quote_validity_minutes", SettingValue = "15" });
         await db.SaveChangesAsync();
 
-        var taxConfig = new TaxConfigurationProvider(new SystemSettingsRepository(db));
-        var sessionService = new GamingSessionService(sessionRepo, deviceRepo, pricingEngine, logRepo, cmdService, null, null, taxConfig);
-        foreach (var existing in await db.SessionRates.Where(r => r.Id != vipRate.Id && r.IsDefault).ToListAsync())
-            existing.IsDefault = false;
-        vipRate.IsDefault = true;
-        await db.SaveChangesAsync();
+        var sessionService = CreateSigningService(db, pricingEngine, sessionRepo, deviceRepo, cmdRepo, logRepo);
+        var quoteRequest = new Shared.DTOs.CreateQuoteRequestDto
+        {
+            PricingType = "HOURLY", DurationMinutes = 60, RateId = vipRate.Id, DeviceId = device.Id
+        };
+        var quote = await sessionService.CreateQuoteAsync(quoteRequest, admin.Id);
+
+        await FluentActions.Invoking(() => sessionService.StartSessionAsync(new Shared.DTOs.StartSessionRequestDto
+        {
+            DeviceId = device.Id,
+            CustomerName = "Quote Tester",
+            PricingType = "HOURLY",
+            RateId = vipRate.Id,
+            DurationMinutes = 60,
+            QuoteId = quote.QuoteId
+        }, admin.Id)).Should().ThrowAsync<ArgumentException>().WithMessage("*signed session quote is required*");
+
+        await FluentActions.Invoking(() => sessionService.StartSessionAsync(new Shared.DTOs.StartSessionRequestDto
+        {
+            DeviceId = device.Id,
+            CustomerName = "Quote Tester",
+            PricingType = "HOURLY",
+            RateId = vipRate.Id,
+            DurationMinutes = 60,
+            QuoteId = Guid.NewGuid(),
+            QuoteReference = quote.QuoteReference
+        }, admin.Id)).Should().ThrowAsync<GamingCafe.Api.Interfaces.SessionConflictException>().WithMessage("*Refresh the quote*");
 
         var quote = await sessionService.CreateQuoteAsync(new Shared.DTOs.CreateQuoteRequestDto
         {
@@ -867,13 +894,9 @@ public class SessionPricingAndLifecycleTests
         }, admin.Id)).Should().ThrowAsync<ArgumentException>();
 
         // Expired quote rejected cleanly
-        var expired = await sessionService.CreateQuoteAsync(new Shared.DTOs.CreateQuoteRequestDto
-        {
-            PricingType = "HOURLY",
-            DurationMinutes = 60
-        }, admin.Id);
-        var storedExpired = await db.PricingQuotes.FindAsync(expired.QuoteId);
-        storedExpired!.ExpiresAtUtc = DateTime.UtcNow.AddSeconds(-5);
+        var expiredQuote = await sessionService.CreateQuoteAsync(quoteRequest, admin.Id);
+        var storedExpiredQuote = await db.PricingQuotes.FindAsync(expiredQuote.QuoteId!.Value);
+        storedExpiredQuote!.ExpiresAtUtc = DateTime.UtcNow.AddSeconds(-1);
         await db.SaveChangesAsync();
         await FluentActions.Invoking(() => sessionService.StartSessionAsync(new Shared.DTOs.StartSessionRequestDto
         {
@@ -897,6 +920,19 @@ public class SessionPricingAndLifecycleTests
         }, admin.Id);
         started.TotalAmount.Should().Be(120m);
         (await sessionRepo.GetInvoicesForSessionAsync(started.Id)).Should().ContainSingle(i => i.TotalAmount == 120m && i.InvoiceStatus == "ISSUED");
+    }
+
+    private static GamingSessionService CreateSigningService(GamingCafeDbContext db, PricingEngine pricingEngine,
+        SessionRepository sessionRepo, DeviceRepository deviceRepo, CommandRepository cmdRepo, LogRepository logRepo)
+    {
+        var configuration = new ConfigurationBuilder()
+            .AddInMemoryCollection(new System.Collections.Generic.Dictionary<string, string?>
+            {
+                ["Jwt:SecretKey"] = "test-only-shared-quote-fixture-signing-key"
+            }).Build();
+        return new GamingSessionService(sessionRepo, deviceRepo, pricingEngine, logRepo,
+            new DeviceCommandService(cmdRepo, deviceRepo, logRepo, sessions: sessionRepo),
+            taxConfig: new TaxConfigurationProvider(new SystemSettingsRepository(db)), configuration: configuration);
     }
 
     [Fact]

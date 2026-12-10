@@ -192,6 +192,8 @@ export async function fetchSessionPriceQuote(
     packageId?: string;
     rateId?: string;
     discount?: number;
+    deviceId?: string;
+    customerId?: string;
   },
   signal?: AbortSignal,
 ): Promise<PriceQuote> {
@@ -202,6 +204,8 @@ export async function fetchSessionPriceQuote(
       packageId: params.packageId || undefined,
       rateId: params.rateId || undefined,
       discount: params.discount ?? 0,
+      deviceId: params.deviceId || undefined,
+      customerId: params.customerId || undefined,
     },
     signal,
   });

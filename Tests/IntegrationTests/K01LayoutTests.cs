@@ -25,9 +25,10 @@ public sealed class K01LayoutTests(WebApplicationFactory<Program> factory) : ICl
         var jwt = factory.Services.GetRequiredService<IJwtTokenService>();
         using var actorScope = factory.Services.CreateScope();
         var actorDb = actorScope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
-        var actor = await IntegrationTestUser.CreateAsync(actorDb, ct);
+        var actor = await IntegrationTestUser.CreateAsync(actorDb, "ADMIN", ct);
+        var staffActor = await IntegrationTestUser.CreateAsync(actorDb, "STAFF", ct);
         admin.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", jwt.GenerateUserToken(actor, ["ADMIN"], []));
-        staff.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", jwt.GenerateUserToken(actor, ["STAFF"], []));
+        staff.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", jwt.GenerateUserToken(staffActor, ["STAFF"], []));
         var device = new Device { DeviceCode = $"LAYOUT-{Guid.NewGuid():N}", DisplayName = "Layout station", RegistrationStatus = "APPROVED" };
         using (var scope = factory.Services.CreateScope())
         {

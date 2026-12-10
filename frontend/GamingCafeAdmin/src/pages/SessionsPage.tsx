@@ -272,6 +272,8 @@ export const SessionsPage: React.FC = () => {
       packageId: pricingType === 'PACKAGE' ? selectedPackageId : undefined,
       rateId: pricingType === 'HOURLY' && selectedRateId ? selectedRateId : undefined,
       discount: discountAmount,
+      deviceId: selectedDeviceId,
+      customerId: customer?.id,
     }, request.signal)
       .then(data => setQuote(data))
       .catch(err => {
@@ -281,7 +283,7 @@ export const SessionsPage: React.FC = () => {
       })
       .finally(() => { if (!request.signal.aborted) setQuoteLoading(false); });
     return () => request.abort();
-  }, [isStartModalOpen, pricingType, selectedPackageId, selectedRateId, effectiveDuration, discountAmount, quoteRefreshKey]);
+  }, [isStartModalOpen, pricingType, selectedPackageId, selectedRateId, effectiveDuration, discountAmount, selectedDeviceId, customer?.id, quoteRefreshKey]);
 
   const quoteValidation = validateServerQuote(
     quote,
@@ -383,6 +385,7 @@ export const SessionsPage: React.FC = () => {
       rateId: pricingType === 'HOURLY' && selectedRateId ? selectedRateId : null,
       durationMinutes: effectiveDuration,
       discountAmount,
+      quoteId: quote?.quoteId ?? null,
       quoteReference: quote?.quoteReference ?? null,
     };
     const nextSettlement = settlementMode;

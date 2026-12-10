@@ -221,6 +221,7 @@ export interface StartSessionRequest {
   rateId?: string | null;
   durationMinutes: number;
   discountAmount: number;
+  quoteId?: string | null;
   quoteReference?: string | null;
   notes?: string | null;
 }

@@ -26,6 +26,7 @@ public class UserRepository : IUserRepository
 
     public async Task<User?> GetByUsernameAsync(string username, CancellationToken ct = default)
         => await _db.Users
+            .AsNoTracking()
             .Include(u => u.UserRoles)
             .ThenInclude(ur => ur.Role)
             .FirstOrDefaultAsync(u => u.Username.ToLower() == username.ToLower(), ct);
@@ -45,6 +46,16 @@ public class UserRepository : IUserRepository
 
     public async Task UpdateAsync(User user, CancellationToken ct = default)
     {
+        if (!_db.Database.IsNpgsql())
+        {
+            var wasActive = await _db.Users.AsNoTracking()
+                .Where(u => u.Id == user.Id)
+                .Select(u => (bool?)u.IsActive)
+                .FirstOrDefaultAsync(ct);
+            if (wasActive.HasValue && wasActive.Value != user.IsActive)
+                user.SecurityRevision++;
+        }
+
         user.UpdatedAt = DateTime.UtcNow;
         _db.Users.Update(user);
         await _db.SaveChangesAsync(ct);
@@ -336,7 +347,10 @@ public class CommandRepository : ICommandRepository
     public async Task<List<DeviceCommand>> GetUnresolvedCommandsForDeviceAsync(Guid deviceId, CancellationToken ct = default)
         => await _db.DeviceCommands
             .Where(c => c.DeviceId == deviceId && c.CompletionSessionId == null && c.CommandType != "WAKE" &&
-                (c.CommandStatus == "PENDING" || c.CommandStatus == "DISPATCHED") && c.ExpiresAt > DateTime.UtcNow)
+                (c.CommandStatus == "PENDING" || c.CommandStatus == "DISPATCHED" ||
+                 (c.CommandStatus == "ACKNOWLEDGED" && c.CompletedAt == null &&
+                  c.CommandLogs.Any(log => log.EventType == "ACKNOWLEDGED" && log.Details == DeviceCommandLog.AgentReceipt))) &&
+                c.ExpiresAt > DateTime.UtcNow)
             .OrderBy(c => c.RequestedAt)
             .ToListAsync(ct);
 
@@ -376,7 +390,7 @@ public class CommandRepository : ICommandRepository
     private async Task ExpireReservationsAsync(Guid deviceId, DateTime now, CancellationToken ct)
     {
         var reservations = await _db.DeviceCommands.Where(command => command.DeviceId == deviceId &&
-            command.ExpiresAt <= now && (command.CommandStatus == "PENDING" || command.CommandStatus == "DISPATCHED" || command.CommandStatus == "ACKNOWLEDGED" || command.CommandStatus == "SCHEDULED"))
+            command.ExpiresAt <= now && command.CompletedAt == null && (command.CommandStatus == "PENDING" || command.CommandStatus == "DISPATCHED" || command.CommandStatus == "ACKNOWLEDGED" || command.CommandStatus == "SCHEDULED"))
             .ToListAsync(ct);
         foreach (var reservation in reservations)
         {
@@ -653,7 +667,8 @@ public class SessionRepository : ISessionRepository
         var reservation = await _db.DeviceCommands.AnyAsync(command => command.DeviceId == session.DeviceId &&
             command.ExpiresAt > now &&
             (command.CommandType == "SHUTDOWN" || command.CommandType == "RESTART" || command.CommandType == "SLEEP" || command.CommandType == "HIBERNATE") &&
-            (command.CommandStatus == "PENDING" || command.CommandStatus == "DISPATCHED" || command.CommandStatus == "SCHEDULED" || command.CommandStatus == "UNKNOWN"), ct);
+            (command.CommandStatus == "PENDING" || command.CommandStatus == "DISPATCHED" || command.CommandStatus == "ACKNOWLEDGED" ||
+             command.CommandStatus == "SCHEDULED" || command.CommandStatus == "UNKNOWN"), ct);
         if (reservation)
             throw new InvalidOperationException("A disruptive power command is reserved for this PC; wait for its terminal outcome before starting a session.");
         await SaveSessionAsync(session, auditLog, ct);
@@ -967,6 +982,7 @@ public class SessionRepository : ISessionRepository
         => await _db.SessionEvents
             .Where(e => e.SessionId == sessionId)
             .OrderBy(e => e.OccurredAt)
+            .ThenBy(e => e.Id)
             .ToListAsync(ct);
 
     public async Task<SessionInvoice> CreateInvoiceAsync(SessionInvoice invoice, CancellationToken ct = default)
