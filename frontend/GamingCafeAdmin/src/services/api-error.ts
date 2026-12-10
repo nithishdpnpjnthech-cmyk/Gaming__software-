@@ -65,3 +65,6 @@ export function readLoginError(error: unknown): string {
     default: return "Sign-in could not be completed. Try again.";
   }
 }
+
+/** Shape of an axios-style error as read by legacy page handlers. */
+export type ApiErrorLike = { response?: { data?: { message?: string } }; message?: string };

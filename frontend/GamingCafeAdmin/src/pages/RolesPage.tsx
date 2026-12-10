@@ -60,7 +60,7 @@ export const RolesPage: React.FC = () => {
           setMatrix(matrixRes.data);
         }
       } catch (err) {
-        setError(readApiError(err).message || 'Could not load roles.');
+        setError(`Roles could not be loaded. ${readApiError(err).message.replace(/\.$/, '')}.`);
       } finally {
         setLoading(false);
       }

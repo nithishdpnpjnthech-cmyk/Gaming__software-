@@ -226,6 +226,7 @@ export interface PriceQuote {
   taxPolicy?: string | null;
   taxMethod?: string;
   roundingRule?: string;
+  quoteId?: string | null;
   quoteReference?: string | null;
   quotedAtUtc?: string | null;
   quoteExpiresAtUtc?: string | null;

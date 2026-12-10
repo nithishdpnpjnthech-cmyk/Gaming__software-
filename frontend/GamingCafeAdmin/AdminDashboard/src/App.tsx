@@ -37,7 +37,7 @@ import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { AppShell, FormField, PageHeading } from "../../shared-ui/src/ui";
 import { useAuth } from "../../shared-ui/src/store";
-import { roles, type Role } from "../../shared-ui/src/types";
+import type { Role } from "../../shared-ui/src/types";
 import { useCafe } from "./services/cafe";
 import { QueryState } from "../../shared-ui/src/ui";
 import { readApiError, readLoginError } from "../../src/services/api-error";

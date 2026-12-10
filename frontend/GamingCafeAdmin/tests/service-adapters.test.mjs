@@ -85,6 +85,11 @@ test('device adapters use the existing route, payload and response contracts', a
     targetId: commandId, details: null, occurredAt: timestamp,
   }], { params: { limit: 100 } });
   await check(() => devices.securityEvents(50), 'get', '/devices/logs/security', [], { params: { limit: 50 } });
+  const station = { id: commandId, branchId: id, code: 'S-01', displayName: 'Station 01', isActive: true, deviceId: id };
+  await check(() => devices.assignStation(commandId, id), 'put', '/stations/' + commandId + '/device',
+    station, { data: JSON.stringify({ deviceId: id }) });
+  await check(() => devices.assignStation(commandId, null), 'put', '/stations/' + commandId + '/device',
+    { ...station, deviceId: null }, { data: JSON.stringify({ deviceId: null }) });
 });
 
 test('command adapters preserve dispatch and history response shapes', async () => {
@@ -102,7 +107,7 @@ test('command adapters preserve dispatch and history response shapes', async () 
 test('unavailable operations throw a typed error without issuing an HTTP request', async () => {
   apiClient.defaults.adapter = () => assert.fail('Unexpected HTTP request');
   for (const [action, capability] of [
-    [devices.assignStation, 'assignStation'], [devices.delete, 'deleteDevice'], [commands.cancel, 'cancelCommand'],
+    [devices.delete, 'deleteDevice'], [commands.cancel, 'cancelCommand'],
   ]) {
     await assert.rejects(action, error => error instanceof NotImplementedError && error.capability === capability);
   }

@@ -1,6 +1,5 @@
 import { useAuth } from '../contexts/AuthContext';
-import { apiMessage } from '../services/api-error';
-import { NotImplementedError, routes } from '../services/routes';
+import { apiMessage, type ApiErrorLike } from '../services/api-error';
 import React, { useEffect, useState } from 'react';
 import { devices as deviceService, type StationAssignment } from '../services/devices';
 import { apiClient } from '../services/api';
@@ -95,7 +94,8 @@ export const DevicesPage: React.FC = () => {
       setMessage(result.message);
       await fetchDevices();
       await openDetails(device.id);
-    } catch (err: any) {
+    } catch (caught) {
+      const err = caught as ApiErrorLike;
       setMessage(`Could not authorize re-enrollment: ${err.response?.data?.message || err.message}`);
     } finally {
       setIsActionLoading(false);
@@ -112,7 +112,8 @@ export const DevicesPage: React.FC = () => {
       setMessage('Device approved. Its recorded station will be restored only if it is still unassigned.');
       await fetchDevices();
       await openDetails(device.id);
-    } catch (err: any) {
+    } catch (caught) {
+      const err = caught as ApiErrorLike;
       setMessage(`Could not approve enrollment: ${err.response?.data?.message || err.message}`);
     } finally {
       setIsActionLoading(false);
@@ -184,7 +185,8 @@ export const DevicesPage: React.FC = () => {
       setMessage('Station assignment updated. Refresh the session page before starting a session.');
       await fetchDevices();
       setSelectedDevice(currentDevice => currentDevice?.id === device.id ? { ...currentDevice } : currentDevice);
-    } catch (err: any) {
+    } catch (caught) {
+      const err = caught as ApiErrorLike;
       setMessage(`Station assignment was not changed: ${err.response?.data?.message || err.message}`);
     } finally {
       setIsActionLoading(false);
@@ -202,7 +204,8 @@ export const DevicesPage: React.FC = () => {
       await deviceService.assignStation(current.id, null);
       setMessage('Station assignment removed. Choose a new unassigned station to complete the reassignment.');
       await fetchDevices();
-    } catch (err: any) {
+    } catch (caught) {
+      const err = caught as ApiErrorLike;
       setMessage(`Station assignment was not changed: ${err.response?.data?.message || err.message}`);
     } finally {
       setIsActionLoading(false);

@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { apiClient } from '../services/api';
-import { readApiError } from '../services/api-error';
+import { readApiError, type ApiErrorLike } from '../services/api-error';
 import { useAuth } from '../contexts/AuthContext';
 import { getSignalRConnection, paymentEvents } from '../services/signalr';
 import { ReceiptDialog, type Receipt } from '../../shared-ui/src/ReceiptDialog';
@@ -382,7 +382,8 @@ export const BillingPage: React.FC = () => {
     try {
       const { data } = await apiClient.get<BackendReceipt>(`/billing/invoices/${selected.id}/receipt`);
       setActiveReceipt({ receipt: mapReceipt(data), business: data.businessName });
-    } catch (err: any) {
+    } catch (caught) {
+      const err = caught as ApiErrorLike;
       setError(err.response?.data?.message || 'Could not load invoice receipt.');
     }
   };
@@ -398,7 +399,8 @@ export const BillingPage: React.FC = () => {
       link.download = `${selected.invoiceNumber}.pdf`;
       link.click();
       window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-    } catch (err: any) {
+    } catch (caught) {
+      const err = caught as ApiErrorLike;
       setError(err.response?.data?.message || 'Could not download receipt PDF.');
     }
   };

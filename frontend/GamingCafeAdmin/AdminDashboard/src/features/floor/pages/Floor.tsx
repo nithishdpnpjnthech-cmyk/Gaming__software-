@@ -19,7 +19,6 @@ import {
   hasLiveSessionTime,
   mayManageSessions,
   mayStartSession,
-  start,
 } from "../../../services/sessions";
 import type { Cafe, Status } from "../../../types";
 

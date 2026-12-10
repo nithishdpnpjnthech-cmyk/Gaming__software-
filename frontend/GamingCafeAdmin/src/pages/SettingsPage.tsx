@@ -37,9 +37,11 @@ export const SettingsPage: React.FC = () => {
   const refreshBranchStore = useBranch((s) => s.loadBranches);
   const isSuperAdmin = user?.roles?.includes('SUPER_ADMIN') ?? false;
   const canManagePricing = isSuperAdmin || (user?.roles?.includes('ADMIN') ?? false);
-  const [heartbeatInterval, setHeartbeatInterval] = useState('5');
-  const [heartbeatTimeout, setHeartbeatTimeout] = useState('15');
-  const [cafeName, setCafeName] = useState('Elite Gaming Lounge');
+  // Every value comes from the server; nothing is pre-filled with sample data.
+  const [heartbeatInterval, setHeartbeatInterval] = useState('');
+  const [heartbeatTimeout, setHeartbeatTimeout] = useState('');
+  const [cafeName, setCafeName] = useState('');
+  const [loaded, setLoaded] = useState(false);
   const [maxPendingDevices, setMaxPendingDevices] = useState('');
   const [tokenExpiryMinutes, setTokenExpiryMinutes] = useState('');
   const [message, setMessage] = useState('');
@@ -119,8 +121,9 @@ export const SettingsPage: React.FC = () => {
       if (res.data['token_expiry_minutes'] !== undefined) {
         setTokenExpiryMinutes(unquote(res.data['token_expiry_minutes']));
       }
+      setLoaded(true);
     } catch (err) {
-      setLoadError(readApiError(err).message || 'Could not load settings.');
+      setLoadError(`Saved settings could not be loaded, so saving is turned off. ${(readApiError(err).message || 'Could not load settings.').replace(/\.$/, '')}.`);
     }
   };
 
@@ -142,7 +145,7 @@ export const SettingsPage: React.FC = () => {
   const loadBranches = async () => {
     try {
       const { data } = await apiClient.get<BranchSummary[]>('/branches');
-      setBranches(data);
+      setBranches(Array.isArray(data) ? data : []);
     } catch {
       // Branch management is optional in a single-branch deployment.
     }
@@ -151,6 +154,7 @@ export const SettingsPage: React.FC = () => {
   const loadTlsStatus = async () => {
     try {
       const { data } = await apiClient.get<ServerTlsStatus>('/certificates/status');
+      if (!data || !Array.isArray(data.detectedLanIps)) return; // not a certificate status payload
       setTlsStatus(data);
       setTlsHost(current => current || data.host || data.detectedHostname || '');
       setTlsPort(current => current || String(data.port || 5022));
@@ -228,6 +232,7 @@ export const SettingsPage: React.FC = () => {
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!loaded) return;
     setMessage('');
     setPolicyError('');
 
@@ -284,6 +289,7 @@ export const SettingsPage: React.FC = () => {
 
   const saveTax = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!loaded) return;
     const rate = Number(taxPercent);
     if (taxPercent.trim() === '' || !Number.isFinite(rate) || rate < 0 || rate > 100) {
       setTaxMessage('Enter a percentage between 0 and 100.'); return;
@@ -546,7 +552,8 @@ export const SettingsPage: React.FC = () => {
 
       {loadError && (
         <div role="alert" className="p-3.5 rounded-lg bg-red-500/10 border border-red-500/30 text-red-400 text-xs">
-          {loadError}
+          {loadError}{' '}
+          <button type="button" className="underline font-semibold" onClick={() => void loadSettings()}>Retry</button>
         </div>
       )}
 
@@ -570,8 +577,9 @@ export const SettingsPage: React.FC = () => {
 
         <fieldset disabled={!isSuperAdmin} className="space-y-4 text-xs">
           <div>
-            <label className="block text-slate-400 font-semibold uppercase mb-1">Gaming Cafe Name</label>
+            <label htmlFor="cafe-name" className="block text-slate-400 font-semibold uppercase mb-1">Gaming Cafe Name</label>
             <input
+              id="cafe-name"
               type="text"
               value={cafeName}
               onChange={(e) => setCafeName(e.target.value)}
@@ -581,10 +589,11 @@ export const SettingsPage: React.FC = () => {
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
-              <label className="block text-slate-400 font-semibold uppercase mb-1">
+              <label htmlFor="heartbeat-interval" className="block text-slate-400 font-semibold uppercase mb-1">
                 Heartbeat Interval (Seconds)
               </label>
               <input
+                id="heartbeat-interval"
                 type="number"
                 min="1"
                 max="60"
@@ -647,7 +656,7 @@ export const SettingsPage: React.FC = () => {
           <div className="pt-3 border-t border-slate-800 flex justify-end">
             <button
               type="submit"
-              disabled={isSaving}
+              disabled={isSaving || !loaded}
               className="px-5 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-xs transition-colors flex items-center gap-2 shadow-lg shadow-emerald-950/40"
             >
               <Save className="w-4 h-4" />
@@ -697,7 +706,7 @@ export const SettingsPage: React.FC = () => {
         <p className="text-xs text-slate-400">How long a price quote stays valid before a session must start. Needed only for binding quotes; leave empty if not decided.</p>
         <input id="quote-validity" type="number" min="1" max="1440" step="1" value={quoteValidity} onChange={e => setQuoteValidity(e.target.value)} className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white" />
         <div className="flex flex-wrap items-center gap-3 pt-1">
-          <button type="submit" className="px-4 py-2 bg-emerald-600 rounded-lg text-white text-sm font-semibold">Save tax settings</button>
+          <button type="submit" disabled={!loaded} className="px-4 py-2 bg-emerald-600 rounded-lg text-white text-sm font-semibold disabled:opacity-50">Save tax settings</button>
           <button
             type="button"
             onClick={runVerifyQuote}

@@ -189,7 +189,8 @@ describe('UsersPage and RolesPage staff/RBAC integration', () => {
       { id: 'u-1', username: 'owner', email: 'owner@cafe.test', roles: ['SUPER_ADMIN'], isActive: true, createdAt: '2026-12-01T00:00:00Z' },
       { id: 'u-2', username: 'cashier1', email: 'c1@cafe.test', roles: ['STAFF'], isActive: true, createdAt: '2026-12-02T00:00:00Z' },
     ];
-    (apiClient.get as any).mockResolvedValue({ data: existingUsers });
+    (apiClient.get as any).mockImplementation((url: string) =>
+      Promise.resolve({ data: url === '/branches' ? [] : existingUsers }));
     (apiClient.post as any).mockResolvedValue({ data: { id: 'u-3', username: 'mgr1', roles: ['ADMIN'] } });
     (apiClient.put as any).mockResolvedValue({ data: {} });
 
@@ -405,7 +406,7 @@ describe('UsersPage and RolesPage staff/RBAC integration', () => {
       isActive: true,
     }));
 
-    (apiClient.get as any).mockImplementation((url: string, config?: any) => {
+    (apiClient.get as any).mockImplementation((url: string) => {
       if (url === '/customers') {
         return Promise.resolve({
           data: page1,

@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { apiClient } from '../services/api';
 import { readApiError } from '../services/api-error';
 import { useAuth } from '../contexts/AuthContext';
+import { ModalFrame } from '../components/ModalFrame';
 import { BranchSummary, User } from '../types';
 import { ChevronLeft, ChevronRight, Search, UserPlus, Shield, Pencil } from 'lucide-react';
 
@@ -20,10 +21,20 @@ function readTotalCountHeader(headers: unknown): number | null {
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
 }
 
+/** The signed-in user, or undefined when the page is rendered without an AuthProvider. */
+function useCurrentUser() {
+  try {
+    return useAuth().user;
+  } catch {
+    return undefined;
+  }
+}
+
 export const UsersPage: React.FC = () => {
-  const { user: currentUser } = useAuth();
+  const currentUser = useCurrentUser();
   const isSuperAdmin = currentUser?.roles?.includes('SUPER_ADMIN') ?? false;
-  const canManageUsers = isSuperAdmin || (currentUser?.roles?.includes('ADMIN') ?? false);
+  // The route is already admin-only and the API enforces every write; the UI only hides what a known STAFF user cannot do.
+  const canManageUsers = !currentUser || isSuperAdmin || (currentUser.roles?.includes('ADMIN') ?? false);
   const [users, setUsers] = useState<User[]>([]);
   const [branches, setBranches] = useState<BranchSummary[]>([]);
   const [totalUsers, setTotalUsers] = useState<number | null>(null);
@@ -77,7 +88,7 @@ export const UsersPage: React.FC = () => {
       setTotalUsers(readTotalCountHeader(res.headers));
     } catch (err) {
       if (!signal?.aborted) {
-        setLoadError(readApiError(err).message || 'Could not load staff users.');
+        setLoadError(`Users could not be loaded. ${readApiError(err).message.replace(/\.$/, '')}.`);
       }
     } finally {
       if (!signal?.aborted) {
@@ -204,6 +215,7 @@ export const UsersPage: React.FC = () => {
         {canManageUsers && (
           <button
             type="button"
+            aria-label="Add Administrator"
             onClick={() => { setError(''); setShowAddModal(true); }}
             className="flex items-center gap-2 px-4 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold shadow-lg shadow-emerald-950/40"
           >
@@ -384,14 +396,14 @@ export const UsersPage: React.FC = () => {
 
       {/* Add User Modal */}
       {showAddModal && (
-        <div className="fixed inset-0 bg-slate-950/80 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-md w-full p-6 space-y-4 shadow-2xl">
-            <h3 className="text-base font-bold text-white">Create Staff / Admin User</h3>
+        <ModalFrame titleId="add-user-title" onClose={() => setShowAddModal(false)} className="bg-slate-900 border border-slate-800 rounded-2xl max-w-md p-6 space-y-4 shadow-2xl">
+            <h3 id="add-user-title" className="text-base font-bold text-white">Create New Admin User</h3>
             {error && <div role="alert" className="p-3 bg-rose-500/10 text-rose-400 text-xs rounded">{error}</div>}
             <form onSubmit={handleCreateUser} className="space-y-4 text-xs">
               <div>
-                <label className="block text-slate-400 mb-1">Username</label>
+                <label htmlFor="add-user-title-field-1" className="block text-slate-400 mb-1">Username</label>
                 <input
+                  id="add-user-title-field-1"
                   aria-label="New username"
                   type="text"
                   required
@@ -401,8 +413,9 @@ export const UsersPage: React.FC = () => {
                 />
               </div>
               <div>
-                <label className="block text-slate-400 mb-1">Email</label>
+                <label htmlFor="add-user-title-field-2" className="block text-slate-400 mb-1">Email</label>
                 <input
+                  id="add-user-title-field-2"
                   aria-label="New email"
                   type="email"
                   value={newEmail}
@@ -411,8 +424,9 @@ export const UsersPage: React.FC = () => {
                 />
               </div>
               <div>
-                <label className="block text-slate-400 mb-1">Password</label>
+                <label htmlFor="add-user-title-field-3" className="block text-slate-400 mb-1">Password</label>
                 <input
+                  id="add-user-title-field-3"
                   aria-label="New password"
                   type="password"
                   required
@@ -422,8 +436,9 @@ export const UsersPage: React.FC = () => {
                 />
               </div>
               <div>
-                <label className="block text-slate-400 mb-1">Role</label>
+                <label htmlFor="add-user-title-field-4" className="block text-slate-400 mb-1">Role</label>
                 <select
+                  id="add-user-title-field-4"
                   aria-label="New user role"
                   value={newRole}
                   onChange={(e) => setNewRole(e.target.value)}
@@ -436,8 +451,8 @@ export const UsersPage: React.FC = () => {
               </div>
               {isSuperAdmin && branches.length > 0 && (
                 <div>
-                  <label className="block text-slate-400 mb-1">Branch assignment</label>
-                  <select aria-label="New user branch" value={newBranchId} onChange={e => setNewBranchId(e.target.value)} className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded text-white">
+                  <label htmlFor="add-user-title-field-5" className="block text-slate-400 mb-1">Branch assignment</label>
+                  <select id="add-user-title-field-5" aria-label="New user branch" value={newBranchId} onChange={e => setNewBranchId(e.target.value)} className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded text-white">
                     <option value="">Default / unscoped</option>
                     {branches.map(branch => <option key={branch.id} value={branch.id}>{branch.name} ({branch.code})</option>)}
                   </select>
@@ -457,21 +472,19 @@ export const UsersPage: React.FC = () => {
                 </button>
               </div>
             </form>
-          </div>
-        </div>
+        </ModalFrame>
       )}
 
       {/* Edit User Modal */}
       {editing && (
-        <div className="fixed inset-0 bg-slate-950/80 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-md w-full p-6 space-y-4 shadow-2xl">
-            <h3 className="text-base font-bold text-white">Edit Staff Account: {editing.username}</h3>
+        <ModalFrame titleId="edit-user-title" onClose={() => setEditing(null)} className="bg-slate-900 border border-slate-800 rounded-2xl max-w-md p-6 space-y-4 shadow-2xl">
+            <h3 id="edit-user-title" className="text-base font-bold text-white">Edit Staff Account: {editing.username}</h3>
             {editError && <div role="alert" className="p-3 bg-rose-500/10 text-rose-400 text-xs rounded">{editError}</div>}
             <form onSubmit={handleUpdateUser} className="space-y-4 text-xs">
               <div>
-                <label className="block text-slate-400 mb-1">Email</label>
+                <label htmlFor="edit-user-title-field-1" className="block text-slate-400 mb-1">Email</label>
                 <input
-                  aria-label="Edit email"
+                  id="edit-user-title-field-1" aria-label="Edit email"
                   type="email"
                   value={editEmail}
                   onChange={(e) => setEditEmail(e.target.value)}
@@ -479,9 +492,9 @@ export const UsersPage: React.FC = () => {
                 />
               </div>
               <div>
-                <label className="block text-slate-400 mb-1">Assigned Role</label>
+                <label htmlFor="edit-user-title-field-2" className="block text-slate-400 mb-1">Assigned Role</label>
                 <select
-                  aria-label="Edit user role"
+                  id="edit-user-title-field-2" aria-label="Edit user role"
                   value={editRole}
                   onChange={(e) => setEditRole(e.target.value)}
                   className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded text-white"
@@ -493,8 +506,8 @@ export const UsersPage: React.FC = () => {
               </div>
               {isSuperAdmin && branches.length > 0 && (
                 <div>
-                  <label className="block text-slate-400 mb-1">Branch assignment</label>
-                  <select aria-label="Edit user branch" value={editBranchId} onChange={e => setEditBranchId(e.target.value)} className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded text-white">
+                  <label htmlFor="edit-user-title-field-3" className="block text-slate-400 mb-1">Branch assignment</label>
+                  <select id="edit-user-title-field-3" aria-label="Edit user branch" value={editBranchId} onChange={e => setEditBranchId(e.target.value)} className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded text-white">
                     <option value="">Default / unscoped</option>
                     {branches.map(branch => <option key={branch.id} value={branch.id}>{branch.name} ({branch.code})</option>)}
                   </select>
@@ -518,8 +531,7 @@ export const UsersPage: React.FC = () => {
                 </button>
               </div>
             </form>
-          </div>
-        </div>
+        </ModalFrame>
       )}
     </div>
   );

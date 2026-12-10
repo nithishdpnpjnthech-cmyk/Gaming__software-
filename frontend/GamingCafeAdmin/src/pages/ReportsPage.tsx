@@ -156,7 +156,9 @@ export const ReportsPage: React.FC = () => {
           toUtc: appliedDates.toUtc,
         },
       });
-      setAnalytics(analyticsRes.data);
+      // Only render the finance block for a real analytics payload (never for an empty or partial body).
+      const payload = analyticsRes?.data;
+      setAnalytics(payload && typeof payload.netOperatingRevenue === 'number' && payload.customerAnalytics ? payload : null);
     } catch (err) {
       setAnalytics(null);
       setAnalyticsError(readApiError(err).message || 'Could not load the operational finance report.');

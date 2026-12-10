@@ -25,7 +25,7 @@ export interface SaveSessionPackagePayload {
 
 export async function listPricingRates(): Promise<SessionRate[]> {
   const res = await apiClient.get<SessionRate[]>('/pricing/rates');
-  return Array.isArray(res.data) ? res.data : [];
+  return Array.isArray(res?.data) ? res.data : [];
 }
 
 export async function createPricingRate(payload: SaveSessionRatePayload): Promise<SessionRate> {
@@ -40,7 +40,7 @@ export async function updatePricingRate(id: string, payload: SaveSessionRatePayl
 
 export async function listPricingPackages(): Promise<SessionPackage[]> {
   const res = await apiClient.get<SessionPackage[]>('/pricing/packages');
-  return Array.isArray(res.data) ? res.data : [];
+  return Array.isArray(res?.data) ? res.data : [];
 }
 
 export async function createPricingPackage(payload: SaveSessionPackagePayload): Promise<SessionPackage> {
