@@ -6,6 +6,7 @@ using System.Threading.Tasks;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging;
 using Npgsql;
+using GamingCafe.Api.Authentication;
 
 namespace GamingCafe.Api.Middleware;
 
@@ -41,6 +42,11 @@ public class ExceptionHandlingMiddleware
         try
         {
             await _next(context);
+        }
+        catch (BranchAccessDeniedException) when (!context.Response.HasStarted)
+        {
+            context.Response.StatusCode = StatusCodes.Status403Forbidden;
+            await context.Response.WriteAsJsonAsync(new { message = "Access to the affected branch is denied." });
         }
         catch (Exception ex)
         {

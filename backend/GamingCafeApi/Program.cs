@@ -29,6 +29,7 @@ using GamingCafe.Api.Interfaces;
 using GamingCafe.Api.Middleware;
 using GamingCafe.Api.Repositories;
 using GamingCafe.Api.Services;
+using GamingCafe.Diagnostics;
 using GamingCafe.Shared.Constants;
 using Scalar.AspNetCore;
 using Microsoft.OpenApi;
@@ -64,7 +65,16 @@ if (args.Contains("--provision-first-admin", StringComparer.Ordinal))
     if (password != ReadSecret("Confirm password: ")) throw new InvalidOperationException("Passwords do not match.");
     var options = new DbContextOptionsBuilder<GamingCafeDbContext>().UseNpgsql(setupConnection).Options;
     await using var setupDb = new GamingCafeDbContext(options);
-    await FirstAdminProvisioner.ProvisionAsync(setupDb, true, username, password);
+    try
+    {
+        await FirstAdminProvisioner.ProvisionAsync(setupDb, true, username, password);
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine($"First administrator provisioning failed ({ex.GetType().Name}). Check the setup inputs and initialization state.");
+        Environment.ExitCode = 1;
+        return;
+    }
     Console.WriteLine("Initial administrator created. The setup command is now closed.");
     return;
 }
@@ -87,12 +97,17 @@ if (builder.Environment.IsProduction())
 builder.Logging.AddFilter("Microsoft.AspNetCore.Hosting.Diagnostics", LogLevel.Warning);
 
 // Configure Serilog
-Log.Logger = new LoggerConfiguration()
+var logDestination = new LoggerConfiguration()
     .ReadFrom.Configuration(builder.Configuration)
-    .Enrich.FromLogContext()
     .WriteTo.Console()
     .MinimumLevel.Override("Microsoft.AspNetCore.Hosting.Diagnostics", Serilog.Events.LogEventLevel.Warning)
     .WriteTo.File("logs/server-.log", rollingInterval: RollingInterval.Day, retainedFileCountLimit: 30)
+    .CreateLogger();
+Log.Logger = new LoggerConfiguration()
+    .MinimumLevel.Verbose()
+    .MinimumLevel.Override("Microsoft.AspNetCore.Hosting.Diagnostics", Serilog.Events.LogEventLevel.Warning)
+    .Enrich.FromLogContext()
+    .WriteTo.Sink(new RedactingLogSink(logDestination))
     .CreateLogger();
 
 builder.Host.UseSerilog();
@@ -236,6 +251,7 @@ builder.Services.AddAuthentication(options =>
         ValidateIssuer = true,
         ValidIssuer = jwtIssuer,
         ValidateAudience = true,
+        ValidateLifetime = true,
         ValidAudience = jwtAudience,
         ClockSkew = TimeSpan.FromSeconds(30)
     };
@@ -247,9 +263,12 @@ builder.Services.AddAuthentication(options =>
         {
             var accessToken = context.Request.Query["access_token"];
             var path = context.HttpContext.Request.Path;
-            if (!string.IsNullOrEmpty(accessToken) && path.StartsWithSegments("/hubs/agent"))
+            if (accessToken.Count == 1 && !string.IsNullOrEmpty(accessToken[0]) &&
+                HttpMethods.IsGet(context.Request.Method) &&
+                path.Equals(new PathString("/hubs/agent")) &&
+                !context.Request.Headers.ContainsKey("Authorization"))
             {
-                context.Token = accessToken;
+                context.Token = accessToken[0];
             }
             return Task.CompletedTask;
         },
@@ -310,9 +329,12 @@ builder.Services.AddSingleton<Microsoft.AspNetCore.Authorization.IAuthorizationM
 // CORS (Restricted to configured Admin Dashboard origins)
 var allowedOrigins = builder.Configuration.GetSection("AllowedCorsOrigins").Get<string[]>()
     ?? Array.Empty<string>();
-if (builder.Environment.IsProduction() && allowedOrigins.Any(origin =>
-    !Uri.TryCreate(origin, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps))
-    throw new InvalidOperationException("Production CORS origins must use HTTPS.");
+if (allowedOrigins.Any(origin =>
+    !Uri.TryCreate(origin, UriKind.Absolute, out var uri) ||
+    (uri.Scheme != Uri.UriSchemeHttps && (builder.Environment.IsProduction() || uri.Scheme != Uri.UriSchemeHttp)) ||
+    uri.UserInfo.Length != 0 || uri.Host.Contains('*') ||
+    !string.Equals(origin, uri.GetLeftPart(UriPartial.Authority), StringComparison.OrdinalIgnoreCase)))
+    throw new InvalidOperationException("CORS requires explicit HTTP(S) origins without paths or credentials, using HTTPS in production.");
 
 builder.Services.AddCors(options =>
 {
@@ -327,16 +349,35 @@ builder.Services.AddCors(options =>
 });
 
 // Rate Limiting for Auth & Enrollment Endpoints
+var authPermitLimit = builder.Configuration.GetValue("RateLimiting:AuthPermitLimit", 30);
+var authWindowSeconds = builder.Configuration.GetValue("RateLimiting:AuthWindowSeconds", 60);
+var securityPermitLimit = builder.Configuration.GetValue("RateLimiting:SecurityPermitLimit", 60);
+if (authPermitLimit <= 0 || authWindowSeconds <= 0 || securityPermitLimit <= 0)
+    throw new InvalidOperationException("Security rate limits and windows must be positive.");
+
 builder.Services.AddRateLimiter(options =>
 {
     options.RejectionStatusCode = 429;
-    options.AddPolicy("AuthPolicy", context => RateLimitPartition.GetFixedWindowLimiter(
-        context.Connection.RemoteIpAddress?.ToString() ?? "unknown", _ => new FixedWindowRateLimiterOptions
+    options.OnRejected = (context, _) =>
     {
-        Window = TimeSpan.FromMinutes(1),
-        PermitLimit = 30,
+        if (context.Lease.TryGetMetadata(MetadataName.RetryAfter, out var retryAfter))
+            context.HttpContext.Response.Headers["Retry-After"] =
+                Math.Ceiling(retryAfter.TotalSeconds).ToString(System.Globalization.CultureInfo.InvariantCulture);
+        return ValueTask.CompletedTask;
+    };
+    options.AddPolicy("AuthPolicy", context => RateLimitPartition.GetFixedWindowLimiter(
+        context.Connection.RemoteIpAddress?.ToString() ?? "unknown", _ => SecurityWindow(authPermitLimit)));
+    options.AddPolicy("SecurityAdministration", context => RateLimitPartition.GetFixedWindowLimiter(
+        HumanAuthorization.TryReadClaimIdentity(context.User, out var userId, out _)
+            ? userId.ToString()
+            : context.Connection.RemoteIpAddress?.ToString() ?? "unknown", _ => SecurityWindow(securityPermitLimit)));
+
+    FixedWindowRateLimiterOptions SecurityWindow(int permitLimit) => new()
+    {
+        Window = TimeSpan.FromSeconds(authWindowSeconds),
+        PermitLimit = permitLimit,
         QueueLimit = 0
-    }));
+    };
 });
 
 if (builder.Configuration["DataProtection:KeyRingPath"] is { Length: > 0 } keyRingPath)
@@ -416,7 +457,7 @@ try
 }
 catch (InvalidOperationException ex)
 {
-    Console.Error.WriteLine($"HTTPS startup configuration rejected: {ex.Message}");
+    Console.Error.WriteLine($"HTTPS startup configuration rejected ({ex.GetType().Name}).");
     Environment.ExitCode = 1;
     return;
 }
@@ -478,8 +519,6 @@ if (app.Environment.IsDevelopment())
 
 app.UseRouting();
 app.UseCors("AdminDashboardPolicy");
-app.UseRateLimiter();
-
 app.UseAuthentication();
 app.Use(async (context, next) =>
 {
@@ -488,11 +527,15 @@ app.Use(async (context, next) =>
         await context.ChallengeAsync();
         return;
     }
+    if (context.User.Identity?.IsAuthenticated == true)
+        await HumanAuthorization.ApplyBranchScopeAsync(
+            context.RequestServices.GetRequiredService<GamingCafeDbContext>(), context.User, context.RequestAborted);
     await next(context);
 });
 app.UseAuthorization();
+app.UseRateLimiter();
 
-app.MapControllers();
+app.MapControllers().RequireAuthorization();
 app.MapHub<AgentHub>("/hubs/agent", options => options.CloseOnAuthenticationExpiration = true);
 
 // Keep the API root response for deployments without the packaged dashboard.

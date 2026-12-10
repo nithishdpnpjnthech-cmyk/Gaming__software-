@@ -1,4 +1,5 @@
 using System.Text;
+using GamingCafe.Api.Authentication;
 using GamingCafe.Api.Data;
 using GamingCafe.Api.Models;
 using Microsoft.AspNetCore.Authorization;
@@ -30,7 +31,7 @@ public sealed class ReportsController(GamingCafeDbContext db) : ControllerBase
             })
             .ToListAsync(ct);
 
-        if (branches.Count == 0)
+        if (branches.Count == 0 && db.AuthorizedBranchIds == null)
         {
             return Ok(new[]
             {
@@ -59,6 +60,8 @@ public sealed class ReportsController(GamingCafeDbContext db) : ControllerBase
         [FromQuery] DateTime? toUtc = null,
         CancellationToken ct = default)
     {
+        if (branchId.HasValue && db.AuthorizedBranchIds is { } allowed && !allowed.Contains(branchId.Value))
+            return Forbid();
         if (!TryResolveWindow(range, fromUtc, toUtc, out var since, out var until, out var days, out var error))
             return BadRequest(new { message = error });
 
@@ -111,7 +114,10 @@ public sealed class ReportsController(GamingCafeDbContext db) : ControllerBase
         var totalCustomers = await customersQuery.CountAsync(ct);
         var activeRatesCount = await ratesQuery.CountAsync(ct);
         var activePackagesCount = await packagesQuery.CountAsync(ct);
-        var activeStaffCount = await db.Users.AsNoTracking().CountAsync(u => u.IsActive, ct);
+        var activeStaff = HumanAuthorization.RestrictUserDirectory(db, db.Users.AsNoTracking().Where(u => u.IsActive));
+        if (branchId.HasValue)
+            activeStaff = activeStaff.Where(u => db.UserBranchAssignments.Any(a => a.UserId == u.Id && a.BranchId == branchId.Value));
+        var activeStaffCount = await activeStaff.CountAsync(ct);
 
         var invoicesInRange = await invoicesQuery
             .Select(i => new InvoiceReportSlice(
@@ -386,6 +392,9 @@ public sealed class ReportsController(GamingCafeDbContext db) : ControllerBase
         [FromQuery] DateTime? toUtc = null,
         CancellationToken ct = default)
     {
+        if (branchId.HasValue && db.AuthorizedBranchIds is { } allowed && !allowed.Contains(branchId.Value))
+            return Forbid();
+
         var fallbackRange = days <= 1 ? "day" : days <= 7 ? "week" : "month";
         if (!TryResolveWindow(fallbackRange, fromUtc, toUtc, out var since, out var until, out _, out var error, Math.Clamp(days, 1, 365)))
             return BadRequest(new { message = error });

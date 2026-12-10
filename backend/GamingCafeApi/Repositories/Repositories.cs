@@ -92,6 +92,7 @@ public class DeviceRepository : IDeviceRepository
         var now = DateTime.UtcNow;
         return _db.Devices.AnyAsync(device => device.Id == id &&
             device.RegistrationStatus == RegistrationStatuses.Approved &&
+            _db.Branches.Any(branch => branch.IsActive && branch.Id == EF.Property<Guid>(device, "BranchId")) &&
             device.Credentials.Any(credential => credential.CertificateThumbprint == thumbprint &&
                 credential.CredentialStatus == CredentialStatuses.Active &&
                 (credential.ExpiresAt == null || credential.ExpiresAt > now)), ct);
@@ -677,7 +678,13 @@ public class SessionRepository : ISessionRepository
 
     private async Task SaveSessionAsync(GamingSession session, AuditLog auditLog, CancellationToken ct)
     {
+        var deviceBranchId = await _db.Devices.Where(d => d.Id == session.DeviceId)
+            .Select(d => (Guid?)EF.Property<Guid>(d, "BranchId")).SingleOrDefaultAsync(ct);
+        if (_db.AuthorizedBranchIds != null && (!deviceBranchId.HasValue || deviceBranchId == Guid.Empty))
+            throw new GamingCafe.Api.Authentication.BranchAccessDeniedException();
         _db.GamingSessions.Add(session);
+        if (deviceBranchId is Guid branchId && branchId != Guid.Empty)
+            _db.Entry(session).Property<Guid>("BranchId").CurrentValue = branchId;
         _db.AuditLogs.Add(auditLog);
         try
         {

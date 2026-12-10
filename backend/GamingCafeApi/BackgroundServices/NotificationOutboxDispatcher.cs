@@ -64,8 +64,8 @@ public sealed class NotificationOutboxDispatcher : BackgroundService
                 ORDER BY created_at_utc, id
                 LIMIT 25
                 FOR UPDATE SKIP LOCKED
-                """).ToListAsync(ct)
-            : await db.NotificationOutbox.Where(o => o.Status == "PENDING" && o.NextAttemptAtUtc <= now)
+                """).IgnoreQueryFilters().ToListAsync(ct)
+            : await db.NotificationOutbox.IgnoreQueryFilters().Where(o => o.Status == "PENDING" && o.NextAttemptAtUtc <= now)
                 .OrderBy(o => o.CreatedAtUtc).ThenBy(o => o.Id).Take(25).ToListAsync(ct);
 
         int deliveredCount = 0;
@@ -75,7 +75,10 @@ public sealed class NotificationOutboxDispatcher : BackgroundService
             try
             {
                 using var doc = JsonDocument.Parse(item.PayloadJson);
-                await hub.Clients.Group(item.TargetGroup).SendAsync(item.MethodName, doc.RootElement.Clone(), ct);
+                var target = item.TargetGroup == HumanDashboardLifetimeManager.DashboardGroupName
+                    ? DashboardEvents.Target(item.BranchIds, NotificationService.RequiresAdmin(item.EventType))
+                    : item.TargetGroup;
+                await hub.Clients.Group(target).SendAsync(item.MethodName, doc.RootElement.Clone(), ct);
                 item.Status = "DELIVERED";
                 item.DeliveredAtUtc = DateTime.UtcNow;
                 item.LastError = null;
@@ -110,6 +113,20 @@ public sealed class NotificationOutboxDispatcher : BackgroundService
             await db.SaveChangesAsync(ct);
         if (transaction != null)
             await transaction.CommitAsync(ct);
+
+        foreach (var target in deliveredItems.Where(item => item.TargetGroup == HumanDashboardLifetimeManager.DashboardGroupName)
+                     .Select(item => DashboardEvents.Target(item.BranchIds, NotificationService.RequiresAdmin(item.EventType)))
+                     .Distinct(StringComparer.Ordinal))
+        {
+            try
+            {
+                await hub.Clients.Group(target).SendAsync("NotificationsChanged", ct);
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                _logger.LogDebug(ex, "Committed inbox refresh could not be sent.");
+            }
+        }
 
         return deliveredCount;
     }

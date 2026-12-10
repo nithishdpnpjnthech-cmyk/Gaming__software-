@@ -35,6 +35,7 @@ public class DevicesController : ControllerBase
 
     [EnableRateLimiting("AuthPolicy")]
     [RequestSizeLimit(32 * 1024)]
+    [AllowAnonymous]
     [HttpPost("register")]
     public async Task<IActionResult> RegisterDevice([FromBody] DeviceRegistrationRequestDto req)
     {
@@ -288,11 +289,13 @@ public class DeviceApprovalController : ControllerBase
 
     [Authorize(Roles = "SUPER_ADMIN,ADMIN")]
     [HttpPost("{id:guid}/approve")]
+    [EnableRateLimiting("SecurityAdministration")]
     public async Task<IActionResult> Approve(Guid id, [FromQuery] int? enrollmentRevision, CancellationToken ct)
         => await Review(id, approve: true, enrollmentRevision, ct);
 
     [Authorize(Roles = "SUPER_ADMIN,ADMIN")]
     [HttpPost("{id:guid}/reject")]
+    [EnableRateLimiting("SecurityAdministration")]
     public async Task<IActionResult> Reject(Guid id, [FromQuery] int? enrollmentRevision, CancellationToken ct)
         => await Review(id, approve: false, enrollmentRevision, ct);
 
@@ -333,6 +336,7 @@ public class DeviceApprovalController : ControllerBase
 
     [Authorize(Roles = "SUPER_ADMIN,ADMIN")]
     [HttpPost("{id:guid}/revoke")]
+    [EnableRateLimiting("SecurityAdministration")]
     public async Task<IActionResult> Revoke(Guid id)
     {
         var adminIdStr = User.FindFirstValue(ClaimTypes.NameIdentifier) ?? User.FindFirstValue("sub");
@@ -375,6 +379,8 @@ public class DeviceStatusController : ControllerBase
     }
 
     [HttpGet("poll")]
+    [AllowAnonymous]
+    [EnableRateLimiting("AuthPolicy")]
     public async Task<IActionResult> PollStatus([FromQuery] Guid deviceId, [FromQuery] string deviceCode)
     {
         if (deviceId == Guid.Empty || string.IsNullOrWhiteSpace(deviceCode))
@@ -661,8 +667,12 @@ public class SystemSettingsController : ControllerBase
 
     [Authorize(Roles = "SUPER_ADMIN")]
     [HttpPut("{key}")]
+    [EnableRateLimiting("SecurityAdministration")]
     public async Task<IActionResult> SetSetting(string key, [FromBody] string jsonValue)
     {
+        if (string.Equals(key, FirstAdminProvisioner.Marker, StringComparison.OrdinalIgnoreCase))
+            return Forbid();
+
         var jsonError = SettingValueValidator.Validate(key, jsonValue);
         if (jsonError != null) return BadRequest(new { message = jsonError, settingKey = key });
         if (BillingSettingKeys.IsBillingKey(key))
@@ -703,8 +713,12 @@ public class SystemSettingsController : ControllerBase
         var adminIdStr = User.FindFirstValue(ClaimTypes.NameIdentifier) ?? User.FindFirstValue("sub");
         Guid.TryParse(adminIdStr, out var adminId);
 
-        await _settingsRepo.SetSettingValueAsync(key, jsonValue, adminId);
-        var logRepo = HttpContext?.RequestServices?.GetService<ILogRepository>();
+        var services = HttpContext?.RequestServices;
+        var db = services?.GetService<GamingCafeDbContext>();
+        var ct = HttpContext?.RequestAborted ?? default;
+        await using var tx = db?.Database.IsRelational() == true ? await db.Database.BeginTransactionAsync(ct) : null;
+        await _settingsRepo.SetSettingValueAsync(key, jsonValue, adminId, ct);
+        var logRepo = services?.GetService<ILogRepository>();
         if (logRepo != null)
         {
             await logRepo.AddAuditLogAsync(new AuditLog
@@ -713,10 +727,11 @@ public class SystemSettingsController : ControllerBase
                 Action = "SYSTEM_SETTING_UPDATED",
                 TargetType = "SystemSetting",
                 TargetId = null,
-                Details = System.Text.Json.JsonSerializer.Serialize(new { key, value = jsonValue }),
+                Details = System.Text.Json.JsonSerializer.Serialize(new { key, ActorType = "HUMAN", Outcome = "SUCCESS" }),
                 OccurredAt = DateTime.UtcNow
-            });
+            }, ct);
         }
+        if (tx != null) await tx.CommitAsync(ct);
         return Ok(new { key, value = jsonValue });
     }
 }
@@ -768,6 +783,7 @@ public class HealthController : ControllerBase
     public HealthController(GamingCafeDbContext db, GamingCafe.Api.Hubs.DeviceConnectionTracker connections, DatabaseSchemaCompatibility schema)
     { _db = db; _connections = connections; _schema = schema; }
 
+    [AllowAnonymous]
     [HttpGet]
     public async Task<IActionResult> GetHealth()
     {
@@ -792,6 +808,7 @@ public class HealthController : ControllerBase
         });
     }
 
+    [AllowAnonymous]
     [HttpGet("ready")]
     public async Task<IActionResult> GetReadiness()
     {

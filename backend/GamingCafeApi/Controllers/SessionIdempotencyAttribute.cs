@@ -61,6 +61,13 @@ internal sealed class SessionIdempotencyFilter(
         }
 
         var fingerprint = Fingerprint(operation, context.ActionArguments);
+        if (db.AuthorizedBranchIds is { } branches)
+        {
+            // Keep the durable idempotency key but reject replay of a response recorded under a different scope.
+            var scope = string.Join(",", branches.OrderBy(id => id));
+            fingerprint = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+                System.Text.Encoding.UTF8.GetBytes(fingerprint + ":" + scope)));
+        }
         var ct = context.HttpContext.RequestAborted;
         var records = db.Set<SessionOperation>();
         Task<SessionOperation?> FindAsync() => records.AsNoTracking().SingleOrDefaultAsync(

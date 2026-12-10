@@ -42,6 +42,13 @@ public sealed class ArenaActionsService(
 
         var fromDeviceId = session.DeviceId;
         var fromDevice = await db.Devices.FirstOrDefaultAsync(d => d.Id == fromDeviceId, ct);
+        var sessionBranch = db.Entry(session).Property<Guid>("BranchId");
+        var destinationBranch = db.Entry(targetDevice).Property<Guid>("BranchId").OriginalValue;
+        var sourceDeviceBranch = fromDevice == null ? Guid.Empty :
+            db.Entry(fromDevice).Property<Guid>("BranchId").OriginalValue;
+        var branches = new[] { sessionBranch.OriginalValue, sourceDeviceBranch, destinationBranch };
+        if (db.AuthorizedBranchIds != null && branches.Contains(Guid.Empty))
+            throw new GamingCafe.Api.Authentication.BranchAccessDeniedException();
         var now = DateTime.UtcNow;
         int remainingSeconds = session.SessionStatus == "PAUSED" && session.EndTimeUtc.HasValue && session.PausedAtUtc.HasValue
             ? Math.Max(0, (int)(session.EndTimeUtc.Value - session.PausedAtUtc.Value).TotalSeconds)
@@ -50,6 +57,11 @@ public sealed class ArenaActionsService(
                 : Math.Max(0, session.AllocatedDurationMinutes * 60 - session.ElapsedSeconds));
 
         session.DeviceId = targetDeviceId;
+        if (session.StationId.HasValue)
+            session.StationId = await db.Stations.Where(s => s.DeviceId == targetDeviceId)
+                .Select(s => (Guid?)s.Id).SingleOrDefaultAsync(ct);
+        if (destinationBranch != Guid.Empty)
+            sessionBranch.CurrentValue = destinationBranch;
         session.UpdatedAt = now;
         if (fromDevice != null) fromDevice.DesiredKioskState = "LOCKED";
         targetDevice.DesiredKioskState = session.SessionStatus == "ACTIVE" ? "UNLOCKED" : "LOCKED";
@@ -76,15 +88,17 @@ public sealed class ArenaActionsService(
             EventData = JsonSerializer.Serialize(new { fromDeviceId, toDeviceId = targetDeviceId, transfer.Reason }),
             OccurredAt = now
         });
-        db.AuditLogs.Add(new AuditLog
+        var transferAudit = new AuditLog
         {
             UserId = adminUserId,
             Action = "SESSION_TRANSFERRED",
             TargetType = "GamingSession",
             TargetId = session.Id,
+            BranchIds = branches.Contains(Guid.Empty) ? [] : branches.Distinct().ToArray(),
             Details = JsonSerializer.Serialize(new { fromDeviceId, toDeviceId = targetDeviceId, transfer.Reason }),
             OccurredAt = now
-        });
+        };
+        db.AuditLogs.Add(transferAudit);
 
         await db.SaveChangesAsync(ct);
         if (tx != null) await tx.CommitAsync(ct);
@@ -107,7 +121,8 @@ public sealed class ArenaActionsService(
             SessionStatus = session.SessionStatus
         }, ct);
 
-        await hubContext.Clients.Group("AdminDashboard").SendAsync("DeviceStatusChanged", new { fromDeviceId, toDeviceId = targetDeviceId, sessionId = session.Id }, ct);
+        await hubContext.Clients.Group(DashboardEvents.Target(transferAudit.BranchIds))
+            .SendAsync("DeviceStatusChanged", new { fromDeviceId, toDeviceId = targetDeviceId, sessionId = session.Id }, ct);
         return transfer;
     }
 

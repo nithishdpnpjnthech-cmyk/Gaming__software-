@@ -6,9 +6,12 @@ using System.Security.Claims;
 using System.Threading;
 using System.Threading.Tasks;
 using GamingCafe.Api.Data;
+using GamingCafe.Api.Models;
 using Microsoft.EntityFrameworkCore;
 
 namespace GamingCafe.Api.Authentication;
+
+internal sealed class BranchAccessDeniedException : Exception { }
 
 public sealed record HumanAuthoritySnapshot(
     Guid UserId,
@@ -30,6 +33,41 @@ public sealed record TrackedHumanConnectionIdentity(
 
 public static class HumanAuthorization
 {
+    internal static async Task ApplyBranchScopeAsync(GamingCafeDbContext db, ClaimsPrincipal principal, CancellationToken ct)
+    {
+        if (!IsHumanPrincipal(principal) || principal.IsInRole("SUPER_ADMIN"))
+            return;
+
+        db.CanReadAdminNotifications = principal.IsInRole("ADMIN");
+        db.AuthorizedBranchIds = TryReadClaimIdentity(principal, out var userId, out _)
+            ? await GetActiveBranchesAsync(db, userId, ct)
+            : [];
+    }
+
+    internal static Task<Guid[]> GetActiveBranchesAsync(GamingCafeDbContext db, Guid userId, CancellationToken ct) =>
+        db.UserBranchAssignments.Where(a => a.UserId == userId)
+            .Join(db.Branches.Where(b => b.IsActive), a => a.BranchId, b => b.Id, (a, b) => b.Id)
+            .OrderBy(id => id).ToArrayAsync(ct);
+
+    internal static async Task<bool> CanAdministerUserAsync(GamingCafeDbContext db, Guid targetUserId, CancellationToken ct)
+    {
+        if (db.AuthorizedBranchIds is not { } allowed)
+            return true;
+
+        var branches = await db.UserBranchAssignments.Where(a => a.UserId == targetUserId)
+            .Select(a => a.BranchId).ToArrayAsync(ct);
+        return branches.Length > 0 && branches.All(allowed.Contains);
+    }
+
+    internal static IQueryable<User> RestrictUserDirectory(GamingCafeDbContext db, IQueryable<User> users)
+    {
+        if (db.AuthorizedBranchIds is not { } allowed)
+            return users;
+
+        return users.Where(u => db.UserBranchAssignments.Any(a => a.UserId == u.Id) &&
+            !db.UserBranchAssignments.Any(a => a.UserId == u.Id && !allowed.Contains(a.BranchId)));
+    }
+
     public const string SecurityRevisionClaimType = "security_revision";
     private static readonly HashSet<string> DashboardRoles = new(StringComparer.Ordinal)
     {

@@ -66,7 +66,9 @@ public class AuthService : IAuthService
             {
                 EventType = "USER_LOGIN_FAILED",
                 Outcome = "FAILURE",
-                Details = $"Failed login attempt for user: {username}"
+                Details = user == null
+                    ? "Unauthenticated login attempt for an unknown account."
+                    : $"Unauthenticated login attempt for inactive user ID {user.Id}."
             }, ct);
             return null;
         }
@@ -78,7 +80,7 @@ public class AuthService : IAuthService
             {
                 EventType = "USER_LOGIN_INVALID_PASSWORD",
                 Outcome = "FAILURE",
-                Details = $"Invalid password attempt for user: {username}"
+                Details = $"Unauthenticated login attempt for user ID {user.Id}."
             }, ct);
             return null;
         }
@@ -92,7 +94,7 @@ public class AuthService : IAuthService
             {
                 EventType = "USER_LOGIN_SUCCESS",
                 Outcome = "SUCCESS",
-                Details = $"User logged in: {username}"
+                Details = $"Human actor user ID {user.Id} authenticated."
             }, ct);
 
         return (token, user, roles, permissions);
@@ -176,7 +178,7 @@ public class AuthService : IAuthService
             return null;
         }
 
-        if (credential.ExpiresAt.HasValue && credential.ExpiresAt.Value < DateTime.UtcNow)
+        if (credential.ExpiresAt <= _clock.GetUtcNow().UtcDateTime)
         {
             credential.CredentialStatus = CredentialStatuses.Expired;
             await _deviceRepo.UpdateCredentialAsync(credential, ct);
@@ -195,8 +197,7 @@ public class AuthService : IAuthService
         if (!_challenges.TryGetValue(device.Id, out var cached) ||
             cached.Expiry <= _clock.GetUtcNow().UtcDateTime ||
             !string.Equals(cached.Thumbprint, credential.CertificateThumbprint, StringComparison.Ordinal) ||
-            !string.Equals(cached.Challenge, request.Challenge, StringComparison.Ordinal) ||
-            !_challenges.TryRemove(new KeyValuePair<Guid, (string, string, DateTime)>(device.Id, cached)))
+            !string.Equals(cached.Challenge, request.Challenge, StringComparison.Ordinal))
         {
             await _logRepo.AddSecurityEventAsync(new SecurityEvent
             {
@@ -217,7 +218,20 @@ public class AuthService : IAuthService
                 DeviceId = request.DeviceId,
                 EventType = "DEVICE_AUTH_SIGNATURE_MISMATCH",
                 Outcome = "FAILURE",
-                Details = $"Cryptographic signature verification failed for device {device.DeviceCode}"
+                Details = "Cryptographic proof verification failed for the target device."
+            }, ct);
+            return null;
+        }
+
+        if (cached.Expiry <= _clock.GetUtcNow().UtcDateTime ||
+            !_challenges.TryRemove(new KeyValuePair<Guid, (string, string, DateTime)>(device.Id, cached)))
+        {
+            await _logRepo.AddSecurityEventAsync(new SecurityEvent
+            {
+                DeviceId = device.Id,
+                EventType = "DEVICE_AUTH_INVALID_CHALLENGE",
+                Outcome = "FAILURE",
+                Details = "Challenge expired, was replaced, or was already consumed."
             }, ct);
             return null;
         }
@@ -229,7 +243,7 @@ public class AuthService : IAuthService
             DeviceId = device.Id,
             EventType = "DEVICE_AUTH_SUCCESS",
             Outcome = "SUCCESS",
-            Details = $"Device authenticated successfully: {device.DeviceCode}"
+            Details = "Device actor authenticated as the recorded device."
         }, ct);
 
         return new DeviceAuthResponseDto
@@ -359,7 +373,7 @@ public class DeviceService : IDeviceService
 
             await _deviceRepo.UpdateAsync(existing, ct);
             if (transaction != null) await transaction.CommitAsync(ct);
-            if (resubmitted) await NotifyEnrollmentChangedAsync(existing.Id);
+            if (resubmitted) await NotifyEnrollmentChangedAsync(existing);
 
             return new DeviceRegistrationResponseDto
             {
@@ -431,7 +445,7 @@ public class DeviceService : IDeviceService
         }, ct);
 
         if (transaction != null) await transaction.CommitAsync(ct);
-        await NotifyEnrollmentChangedAsync(newDevice.Id);
+        await NotifyEnrollmentChangedAsync(newDevice);
         return new DeviceRegistrationResponseDto
         {
             BackendDeviceId = newDevice.Id,
@@ -497,7 +511,8 @@ public class DeviceService : IDeviceService
             Action = "DEVICE_APPROVED",
             TargetType = "Device",
             TargetId = device.Id,
-            Details = JsonSerializer.Serialize(new { device.DeviceCode, device.DisplayName }),
+            BranchIds = GetAuditedBranchId(device) is Guid branch ? [branch] : [],
+            Details = JsonSerializer.Serialize(new { device.DeviceCode, device.DisplayName, BranchId = GetAuditedBranchId(device) }),
             OccurredAt = DateTime.UtcNow
         }, new SecurityEvent
         {
@@ -508,7 +523,7 @@ public class DeviceService : IDeviceService
         }, ct);
 
         if (transaction != null) await transaction.CommitAsync(ct);
-        await NotifyEnrollmentChangedAsync(deviceId);
+        await NotifyEnrollmentChangedAsync(device);
         return true;
     }
 
@@ -534,13 +549,14 @@ public class DeviceService : IDeviceService
             Action = "DEVICE_REJECTED",
             TargetType = "Device",
             TargetId = device.Id,
-            Details = JsonSerializer.Serialize(new { device.DeviceCode }),
+            BranchIds = GetAuditedBranchId(device) is Guid branch ? [branch] : [],
+            Details = JsonSerializer.Serialize(new { device.DeviceCode, BranchId = GetAuditedBranchId(device) }),
             OccurredAt = DateTime.UtcNow
         }, securityEvent: null, ct);
 
         if (transaction != null) await transaction.CommitAsync(ct);
         _connections?.Disconnect(deviceId);
-        await NotifyEnrollmentChangedAsync(deviceId);
+        await NotifyEnrollmentChangedAsync(device);
         return true;
     }
 
@@ -551,6 +567,16 @@ public class DeviceService : IDeviceService
         if (device.RegistrationStatus != RegistrationStatuses.Pending ||
             device.EnrollmentRevision != (enrollmentRevision ?? 1))
             throw new DeviceReviewConflictException();
+    }
+
+    private Guid? GetAuditedBranchId(Device device)
+    {
+        var entry = _db?.Entry(device);
+        if (entry == null || entry.State == EntityState.Detached)
+            return null;
+
+        var branchId = entry.Property<Guid>("BranchId").OriginalValue;
+        return branchId == Guid.Empty ? null : branchId;
     }
 
     public async Task<bool> RevokeDeviceAsync(Guid deviceId, Guid adminUserId, CancellationToken ct = default)
@@ -579,7 +605,8 @@ public class DeviceService : IDeviceService
             Action = "DEVICE_REVOKED",
             TargetType = "Device",
             TargetId = device.Id,
-            Details = JsonSerializer.Serialize(new { device.DeviceCode }),
+            BranchIds = GetAuditedBranchId(device) is Guid branch ? [branch] : [],
+            Details = JsonSerializer.Serialize(new { device.DeviceCode, BranchId = GetAuditedBranchId(device) }),
             OccurredAt = DateTime.UtcNow
         }, ct);
 
@@ -592,21 +619,23 @@ public class DeviceService : IDeviceService
         }, ct);
 
         if (transaction != null) await transaction.CommitAsync(ct);
-        await NotifyEnrollmentChangedAsync(deviceId);
+        await NotifyEnrollmentChangedAsync(device);
         return true;
     }
 
-    private async Task NotifyEnrollmentChangedAsync(Guid deviceId)
+    private async Task NotifyEnrollmentChangedAsync(Device device)
     {
         if (_hub is null) return;
 
         try
         {
-            await _hub.Clients.Group("AdminDashboard").SendAsync("DeviceEnrollmentChanged", new { deviceId });
+            var scope = GetAuditedBranchId(device) is Guid branch ? new[] { branch } : null;
+            await _hub.Clients.Group(DashboardEvents.Target(scope))
+                .SendAsync("DeviceEnrollmentChanged", new { deviceId = device.Id });
         }
         catch (Exception ex)
         {
-            _logger?.LogWarning(ex, "Enrollment notification failed for device {DeviceId}", deviceId);
+            _logger?.LogWarning(ex, "Enrollment notification failed for device {DeviceId}", device.Id);
         }
     }
 
@@ -656,7 +685,8 @@ public class DeviceService : IDeviceService
             Action = isMaintenance ? "DEVICE_MAINTENANCE_ENABLED" : "DEVICE_MAINTENANCE_DISABLED",
             TargetType = "Device",
             TargetId = device.Id,
-            Details = JsonSerializer.Serialize(new { device.DeviceCode, isMaintenance, device.MaintenanceReason }),
+            BranchIds = GetAuditedBranchId(device) is Guid branch ? [branch] : [],
+            Details = JsonSerializer.Serialize(new { device.DeviceCode, isMaintenance, device.MaintenanceReason, BranchId = GetAuditedBranchId(device) }),
             OccurredAt = now
         }, ct);
 
@@ -906,6 +936,7 @@ public class DeviceCommandService : IDeviceCommandService
         command.ErrorMessage = ack.ErrorMessage is { Length: > 1000 } ? ack.ErrorMessage[..1000] : ack.ErrorMessage;
         command.ResultPayload = ack.ResultPayload;
 
+        var dashboardTarget = await DashboardEvents.ForResourceAsync(_db, "DeviceCommand", command.Id, ct);
         var applied = await _commandRepo.CompleteCommandAsync(command, new DeviceCommandLog
         {
             CommandId = command.Id,
@@ -917,7 +948,7 @@ public class DeviceCommandService : IDeviceCommandService
             return command.CommandStatus == status && command.DispatchedAt.HasValue;
 
         if (_hubContext is not null)
-            await _hubContext.Clients.Group("AdminDashboard")
+            await _hubContext.Clients.Group(dashboardTarget)
                 .SendAsync("CommandAcknowledged", new { ack.CommandId, ack.DeviceId }, ct);
         return true;
     }
@@ -957,10 +988,11 @@ public class DeviceCommandService : IDeviceCommandService
                 CommandId = command.Id, EventType = status,
                 Details = status == "ACKNOWLEDGED" ? DeviceCommandLog.AgentReceipt : command.ErrorMessage ?? "Command acknowledged by agent", EventTime = now
             });
+            var ordinaryTarget = await DashboardEvents.ForResourceAsync(_db, "DeviceCommand", command.Id, ct);
             await _db.SaveChangesAsync(ct);
             if (transaction != null) await transaction.CommitAsync(ct);
             if (_hubContext is not null)
-                await _hubContext.Clients.Group("AdminDashboard")
+                await _hubContext.Clients.Group(ordinaryTarget)
                     .SendAsync("CommandAcknowledged", new { ack.CommandId, ack.DeviceId }, ct);
             return true;
         }
@@ -1090,10 +1122,13 @@ public class DeviceCommandService : IDeviceCommandService
         if (shouldNotifyCommand && transaction is null)
             DeviceNotifications.Enqueue(_db, "SESSION_COMPLETION_LOCK_OUTCOME", "AdminDashboard", "CommandAcknowledged",
                 new { commandId = ack.CommandId, deviceId = ack.DeviceId });
+        var completionTarget = shouldNotifyCommand && transaction is not null && _hubContext is not null
+            ? await DashboardEvents.ForResourceAsync(_db, "DeviceCommand", command.Id, ct)
+            : null;
         await _db.SaveChangesAsync(ct);
         if (transaction != null) await transaction.CommitAsync(ct);
-        if (shouldNotifyCommand && transaction is not null && _hubContext is not null)
-            await _hubContext.Clients.Group("AdminDashboard")
+        if (completionTarget != null && _hubContext is not null)
+            await _hubContext.Clients.Group(completionTarget)
                 .SendAsync("CommandAcknowledged", new { ack.CommandId, ack.DeviceId }, ct);
         return result;
     }
@@ -1582,6 +1617,7 @@ public interface IGamingSessionService
 
 public class GamingSessionService : IGamingSessionService
 {
+    private readonly GamingCafeDbContext? _dashboardDb;
     private readonly ISessionRepository _sessionRepo;
     private readonly IDeviceRepository _deviceRepo;
     private readonly IPricingEngine _pricingEngine;
@@ -1606,8 +1642,10 @@ public class GamingSessionService : IGamingSessionService
         ILogger<GamingSessionService>? logger = null,
          ITaxConfigurationProvider? taxConfig = null,
         SessionPostCommitActions? postCommit = null,
-        Microsoft.Extensions.Configuration.IConfiguration? configuration = null)
+        Microsoft.Extensions.Configuration.IConfiguration? configuration = null,
+        GamingCafeDbContext? dashboardDb = null)
     {
+        _dashboardDb = dashboardDb;
         var signingSecret = configuration?["Jwt:SecretKey"];
         if (!string.IsNullOrWhiteSpace(signingSecret))
             _quoteSigningKey = HMACSHA256.HashData(Encoding.UTF8.GetBytes(signingSecret), "GCMS/persisted-session-quote/v2"u8);
@@ -2373,6 +2411,8 @@ public class GamingSessionService : IGamingSessionService
         if (req.RequestStatus != ExtensionRequestStatuses.Pending)
             throw new SessionConflictException("Extension request already reviewed.");
 
+        var dashboardTarget = _hubContext == null ? null :
+            await DashboardEvents.ForResourceAsync(_dashboardDb, "SessionExtensionRequest", req.Id, ct);
         var now = DateTime.UtcNow;
 
         if (review.Approved)
@@ -2397,14 +2437,14 @@ public class GamingSessionService : IGamingSessionService
             }, ct);
         }
 
-        if (_hubContext != null && !_sessionRepo.HasActiveTransaction)
+        if (_hubContext != null && dashboardTarget != null && !_sessionRepo.HasActiveTransaction)
         {
             var notification = new ExtensionReviewNotificationDto { RequestId = req.Id, SessionId = req.SessionId,
                 DeviceId = req.DeviceId, Status = req.RequestStatus, AdditionalMinutes = req.RequestedDurationMinutes };
             try
             {
                 await _hubContext.Clients.Group($"device_{req.DeviceId}").SendAsync("ExtensionReviewed", notification, ct);
-                await _hubContext.Clients.Group("AdminDashboard").SendAsync("ExtensionReviewed", notification, ct);
+                await _hubContext.Clients.Group(dashboardTarget).SendAsync("ExtensionReviewed", notification, ct);
             }
             catch (Exception ex) { _logger?.LogWarning(ex, "Extension review {RequestId} was committed but notification delivery failed.", req.Id); }
         }

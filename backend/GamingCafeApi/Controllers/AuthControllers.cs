@@ -10,6 +10,7 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
 using GamingCafe.Api.Data;
+using GamingCafe.Api.Authentication;
 using GamingCafe.Api.Models;
 using GamingCafe.Api.Services;
 using GamingCafe.Shared.DTOs;
@@ -30,6 +31,7 @@ public class AuthController : ControllerBase
     public record LoginRequest(string Username, string Password);
 
     [EnableRateLimiting("AuthPolicy")]
+    [AllowAnonymous]
     [HttpPost("login")]
     public async Task<IActionResult> Login([FromBody] LoginRequest req)
     {
@@ -55,6 +57,7 @@ public class AuthController : ControllerBase
     }
 
     [EnableRateLimiting("AuthPolicy")]
+    [AllowAnonymous]
     [HttpPost("device/challenge")]
     public async Task<IActionResult> RequestDeviceChallenge([FromBody] DeviceAuthChallengeRequestDto req)
     {
@@ -66,6 +69,7 @@ public class AuthController : ControllerBase
     }
 
     [EnableRateLimiting("AuthPolicy")]
+    [AllowAnonymous]
     [HttpPost("device/login")]
     public async Task<IActionResult> DeviceLogin([FromBody] DeviceAuthRequestDto req)
     {
@@ -80,12 +84,56 @@ public class AuthController : ControllerBase
     [HttpGet("me")]
     public IActionResult GetCurrentUser()
     {
+        if (!HumanAuthorization.IsHumanPrincipal(User))
+            return Forbid();
+
         var sub = User.FindFirstValue(ClaimTypes.NameIdentifier) ?? User.FindFirstValue("sub");
         var name = User.FindFirstValue(ClaimTypes.Name);
         var roles = User.FindAll(ClaimTypes.Role).Select(c => c.Value).ToList();
         var perms = User.FindAll("permission").Select(c => c.Value).ToList();
 
         return Ok(new { id = sub, username = name, roles, permissions = perms });
+    }
+
+    [Authorize]
+    [EnableRateLimiting("SecurityAdministration")]
+    [HttpPost("logout")]
+    public async Task<IActionResult> Logout([FromServices] GamingCafeDbContext db)
+    {
+        if (!HumanAuthorization.TryReadClaimIdentity(User, out var userId, out var revision))
+            return Forbid();
+
+        var ct = HttpContext.RequestAborted;
+        await using var transaction = db.Database.IsRelational() ? await db.Database.BeginTransactionAsync(ct) : null;
+        if (db.Database.IsNpgsql())
+        {
+            var current = await db.Database.SqlQuery<Guid>($"""
+                SELECT id FROM users WHERE id = {userId} AND security_revision = {revision} FOR UPDATE
+                """).ToListAsync(ct);
+            if (current.Count == 0) return NoContent();
+
+            // Reuse the same atomic revision update as the role and permission triggers.
+            await db.Database.ExecuteSqlInterpolatedAsync(
+                $"SELECT gcms_bump_users_security_revision(ARRAY[{userId}]::uuid[])", ct);
+        }
+        else
+        {
+            var user = await db.Users.SingleOrDefaultAsync(u => u.Id == userId && u.SecurityRevision == revision, ct);
+            if (user == null) return NoContent();
+            user.SecurityRevision++;
+        }
+
+        db.AuditLogs.Add(new AuditLog
+        {
+            UserId = userId,
+            Action = "USER_LOGOUT",
+            TargetType = "User",
+            TargetId = userId,
+            Details = JsonSerializer.Serialize(new { ActorType = "HUMAN", Outcome = "SUCCESS" })
+        });
+        await db.SaveChangesAsync(ct);
+        if (transaction != null) await transaction.CommitAsync(ct);
+        return NoContent();
     }
 }
 
@@ -146,6 +194,8 @@ public class UsersController : ControllerBase
             .ThenInclude(ur => ur.Role)
             .AsQueryable();
 
+        query = HumanAuthorization.RestrictUserDirectory(_db, query);
+
         if (!string.IsNullOrWhiteSpace(search))
         {
             var term = search.Trim().ToLowerInvariant();
@@ -204,6 +254,7 @@ public class UsersController : ControllerBase
     public record UpdateUserRequest(string? Email, bool? IsActive, List<string>? Roles);
     public record AssignRolesRequest(List<string> Roles);
 
+    [EnableRateLimiting("SecurityAdministration")]
     [HttpPost]
     public async Task<IActionResult> Create([FromBody] CreateUserRequest req)
     {
@@ -219,6 +270,10 @@ public class UsersController : ControllerBase
         var requestedRoles = NormalizeRoles(req.Roles);
         if (requestedRoles.Count == 0 || requestedRoles.Any(r => !ValidRoleCodes.Contains(r)))
             return BadRequest(new { message = "At least one valid role (SUPER_ADMIN, ADMIN, STAFF) is required." });
+
+        await using var transaction = await BeginUserAdministrationAsync();
+        if (transaction != null && !await CanStillAdministerUsersAsync())
+            return Forbid();
 
         if (!IsCallerSuperAdmin() && requestedRoles.Any(r => r is "SUPER_ADMIN" or "ADMIN"))
             return StatusCode(StatusCodes.Status403Forbidden, new { message = "Only SUPER_ADMIN may assign privileged ADMIN or SUPER_ADMIN roles." });
@@ -254,11 +309,12 @@ public class UsersController : ControllerBase
             Action = "USER_CREATED",
             TargetType = "User",
             TargetId = user.Id,
-            Details = JsonSerializer.Serialize(new { user.Username, Roles = requestedRoles }),
+            Details = JsonSerializer.Serialize(new { Roles = requestedRoles, ActorType = "HUMAN", Outcome = "SUCCESS" }),
             OccurredAt = now
         });
         await _db.SaveChangesAsync();
 
+        if (transaction != null) await transaction.CommitAsync(HttpContext.RequestAborted);
         return CreatedAtAction(nameof(GetAll), new { id = user.Id }, new
         {
             user.Id,
@@ -271,9 +327,16 @@ public class UsersController : ControllerBase
         });
     }
 
+    [EnableRateLimiting("SecurityAdministration")]
     [HttpPut("{id:guid}")]
     public async Task<IActionResult> Update(Guid id, [FromBody] UpdateUserRequest req)
     {
+        await using var transaction = await BeginUserAdministrationAsync();
+        if (transaction != null && !await CanStillAdministerUsersAsync())
+            return Forbid();
+        if (!await HumanAuthorization.CanAdministerUserAsync(_db, id, HttpContext.RequestAborted))
+            return Forbid();
+
         var user = await _db.Users
             .Include(u => u.UserRoles)
             .ThenInclude(ur => ur.Role)
@@ -351,10 +414,11 @@ public class UsersController : ControllerBase
             Action = "USER_UPDATED",
             TargetType = "User",
             TargetId = user.Id,
-            Details = JsonSerializer.Serialize(new { user.Email, user.IsActive, Roles = updatedRoles }),
+            Details = JsonSerializer.Serialize(new { user.IsActive, Roles = updatedRoles, ActorType = "HUMAN", Outcome = "SUCCESS" }),
             OccurredAt = now
         });
         await _db.SaveChangesAsync();
+        if (transaction != null) await transaction.CommitAsync(HttpContext.RequestAborted);
 
         return Ok(new
         {
@@ -368,13 +432,21 @@ public class UsersController : ControllerBase
         });
     }
 
+    [EnableRateLimiting("SecurityAdministration")]
     [HttpPut("{id:guid}/roles")]
     public Task<IActionResult> AssignRoles(Guid id, [FromBody] AssignRolesRequest req) =>
         Update(id, new UpdateUserRequest(null, null, req.Roles));
 
+    [EnableRateLimiting("SecurityAdministration")]
     [HttpPut("{id:guid}/status")]
     public async Task<IActionResult> UpdateStatus(Guid id, [FromBody] bool isActive)
     {
+        await using var transaction = await BeginUserAdministrationAsync();
+        if (transaction != null && !await CanStillAdministerUsersAsync())
+            return Forbid();
+        if (!await HumanAuthorization.CanAdministerUserAsync(_db, id, HttpContext.RequestAborted))
+            return Forbid();
+
         var user = await _db.Users
             .Include(u => u.UserRoles)
             .ThenInclude(ur => ur.Role)
@@ -405,12 +477,91 @@ public class UsersController : ControllerBase
             Action = "USER_STATUS_UPDATED",
             TargetType = "User",
             TargetId = user.Id,
-            Details = JsonSerializer.Serialize(new { user.IsActive }),
+            Details = JsonSerializer.Serialize(new { user.IsActive, ActorType = "HUMAN", Outcome = "SUCCESS" }),
             OccurredAt = now
         });
         await _db.SaveChangesAsync();
+        if (transaction != null) await transaction.CommitAsync(HttpContext.RequestAborted);
 
         return Ok(new { user.Id, user.IsActive, user.UpdatedAt });
+    }
+
+    [Authorize(Roles = "SUPER_ADMIN")]
+    [HttpGet("{id:guid}/branches")]
+    public async Task<IActionResult> GetBranches(Guid id, System.Threading.CancellationToken ct)
+    {
+        if (!await _db.Users.AnyAsync(u => u.Id == id, ct)) return NotFound();
+        var branches = await _db.UserBranchAssignments.Where(a => a.UserId == id)
+            .Select(a => a.BranchId).OrderBy(branchId => branchId).ToListAsync(ct);
+        return Ok(branches);
+    }
+
+    [Authorize(Roles = "SUPER_ADMIN")]
+    [EnableRateLimiting("SecurityAdministration")]
+    [HttpPut("{id:guid}/branches")]
+    public async Task<IActionResult> ReplaceBranches(Guid id, [FromBody] Guid[] branchIds, System.Threading.CancellationToken ct)
+    {
+        await using var transaction = await BeginUserAdministrationAsync();
+        var authority = await HumanAuthorization.AuthorizePrincipalAsync(_db, User, ct);
+        if (!authority.Succeeded || authority.Authority?.Roles.Contains("SUPER_ADMIN") != true)
+            return Forbid();
+        var user = await _db.Users.SingleOrDefaultAsync(u => u.Id == id, ct);
+        if (user == null) return NotFound();
+
+        var requested = branchIds.Distinct().OrderBy(branchId => branchId).ToArray();
+        if (await _db.Branches.CountAsync(b => b.IsActive && requested.Contains(b.Id), ct) != requested.Length)
+            return BadRequest(new { message = "One or more branch IDs are invalid." });
+
+        var previous = await _db.UserBranchAssignments.Where(a => a.UserId == id).ToListAsync(ct);
+        var previousIds = previous.Select(a => a.BranchId).ToHashSet();
+        if (previousIds.SetEquals(requested)) return Ok(requested);
+
+        _db.UserBranchAssignments.RemoveRange(previous.Where(a => !requested.Contains(a.BranchId)));
+        _db.UserBranchAssignments.AddRange(requested.Where(branchId => !previousIds.Contains(branchId))
+            .Select(branchId => new UserBranchAssignment { UserId = id, BranchId = branchId }));
+        if (_db.Database.IsNpgsql())
+            await _db.Database.ExecuteSqlInterpolatedAsync(
+                $"SELECT gcms_bump_users_security_revision(ARRAY[{id}]::uuid[])", ct);
+        else
+            user.SecurityRevision++;
+
+        _db.AuditLogs.Add(new AuditLog
+        {
+            UserId = authority.Authority.UserId,
+            Action = "USER_BRANCH_ASSIGNMENTS_UPDATED",
+            TargetType = "User",
+            TargetId = id,
+            BranchIds = previousIds.Union(requested).OrderBy(branchId => branchId).ToArray(),
+            Details = JsonSerializer.Serialize(new { ActorType = "HUMAN", Outcome = "SUCCESS", Before = previousIds, After = requested })
+        });
+        await _db.SaveChangesAsync(ct);
+        if (transaction != null) await transaction.CommitAsync(ct);
+        return Ok(requested);
+    }
+
+    private async Task<Microsoft.EntityFrameworkCore.Storage.IDbContextTransaction?> BeginUserAdministrationAsync()
+    {
+        if (!_db.Database.IsNpgsql()) return null;
+
+        var ct = HttpContext.RequestAborted;
+        var transaction = await _db.Database.BeginTransactionAsync(ct);
+        try
+        {
+            await _db.Database.ExecuteSqlRawAsync("SELECT pg_advisory_xact_lock(714513320)", ct);
+            return transaction;
+        }
+        catch
+        {
+            await transaction.DisposeAsync();
+            throw;
+        }
+    }
+
+    private async Task<bool> CanStillAdministerUsersAsync()
+    {
+        var validation = await HumanAuthorization.AuthorizePrincipalAsync(_db, User, HttpContext.RequestAborted);
+        return validation.Succeeded && validation.Authority is { } authority &&
+            authority.Roles.Any(role => role is "SUPER_ADMIN" or "ADMIN");
     }
 }
 

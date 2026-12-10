@@ -41,6 +41,8 @@ public sealed class NotificationService(GamingCafeDbContext db)
         "ROLE_CHANGED"
     };
 
+    internal static bool RequiresAdmin(string eventType) => AdminOnlyOutboxEvents.Contains(eventType);
+
     public async Task<NotificationInboxPageDto> ListMyNotificationsAsync(
         Guid userId,
         int offset = 0,
@@ -153,8 +155,14 @@ public sealed class NotificationService(GamingCafeDbContext db)
 
         if (activeRecipients.Count == 0) return 0;
 
+        var scopedRecipientIds = activeRecipients.Where(u => !u.Roles.Contains("SUPER_ADMIN")).Select(u => u.Id).ToArray();
+        var assignments = await db.UserBranchAssignments.AsNoTracking()
+            .Where(a => scopedRecipientIds.Contains(a.UserId) &&
+                db.Branches.IgnoreQueryFilters().Any(b => b.Id == a.BranchId && b.IsActive))
+            .ToListAsync(ct);
+        var entitlements = assignments.ToLookup(a => a.UserId, a => a.BranchId);
         var outboxIds = adminItems.Select(o => o.Id).ToList();
-        var existingPairs = await db.UserNotifications.AsNoTracking()
+        var existingPairs = await db.UserNotifications.IgnoreQueryFilters().AsNoTracking()
             .Where(n => n.SourceOutboxId != null && outboxIds.Contains(n.SourceOutboxId.Value))
             .Select(n => new { SourceOutboxId = n.SourceOutboxId!.Value, n.RecipientUserId })
             .ToListAsync(ct);
@@ -165,7 +173,7 @@ public sealed class NotificationService(GamingCafeDbContext db)
         var created = new List<UserNotification>();
         foreach (var item in adminItems)
         {
-            var adminOnly = AdminOnlyOutboxEvents.Contains(item.EventType);
+            var adminOnly = RequiresAdmin(item.EventType);
             var (title, message, entityType, entityId) = DescribeOutboxEvent(item);
             foreach (var recipient in activeRecipients)
             {
@@ -173,6 +181,10 @@ public sealed class NotificationService(GamingCafeDbContext db)
                     ? recipient.Roles.Any(r => r == "SUPER_ADMIN" || r == "ADMIN")
                     : recipient.Roles.Any(r => r == "SUPER_ADMIN" || r == "ADMIN" || r == "STAFF");
                 if (!eligible) continue;
+                if (!recipient.Roles.Contains("SUPER_ADMIN") &&
+                    (item.BranchIds is not { Length: > 0 } branches ||
+                     !branches.All(entitlements[recipient.Id].Contains)))
+                    continue;
                 if (existingSet.Contains((item.Id, recipient.Id))) continue;
 
                 existingSet.Add((item.Id, recipient.Id));
@@ -181,6 +193,8 @@ public sealed class NotificationService(GamingCafeDbContext db)
                     Id = Guid.NewGuid(),
                     RecipientUserId = recipient.Id,
                     SourceOutboxId = item.Id,
+                    BranchIds = item.BranchIds?.ToArray(),
+                    AdminOnly = adminOnly,
                     Title = title,
                     Message = message,
                     NotificationType = item.EventType,
@@ -203,8 +217,9 @@ public sealed class NotificationService(GamingCafeDbContext db)
     {
         var unlinkedOutbox = await db.NotificationOutbox.AsNoTracking()
             .Where(o => o.TargetGroup == "AdminDashboard" &&
-                        !db.UserNotifications.Any(un => un.SourceOutboxId == o.Id))
+                        !db.UserNotifications.IgnoreQueryFilters().Any(un => un.SourceOutboxId == o.Id))
             .OrderByDescending(o => o.CreatedAtUtc)
+            .ThenByDescending(o => o.Id)
             .Take(50)
             .ToListAsync(ct);
 
