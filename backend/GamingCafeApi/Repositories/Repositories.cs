@@ -9,6 +9,7 @@ using Npgsql;
 using GamingCafe.Api.Data;
 using GamingCafe.Api.Interfaces;
 using GamingCafe.Api.Models;
+using GamingCafe.Api.Services;
 using GamingCafe.Shared.Constants;
 
 namespace GamingCafe.Api.Repositories;
@@ -358,6 +359,7 @@ public class CommandRepository : ICommandRepository
     public async Task AddCommandAsync(DeviceCommand command, CancellationToken ct = default)
     {
         await _db.DeviceCommands.AddAsync(command, ct);
+        DeviceNotifications.RecordCommandOutcome(_db, command, deadline: false);
         await _db.SaveChangesAsync(ct);
     }
 
@@ -384,6 +386,7 @@ public class CommandRepository : ICommandRepository
         _db.DeviceCommands.Add(command);
         _db.DeviceCommandLogs.Add(log);
         _db.AuditLogs.Add(auditLog);
+        DeviceNotifications.RecordCommandOutcome(_db, command, deadline: false);
         await _db.SaveChangesAsync(ct);
         if (transaction != null) await transaction.CommitAsync(ct);
     }
@@ -403,6 +406,7 @@ public class CommandRepository : ICommandRepository
                 : "Command was dispatched but its execution outcome was not confirmed before the deadline.";
             _db.DeviceCommandLogs.Add(new DeviceCommandLog { CommandId = reservation.Id, EventType = reservation.CommandStatus,
                 Details = reservation.ErrorMessage, EventTime = now });
+            DeviceNotifications.RecordCommandOutcome(_db, reservation, deadline: true);
         }
     }
 
@@ -756,7 +760,11 @@ public class SessionRepository : ISessionRepository
     public async Task SaveExtensionAsync(GamingSession session, SessionExtensionRequest? request, SessionInvoice invoice, SessionEvent sessionEvent, AuditLog audit, CancellationToken ct = default)
     {
         _db.Entry(session).State = EntityState.Modified;
-        if (request != null) _db.Entry(request).State = EntityState.Modified;
+        if (request != null)
+        {
+            _db.Entry(request).State = EntityState.Modified;
+            DeviceNotifications.EnqueueExtension(_db, request, "EXTENSION_APPROVED");
+        }
         _db.SessionInvoices.Add(invoice);
         _db.SessionEvents.Add(sessionEvent);
         _db.AuditLogs.Add(audit);
@@ -916,6 +924,17 @@ public class SessionRepository : ISessionRepository
         // Persist the request with the session's optimistic concurrency check.
         _db.Entry(session).Property(s => s.UpdatedAt).IsModified = true;
         _db.SessionExtensionRequests.Add(request);
+        _db.AuditLogs.Add(new AuditLog
+        {
+            UserId = request.RequestingUserId, Action = "EXTENSION_REQUESTED", TargetType = "SessionExtensionRequest",
+            TargetId = request.Id, OccurredAt = request.RequestedAt,
+            Details = System.Text.Json.JsonSerializer.Serialize(new
+            {
+                actorType = request.RequestingDeviceId.HasValue ? "DEVICE" : request.RequestingUserId.HasValue ? "HUMAN" : "SYSTEM",
+                actorId = request.RequestingDeviceId ?? request.RequestingUserId, outcome = "PENDING", request.SessionId
+            })
+        });
+        DeviceNotifications.EnqueueExtension(_db, request, "EXTENSION_REQUESTED");
         try { await _db.SaveChangesAsync(ct); }
         catch (DbUpdateConcurrencyException ex) { throw new SessionConflictException("The session changed before the extension was requested.", ex); }
     }
@@ -930,6 +949,7 @@ public class SessionRepository : ISessionRepository
     {
         _db.Entry(request).State = EntityState.Modified;
         _db.AuditLogs.Add(audit);
+        DeviceNotifications.EnqueueExtension(_db, request, "EXTENSION_REJECTED");
         try { await _db.SaveChangesAsync(ct); }
         catch (DbUpdateConcurrencyException ex) { throw new SessionConflictException("The extension request was already reviewed.", ex); }
     }

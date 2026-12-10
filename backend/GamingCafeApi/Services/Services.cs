@@ -14,6 +14,7 @@ using System.Threading.Tasks;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.DependencyInjection;
 using GamingCafe.Api.Authentication;
 using GamingCafe.Api.Data;
 using GamingCafe.Api.Hubs;
@@ -994,6 +995,7 @@ public class DeviceCommandService : IDeviceCommandService
                 CommandId = command.Id, EventType = status,
                 Details = status == "ACKNOWLEDGED" ? DeviceCommandLog.AgentReceipt : command.ErrorMessage ?? "Command acknowledged by agent", EventTime = now
             });
+            DeviceNotifications.RecordCommandOutcome(_db, command, deadline: false, actorDeviceId: ack.DeviceId);
             var ordinaryTarget = await DashboardEvents.ForResourceAsync(_db, "DeviceCommand", command.Id, ct);
             await _db.SaveChangesAsync(ct);
             if (transaction != null) await transaction.CommitAsync(ct);
@@ -1108,6 +1110,7 @@ public class DeviceCommandService : IDeviceCommandService
                 CommandId = command.Id, EventType = status,
                 Details = command.ErrorMessage ?? $"Completion lock {status} by agent", EventTime = now
             });
+            DeviceNotifications.RecordCommandOutcome(_db, command, deadline: false, actorDeviceId: ack.DeviceId);
 
             if (observationAccepted && changed)
             {
@@ -1615,6 +1618,8 @@ public interface IGamingSessionService
 
     // Extension Requests
     Task<SessionExtensionRequestDto> RequestExtensionAsync(Guid sessionId, int additionalMinutes, CancellationToken ct = default);
+    Task<SessionExtensionRequestDto> RequestAttributedExtensionAsync(Guid sessionId, int additionalMinutes,
+        Guid? userId, Guid? deviceId, CancellationToken ct = default) => RequestExtensionAsync(sessionId, additionalMinutes, ct);
     Task<List<SessionExtensionRequestDto>> GetPendingExtensionRequestsAsync(CancellationToken ct = default);
     Task<SessionExtensionRequestDto> ReviewExtensionRequestAsync(Guid requestId, ReviewExtensionRequestDto review, Guid adminUserId, CancellationToken ct = default);
 
@@ -1623,7 +1628,7 @@ public interface IGamingSessionService
 
 public class GamingSessionService : IGamingSessionService
 {
-    private readonly GamingCafeDbContext? _dashboardDb;
+    private readonly Microsoft.Extensions.DependencyInjection.IServiceScopeFactory? _failureScopes;
     private readonly ISessionRepository _sessionRepo;
     private readonly IDeviceRepository _deviceRepo;
     private readonly IPricingEngine _pricingEngine;
@@ -1649,9 +1654,9 @@ public class GamingSessionService : IGamingSessionService
          ITaxConfigurationProvider? taxConfig = null,
         SessionPostCommitActions? postCommit = null,
         Microsoft.Extensions.Configuration.IConfiguration? configuration = null,
-        GamingCafeDbContext? dashboardDb = null)
+        Microsoft.Extensions.DependencyInjection.IServiceScopeFactory? failureScopes = null)
     {
-        _dashboardDb = dashboardDb;
+        _failureScopes = failureScopes;
         var signingSecret = configuration?["Jwt:SecretKey"];
         if (!string.IsNullOrWhiteSpace(signingSecret))
             _quoteSigningKey = HMACSHA256.HashData(Encoding.UTF8.GetBytes(signingSecret), "GCMS/persisted-session-quote/v2"u8);
@@ -2128,7 +2133,7 @@ public class GamingSessionService : IGamingSessionService
             Action = "SESSION_EXTENDED",
             TargetType = "GamingSession",
             TargetId = session.Id,
-            Details = JsonSerializer.Serialize(new { additionalMinutes = request.AdditionalMinutes, price, requestId = extensionRequest?.Id }),
+            Details = JsonSerializer.Serialize(new { actorType = "HUMAN", outcome = "SUCCESS", additionalMinutes = request.AdditionalMinutes, price, requestId = extensionRequest?.Id }),
             OccurredAt = now
         };
 
@@ -2351,12 +2356,18 @@ public class GamingSessionService : IGamingSessionService
     public async Task<PriceCalculationResultDto> CalculatePriceAsync(string pricingType, int durationMinutes, Guid? packageId = null, decimal discount = 0, CancellationToken ct = default, Guid? rateId = null)
         => await _pricingEngine.CalculateSessionPriceAsync(pricingType, durationMinutes, packageId, discount, DateTime.UtcNow, ct, rateId);
 
-    public async Task<SessionExtensionRequestDto> RequestExtensionAsync(Guid sessionId, int additionalMinutes, CancellationToken ct = default)
+    public Task<SessionExtensionRequestDto> RequestExtensionAsync(Guid sessionId, int additionalMinutes, CancellationToken ct = default) =>
+        RequestAttributedExtensionAsync(sessionId, additionalMinutes, null, null, ct);
+
+    public async Task<SessionExtensionRequestDto> RequestAttributedExtensionAsync(Guid sessionId, int additionalMinutes,
+        Guid? userId, Guid? deviceId, CancellationToken ct = default)
     {
         if (additionalMinutes < 1 || additionalMinutes > 480)
             throw new ArgumentException("Extension duration must be between 1 and 480 minutes.");
         var session = await _sessionRepo.GetByIdAsync(sessionId, ct);
         if (session == null) throw new KeyNotFoundException("Session not found.");
+        if (deviceId.HasValue && session.DeviceId != deviceId)
+            throw new KeyNotFoundException("Session not found.");
         EnsurePlayable(session, DateTime.UtcNow, "request an extension for");
 
         var pricing = await _pricingEngine.CalculateExtensionPriceAsync(session, additionalMinutes, DateTime.UtcNow, ct);
@@ -2366,6 +2377,8 @@ public class GamingSessionService : IGamingSessionService
         session.UpdatedAt = now;
         var extReq = new SessionExtensionRequest
         {
+            RequestingUserId = userId,
+            RequestingDeviceId = deviceId,
             Id = Guid.NewGuid(),
             SessionId = session.Id,
             DeviceId = session.DeviceId,
@@ -2417,18 +2430,24 @@ public class GamingSessionService : IGamingSessionService
         if (req.RequestStatus != ExtensionRequestStatuses.Pending)
             throw new SessionConflictException("Extension request already reviewed.");
 
-        var dashboardTarget = _hubContext == null ? null :
-            await DashboardEvents.ForResourceAsync(_dashboardDb, "SessionExtensionRequest", req.Id, ct);
         var now = DateTime.UtcNow;
 
         if (review.Approved)
         {
-            await ExtendSessionCoreAsync(req.SessionId, new ExtendSessionRequestDto
+            try
             {
-                AdditionalMinutes = req.RequestedDurationMinutes,
-                PaymentMethod = review.PaymentMethod,
-                Notes = review.AdminNotes
-            }, adminUserId, req, ct);
+                await ExtendSessionCoreAsync(req.SessionId, new ExtendSessionRequestDto
+                {
+                    AdditionalMinutes = req.RequestedDurationMinutes,
+                    PaymentMethod = review.PaymentMethod,
+                    Notes = review.AdminNotes
+                }, adminUserId, req, ct);
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or ArgumentException or KeyNotFoundException or DbUpdateException)
+            {
+                await RecordExtensionFailureAsync(req, adminUserId, ct);
+                throw;
+            }
         }
         else
         {
@@ -2439,18 +2458,17 @@ public class GamingSessionService : IGamingSessionService
             await _sessionRepo.RejectExtensionRequestAsync(req, new AuditLog
             {
                 UserId = adminUserId, Action = "EXTENSION_REJECTED", TargetType = "SessionExtensionRequest",
-                TargetId = req.Id, Details = JsonSerializer.Serialize(new { req.SessionId, req.DeviceId }), OccurredAt = now
+                TargetId = req.Id, Details = JsonSerializer.Serialize(new { actorType = "HUMAN", outcome = "REJECTED", req.SessionId, req.DeviceId }), OccurredAt = now
             }, ct);
         }
 
-        if (_hubContext != null && dashboardTarget != null && !_sessionRepo.HasActiveTransaction)
+        if (_hubContext != null && !_sessionRepo.HasActiveTransaction)
         {
             var notification = new ExtensionReviewNotificationDto { RequestId = req.Id, SessionId = req.SessionId,
                 DeviceId = req.DeviceId, Status = req.RequestStatus, AdditionalMinutes = req.RequestedDurationMinutes };
             try
             {
                 await _hubContext.Clients.Group($"device_{req.DeviceId}").SendAsync("ExtensionReviewed", notification, ct);
-                await _hubContext.Clients.Group(dashboardTarget).SendAsync("ExtensionReviewed", notification, ct);
             }
             catch (Exception ex) { _logger?.LogWarning(ex, "Extension review {RequestId} was committed but notification delivery failed.", req.Id); }
         }
@@ -2469,6 +2487,32 @@ public class GamingSessionService : IGamingSessionService
             RequestedAt = req.RequestedAt,
             ReviewedAt = req.ReviewedAt
         };
+    }
+
+    private async Task RecordExtensionFailureAsync(SessionExtensionRequest request, Guid reviewer, CancellationToken ct)
+    {
+        if (_failureScopes == null) return;
+        try
+        {
+            await using var scope = _failureScopes.CreateAsyncScope();
+            var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+            // A concurrent review may have succeeded. Record a failure only for a still-pending request.
+            if (!await db.SessionExtensionRequests.AnyAsync(r => r.Id == request.Id &&
+                    r.RequestStatus == ExtensionRequestStatuses.Pending, ct)) return;
+
+            db.AuditLogs.Add(new AuditLog
+            {
+                UserId = reviewer, Action = "EXTENSION_APPLICATION_FAILED",
+                TargetType = "SessionExtensionRequest", TargetId = request.Id,
+                Details = JsonSerializer.Serialize(new { actorType = "HUMAN", outcome = "FAILURE", category = "Extension not applied" })
+            });
+            DeviceNotifications.EnqueueExtension(db, request, "EXTENSION_APPLICATION_FAILED");
+            await db.SaveChangesAsync(ct);
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            _logger?.LogWarning(ex, "Extension failure evidence could not be persisted for request {RequestId}.", request.Id);
+        }
     }
 
     public async Task SyncSessionTimersAsync(CancellationToken ct = default)

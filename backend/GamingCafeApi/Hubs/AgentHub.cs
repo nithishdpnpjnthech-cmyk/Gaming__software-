@@ -695,11 +695,8 @@ public class AgentHub : Hub, IAgentHubServer
                 return;
             }
 
-            var target = await DashboardEvents.ForResourceAsync(_db, "GamingSession", request.SessionId, Context.ConnectionAborted);
-            var extReq = await sessionService.RequestExtensionAsync(request.SessionId, request.AdditionalMinutes);
-
-            // Broadcast to Admin Dashboard immediately!
-            await Clients.Group(target).SendAsync("ExtensionRequestReceived", extReq);
+            await sessionService.RequestAttributedExtensionAsync(request.SessionId, request.AdditionalMinutes,
+                null, deviceId, Context.ConnectionAborted);
             _logger.LogInformation("Extension request received for Session {SessionId} (+{Minutes}m)", request.SessionId, request.AdditionalMinutes);
         }
     }

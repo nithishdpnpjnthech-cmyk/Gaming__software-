@@ -215,8 +215,10 @@ public sealed class NotificationService(GamingCafeDbContext db)
 
     public async Task SyncPendingOutboxToInboxAsync(CancellationToken ct = default)
     {
+        var relationalDispatcher = db.Database.IsNpgsql();
         var unlinkedOutbox = await db.NotificationOutbox.AsNoTracking()
             .Where(o => o.TargetGroup == "AdminDashboard" &&
+                        (!relationalDispatcher || o.Status == "DELIVERED") &&
                         !db.UserNotifications.IgnoreQueryFilters().Any(un => un.SourceOutboxId == o.Id))
             .OrderByDescending(o => o.CreatedAtUtc)
             .ThenByDescending(o => o.Id)
@@ -251,7 +253,19 @@ public sealed class NotificationService(GamingCafeDbContext db)
         {
             using var doc = JsonDocument.Parse(item.PayloadJson);
             var root = doc.RootElement;
-            if (root.TryGetProperty("invoiceId", out var invEl) && invEl.ValueKind == JsonValueKind.String && Guid.TryParse(invEl.GetString(), out var invId))
+            if (root.ValueKind != JsonValueKind.Object)
+                throw new JsonException("Expected a notification object.");
+            if (root.TryGetProperty("requestId", out var request) && request.ValueKind == JsonValueKind.String && request.TryGetGuid(out var requestId))
+            {
+                entityId = requestId;
+                entityType = "SessionExtensionRequest";
+            }
+            else if (root.TryGetProperty("commandId", out var command) && command.ValueKind == JsonValueKind.String && command.TryGetGuid(out var commandId))
+            {
+                entityId = commandId;
+                entityType = "DeviceCommand";
+            }
+            else if (root.TryGetProperty("invoiceId", out var invEl) && invEl.ValueKind == JsonValueKind.String && Guid.TryParse(invEl.GetString(), out var invId))
             {
                 entityId = invId;
                 entityType = "SessionInvoice";
@@ -285,6 +299,20 @@ public sealed class NotificationService(GamingCafeDbContext db)
 
         return item.EventType switch
         {
+            "EXTENSION_REQUESTED" => ("Extension request pending", "A session extension is awaiting review.", entityType, entityId),
+            "EXTENSION_APPROVED" => ("Extension approved", "The approved extension was applied to the session.", entityType, entityId),
+            "EXTENSION_REJECTED" => ("Extension rejected", "The extension request was declined.", entityType, entityId),
+            "EXTENSION_APPLICATION_FAILED" => ("Extension not applied", "The extension request is still pending review.", entityType, entityId),
+            "STALE_AGENT_OPENED" => ("Agent stopped reporting", "The heartbeat threshold was exceeded for this device.", entityType, entityId),
+            "STALE_AGENT_RESOLVED" => ("Stale agent alert resolved", "The device recovered or is no longer eligible for stale-agent monitoring.", entityType, entityId),
+            "KIOSK_MISMATCH_OPENED" => ("Kiosk state mismatch", "The fresh kiosk observation differs from the desired state.", entityType, entityId),
+            "KIOSK_MISMATCH_RESOLVED" => ("Kiosk mismatch resolved", "The states converged or the device left mismatch monitoring.", entityType, entityId),
+            "COMMAND_FAILED" => ("Command ended unsuccessfully", "Review the terminal outcome in command history.", entityType, entityId),
+            "COMMAND_DEADLINE_OUTCOME" => ("Command deadline exceeded", "Review the expired or unconfirmed command in command history.", entityType, entityId),
+            "SERVICE_FAILURE_OPENED" or "DATABASE_FAILURE_OPENED" =>
+                ("Infrastructure issue detected", "Review the protected audit log for the affected component.", entityType, entityId),
+            "SERVICE_FAILURE_RESOLVED" or "DATABASE_FAILURE_RESOLVED" =>
+                ("Infrastructure recovery recorded", "The affected component resumed healthy operation.", entityType, entityId),
             "PAYMENT_CONFIRMED" => ("Payment confirmed", amount.HasValue ? $"Payment of INR {amount.Value:F2} was confirmed." : "A session payment was confirmed.", entityType, entityId),
             "PAYMENT_FAILED" => ("Payment failure recorded", amount.HasValue ? $"Payment attempt of INR {amount.Value:F2} failed{(string.IsNullOrWhiteSpace(reason) ? "." : $": {reason}.")}" : "A payment failure was recorded.", entityType, entityId),
             "REFUND_CONFIRMED" => ("Cash refund processed", amount.HasValue ? $"Cash refund of INR {amount.Value:F2} was processed." : "A cash refund was processed.", entityType, entityId),

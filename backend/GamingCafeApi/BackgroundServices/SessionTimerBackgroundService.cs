@@ -16,15 +16,17 @@ public class SessionTimerBackgroundService : BackgroundService
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly IHostApplicationLifetime _lifetime;
     private readonly ILogger<SessionTimerBackgroundService> _logger;
+    private readonly OperationalHealth? _health;
 
     public SessionTimerBackgroundService(
         IServiceScopeFactory scopeFactory,
         IHostApplicationLifetime lifetime,
-        ILogger<SessionTimerBackgroundService> logger)
+        ILogger<SessionTimerBackgroundService> logger, OperationalHealth? health = null)
     {
         _scopeFactory = scopeFactory;
         _lifetime = lifetime;
         _logger = logger;
+        _health = health;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -70,6 +72,7 @@ public class SessionTimerBackgroundService : BackgroundService
                 }
 
                 // High-precision server evaluation every 2 seconds
+                _health?.Observe("SessionTimer", true);
                 await Task.Delay(2000, stoppingToken);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
@@ -78,6 +81,7 @@ public class SessionTimerBackgroundService : BackgroundService
             }
             catch (Exception ex)
             {
+                _health?.Observe("SessionTimer", false);
                 _logger.LogError(ex, "Error in SessionTimerBackgroundService loop.");
                 try
                 {

@@ -191,6 +191,8 @@ builder.Services.AddScoped<CustomerWalletService>();
 // Hosted Services
 builder.Services.AddScoped<DatabaseSchemaCompatibility>();
 builder.Services.AddHostedService<DatabaseSchemaStartupGuard>();
+builder.Services.AddSingleton(new OperationalPolicy(builder.Configuration));
+builder.Services.AddSingleton<OperationalHealth>();
 builder.Services.AddHostedService<DeviceTimeoutBackgroundService>();
 builder.Services.AddHostedService<GamingCafe.Api.BackgroundServices.SessionTimerBackgroundService>();
 builder.Services.AddHostedService<CommandLifecycleBackgroundService>();

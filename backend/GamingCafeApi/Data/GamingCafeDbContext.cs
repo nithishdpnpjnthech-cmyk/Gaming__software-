@@ -14,8 +14,11 @@ namespace GamingCafe.Api.Data;
 
 public partial class GamingCafeDbContext : DbContext
 {
-    public GamingCafeDbContext(DbContextOptions<GamingCafeDbContext> options) : base(options)
+    private readonly OperationalPolicy? _operationalPolicy;
+
+    public GamingCafeDbContext(DbContextOptions<GamingCafeDbContext> options, OperationalPolicy? operationalPolicy = null) : base(options)
     {
+        _operationalPolicy = operationalPolicy;
     }
 
     internal Guid[]? AuthorizedBranchIds { get; set; }
@@ -1198,6 +1201,8 @@ public partial class GamingCafeDbContext : DbContext
 
         modelBuilder.Entity<NotificationOutbox>(entity =>
         {
+            entity.Property(e => e.FirstFailureAtUtc).HasColumnName("first_failure_at_utc");
+            entity.Property(e => e.LastAttemptAtUtc).HasColumnName("last_attempt_at_utc");
             entity.Property(e => e.BranchIds).HasColumnName("branch_ids");
             if (isNpgsql)
                 entity.HasQueryFilter(e => !IsBranchRestricted ||

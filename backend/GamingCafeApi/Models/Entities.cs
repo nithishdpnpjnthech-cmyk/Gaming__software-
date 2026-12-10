@@ -421,6 +421,10 @@ public class SessionPayment
 
 public class SessionExtensionRequest
 {
+    [System.ComponentModel.DataAnnotations.Schema.NotMapped]
+    public Guid? RequestingUserId { get; set; }
+    [System.ComponentModel.DataAnnotations.Schema.NotMapped]
+    public Guid? RequestingDeviceId { get; set; }
     public Guid Id { get; set; } = Guid.NewGuid();
     public Guid SessionId { get; set; }
     public GamingSession? Session { get; set; }
@@ -473,6 +477,8 @@ public class SessionEvent
 
 public class NotificationOutbox
 {
+    public DateTime? FirstFailureAtUtc { get; set; }
+    public DateTime? LastAttemptAtUtc { get; set; }
     // Null means unknown scope. An empty array is an explicitly global event.
     public Guid[]? BranchIds { get; set; }
     public Guid Id { get; set; } = Guid.NewGuid();

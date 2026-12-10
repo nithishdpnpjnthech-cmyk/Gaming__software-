@@ -10,7 +10,7 @@ namespace GamingCafe.Api.BackgroundServices;
 
 /// <summary>Turns abandoned command reservations into terminal records after their deadline.</summary>
 public sealed class CommandLifecycleBackgroundService(IServiceScopeFactory scopes, IHostApplicationLifetime lifetime,
-    ILogger<CommandLifecycleBackgroundService> logger) : BackgroundService
+    ILogger<CommandLifecycleBackgroundService> logger, OperationalHealth? health = null) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -24,9 +24,14 @@ public sealed class CommandLifecycleBackgroundService(IServiceScopeFactory scope
                 await scope.ServiceProvider.GetRequiredService<SessionCompletionLockDispatcher>().DispatchDueAsync(stoppingToken);
                 var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
                 await ReconcileExpiredCommandsAsync(db, DateTime.UtcNow, stoppingToken);
+                health?.Observe("CommandLifecycle", true);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
-            catch (Exception ex) { logger.LogError(ex, "Command lifecycle reconciliation failed."); }
+            catch (Exception ex)
+            {
+                health?.Observe("CommandLifecycle", false);
+                logger.LogError(ex, "Command lifecycle reconciliation failed.");
+            }
         }
     }
 
@@ -50,8 +55,7 @@ public sealed class CommandLifecycleBackgroundService(IServiceScopeFactory scope
                 Details = command.ErrorMessage,
                 EventTime = now
             });
-            DeviceNotifications.Enqueue(db, "COMMAND_DEADLINE_OUTCOME", "AdminDashboard", "CommandAcknowledged",
-                new { commandId = command.Id, deviceId = command.DeviceId });
+            DeviceNotifications.RecordCommandOutcome(db, command, deadline: true);
         }
         if (stale.Count > 0) await db.SaveChangesAsync(ct);
     }

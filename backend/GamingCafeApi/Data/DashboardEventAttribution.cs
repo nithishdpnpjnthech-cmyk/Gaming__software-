@@ -10,10 +10,12 @@ public partial class GamingCafeDbContext
     private async Task CaptureOutboxBranchesAsync(bool useAsync, CancellationToken ct)
     {
         foreach (var entry in ChangeTracker.Entries<NotificationOutbox>().Where(e =>
-                     e.State == EntityState.Added && e.Entity.BranchIds == null &&
-                     e.Entity.TargetGroup == HumanDashboardLifetimeManager.DashboardGroupName).ToArray())
+                     e.State == EntityState.Added).ToArray())
         {
             var item = entry.Entity;
+            if (item.MaxAttempts == 5 && _operationalPolicy != null)
+                item.MaxAttempts = _operationalPolicy.MaxDeliveryAttempts;
+            if (item.BranchIds != null || item.TargetGroup != HumanDashboardLifetimeManager.DashboardGroupName) continue;
             if (item.EventType is "TAX_SETTINGS_UPDATED" or "PRICING_UPDATED" or "ROLE_CHANGED")
             {
                 item.BranchIds = [];
@@ -29,6 +31,11 @@ public partial class GamingCafeDbContext
                 "COMMAND_DEADLINE_OUTCOME" or "SESSION_COMPLETION_LOCK_OUTCOME"
                     => new[] { ("deviceId", "Device"), ("commandId", "DeviceCommand") },
                 "LAYOUT_CHANGED" => new[] { ("layoutId", "PcLayout") },
+                "EXTENSION_REQUESTED" or "EXTENSION_APPROVED" or "EXTENSION_REJECTED" or "EXTENSION_APPLICATION_FAILED"
+                    => new[] { ("requestId", "SessionExtensionRequest") },
+                "STALE_AGENT_OPENED" or "STALE_AGENT_RESOLVED" or "KIOSK_MISMATCH_OPENED" or "KIOSK_MISMATCH_RESOLVED"
+                    => new[] { ("deviceId", "Device") },
+                "COMMAND_FAILED" => new[] { ("commandId", "DeviceCommand") },
                 "PAYMENT_CONFIRMED" or "PAYMENT_FAILED" or "REFUND_CONFIRMED" or "INVOICE_VOIDED"
                     => new[] { ("invoiceId", "SessionInvoice"), ("sessionId", "GamingSession") },
                 "WALLET_TOP_UP" => new[] { ("walletId", "CustomerWallet"), ("customerId", "Customer") },

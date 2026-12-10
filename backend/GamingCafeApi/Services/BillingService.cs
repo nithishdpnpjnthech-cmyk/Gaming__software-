@@ -13,7 +13,7 @@ public sealed class BillingService(GamingCafeDbContext db)
     public static decimal CollectedTotal(SessionInvoice invoice) =>
         invoice.Payments.Where(p => p.PaymentStatus is "PAID" or "REFUNDED" && !IsLegacyDiscount(p)).Sum(p => p.Amount);
 
-    public async Task<List<SessionInvoice>> ListInvoicesAsync(
+    public async Task<(List<SessionInvoice> Items, int TotalCount)> ListInvoicesPagedAsync(
         int offset,
         int limit,
         CancellationToken ct,

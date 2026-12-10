@@ -598,6 +598,7 @@ public class DeviceLogsController : ControllerBase
             l.Action,
             l.TargetType,
             l.TargetId,
+            l.BranchIds,
             l.Details,
             l.OccurredAt
         }));
