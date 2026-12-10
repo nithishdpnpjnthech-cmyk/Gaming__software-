@@ -57,6 +57,9 @@ identity.bin
 *.pfx
 *.p12
 
+## Generated dashboard bundles copied into the API's static root (rebuilt from Frontend/ by the release scripts)
+**/wwwroot/assets/
+
 ## Logs and runtime files
 logs/
 **/logs/
