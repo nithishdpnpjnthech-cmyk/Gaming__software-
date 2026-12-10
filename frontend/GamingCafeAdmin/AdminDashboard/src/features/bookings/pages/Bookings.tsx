@@ -119,6 +119,8 @@ export function Bookings() {
     (availability.data?.stations ?? []).map(s => [s.deviceId, s]),
   );
   const selectedStationAvailability = deviceId ? availabilityByDevice.get(deviceId) : undefined;
+  const slotConfirmed = slotValid && !availability.isFetching && !availability.isError
+    && selectedStationAvailability?.available === true;
 
   async function refresh() {
     await Promise.all([
@@ -182,6 +184,10 @@ export function Bookings() {
     const mins = Number(durationMinutes);
     if (!Number.isInteger(mins) || mins < 15 || mins > 1440) {
       setErrorMessage("Booking duration must be between 15 and 1440 minutes.");
+      return;
+    }
+    if (!slotConfirmed) {
+      setErrorMessage("Availability could not be confirmed for the selected station. Try again.");
       return;
     }
 
@@ -322,7 +328,7 @@ export function Bookings() {
           value={notes}
           onChange={e => setNotes(e.target.value)}
         />
-        <button className="primary" disabled={busy || !customerId || !deviceId}>
+        <button className="primary" disabled={busy || !customerId || !slotConfirmed}>
           {editingId ? "Save booking changes" : "Create booking"}
         </button>
         {editingId && (
@@ -358,10 +364,13 @@ export function Bookings() {
         </div>
       )}
 
-      {selectedStationAvailability && selectedStationAvailability.available && (
+      {slotConfirmed && selectedStationAvailability && (
         <p role="status">
           {selectedStationAvailability.displayName} is available for the selected slot.
         </p>
+      )}
+      {deviceId && slotValid && !availability.isError && !selectedStationAvailability && (
+        <p role="status">{availability.isFetching ? "Checking station availability…" : "Availability could not be confirmed for the selected station."}</p>
       )}
 
       {availability.isError && (

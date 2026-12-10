@@ -119,6 +119,7 @@ public class Tasks11To14PostgreSqlTests : IClassFixture<WebApplicationFactory<Pr
         (await staffClient.PostAsJsonAsync(cancelPath, cancellation)).StatusCode.Should().Be(HttpStatusCode.Forbidden);
         var reversals = await Task.WhenAll(adminClient.PostAsJsonAsync(cancelPath, cancellation), adminClient.PostAsJsonAsync(cancelPath, cancellation));
         reversals.Select(response => response.StatusCode).Should().BeEquivalentTo(new[] { HttpStatusCode.OK, HttpStatusCode.Conflict });
+        (await adminClient.PostAsJsonAsync(cancelPath, cancellation)).StatusCode.Should().Be(HttpStatusCode.Conflict);
         (await db.PosProducts.AsNoTracking().SingleAsync(p => p.Id == product.Id)).StockQuantity.Should().Be(2);
         (await db.PosStockMovements.CountAsync(m => m.ReferenceId == orderId && m.MovementType == "REVERSAL")).Should().Be(1);
 
@@ -139,6 +140,13 @@ public class Tasks11To14PostgreSqlTests : IClassFixture<WebApplicationFactory<Pr
         refreshedProducts.EnumerateArray().Single(row => row.GetProperty("id").GetGuid() == product.Id)
             .GetProperty("stockQuantity").GetInt32().Should().Be(3);
         var refreshedMovements = await reloadedClient.GetFromJsonAsync<JsonElement>($"/api/pos/stock-movements?productId={product.Id}");
+        var orderMovements = refreshedMovements.EnumerateArray()
+            .Where(row => row.GetProperty("referenceId").ValueKind == JsonValueKind.String &&
+                row.GetProperty("referenceId").GetGuid() == orderId).ToArray();
+        orderMovements.Should().HaveCount(2);
+        var reversal = orderMovements.Single(row => row.GetProperty("movementType").GetString() == "REVERSAL");
+        reversal.GetProperty("quantityDelta").GetInt32().Should().Be(2);
+        reversal.GetProperty("reason").GetString().Should().Be(cancellation.reason);
         refreshedMovements.EnumerateArray().Should().ContainSingle(row =>
             row.GetProperty("movementType").GetString() == "RESTOCK" && row.GetProperty("quantityDelta").GetInt32() == 3);
     }

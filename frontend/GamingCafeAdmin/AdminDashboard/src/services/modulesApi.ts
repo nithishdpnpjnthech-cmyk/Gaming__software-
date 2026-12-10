@@ -97,6 +97,7 @@ export interface PosStockMovementDto {
   movementType: string;
   quantityDelta: number;
   reason: string;
+  referenceId?: string | null;
   occurredAtUtc: string;
 }
 

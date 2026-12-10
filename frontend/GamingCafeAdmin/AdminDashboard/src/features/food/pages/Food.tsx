@@ -36,6 +36,7 @@ export function Food({ data }: { data?: Cafe }) {
   const products = useQuery({ queryKey: ["pos-products"], queryFn: posApi.products });
   const orders = useQuery({ queryKey: ["pos-orders"], queryFn: posApi.orders });
   const movements = useQuery({ queryKey: ["pos-movements"], queryFn: () => posApi.movements() });
+  const orderNumbers = new Map((orders.data ?? []).map(order => [order.id, order.orderNumber]));
 
   const [catName, setCatName] = useState("");
   const [prodCatId, setProdCatId] = useState("");
@@ -293,7 +294,9 @@ export function Food({ data }: { data?: Cafe }) {
             { label: "Product", value: r => r.product?.name ?? "-" },
             { label: "Type", value: r => r.movementType },
             { label: "Delta", value: r => String(r.quantityDelta) },
-            { label: "Reason", value: r => r.reason },
+            { label: "Order reference", value: r => r.referenceId && (r.movementType === "SALE" || r.movementType === "REVERSAL")
+              ? orderNumbers.get(r.referenceId) ?? r.referenceId : "—" },
+            { label: "Reason", value: r => r.movementType === "REVERSAL" ? `Order cancellation · ${r.reason}` : r.reason },
           ]}
         />
       </section>

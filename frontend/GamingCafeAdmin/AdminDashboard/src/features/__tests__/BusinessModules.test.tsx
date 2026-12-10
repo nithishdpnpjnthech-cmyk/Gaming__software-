@@ -387,15 +387,16 @@ describe("Server-backed business modules", () => {
 
     // Attempting submit while station is unavailable blocks create call and alerts operator
     fireEvent.change(screen.getByLabelText("Customer"), { target: { value: "cust-1" } });
+    expect(screen.getByRole("button", { name: "Create booking" })).toBeDisabled();
     fireEvent.click(screen.getByRole("button", { name: "Create booking" }));
-    await waitFor(() => expect(screen.getByRole("button", { name: "Create booking" })).toBeEnabled());
     expect(bookingsApi.create).not.toHaveBeenCalled();
 
     vi.mocked(bookingsApi.availability).mockResolvedValueOnce({
       startTimeUtc: startIso, endTimeUtc: endIso, durationMinutes: 60, stations: [],
     });
-    fireEvent.click(screen.getByRole("button", { name: "Create booking" }));
+    fireEvent.click(screen.getByRole("button", { name: "Check availability" }));
     expect(await screen.findByText(/Availability could not be confirmed/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Create booking" })).toBeDisabled();
     expect(bookingsApi.create).not.toHaveBeenCalled();
 
     // Edit existing booking when availability check excluding self passes
@@ -407,6 +408,7 @@ describe("Server-backed business modules", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "Edit" }));
     fireEvent.change(screen.getByLabelText("Booking duration minutes"), { target: { value: "90" } });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Save booking changes" })).toBeEnabled());
     fireEvent.click(screen.getByRole("button", { name: "Save booking changes" }));
 
     await waitFor(() => expect(bookingsApi.update).toHaveBeenCalledWith("bk-1", expect.objectContaining({ durationMinutes: 90 })));
@@ -417,5 +419,24 @@ describe("Server-backed business modules", () => {
     await waitFor(() =>
       expect(bookingsApi.list).toHaveBeenCalledWith(expect.objectContaining({ customerId: "cust-1", deviceId: "dev-1" }))
     );
+  });
+
+  it("shows the order reference and the cancellation context on stock reversals", async () => {
+    vi.mocked(posApi.categories).mockResolvedValue([]);
+    vi.mocked(posApi.products).mockResolvedValue([]);
+    vi.mocked(posApi.orders).mockResolvedValue([{
+      id: "known-order", orderNumber: "POS-TRACE", totalAmount: 12, paymentStatus: "CANCELLED",
+      paymentMethod: "CASH", createdAtUtc: "2026-12-10T12:00:00Z", items: [],
+    }]);
+    const reversal = { productId: "p1", movementType: "REVERSAL", quantityDelta: 1,
+      reason: "Operator note", occurredAtUtc: "2026-12-10T12:00:00Z" };
+    vi.mocked(posApi.movements).mockResolvedValue([
+      { ...reversal, id: "m1", referenceId: "known-order" },
+      { ...reversal, id: "m2", referenceId: "older-order" },
+    ]);
+    wrap(<Food />);
+    expect(await screen.findByText("older-order")).toBeInTheDocument();
+    expect(screen.getAllByText("POS-TRACE")).toHaveLength(2);
+    expect(screen.getAllByText("Order cancellation · Operator note")).toHaveLength(2);
   });
 });
