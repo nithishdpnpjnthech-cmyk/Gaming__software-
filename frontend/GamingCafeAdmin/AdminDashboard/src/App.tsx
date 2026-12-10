@@ -512,6 +512,9 @@ function Dashboard() {
             }
           />
         ))}
+        <Route path="/loyalty/*" element={
+          <EmptyState title="Loyalty unavailable" detail="Loyalty points and rewards are pending approval." />
+        } />
         {showDesignSystem && (
           <Route path="/design-system" element={<DesignSystem />} />
         )}

@@ -72,6 +72,8 @@ export function CustomerPage() {
   const [topUpReference, setTopUpReference] = useState('');
   const [topUpReason, setTopUpReason] = useState('');
   const walletKeys = useRef<Record<string, string>>({});
+  const activeWalletCustomer = useRef<string | undefined>(undefined);
+  const walletWriteInFlight = useRef(false);
 
   useEffect(() => {
     const request = new AbortController();
@@ -186,43 +188,50 @@ export function CustomerPage() {
   }, [customerId, walletTxOffset, walletTxType, pageSize, historyRevision]);
 
   async function handleProvisionWallet() {
-    if (!selected || !canEdit || walletBusy) return;
+    if (!selected || !canEdit || walletWriteInFlight.current) return;
+    walletWriteInFlight.current = true;
     setWalletBusy(true);
     setWalletError('');
     setWalletFeedback('');
     try {
       const created = await provisionCustomerWallet(selected.id, 'INR');
+      if (activeWalletCustomer.current !== selected.id) return;
       setWalletStatus(created);
       setWalletFeedback('Prepaid customer wallet provisioned.');
       setHistoryRevision(v => v + 1);
     } catch (err) {
-      setWalletError(readApiError(err).message || 'Could not provision customer wallet.');
+      if (activeWalletCustomer.current === selected.id)
+        setWalletError(readApiError(err).message || 'Could not provision customer wallet.');
     } finally {
+      walletWriteInFlight.current = false;
       setWalletBusy(false);
     }
   }
 
   async function handleTopUpCash(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    if (!selected || !canEdit || walletBusy) return;
+    if (!selected || !canEdit || walletWriteInFlight.current) return;
     const parsed = Number(topUpAmount);
-    if (!Number.isFinite(parsed) || parsed <= 0) {
-      setWalletError('Enter a positive wallet top-up amount.');
+    const amount = Math.round(parsed * 100) / 100;
+    if (!Number.isFinite(amount) || amount <= 0 || amount !== parsed) {
+      setWalletError('Enter a positive wallet top-up amount with at most two decimal places.');
       return;
     }
+    walletWriteInFlight.current = true;
     setWalletBusy(true);
     setWalletError('');
     setWalletFeedback('');
-    const keyName = `topup:${selected.id}:${parsed}`;
+    const keyName = `topup:${selected.id}:${amount}`;
     const idempotencyKey = walletKeys.current[keyName] ??= createIdempotencyKey();
     try {
       const result = await topUpCustomerWalletCash(selected.id, {
-        amount: Math.round(parsed * 100) / 100,
+        amount,
         idempotencyKey,
         reference: topUpReference.trim() || undefined,
         reason: topUpReason.trim() || undefined,
       });
       delete walletKeys.current[keyName];
+      if (activeWalletCustomer.current !== selected.id) return;
       setWalletStatus(result.wallet);
       setTopUpAmount('');
       setTopUpReference('');
@@ -230,18 +239,24 @@ export function CustomerPage() {
       setWalletFeedback(`Wallet credited: ${result.wallet.currency} ${result.wallet.balance.toFixed(2)} available.`);
       setHistoryRevision(v => v + 1);
     } catch (err) {
-      setWalletError(`${readApiError(err).message || 'Cash top-up failed.'} Retry uses the same key.`);
+      if (activeWalletCustomer.current === selected.id)
+        setWalletError(`${readApiError(err).message || 'Cash top-up failed.'} Retry uses the same key.`);
     } finally {
+      walletWriteInFlight.current = false;
       setWalletBusy(false);
     }
   }
 
   function select(customer: Customer | null) {
+    activeWalletCustomer.current = customer?.id;
     setSelected(customer);
     if (customer?.id !== selected?.id) {
       setWalletStatus(null);
       setWalletError('');
       setWalletFeedback('');
+      setTopUpAmount('');
+      setTopUpReference('');
+      setTopUpReason('');
     }
     setHistoryOffset(0);
     setInvoiceOffset(0);

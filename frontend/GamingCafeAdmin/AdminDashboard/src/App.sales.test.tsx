@@ -67,7 +67,7 @@ it("keeps the legacy Members link on Customers and rejects a loyalty deep link",
   expect(screen.getByRole("heading", { name: "Customers" })).toBeInTheDocument();
   legacy.unmount();
   show("/loyalty", "Cashier");
-  expect(screen.getByText("Page not found")).toBeInTheDocument();
+  expect(screen.getByText("Loyalty unavailable")).toBeInTheDocument();
 });
 
 it("blocks the reports deep link and hides its sidebar entry for Cashier", () => {
@@ -75,6 +75,12 @@ it("blocks the reports deep link and hides its sidebar entry for Cashier", () =>
   expect(screen.getByText("Access restricted")).toBeInTheDocument();
   const nav = within(screen.getByRole("navigation", { name: "Main navigation" }));
   expect(nav.queryByRole("link", { name: "Reports" })).toBeNull();
+});
+
+it.each(["Owner", "Manager", "Cashier"] as const)("blocks a direct loyalty redemption URL for %s", role => {
+  show("/loyalty/redeem", role);
+  expect(screen.getByText("Loyalty unavailable")).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: /redeem|earn points/i })).toBeNull();
 });
 
 it("keeps the loyalty leaderboard off the public display", () => {
