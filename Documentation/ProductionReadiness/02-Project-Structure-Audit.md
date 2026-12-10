@@ -5,7 +5,24 @@
 
 ---
 
-## 1. Current Directory Tree (Excluding `bin/`, `obj/`, `node_modules/`, `.git/`)
+> **Layout note (added after the Stage 1 restructure).** Section 1 below is a point-in-time snapshot taken on 2026-11-30
+> of an earlier layout (`src/`, `frontend/gamingcafe-admin`, `Tests/GamingCafe.*`) and is kept unchanged as audit evidence.
+> The repository now looks like this; the full old-to-new mapping is in
+> [IMPLEMENTATION_TRACKER.md](../IMPLEMENTATION_TRACKER.md).
+>
+> ```text
+> Gaming__software-/
+> ├── Backend/            ASP.NET Core API (GamingCafe.Api.csproj directly inside)
+> │   └── Tests/          BackendTests, IntegrationTests, SecurityTests
+> ├── Frontend/           React admin console (Vite + TypeScript)
+> ├── Client/             Agent, LockScreen, Setup, Shared, Tests
+> ├── Release/            empty in git (.gitkeep); build output goes here
+> ├── Documentation/      guides, audits, Archive/
+> ├── Scripts/            Database, Deployment, Tools, Tests
+> └── GamingCafe.slnx, Directory.Build.props, nuget.config, Readme.md
+> ```
+
+## 1. Directory Tree at Audit Time (Excluding `bin/`, `obj/`, `node_modules/`, `.git/`)
 
 ```text
 Gaming_cafe/
