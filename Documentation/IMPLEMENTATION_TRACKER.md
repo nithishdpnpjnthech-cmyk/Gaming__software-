@@ -22,7 +22,8 @@ pipe name or `UserSecretsId` was changed.
 | `Deployment/` | `Scripts/Deployment/` |
 | `Tools/` | `Scripts/Tools/` |
 | `docs/*` | `Documentation/` |
-| root `A0x_*`, `GCMS_*`, `TASKS_*` reports, `migration_upgrade.sql` | `Documentation/Archive/` |
+| root `A0x_*`, `GCMS_*`, `TASKS_*` reports | `Documentation/Archive/` |
+| root `migration_upgrade.sql`, `Backend/migration_upgrade.sql` | first `Documentation/Archive/`, then `Scripts/Database/Archive/Stray/` (see its README) |
 | `Tests/GamingCafe.*.Tests` (unused duplicates) | `Documentation/Archive/LegacyTestProjects/` |
 
 Also: `Release/` is kept empty in git (`.gitkeep` only); `wwwroot/assets` bundles are generated and now ignored;
@@ -45,7 +46,9 @@ The `.github` folder holds only a tool runtime folder, so there are no CI workfl
 
 ### Known issues carried forward (not caused by the restructure)
 
-1. **M03 schema drift** (5 tests, need a privileged connection): see "M03 proposals" below. Nothing has been applied.
+1. ~~M03 schema drift (5 tests)~~ resolved in code, see "M03 drift: decisions" below. **Nothing has been applied to any real
+   database**: `gamingcafe_gcms` is still at 18 applied migrations and now has 6 pending (the earlier 5 plus
+   `20261210120000_ReferentialIntegrityFollowUp`).
 2. ~~Timing race in `SessionManagerHttpTests`~~ fixed, see "Housekeeping after Stage 1".
 
 ## Housekeeping after Stage 1
@@ -60,27 +63,48 @@ The `.github` folder holds only a tool runtime folder, so there are no CI workfl
   honours `BackgroundServices:SessionTimer:Enabled` (default **true**, production unchanged). The integration test assembly turns it
   off for all hosts (`TestHostDefaults`), and the one test that exercises the real timer opts in with `UseSetting`.
 - CI added in `.github/workflows/ci.yml` (windows .NET job, ubuntu frontend job, windows PostgreSQL integration job; skipped tests
-  are listed as SKIPPED by `Scripts/Tools/Summarize-TestResults.ps1`; M03 runs as a separate non-blocking step so the known drift
-  stays visible). The workflow has not run on GitHub yet: it was only YAML-validated locally.
+  are listed as SKIPPED by `Scripts/Tools/Summarize-TestResults.ps1`; M03 runs as its own step, which is blocking now that the drift
+  is fixed, and a "Model snapshot guard" step runs `dotnet ef migrations has-pending-model-changes`). The workflow has not run on
+  GitHub yet: it was only YAML-validated locally.
 - Release builds from a fresh clone: `Build-ProductionRelease.ps1` and `Publish-GamingCafe.ps1` now run `npm ci` before the build,
   the published `wwwroot` is replaced by the fresh `Frontend/dist`, and the release script fails if `index.html` references a bundle
   that is not in the package. `Backend/wwwroot/index.html` is still tracked and references untracked bundles: a plain `dotnet run`
   on a fresh clone serves a broken page unless the dashboard is run through Vite (`npm run dev`) or a release is built.
   Proposal: untrack that file too (decision needed).
 
-## M03 proposals (none applied; each needs the data check shown)
+## M03 drift: decisions (code and scratch databases only; nothing applied to a real database)
 
-| # | Finding | Proposal | Data check before any change |
+Evidence gathered on 2026-12-10 on scratch copies of the real data. The tables created by the five unapplied migrations exist in no
+real database on the server (every database was searched); only scratch databases contain them, so editing those migrations
+cannot disturb an applied history.
+
+| # | Finding | Decision | Where |
 |---|---|---|---|
-| 1 | `gaming_sessions.station_id`: model `Guid?`, database NOT NULL | **A (preferred, no DB change):** make the model property required to match the database. **B (only if station-less sessions are wanted):** additive migration `ALTER COLUMN station_id DROP NOT NULL`. | `SELECT count(*) FROM gaming_sessions WHERE station_id IS NULL` (live: 0, guaranteed by NOT NULL). For A also confirm every code path that creates a session sets a station. |
-| 2 | `CustomerWallet.Balance` flagged: test rule says every money property is (10,2) | Wallet balances are (12,2) in both the model and the database, so there is no drift. Proposal: update the test rule to allow (12,2) for wallet properties. If (10,2) is really wanted, a retype is needed instead. | None for the test change. For a retype: `max(abs(balance)) < 1e8` and `max(scale) <= 2` on `customer_wallets` / `wallet_transactions` (empty on live today; tables arrive with the pending migrations). |
-| 3 | Missing index `idx_session_transactions_status_created` on `session_payments(payment_status, created_at DESC)` | Additive migration `CREATE INDEX CONCURRENTLY IF NOT EXISTS ...` (non-transactional migration). | `EXPLAIN` of the payment-status listing on realistic row counts (live has 12 payments, so no measurable benefit today). Index build needs no data check. |
-| 4 | 10 `uuid *_id` columns beyond the 3 allowed ones have no foreign key | Real references get a FK added as `NOT VALID` then `VALIDATE CONSTRAINT`: `session_invoice_finalizations.actor_user_id` and `session_final_invoices.finalized_by_user_id` -> `users`, `session_operations.caller_id` -> `users`, `tournaments.winner_participant_id` -> `tournament_participants`, `maintenance_audit_events.device_id` -> `devices`. Documented non-FK identifiers go on the test allow-list instead: `maintenance_audit_events.event_id`, `session_invoice_finalizations.correlation_id`, `staff_refresh_tokens.family_id`, `pos_stock_movements.reference_id` and `user_notifications.entity_id` (polymorphic). | Orphan count per FK, e.g. `SELECT count(*) FROM <table> t WHERE <col> IS NOT NULL AND NOT EXISTS (SELECT 1 FROM <parent> p WHERE p.id = t.<col>)`. Live today: `session_invoice_finalizations.actor_user_id` 5 rows, 0 orphans; `maintenance_audit_events`, `session_operations`, `tournaments` are empty; the others arrive with pending migrations. If any orphan exists: report counts and keys only and stop. |
-| 5 | Stale expected-migration list in `Migrations_AllApplied_InOrder` | Update the expected list in the test (test-only). | None. |
-| 6 | `pc_stations.x/y/width/height` are `numeric` without precision (not flagged by a test) | Optional additive retype to a declared precision. | `max(scale)` and `max(abs(value))` per column (table empty on live). |
+| 1 | `gaming_sessions.station_id`: model `Guid?`, database NOT NULL | **Model stays nullable.** `trg_gaming_sessions_resolve_station` (BEFORE INSERT) fills the column from the approved device's active station, and a device-only session start sends null. Making the property required broke every code path and unit test that creates a session without naming a station. The M03 nullability rule now exempts a `ValueGeneratedOnAdd` property on a table that has a BEFORE INSERT trigger. | `GamingCafeDbContext.cs`, `M03SchemaAndIntegrityTests.cs` |
+| 2 | Money precision: model/database (12,2) vs the project rule (10,2) | Wallet and final-invoice columns are **(10,2)** in the model and in the two unapplied migrations that create them. A wallet top-up above 99,999,999.99, or one that would push a balance past it, is now rejected (400 / 409) instead of overflowing the column (no dedicated test yet). `pc_stations.x/y/width/height` stay plain `numeric` (layout coordinates, not money; an existing column is not retyped) and are exempted by name in the test. | `GamingCafeDbContext.cs`, `20261208120000_SessionFinalInvoices`, `20261209140000_UserNotificationsAndCustomerWallets`, `CustomerWalletService` |
+| 3 | Missing `idx_session_transactions_status_created` | Added inside the unapplied `20261208120000_SessionFinalInvoices` (`CREATE INDEX IF NOT EXISTS`, dropped in `Down`). | that migration |
+| 4 | 10 `uuid *_id` columns without a foreign key | Orphan check on the scratch copy of the real data: 0 orphans everywhere (`session_invoice_finalizations` has 5 rows; the others are empty). **Foreign keys added:** `session_final_invoices.finalized_by_user_id -> users` (RESTRICT, inside the unapplied migration) and, in the new additive `20261210120000_ReferentialIntegrityFollowUp`, `session_invoice_finalizations.actor_user_id -> users` (RESTRICT), `maintenance_audit_events.device_id -> devices` (CASCADE, like every device log table), `tournaments.winner_participant_id -> tournament_participants` (SET NULL), `pos_stock_movements.reference_id -> pos_orders` (RESTRICT; only SALE movements set it). The migration re-checks for orphans itself and stops with a count if it finds one. **Left unconstrained on purpose** (reason per column in `M03SchemaAndIntegrityTests`): `agent_logs.correlation_id`, `agent_logs.event_id`, `audit_logs.target_id`, `maintenance_audit_events.event_id`, `session_invoice_finalizations.correlation_id`, `session_operations.caller_id`, `staff_refresh_tokens.family_id`, `user_notifications.entity_id`. | the two migrations above, `BusinessModulesModelBuilderExtensions.cs` |
+| 5 | Stale expected-migration lists | `Migrations_AllApplied_InOrder` now spells out all 24 migrations; `PackagedMigrationTests` gained the new one. | tests |
+| 6 | Two more stale M03 expectations that the first failures had hidden | The missing-device insert is refused by the station trigger (check violation) before the foreign key is evaluated, so the test asserts both layers; `ON DELETE RESTRICT` surfaces as SQLSTATE 23001, not 23503. | `M03SchemaAndIntegrityTests.cs` |
+
+Also in this change set:
+
+- **Model snapshot** `Backend/Data/Migrations/GamingCafeDbContextModelSnapshot.cs` (generated for the model at this point; no Designer
+  files for the 24 historical migrations, they are not needed to apply or script migrations). `dotnet ef migrations
+  has-pending-model-changes` now exits 0 on the current model and 1 after any model change without a migration; `ModelSnapshotTests`
+  asserts the same without a database, and CI runs the command.
+- **`MigrationIdentityTests`** (no database): migration ids are unique and well formed, the shipped history is an unchanged prefix, a new
+  migration must sort after the last shipped one, and only the two historical shared timestamps (`20261203120000`,
+  `20261208100000`) are allowed.
+- **Notification inbox race** (the `Task11` flake): two overlapping syncs hit `uq_user_notifications_outbox_recipient`; the loser's
+  whole batch was dropped, including rows the winner had not seen. The sync now re-reads and fans out what is still missing
+  (`NotificationInboxConcurrencyTests` reproduces it deterministically and fails on the old behaviour). The outbox dispatcher's own
+  fan-out has the same unguarded window (a lost race rolls back its batch and the rows are re-delivered on the next tick); not changed here.
+- **Archive**: 11 unreferenced SQL scripts and the two stray `migration_upgrade.sql` files moved to `Scripts/Database/Archive/` with a manifest
+  and the proof method. Tested rollbacks and everything a script or document still names stayed.
 
 ## Next
 
 - Stage 2: Agent / LockScreen / Admin communication.
 - Stages 3–4: behaviour-preserving architecture cleanup (one-type-per-file splits, thin controllers, ProblemDetails
-  middleware, health endpoints, new migrations for the M03 drift, frontend page splits, `AgentWorkerService` split).
+  middleware, health endpoints, frontend page splits, `AgentWorkerService` split).
