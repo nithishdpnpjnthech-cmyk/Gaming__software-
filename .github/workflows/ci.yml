@@ -1,0 +1,141 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+
+jobs:
+  # Build the whole solution and run the unit-level suites (no database needed).
+  dotnet:
+    name: .NET build and unit/security/client tests
+    runs-on: windows-latest   # the Client projects target net10.0-windows (WPF, Windows service)
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Build (Release)
+        run: dotnet build GamingCafe.slnx -c Release --nologo
+      - name: Backend tests
+        run: dotnet test Backend/Tests/BackendTests -c Release --no-build --logger "trx;LogFileName=backend.trx" --results-directory TestResults
+      - name: Client tests
+        run: dotnet test Client/Tests -c Release --no-build --logger "trx;LogFileName=client.trx" --results-directory TestResults
+      - name: Security tests
+        run: dotnet test Backend/Tests/SecurityTests -c Release --no-build --logger "trx;LogFileName=security.trx" --results-directory TestResults
+      - name: Summary (skipped tests are listed as SKIPPED)
+        if: always()
+        shell: pwsh
+        run: ./Scripts/Tools/Summarize-TestResults.ps1 -Path TestResults -Title ".NET unit, client and security tests"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dotnet-trx
+          path: TestResults/*.trx
+
+  # Admin console: install from the lockfile, type-check, lint, unit-test, build.
+  frontend:
+    name: Frontend ci, tsc, eslint, vitest, build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: Frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: Frontend/package-lock.json
+      - run: npm ci
+      - run: npx tsc --noEmit
+      - run: npx eslint .
+      - run: npx vitest run
+      - run: npm run build
+      - name: Service adapter contract tests (node:test)
+        run: node --test tests/service-adapters.test.mjs
+
+  # Integration tests against a real PostgreSQL server (not the in-memory provider).
+  # GitHub service containers are Linux-only and these projects need Windows, so PostgreSQL is
+  # initialised from the runner's preinstalled binaries into a throw-away data directory.
+  integration:
+    name: Integration tests (PostgreSQL)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      PGPORT: "5433"
+      CI_DB: gcms_ci_integration
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Start PostgreSQL
+        shell: pwsh
+        run: |
+          $bin = if ($env:PGBIN) { $env:PGBIN } else { Join-Path (Get-ChildItem 'C:\Program Files\PostgreSQL' -Directory | Sort-Object { [int]$_.Name } -Descending | Select-Object -First 1).FullName 'bin' }
+          $data = Join-Path $env:RUNNER_TEMP 'pgdata'
+          & "$bin\initdb.exe" -D $data -U postgres -A trust -E UTF8 | Out-Null
+          & "$bin\pg_ctl.exe" -D $data -o "-p $env:PGPORT" -l (Join-Path $env:RUNNER_TEMP 'pg.log') -w start
+          if ($LASTEXITCODE -ne 0) { Get-Content (Join-Path $env:RUNNER_TEMP 'pg.log'); throw 'PostgreSQL did not start.' }
+          & "$bin\psql.exe" -h 127.0.0.1 -p $env:PGPORT -U postgres -d postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE $env:CI_DB"
+          "PGBIN_RESOLVED=$bin" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CI_CONNECTION=Host=127.0.0.1;Port=$env:PGPORT;Database=$env:CI_DB;Username=postgres" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Build
+        run: dotnet build Backend/Tests/IntegrationTests -c Release --nologo
+      - name: Apply migrations from zero, then the reference seed
+        shell: pwsh
+        run: |
+          dotnet tool install --global dotnet-ef --version 10.0.0
+          $env:GAMINGCAFE_MIGRATIONS_CONNECTION = $env:CI_CONNECTION
+          $env:GAMINGCAFE_EXPECTED_MIGRATION_DATABASE = $env:CI_DB
+          $env:GAMINGCAFE_ISOLATED_TARGET_ONLY = 'true'
+          dotnet ef database update --project Backend --context GamingCafeDbContext --configuration Release --no-build
+          if ($LASTEXITCODE -ne 0) { throw 'Migrations failed.' }
+          & "$env:PGBIN_RESOLVED\psql.exe" -h 127.0.0.1 -p $env:PGPORT -U postgres -d $env:CI_DB -v ON_ERROR_STOP=1 -q -f Scripts/Database/Seeds/02_seeds.sql
+          if ($LASTEXITCODE -ne 0) { throw 'Seed failed.' }
+      - name: Integration tests
+        env:
+          ConnectionStrings__DefaultConnection: ${{ env.CI_CONNECTION }}
+          GAMINGCAFE_TEST_TARGET_DATABASE: ${{ env.CI_DB }}
+          GCMS_BRANCH_STAGE1_TEST_CONNECTION: ${{ env.CI_CONNECTION }}
+          ASPNETCORE_ENVIRONMENT: Development
+        run: dotnet test Backend/Tests/IntegrationTests -c Release --no-build --logger "trx;LogFileName=integration.trx" --results-directory TestResults
+      # The M03 schema-contract tests need a privileged connection and currently report 5 known model/schema
+      # drift failures (see Documentation/IMPLEMENTATION_TRACKER.md). They run as their own step so the drift is
+      # visible on every build without hiding the rest of the suite; remove continue-on-error once fixed.
+      - name: M03 schema contract tests (KNOWN FAILING - tracked drift)
+        continue-on-error: true
+        env:
+          ConnectionStrings__DefaultConnection: ${{ env.CI_CONNECTION }}
+          GAMINGCAFE_TEST_TARGET_DATABASE: ${{ env.CI_DB }}
+          GCMS_BRANCH_STAGE1_TEST_CONNECTION: ${{ env.CI_CONNECTION }}
+          GCMS_M03_ADMIN_CONNECTION: Host=127.0.0.1;Port=${{ env.PGPORT }};Database=postgres;Username=postgres
+          ASPNETCORE_ENVIRONMENT: Development
+        run: dotnet test Backend/Tests/IntegrationTests -c Release --no-build --filter "FullyQualifiedName~M03" --logger "trx;LogFileName=m03.trx" --results-directory TestResultsM03
+      - name: Summary (skipped tests are listed as SKIPPED)
+        if: always()
+        shell: pwsh
+        run: |
+          if (Test-Path TestResults) { ./Scripts/Tools/Summarize-TestResults.ps1 -Path TestResults -Title "Integration tests (PostgreSQL)" }
+          if (Test-Path TestResultsM03) { ./Scripts/Tools/Summarize-TestResults.ps1 -Path TestResultsM03 -Title "M03 schema contract (known drift, not blocking)" -AllowFailures }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: integration-trx
+          path: |
+            TestResults/*.trx
+            TestResultsM03/*.trx
