@@ -107,6 +107,16 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Migrations failed.' }
           & "$env:PGBIN_RESOLVED\psql.exe" -h 127.0.0.1 -p $env:PGPORT -U postgres -d $env:CI_DB -v ON_ERROR_STOP=1 -q -f Scripts/Database/Seeds/02_seeds.sql
           if ($LASTEXITCODE -ne 0) { throw 'Seed failed.' }
+      # Compares the EF model with Backend/Data/Migrations/GamingCafeDbContextModelSnapshot.cs. Fails when an entity,
+      # property, index or relationship changed without a migration. Reads no data and changes no database.
+      - name: Model snapshot guard (no model change without a migration)
+        shell: pwsh
+        run: |
+          $env:GAMINGCAFE_MIGRATIONS_CONNECTION = $env:CI_CONNECTION
+          $env:GAMINGCAFE_EXPECTED_MIGRATION_DATABASE = $env:CI_DB
+          $env:GAMINGCAFE_ISOLATED_TARGET_ONLY = 'true'
+          dotnet ef migrations has-pending-model-changes --project Backend --context GamingCafeDbContext --configuration Release --no-build
+          if ($LASTEXITCODE -ne 0) { throw 'The EF model has changes no migration covers. Run: dotnet ef migrations add <Name>, review the SQL, commit it.' }
       - name: Integration tests
         env:
           ConnectionStrings__DefaultConnection: ${{ env.CI_CONNECTION }}
@@ -114,11 +124,9 @@ jobs:
           GCMS_BRANCH_STAGE1_TEST_CONNECTION: ${{ env.CI_CONNECTION }}
           ASPNETCORE_ENVIRONMENT: Development
         run: dotnet test Backend/Tests/IntegrationTests -c Release --no-build --logger "trx;LogFileName=integration.trx" --results-directory TestResults
-      # The M03 schema-contract tests need a privileged connection and currently report 5 known model/schema
-      # drift failures (see Documentation/IMPLEMENTATION_TRACKER.md). They run as their own step so the drift is
-      # visible on every build without hiding the rest of the suite; remove continue-on-error once fixed.
-      - name: M03 schema contract tests (KNOWN FAILING - tracked drift)
-        continue-on-error: true
+      # The M03 schema-contract tests need a privileged connection (they create and drop their own database),
+      # so they run as their own step. They compare the EF model, the migrated schema, constraints and indexes.
+      - name: M03 schema contract tests
         env:
           ConnectionStrings__DefaultConnection: ${{ env.CI_CONNECTION }}
           GAMINGCAFE_TEST_TARGET_DATABASE: ${{ env.CI_DB }}
@@ -131,7 +139,7 @@ jobs:
         shell: pwsh
         run: |
           if (Test-Path TestResults) { ./Scripts/Tools/Summarize-TestResults.ps1 -Path TestResults -Title "Integration tests (PostgreSQL)" }
-          if (Test-Path TestResultsM03) { ./Scripts/Tools/Summarize-TestResults.ps1 -Path TestResultsM03 -Title "M03 schema contract (known drift, not blocking)" -AllowFailures }
+          if (Test-Path TestResultsM03) { ./Scripts/Tools/Summarize-TestResults.ps1 -Path TestResultsM03 -Title "M03 schema contract" }
       - uses: actions/upload-artifact@v4
         if: always()
         with:
