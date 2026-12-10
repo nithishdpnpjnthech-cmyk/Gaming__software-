@@ -9,4 +9,4 @@ the mapping to the current layout is in the tracker. The same applies to `Docume
 `Documentation/Audit` and `Documentation/Audits`.
 
 `LegacyTestProjects/` holds four old duplicate test projects that were tracked under `Tests/GamingCafe.*.Tests` but were
-never part of the solution. They are not built. Two files exist only there (`AgentHubSequenceTests.cs`, `Phase2To7Tests.cs`).
+never part of the solution. They are not built. Their two unique test files were moved into the active test projects (`Backend/Tests/BackendTests/AgentHubSequenceTests.cs`, `Client/Tests/Phase2To7Tests.cs`); the rest are older copies of tests that exist in the active projects.

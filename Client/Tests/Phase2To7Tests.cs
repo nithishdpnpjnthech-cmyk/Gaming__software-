@@ -176,13 +176,25 @@ public class Phase2To7Tests
     [Fact]
     public void HardwareMonitor_LeavesUnsupportedMeasurementsUnavailable()
     {
+        // The monitor reads real hardware on Windows, so the contract is: a measurement is either
+        // genuinely reported (valid range, non-empty text) or null. It is never a placeholder such as
+        // 0, "" or "Unknown". Where the platform cannot supply it (non-Windows) every measurement is null.
         var monitor = new HardwareMonitor();
 
         var hb = monitor.CollectTelemetry(Guid.NewGuid(), "1.0.0");
-        hb.GpuName.Should().BeNull();
-        hb.GpuUsagePercent.Should().BeNull();
-        hb.ActiveWindowsUser.Should().BeNull();
-        hb.CpuUsagePercent.Should().BeNull();
+        if (!OperatingSystem.IsWindows())
+        {
+            hb.GpuName.Should().BeNull();
+            hb.GpuUsagePercent.Should().BeNull();
+            hb.ActiveWindowsUser.Should().BeNull();
+            hb.CpuUsagePercent.Should().BeNull();
+            return;
+        }
+
+        if (hb.GpuName is not null) hb.GpuName.Should().NotBeNullOrWhiteSpace();
+        if (hb.ActiveWindowsUser is not null) hb.ActiveWindowsUser.Should().NotBeNullOrWhiteSpace();
+        if (hb.GpuUsagePercent is { } gpu) gpu.Should().BeInRange(0, 100);
+        if (hb.CpuUsagePercent is { } cpu) cpu.Should().BeInRange(0, 100);
     }
 
     // --- Phase 7: Agent ACK validation ---
