@@ -59,7 +59,10 @@ try { New-Item -ItemType Directory -Path $releaseRoot | Out-Null }
 catch { throw "Could not reserve '$releaseRoot'. Choose a new writable output directory. $($_.Exception.Message)" }
 
 # 1. Build React Admin Dashboard
+# The hashed bundles are generated and not tracked, so a fresh clone has neither node_modules nor dist.
 Push-Location (Join-Path $repoRoot "Frontend")
+npm.cmd ci
+if ($LASTEXITCODE -ne 0) { Pop-Location; throw "Frontend dependency install (npm ci) failed." }
 npm.cmd run build
 if ($LASTEXITCODE -ne 0) { Pop-Location; throw "Frontend build failed." }
 Pop-Location
@@ -70,6 +73,8 @@ New-Item -ItemType Directory -Path $serverOut -Force | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "Server publish failed." }
 
 $wwwroot = Join-Path $serverOut "wwwroot"
+# Ship only what this build produced: drop whatever the publish step copied from Backend\wwwroot first.
+if (Test-Path -LiteralPath $wwwroot) { Remove-Item -LiteralPath $wwwroot -Recurse -Force }
 New-Item -ItemType Directory -Path $wwwroot -Force | Out-Null
 Copy-Item (Join-Path $repoRoot "Frontend\dist\*") $wwwroot -Recurse -Force
 $dbOut = Join-Path $serverOut "Database"
@@ -199,6 +204,11 @@ $missingArtifacts = $requiredArtifacts | Where-Object { -not (Test-Path -Literal
 if ($missingArtifacts) { throw "Release is incomplete. Missing: $($missingArtifacts -join ', ')" }
 foreach ($entry in @("index.html", "operations.html")) {
     if (!(Test-Path -LiteralPath (Join-Path $wwwroot $entry) -PathType Leaf)) { throw "Packaged dashboard is missing '$entry'. Check the Vite build and copy output." }
+    # Every bundle the page references must be in the package (the assets folder is generated, not tracked).
+    $html = Get-Content -LiteralPath (Join-Path $wwwroot $entry) -Raw
+    foreach ($m in [regex]::Matches($html, '(?:src|href)="/(assets/[^"?#]+)"')) {
+        if (!(Test-Path -LiteralPath (Join-Path $wwwroot $m.Groups[1].Value) -PathType Leaf)) { throw "Packaged '$entry' references missing bundle '$($m.Groups[1].Value)'." }
+    }
 }
 
 $requiredFiles = @('Server\Scripts\DatabaseTargetGuard.ps1', 'Server\Scripts\Apply-Migrations.ps1',

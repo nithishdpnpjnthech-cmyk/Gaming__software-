@@ -32,12 +32,19 @@ Publish-Project 'Client/Setup' 'Setup'
 
 Push-Location (Join-Path $root 'Frontend')
 try {
+    # dist is generated and untracked: install from the lockfile so a fresh clone can build it.
+    & npm.cmd ci
+    if ($LASTEXITCODE -ne 0) {
+        throw "Installing dashboard dependencies (npm ci) failed with exit code $LASTEXITCODE."
+    }
     & npm.cmd run build
     if ($LASTEXITCODE -ne 0) {
         throw "Building the React dashboard failed with exit code $LASTEXITCODE."
     }
     Copy-Item -LiteralPath 'dist' -Destination (Join-Path $output 'Admin') -Recurse -Force
-    Copy-Item -LiteralPath 'dist' -Destination (Join-Path $output 'Server/wwwroot') -Recurse -Force
+    $serverWww = Join-Path $output 'Server/wwwroot'
+    if (Test-Path -LiteralPath $serverWww) { Remove-Item -LiteralPath $serverWww -Recurse -Force }
+    Copy-Item -LiteralPath 'dist' -Destination $serverWww -Recurse -Force
 } finally {
     Pop-Location
 }
