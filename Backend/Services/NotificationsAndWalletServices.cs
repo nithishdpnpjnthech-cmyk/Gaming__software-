@@ -199,29 +199,42 @@ public sealed class NotificationService(GamingCafeDbContext db)
         return created.Count;
     }
 
+    // Every inbox request runs this sync, so two of them (or two admins refreshing at once) can fan out the same
+    // outbox rows at the same moment. uq_user_notifications_outbox_recipient lets exactly one writer win, and the
+    // loser's whole SaveChanges is rejected: including rows the winner never saw because it read the outbox earlier.
+    // Dropping that batch left the loser's own request without notifications it had just seen in the outbox, so
+    // after a rejection the sync reads again and fans out only what is still missing.
+    private const int MaxSyncAttempts = 5;
+
     public async Task SyncPendingOutboxToInboxAsync(CancellationToken ct = default)
     {
-        var unlinkedOutbox = await db.NotificationOutbox.AsNoTracking()
-            .Where(o => o.TargetGroup == "AdminDashboard" &&
-                        !db.UserNotifications.Any(un => un.SourceOutboxId == o.Id))
-            .OrderByDescending(o => o.CreatedAtUtc)
-            .Take(50)
-            .ToListAsync(ct);
-
-        if (unlinkedOutbox.Count == 0) return;
-
-        var added = await FanoutOutboxItemsAsync(unlinkedOutbox, ct);
-        if (added == 0) return;
-
-        try
+        for (var attempt = 1; attempt <= MaxSyncAttempts; attempt++)
         {
-            await db.SaveChangesAsync(ct);
+            var unlinkedOutbox = await db.NotificationOutbox.AsNoTracking()
+                .Where(o => o.TargetGroup == "AdminDashboard" &&
+                            !db.UserNotifications.Any(un => un.SourceOutboxId == o.Id))
+                .OrderByDescending(o => o.CreatedAtUtc)
+                .Take(50)
+                .ToListAsync(ct);
+
+            if (unlinkedOutbox.Count == 0) return;
+
+            var added = await FanoutOutboxItemsAsync(unlinkedOutbox, ct);
+            if (added == 0) return;
+
+            try
+            {
+                await db.SaveChangesAsync(ct);
+                return;
+            }
+            catch (DbUpdateException ex) when (ex.InnerException is PostgresException { SqlState: "23505" })
+            {
+                foreach (var entry in db.ChangeTracker.Entries<UserNotification>().Where(e => e.State == EntityState.Added).ToList())
+                    entry.State = EntityState.Detached;
+                // Another writer linked some of these rows first. Loop: the next read sees what it wrote.
+            }
         }
-        catch (DbUpdateException ex) when (ex.InnerException is PostgresException { SqlState: "23505" })
-        {
-            foreach (var entry in db.ChangeTracker.Entries<UserNotification>().Where(e => e.State == EntityState.Added).ToList())
-                entry.State = EntityState.Detached;
-        }
+        // Still contending after several reads: the next inbox request syncs again, nothing is lost.
     }
 
     private static (string Title, string Message, string? EntityType, Guid? EntityId) DescribeOutboxEvent(NotificationOutbox item)
