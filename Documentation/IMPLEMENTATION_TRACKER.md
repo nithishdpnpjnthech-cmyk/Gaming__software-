@@ -102,6 +102,18 @@ Also in this change set:
   fan-out has the same unguarded window (a lost race rolls back its batch and the rows are re-delivered on the next tick); not changed here.
 - **Archive**: 11 unreferenced SQL scripts and the two stray `migration_upgrade.sql` files moved to `Scripts/Database/Archive/` with a manifest
   and the proof method. Tested rollbacks and everything a script or document still names stayed.
+- **Least-privilege runtime role (`gcms_app`)**: `Scripts/Database/Scripts/maintenance/grant_application_role.sql` is the single source for
+  `Grant-ApplicationRole.ps1` (now a thin wrapper) and for `M03LeastPrivilegeRoleTests`, which proves on a disposable database that the
+  role does DML but no DDL/TRUNCATE/CREATE, can use a table a later migration adds without a re-grant, and cannot write
+  `__EFMigrationsHistory` (four mutations were each caught). The whole integration suite was also run as the real `gcms_app` login (separate
+  throwaway cluster, upgraded copy of the real data): 157 passed, 31 failed, 24 skipped (M03, off by design). None of the 31 is a missing
+  grant: 26 tests create a database, one creates a trigger function, one adds a CHECK to a table it does not own, one needs the owner's
+  identity, one is refused at `TRUNCATE` before the immutability trigger it targets (a stronger barrier), and one collides with leftover
+  customers and fails the same way as the owner. Finding fixed: the old blanket grant also gave the role write access to the migration history.
+  `Apply-Migrations.ps1 -GrantApplicationRole` (opt-in; the role name is validated before the database is touched) runs the grant after a
+  successful bundle, `Install-Server.ps1` prints the instruction, and `Scripts/Tests/ApplicationRoleGrant.Tests.ps1` (offline, ten mutations
+  caught) runs in CI together with the other script tests. Not done: making the audit tables append-only for the role (no runtime code updates
+  or deletes them; recommendation only).
 
 ## Next
 

@@ -35,6 +35,18 @@ jobs:
         run: dotnet test Client/Tests -c Release --no-build --logger "trx;LogFileName=client.trx" --results-directory TestResults
       - name: Security tests
         run: dotnet test Backend/Tests/SecurityTests -c Release --no-build --logger "trx;LogFileName=security.trx" --results-directory TestResults
+      # Plain-script tests for the deployment tooling (database target guard, runtime-role grant tooling, LAN certificate
+      # checks). They read files and fail closed before any connection; none of them touches a database.
+      - name: PowerShell deployment script tests
+        shell: powershell
+        run: |
+          $failed = @()
+          foreach ($test in Get-ChildItem Scripts/Tests -Filter *.Tests.ps1 | Sort-Object Name) {
+            Write-Host "=== $($test.Name)"
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $test.FullName
+            if ($LASTEXITCODE -ne 0) { $failed += $test.Name }
+          }
+          if ($failed.Count -gt 0) { throw "Script tests failed: $($failed -join ', ')" }
       - name: Summary (skipped tests are listed as SKIPPED)
         if: always()
         shell: pwsh

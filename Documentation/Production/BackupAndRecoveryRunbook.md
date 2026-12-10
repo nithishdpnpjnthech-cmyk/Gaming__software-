@@ -15,7 +15,7 @@ Recovery objectives are **PENDING APPROVAL** by the project lead:
 |---|---|
 | `Scripts/Deployment/Scripts/Backup-Database.ps1` | Takes a custom-format `pg_dump` with a UTC file name. Writes `.sha256` and `.dump.log` files, verifies the archive with `pg_restore --list`, exports roles without passwords (`.globals.sql`) and applies retention. |
 | `Scripts/Deployment/Scripts/Restore-Database.ps1` | Verifies the mandatory checksum and the archive. By default it creates a **new** database and refuses an existing one. Replacing an existing database needs `-ReplaceExistingDatabase` and a typed confirmation. The restore runs in a single transaction. |
-| `Scripts/Deployment/Scripts/Grant-ApplicationRole.ps1` | Creates `gcms_app` if missing (login, not superuser) and grants least privilege, including default privileges. It never sets a password. |
+| `Scripts/Deployment/Scripts/Grant-ApplicationRole.ps1` | Creates `gcms_app` if missing (login, not superuser) and grants least privilege, including default privileges: DML on every table except `__EFMigrationsHistory` (read-only for the role), USAGE and SELECT on sequences, no DDL. It never sets a password. The SQL is `Scripts/Database/Scripts/maintenance/grant_application_role.sql`, shared with the role contract test. `Apply-Migrations.ps1 -GrantApplicationRole` runs it right after a successful migration. |
 | `Scripts/Tools/Database/Invoke-IsolatedBackupRestoreDrill.ps1` | Repeatable drill: backup, restore into a new database, a 29-section source/restore reconciliation, constraint probes and application-role readiness. Run it only against an isolated test server. |
 
 No script accepts a password argument. Supply credentials through a `pgpass.conf` file that belongs to the service account, or through `PGPASSWORD` set by the operator in their own session.
@@ -39,8 +39,8 @@ Success means exit code 0 and a line `[OK] Backup created and verified ... TABLE
    ```powershell
    .\Restore-Database.ps1 -BackupFile <dump> -DatabaseName gamingcafe_gcms_recovered -DbHost localhost -DbPort 5432 -PgUser postgres
    ```
-   The script reports `[OK] SHA-256 checksum verified`, `[OK] Archive readable`, `[OK] Created new empty database` and the table count plus the latest migration (currently `20261203120000_PricingSnapshotAndQuotes`).
-5. **Apply grants:** `.\Grant-ApplicationRole.ps1 -DatabaseName gamingcafe_gcms_recovered -AdminUser postgres`. Expected: SELECT on 28/28 tables and USAGE on 7/7 sequences.
+   The script reports `[OK] SHA-256 checksum verified`, `[OK] Archive readable`, `[OK] Created new empty database` and the table count plus the latest applied migration (the one that was applied when the backup was taken).
+5. **Apply grants:** `.\Grant-ApplicationRole.ps1 -DatabaseName gamingcafe_gcms_recovered -AdminUser postgres`. Expected: the last two lines report `tables with SELECT: N/N` and `sequences with USAGE: M/M`, where N and M are the table and sequence counts of the restored database (61 and 7 after all 24 migrations).
 6. **Repoint the API.** Set `ConnectionStrings:DefaultConnection` to the new database, keeping `SSL Mode=VerifyFull` and `Root Certificate`. Start the API.
 7. **Readiness.** `GET https://<server>/api/health` must return `"status":"Healthy"` with `"databaseConnected":true`. Then sign in to the admin dashboard and open Customers, Devices, Sessions and Reports.
 8. **Record the times** (restore start and end, healthy time) and compare them with the approved RTO.

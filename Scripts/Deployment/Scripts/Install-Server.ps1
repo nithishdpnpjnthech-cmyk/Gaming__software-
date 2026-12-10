@@ -113,3 +113,5 @@ if ($LASTEXITCODE -ne 0) { throw "Could not configure recovery actions for Windo
 Write-Host "[OK] Windows service '$ServiceName' is registered with delayed startup and recovery actions." -ForegroundColor Green
 Write-Host "[NOTICE] Database migrations are NOT executed automatically in RC1." -ForegroundColor Yellow
 Write-Host "         Run the backup/rehearsal procedure and apply verified migrations before starting '$ServiceName'." -ForegroundColor Yellow
+Write-Host "         The service connects as '$DbUser'. Create that least-privilege role with Scripts\Apply-Migrations.ps1 -GrantApplicationRole" -ForegroundColor Yellow
+Write-Host "         (or Scripts\Grant-ApplicationRole.ps1) and set its password from the secret store; it needs DML only, never DDL." -ForegroundColor Yellow

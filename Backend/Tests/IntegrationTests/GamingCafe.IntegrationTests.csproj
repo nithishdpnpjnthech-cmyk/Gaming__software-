@@ -36,6 +36,8 @@
   <ItemGroup>
     <None Include="..\..\..\Scripts\Database\Scripts\maintenance\fail_expired_dispatched_commands.sql"
           Link="fail_expired_dispatched_commands.sql" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\..\..\Scripts\Database\Scripts\maintenance\grant_application_role.sql"
+          Link="grant_application_role.sql" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
   <ItemGroup>
     <None Include="..\..\..\Scripts\Database\Scripts\01_schema.sql;..\..\..\Scripts\Database\Scripts\04_business_session_schema.sql;..\..\..\Scripts\Database\Scripts\05_command_types_patch.sql;..\..\..\Scripts\Database\Scripts\06_branch_foundation.sql;..\..\..\Scripts\Database\Scripts\06_branch_foundation_rollback.sql"

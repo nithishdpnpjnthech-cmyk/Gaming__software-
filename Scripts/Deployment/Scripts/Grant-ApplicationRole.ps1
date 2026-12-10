@@ -36,32 +36,13 @@ if (-not $PgBinDir) {
 }
 $psql = Join-Path $PgBinDir "psql.exe"
 
-$sql = @'
-\set ON_ERROR_STOP 1
-SELECT set_config('gcms.app_role', :'app_role', false), set_config('gcms.db_name', current_database(), false);
-DO $grant$
-DECLARE r text := current_setting('gcms.app_role');
-BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r) THEN
-        EXECUTE format('CREATE ROLE %I LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION', r);
-        RAISE NOTICE 'Created role %; set its password from the secret store (\password %).', r, r;
-    END IF;
-    IF (SELECT rolsuper FROM pg_roles WHERE rolname = r) THEN
-        RAISE EXCEPTION 'Role % is a superuser; refusing to treat it as the least-privilege application role.', r;
-    END IF;
-    EXECUTE format('GRANT CONNECT ON DATABASE %I TO %I', current_setting('gcms.db_name'), r);
-    EXECUTE format('GRANT USAGE ON SCHEMA public TO %I', r);
-    EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO %I', r);
-    EXECUTE format('GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO %I', r);
-    EXECUTE format('ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO %I', r);
-    EXECUTE format('ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO %I', r);
-END
-$grant$;
-SELECT 'tables with SELECT: ' || count(*) FILTER (WHERE has_table_privilege(current_setting('gcms.app_role'), c.oid, 'SELECT'))
-    || '/' || count(*) FROM pg_class c WHERE c.relnamespace = 'public'::regnamespace AND c.relkind = 'r';
-SELECT 'sequences with USAGE: ' || count(*) FILTER (WHERE has_sequence_privilege(current_setting('gcms.app_role'), c.oid, 'USAGE'))
-    || '/' || count(*) FROM pg_class c WHERE c.relnamespace = 'public'::regnamespace AND c.relkind = 'S';
-'@
+# The SQL lives in one place and is shared with the role-contract test (M03LeastPrivilegeRoleTests), so the script and
+# the test cannot drift. Repository layout: Scripts\Deployment\Scripts -> Scripts\Database; packaged layout: Server\Scripts -> Server\Database.
+$sqlFile = @((Join-Path $PSScriptRoot '..\..\Database\Scripts\maintenance\grant_application_role.sql'),
+             (Join-Path $PSScriptRoot '..\Database\Scripts\maintenance\grant_application_role.sql')) |
+    Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+if (-not $sqlFile) { throw 'grant_application_role.sql was not found next to the Database scripts.' }
+$sql = "\set ON_ERROR_STOP 1`nSELECT set_config('gcms.app_role', :'app_role', false);`n" + (Get-Content -LiteralPath $sqlFile -Raw)
 $file = [IO.Path]::GetTempFileName()
 Set-Content -Path $file -Value $sql -Encoding ASCII
 try {

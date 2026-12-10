@@ -217,6 +217,7 @@ $requiredFiles = @('Server\Scripts\DatabaseTargetGuard.ps1', 'Server\Scripts\App
     'Server\Database\Scripts\11_command_lifecycle.sql', 'Server\Database\Scripts\12_command_observation.sql',
     'Server\Database\Scripts\13_session_revision.sql', 'Server\Database\Scripts\14_device_session_revision.sql', 'Server\Database\Scripts\15_session_transfer_event.sql',
     'Server\Database\Scripts\maintenance\grant_session_ordering.sql',
+    'Server\Scripts\Grant-ApplicationRole.ps1', 'Server\Database\Scripts\maintenance\grant_application_role.sql',
     'Client\LockScreen\GamingCafe.LockScreen.dll', 'Client\LockScreen\GamingCafe.LockScreen.runtimeconfig.json',
     'Client\LockScreen\GamingCafe.LockScreen.deps.json', 'Client\LockScreen\hostfxr.dll',
     'Client\Scripts\Install-ClientSuite.ps1', 'Client\Scripts\Apply-LockScreenHardening.ps1')
