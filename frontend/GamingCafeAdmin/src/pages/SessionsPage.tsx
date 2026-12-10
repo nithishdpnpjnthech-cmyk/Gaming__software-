@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { ModalFrame } from '../components/ModalFrame';
 import { useLocation } from 'react-router-dom';
 import { useIsFetching, useMutation, useMutationState, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useAuth } from '../contexts/AuthContext';
@@ -28,6 +29,11 @@ import {
   toInvoiceReceipt,
   validateServerQuote,
 } from '../services/session-billing-api';
+import {
+  debitWalletForInvoice,
+  getCustomerWallet,
+  type CustomerWalletStatus,
+} from '../services/wallet-api';
 import { CustomerSummary, Device, GamingSession, InvoiceDetail, PriceQuote, SessionPackage, SessionExtensionRequest } from '../types';
 import {
   Play, Pause, PlayCircle, Clock, PlusCircle, XCircle,
@@ -131,7 +137,8 @@ export const SessionsPage: React.FC = () => {
   const [selectedPackageId, setSelectedPackageId] = useState('');
   const [durationMinutes, setDurationMinutes] = useState(60);
   const [discountAmount, setDiscountAmount] = useState(0);
-  const [settlementMode, setSettlementMode] = useState<'POSTPAID' | 'CASH_NOW'>('POSTPAID');
+  const [settlementMode, setSettlementMode] = useState<'POSTPAID' | 'CASH_NOW' | 'WALLET_NOW'>('POSTPAID');
+  const [selectedCustomerWallet, setSelectedCustomerWallet] = useState<CustomerWalletStatus | null>(null);
   const [quote, setQuote] = useState<PriceQuote | null>(null);
   const [quoteLoading, setQuoteLoading] = useState(false);
   const [quoteError, setQuoteError] = useState('');
@@ -265,6 +272,8 @@ export const SessionsPage: React.FC = () => {
       packageId: pricingType === 'PACKAGE' ? selectedPackageId : undefined,
       rateId: pricingType === 'HOURLY' && selectedRateId ? selectedRateId : undefined,
       discount: discountAmount,
+      deviceId: selectedDeviceId,
+      customerId: customer?.id,
     }, request.signal)
       .then(data => setQuote(data))
       .catch(err => {
@@ -274,7 +283,7 @@ export const SessionsPage: React.FC = () => {
       })
       .finally(() => { if (!request.signal.aborted) setQuoteLoading(false); });
     return () => request.abort();
-  }, [isStartModalOpen, pricingType, selectedPackageId, selectedRateId, effectiveDuration, discountAmount, quoteRefreshKey]);
+  }, [isStartModalOpen, pricingType, selectedPackageId, selectedRateId, effectiveDuration, discountAmount, selectedDeviceId, customer?.id, quoteRefreshKey]);
 
   const quoteValidation = validateServerQuote(
     quote,
@@ -309,6 +318,16 @@ export const SessionsPage: React.FC = () => {
       setInvoiceLoading(false);
     }
   };
+
+  useEffect(() => {
+    setSelectedCustomerWallet(null);
+    if (!customer?.id || !isStartModalOpen) return;
+    const controller = new AbortController();
+    getCustomerWallet(customer.id, controller.signal)
+      .then(w => { if (w) setSelectedCustomerWallet(w); })
+      .catch(() => {});
+    return () => controller.abort();
+  }, [customer?.id, isStartModalOpen]);
 
   useEffect(() => {
     setExtendQuote(null);
@@ -366,6 +385,7 @@ export const SessionsPage: React.FC = () => {
       rateId: pricingType === 'HOURLY' && selectedRateId ? selectedRateId : null,
       durationMinutes: effectiveDuration,
       discountAmount,
+      quoteId: quote?.quoteId ?? null,
       quoteReference: quote?.quoteReference ?? null,
     };
     const nextSettlement = settlementMode;
@@ -386,7 +406,7 @@ export const SessionsPage: React.FC = () => {
       void cache.invalidateQueries({ queryKey: ['billing', 'invoices'] });
       if (started) {
         setLastStartedSession(started);
-        if (nextSettlement === 'CASH_NOW') {
+        if (nextSettlement === 'CASH_NOW' || nextSettlement === 'WALLET_NOW') {
           void openSessionInvoiceModal(started);
         }
       }
@@ -682,9 +702,8 @@ export const SessionsPage: React.FC = () => {
 
       {/* Start Session Modal */}
       {isStartModalOpen && canStartOrReview && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-lg w-full p-6 shadow-2xl">
-            <h2 className="text-xl font-bold text-white mb-1 flex items-center gap-2">
+        <ModalFrame titleId="start-session-title" onClose={() => setIsStartModalOpen(false)} className="bg-slate-900 border border-slate-800 rounded-2xl max-w-lg w-full p-6 shadow-2xl">
+            <h2 className="text-xl font-bold text-white mb-1 flex items-center gap-2" id="start-session-title">
               <Play className="w-5 h-5 text-indigo-400" /> Start Gaming Session
             </h2>
             <p className="text-sm text-slate-400 mb-5">
@@ -743,9 +762,9 @@ export const SessionsPage: React.FC = () => {
               )}
 
               {!customer && <div>
-                <label className="block text-xs font-bold text-slate-300 mb-1">Customer Name *</label>
-                <input
-                  type="text"
+                <label className="block text-xs font-bold text-slate-300 mb-1" htmlFor="start-session-title-field-1">Customer Name *</label>
+                <input id="start-session-title-field-1" 
+                  type="text" 
                   required
                   value={customerName}
                   onChange={e => setCustomerName(e.target.value)}
@@ -755,9 +774,9 @@ export const SessionsPage: React.FC = () => {
               </div>}
 
               {!customer && <div>
-                <label className="block text-xs font-bold text-slate-300 mb-1">Customer Phone (Optional)</label>
-                <input
-                  type="text"
+                <label className="block text-xs font-bold text-slate-300 mb-1" htmlFor="start-session-title-field-2">Customer Phone (Optional)</label>
+                <input id="start-session-title-field-2" 
+                  type="text" 
                   value={customerPhone}
                   onChange={e => setCustomerPhone(e.target.value)}
                   placeholder="e.g. +91 9876543210"
@@ -773,8 +792,8 @@ export const SessionsPage: React.FC = () => {
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-bold text-slate-300 mb-1">Pricing Scheme</label>
-                  <select
+                  <label className="block text-xs font-bold text-slate-300 mb-1" htmlFor="start-session-title-field-3">Pricing Scheme</label>
+                  <select id="start-session-title-field-3" 
                     value={pricingType}
                     onChange={e => setPricingType(e.target.value as 'HOURLY' | 'PACKAGE')}
                     className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-white text-sm focus:outline-none focus:border-indigo-500"
@@ -786,8 +805,8 @@ export const SessionsPage: React.FC = () => {
 
                 {pricingType === 'PACKAGE' ? (
                   <div>
-                    <label className="block text-xs font-bold text-slate-300 mb-1">Select Package</label>
-                    <select
+                    <label className="block text-xs font-bold text-slate-300 mb-1" htmlFor="start-session-title-field-4">Select Package</label>
+                    <select id="start-session-title-field-4" 
                       value={selectedPackageId}
                       onChange={e => setSelectedPackageId(e.target.value)}
                       className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-white text-sm focus:outline-none focus:border-indigo-500"
@@ -800,8 +819,8 @@ export const SessionsPage: React.FC = () => {
                   </div>
                 ) : (
                   <div>
-                    <label className="block text-xs font-bold text-slate-300 mb-1">Duration (Minutes)</label>
-                    <input
+                    <label className="block text-xs font-bold text-slate-300 mb-1" htmlFor="start-session-title-field-5">Duration (Minutes)</label>
+                    <input id="start-session-title-field-5" 
                       type="number"
                       min="1"
                       max="720"
@@ -853,8 +872,8 @@ export const SessionsPage: React.FC = () => {
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-bold text-slate-300 mb-1">Discount (₹)</label>
-                  <input
+                  <label className="block text-xs font-bold text-slate-300 mb-1" htmlFor="start-session-title-field-6">Discount (₹)</label>
+                  <input id="start-session-title-field-6" 
                     type="number"
                     min="0"
                     value={discountAmount}
@@ -866,12 +885,14 @@ export const SessionsPage: React.FC = () => {
                   <label className="block text-xs font-bold text-slate-300 mb-1">Settlement Mode</label>
                   <select
                     value={settlementMode}
-                    onChange={e => setSettlementMode(e.target.value as 'POSTPAID' | 'CASH_NOW')}
+                    onChange={e => setSettlementMode(e.target.value as 'POSTPAID' | 'CASH_NOW' | 'WALLET_NOW')}
                     className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-white text-sm focus:outline-none focus:border-indigo-500"
                   >
                     <option value="POSTPAID">Postpaid Invoice (ISSUED)</option>
                     <option value="CASH_NOW">Collect Cash After Start</option>
-                    <option value="WALLET" disabled>{PREPAID_WALLET_STATUS.label}</option>
+                    <option value="WALLET_NOW" disabled={!customer?.id}>
+                      Prepaid Wallet{customer?.id ? (selectedCustomerWallet?.provisioned ? ` (INR ${selectedCustomerWallet.balance.toFixed(2)})` : ' (Customer wallet)') : ' (Select customer)'}
+                    </option>
                     <option value="UPI" disabled>UPI (Unavailable)</option>
                     <option value="CARD" disabled>Card (Unavailable)</option>
                     <option value="SPLIT" disabled>Split Payment (Unavailable)</option>
@@ -949,15 +970,13 @@ export const SessionsPage: React.FC = () => {
                 </button>
               </div>
             </form>
-          </div>
-        </div>
+        </ModalFrame>
       )}
 
       {/* Manual Extend Modal */}
       {isExtendModalOpen && extendSessionTarget && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-sm w-full p-6 shadow-2xl">
-            <h2 className="text-xl font-bold text-white mb-2 flex items-center gap-2">
+        <ModalFrame titleId="extend-session-title" onClose={() => setIsExtendModalOpen(false)} className="bg-slate-900 border border-slate-800 rounded-2xl max-w-sm w-full p-6 shadow-2xl">
+            <h2 className="text-xl font-bold text-white mb-2 flex items-center gap-2" id="extend-session-title">
               <PlusCircle className="w-5 h-5 text-indigo-400" /> Extend Session
             </h2>
             <p className="text-sm text-slate-400 mb-4">
@@ -967,8 +986,8 @@ export const SessionsPage: React.FC = () => {
             <form onSubmit={handleManualExtend} className="space-y-4">
               {actionError && <p role="alert">{actionError}</p>}
               <div>
-                <label className="block text-xs font-bold text-slate-300 mb-1">Additional Minutes</label>
-                <select
+                <label className="block text-xs font-bold text-slate-300 mb-1" htmlFor="extend-session-title-field-1">Additional Minutes</label>
+                <select id="extend-session-title-field-1" 
                   value={extendMinutes}
                   onChange={e => setExtendMinutes(Number(e.target.value))}
                   className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-white text-sm focus:outline-none focus:border-indigo-500"
@@ -1004,8 +1023,7 @@ export const SessionsPage: React.FC = () => {
                 </button>
               </div>
             </form>
-          </div>
-        </div>
+        </ModalFrame>
       )}
 
       {/* Session Invoice & Cash Settlement Modal */}
@@ -1158,6 +1176,51 @@ export const SessionsPage: React.FC = () => {
                       >
                         Confirm Cash Received
                       </button>
+                      {invoiceTarget.customerId && (
+                        <button
+                          type="button"
+                          disabled={invoiceBusy || remainingBalance <= 0}
+                          onClick={async () => {
+                            const parsed = Number(cashAmountInput);
+                            if (!Number.isFinite(parsed) || parsed <= 0 || parsed > remainingBalance) {
+                              setInvoiceError(`Enter an amount between 0.01 and ${remainingBalance.toFixed(2)}.`);
+                              return;
+                            }
+                            setInvoiceBusy(true);
+                            setInvoiceError('');
+                            setInvoiceFeedback('');
+                            const keyName = `wallet:${sessionInvoice.id}:${parsed}`;
+                            const idempotencyKey = cashAttemptKeys.current[keyName] ??= createIdempotencyKey();
+                            try {
+                              const walletRes = await debitWalletForInvoice(sessionInvoice.id, {
+                                amount: parsed,
+                                allowPartial: parsed < remainingBalance,
+                                idempotencyKey,
+                                reference: cashNotes.trim() || undefined,
+                              });
+                              delete cashAttemptKeys.current[keyName];
+                              const refreshed = await getInvoice(sessionInvoice.id).catch(() => null)
+                                ?? (await listInvoices({ sessionId: invoiceTarget.id }))[0]
+                                ?? sessionInvoice;
+                              setSessionInvoice(refreshed);
+                              const nextBalance = resolveInvoiceRemainingBalance(refreshed);
+                              setCashAmountInput(nextBalance > 0 ? String(nextBalance) : '');
+                              setCashNotes('');
+                              setInvoiceFeedback(`Prepaid wallet debit confirmed. Remaining wallet balance: ${walletRes.wallet.currency} ${walletRes.wallet.balance.toFixed(2)}.`);
+                              void cache.invalidateQueries({ queryKey: activeKey });
+                              void cache.invalidateQueries({ queryKey: sessionHistoryKey });
+                              void cache.invalidateQueries({ queryKey: ['billing', 'invoices'] });
+                            } catch (err) {
+                              setInvoiceError(readApiError(err).message || 'Wallet debit failed. Retry uses the same idempotency key.');
+                            } finally {
+                              setInvoiceBusy(false);
+                            }
+                          }}
+                          className="w-full py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl font-bold disabled:opacity-50"
+                        >
+                          Pay with Prepaid Wallet
+                        </button>
+                      )}
                     </div>
                   )}
 
@@ -1171,7 +1234,7 @@ export const SessionsPage: React.FC = () => {
                     </button>
                   )}
 
-                  <p className="text-slate-400">{PREPAID_WALLET_STATUS.label}: {PREPAID_WALLET_STATUS.detail}</p>
+                  <p className="text-slate-400">{PREPAID_WALLET_STATUS.label}: {invoiceTarget.customerId ? PREPAID_WALLET_STATUS.detail : 'Select a registered customer to settle via prepaid wallet.'}</p>
                 </div>
               );
             })()}

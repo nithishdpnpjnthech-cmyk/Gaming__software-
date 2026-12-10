@@ -25,6 +25,7 @@ public sealed class CommandJournal
         public long? DeviceRevision { get; set; }
         public long? SessionRevision { get; set; }
         public bool Acknowledged { get; set; }
+        public bool Rejected { get; set; }
         public CommandAckDto? Result { get; set; }
     }
 
@@ -185,7 +186,11 @@ public sealed class CommandJournal
         finally { _gate.Release(); }
     }
 
-    public async Task MarkAcknowledgedAsync(Guid commandId)
+    public Task MarkAcknowledgedAsync(Guid commandId) => RecordDeliveryAsync(commandId, accepted: true);
+
+    public Task MarkRejectedAsync(Guid commandId) => RecordDeliveryAsync(commandId, accepted: false);
+
+    private async Task RecordDeliveryAsync(Guid commandId, bool accepted)
     {
         if (commandId == Guid.Empty) return;
         await _gate.WaitAsync();
@@ -195,9 +200,11 @@ public sealed class CommandJournal
             await using var processLock = new FileStream(_path + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
             _entries = null;
             await LoadAsync();
-            if (_entries!.TryGetValue(commandId, out var entry) && !entry.Acknowledged)
+            if (_entries!.TryGetValue(commandId, out var entry) && !entry.Acknowledged &&
+                (accepted || !entry.Rejected))
             {
-                entry.Acknowledged = true;
+                entry.Acknowledged = accepted;
+                entry.Rejected = !accepted;
                 await SaveAsync();
             }
         }
@@ -215,7 +222,7 @@ public sealed class CommandJournal
             _entries = null;
             await LoadAsync();
             return _entries!
-                .Where(pair => pair.Value.DeviceId == deviceId && !pair.Value.Acknowledged)
+                .Where(pair => pair.Value.DeviceId == deviceId && !pair.Value.Acknowledged && !pair.Value.Rejected)
                 .Select(pair => new PendingAckEntry(
                     pair.Key,
                     pair.Value.DeviceId,

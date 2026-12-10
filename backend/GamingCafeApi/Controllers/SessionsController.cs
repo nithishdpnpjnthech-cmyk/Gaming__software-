@@ -267,12 +267,28 @@ public class SessionsController : ControllerBase
         [FromQuery] int durationMinutes,
         [FromQuery] Guid? packageId = null,
         [FromQuery] decimal discount = 0,
-        [FromQuery] Guid? rateId = null)
+        [FromQuery] Guid? rateId = null,
+        [FromQuery] Guid? deviceId = null,
+        [FromQuery] Guid? customerId = null)
     {
         try
         {
-            var price = await _sessionService.CalculatePriceAsync(pricingType, durationMinutes, packageId, discount, HttpContext?.RequestAborted ?? default, rateId);
-            return Ok(price);
+            var ct = HttpContext?.RequestAborted ?? default;
+            if (User?.IsInRole("SUPER_ADMIN") == true || User?.IsInRole("ADMIN") == true)
+            {
+                Response.Headers.CacheControl = "no-store";
+                return Ok(await _sessionService.CreateQuoteAsync(new CreateQuoteRequestDto
+                {
+                    PricingType = pricingType,
+                    DurationMinutes = durationMinutes,
+                    PackageId = packageId,
+                    DiscountAmount = discount,
+                    RateId = rateId,
+                    DeviceId = deviceId,
+                    CustomerId = customerId
+                }, GetCurrentUserId(), ct));
+            }
+            return Ok(await _sessionService.CalculatePriceAsync(pricingType, durationMinutes, packageId, discount, ct, rateId));
         }
         catch (PricingConfigurationException ex) { return Conflict(ex.ToResponse()); }
         catch (ArgumentException ex) { return BadRequest(new { message = ex.Message }); }

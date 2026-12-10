@@ -866,8 +866,11 @@ public class DeviceCommandService : IDeviceCommandService
     {
         if (ack == null || ack.CommandId == Guid.Empty || ack.DeviceId == Guid.Empty) return false;
         var status = ack.Status?.Trim().ToUpperInvariant();
-        if (status is not ("SUCCEEDED" or "FAILED" or "EXPIRED" or "SCHEDULED" or "REJECTED" or "UNSUPPORTED" or "UNKNOWN" or "CANCELLED"))
+        if (status is not ("ACKNOWLEDGED" or "SUCCEEDED" or "FAILED" or "EXPIRED" or "SCHEDULED" or "REJECTED" or "UNSUPPORTED" or "UNKNOWN" or "CANCELLED"))
             return false;
+
+        if (status == "ACKNOWLEDGED" && (ack.ResultPayload != null || ack.ErrorMessage != null ||
+            ack.ObservedKioskState != null || ack.ObservedAtUtc.HasValue)) return false;
 
         string? normalizedObserved = null;
         if (ack.ObservedKioskState is not null)
@@ -893,12 +896,13 @@ public class DeviceCommandService : IDeviceCommandService
         if (status == "SCHEDULED" && command.CommandType is not ("SHUTDOWN" or "RESTART")) return false;
         if (command.CommandType == "WAKE") return false;
         if (!ValidateCorrelation(command, status, normalizedObserved, ack, out _)) return false;
-        if (command.CommandStatus == status && command.DispatchedAt.HasValue) return true;
-        if (command.CommandStatus != "DISPATCHED") return false;
+        var hasReceipt = command.CommandLogs.Any(IsAgentReceipt);
+        if (IsOrdinaryCommandReplay(command, status, hasReceipt)) return true;
+        if (!CanAdvanceOrdinaryCommand(command, status, hasReceipt)) return false;
 
         var now = DateTime.UtcNow;
         command.CommandStatus = status;
-        command.CompletedAt = now;
+        command.CompletedAt = status == "ACKNOWLEDGED" ? null : now;
         command.ErrorMessage = ack.ErrorMessage is { Length: > 1000 } ? ack.ErrorMessage[..1000] : ack.ErrorMessage;
         command.ResultPayload = ack.ResultPayload;
 
@@ -906,7 +910,7 @@ public class DeviceCommandService : IDeviceCommandService
         {
             CommandId = command.Id,
             EventType = status,
-            Details = command.ErrorMessage ?? "Command acknowledged by agent",
+            Details = status == "ACKNOWLEDGED" ? DeviceCommandLog.AgentReceipt : command.ErrorMessage ?? "Command acknowledged by agent",
             EventTime = now
         }, ct);
         if (!applied)
@@ -938,17 +942,20 @@ public class DeviceCommandService : IDeviceCommandService
 
         if (command.CompletionSessionId == null)
         {
-            if (command.CommandStatus == status && command.DispatchedAt.HasValue) return true;
-            if (command.CommandStatus != "DISPATCHED") return false;
+            var hasReceipt = command.CommandStatus == "ACKNOWLEDGED" &&
+                await _db.DeviceCommandLogs.AnyAsync(log => log.CommandId == command.Id &&
+                    log.EventType == "ACKNOWLEDGED" && log.Details == DeviceCommandLog.AgentReceipt, ct);
+            if (IsOrdinaryCommandReplay(command, status, hasReceipt)) return true;
+            if (!CanAdvanceOrdinaryCommand(command, status, hasReceipt)) return false;
 
             command.CommandStatus = status;
-            command.CompletedAt = now;
+            command.CompletedAt = status == "ACKNOWLEDGED" ? null : now;
             command.ErrorMessage = ack.ErrorMessage is { Length: > 1000 } ? ack.ErrorMessage[..1000] : ack.ErrorMessage;
             command.ResultPayload = ack.ResultPayload;
             _db.DeviceCommandLogs.Add(new DeviceCommandLog
             {
                 CommandId = command.Id, EventType = status,
-                Details = command.ErrorMessage ?? "Command acknowledged by agent", EventTime = now
+                Details = status == "ACKNOWLEDGED" ? DeviceCommandLog.AgentReceipt : command.ErrorMessage ?? "Command acknowledged by agent", EventTime = now
             });
             await _db.SaveChangesAsync(ct);
             if (transaction != null) await transaction.CommitAsync(ct);
@@ -1091,17 +1098,32 @@ public class DeviceCommandService : IDeviceCommandService
         return result;
     }
 
+    private static bool IsAgentReceipt(DeviceCommandLog log) =>
+        log.EventType == "ACKNOWLEDGED" && log.Details == DeviceCommandLog.AgentReceipt;
+
+    private static bool IsOrdinaryCommandReplay(DeviceCommand command, string status, bool hasReceipt) =>
+        command.CommandStatus == status && command.DispatchedAt.HasValue &&
+        (status != "ACKNOWLEDGED" || (command.CompletedAt == null && hasReceipt));
+
+    private static bool CanAdvanceOrdinaryCommand(DeviceCommand command, string status, bool hasReceipt) =>
+        command.CompletedAt == null && command.DispatchedAt.HasValue &&
+        (command.CommandStatus == "DISPATCHED" ||
+         (command.CommandStatus == "ACKNOWLEDGED" && status != "ACKNOWLEDGED" && hasReceipt));
+
     private static bool ValidateCorrelation(DeviceCommand command, string status, string? normalizedObserved, CommandAckDto ack,
         out long? evidenceSessionRevision)
     {
         evidenceSessionRevision = ack.SessionRevision;
         if (command.CompletionSessionId is null)
         {
-            if (ack.SessionId.HasValue || ack.DeviceRevision.HasValue || status == "CANCELLED")
+            if (ack.SessionId.HasValue || ack.DeviceRevision.HasValue || ack.SessionRevision.HasValue || status == "CANCELLED" ||
+                (status == "ACKNOWLEDGED" && command.CommandType is not (CommandTypes.Lock or CommandTypes.Unlock or
+                    CommandTypes.GetStatus or CommandTypes.Restart or CommandTypes.Shutdown or CommandTypes.Sleep or CommandTypes.Hibernate)))
                 return false;
             return true;
         }
 
+        if (status == "ACKNOWLEDGED") return false;
         if (ack.SessionId is Guid suppliedSession && (suppliedSession == Guid.Empty || suppliedSession != command.CompletionSessionId.Value))
             return false;
         if (ack.DeviceRevision is long suppliedRev && suppliedRev != command.CompletionDeviceRevision)
@@ -1396,8 +1418,15 @@ public class PricingEngine : IPricingEngine
         if (!pricingType.Equals("HOURLY", StringComparison.OrdinalIgnoreCase))
             throw new ArgumentException("Pricing type must be HOURLY or PACKAGE.", nameof(pricingType));
 
-        var rate = await _sessionRepo.GetDefaultRateAsync(ct)
-            ?? throw new PricingConfigurationException("session_rates", "No active default hourly rate is configured. An administrator must mark one active rate as the default.");
+        if (durationMinutes > 720)
+            throw new ArgumentException("Hourly duration must be between 1 and 720 minutes.", nameof(durationMinutes));
+        var rate = rateId is Guid requestedRate
+            ? await _sessionRepo.GetRateByIdAsync(requestedRate, ct)
+            : await _sessionRepo.GetDefaultRateAsync(ct);
+        if (rateId.HasValue && rate?.IsActive != true)
+            throw new InvalidOperationException("The selected hourly rate is unavailable.");
+        if (rate == null)
+            throw new PricingConfigurationException("session_rates", "No active default hourly rate is configured. An administrator must mark one active rate as the default.");
         var (hourlyRate, rateType) = SelectHourlyRate(rate, calcTime);
 
         decimal baseAmount = PricingCalculator.HourlyBase(durationMinutes, hourlyRate);
@@ -1413,6 +1442,7 @@ public class PricingEngine : IPricingEngine
         hourly.DurationMinutes = durationMinutes;
         hourly.RateId = rate.Id;
         hourly.AppliedRateName = rate.Name;
+        hourly.RateDescription = rate.Description;
         hourly.AppliedHourlyRate = hourlyRate;
         hourly.MinimumCharge = rate.MinimumCharge;
         hourly.MinimumChargeApplied = minimumApplied;
@@ -1562,6 +1592,9 @@ public class GamingSessionService : IGamingSessionService
     private ITaxConfigurationProvider _taxConfig => _taxConfigProvider
         ?? throw new InvalidOperationException("Binding quotes are not available: no tax configuration provider is registered.");
     private readonly SessionPostCommitActions _postCommit;
+    private readonly byte[]? _quoteSigningKey;
+
+    private sealed record SignedQuote(Guid QuoteId, Guid? DeviceId);
 
     public GamingSessionService(
         ISessionRepository sessionRepo,
@@ -1572,8 +1605,12 @@ public class GamingSessionService : IGamingSessionService
         IHubContext<AgentHub>? hubContext = null,
         ILogger<GamingSessionService>? logger = null,
          ITaxConfigurationProvider? taxConfig = null,
-        SessionPostCommitActions? postCommit = null)
+        SessionPostCommitActions? postCommit = null,
+        Microsoft.Extensions.Configuration.IConfiguration? configuration = null)
     {
+        var signingSecret = configuration?["Jwt:SecretKey"];
+        if (!string.IsNullOrWhiteSpace(signingSecret))
+            _quoteSigningKey = HMACSHA256.HashData(Encoding.UTF8.GetBytes(signingSecret), "GCMS/persisted-session-quote/v2"u8);
         _taxConfigProvider = taxConfig;
         _sessionRepo = sessionRepo;
         _deviceRepo = deviceRepo;
@@ -1620,8 +1657,21 @@ public class GamingSessionService : IGamingSessionService
         var nowUtc = DateTime.UtcNow;
         PricingQuote? quote = null;
         PriceCalculationResultDto pricing;
-        if (request.QuoteId is Guid quoteId)
+        var requestedQuoteId = request.QuoteId;
+        if (request.QuoteReference != null)
         {
+            var reference = ValidateQuoteReference(request.QuoteReference);
+            if ((requestedQuoteId.HasValue && requestedQuoteId.Value != reference.QuoteId) ||
+                (reference.DeviceId.HasValue && reference.DeviceId.Value != deviceId))
+                throw new SessionConflictException("The session details do not match the signed quote. Refresh the quote.");
+            requestedQuoteId = reference.QuoteId;
+        }
+
+        if (requestedQuoteId is Guid quoteId)
+        {
+            // Device-scoped quotes use a custom UUID. They always require their signed device proof.
+            if (request.QuoteReference == null && IsDeviceScopedQuoteId(quoteId))
+                throw new ArgumentException("The signed session quote is required for this device-scoped quote.");
             quote = await _sessionRepo.GetQuoteByIdAsync(quoteId, ct) ?? throw new KeyNotFoundException("Quote not found.");
             if (quote.QuoteStatus != QuoteStatuses.Issued)
                 throw new InvalidOperationException("This quote has already been used. Create a new quote.");
@@ -1629,17 +1679,23 @@ public class GamingSessionService : IGamingSessionService
                 throw new InvalidOperationException("This quote has expired. Create a new quote.");
             bool matches = string.Equals(quote.PricingType, request.PricingType, StringComparison.OrdinalIgnoreCase)
                 && quote.PackageId == request.PackageId
+                && (!request.RateId.HasValue || quote.RateId == request.RateId)
                 && quote.DiscountAmount == request.DiscountAmount
                 && quote.CustomerId == request.CustomerId
+                && (!request.RateId.HasValue || quote.RateId == request.RateId)
                 && (quote.PricingType == "PACKAGE" || quote.DurationMinutes == request.DurationMinutes);
             if (!matches)
+            {
+                if (request.QuoteReference != null)
+                    throw new SessionConflictException("The session details do not match the signed quote. Refresh the quote.");
                 throw new ArgumentException("The session details do not match the quote. Create a new quote for these details.");
+            }
             pricing = QuoteToPricing(quote);
         }
         else
         {
             pricing = await _pricingEngine.CalculateSessionPriceAsync(
-                request.PricingType, request.DurationMinutes, request.PackageId, request.DiscountAmount, nowUtc, ct);
+                request.PricingType, request.DurationMinutes, request.PackageId, request.DiscountAmount, nowUtc, ct, request.RateId);
         }
         var customerType = request.CustomerId.HasValue ? CustomerTypes.Registered : CustomerTypes.Guest;
 
@@ -2447,7 +2503,6 @@ public class GamingSessionService : IGamingSessionService
         {
             Id = r.Id,
             Name = r.Name,
-            Description = r.Description,
             HourlyRate = r.HourlyRate,
             WeekendRate = r.WeekendRate,
             PeakRate = r.PeakRate,
@@ -2467,13 +2522,16 @@ public class GamingSessionService : IGamingSessionService
             var customer = await _sessionRepo.GetCustomerByIdAsync(customerId, ct);
             if (customer?.IsActive != true) throw new InvalidOperationException("Select an active customer profile.");
         }
+        if (request.DeviceId.HasValue &&
+            (_quoteSigningKey == null || request.DeviceId.Value == Guid.Empty))
+            throw new ArgumentException("A valid device and quote signing configuration are required.");
         var validity = await _taxConfig.GetRequiredQuoteValidityMinutesAsync(ct);
         var now = DateTime.UtcNow;
         var pricing = await _pricingEngine.CalculateSessionPriceAsync(
-            request.PricingType, request.DurationMinutes, request.PackageId, request.DiscountAmount, now, ct);
+            request.PricingType, request.DurationMinutes, request.PackageId, request.DiscountAmount, now, ct, request.RateId);
         var quote = new PricingQuote
         {
-            Id = Guid.NewGuid(),
+            Id = NewQuoteId(request.DeviceId.HasValue),
             QuoteStatus = QuoteStatuses.Issued,
             PricingType = request.PricingType.ToUpperInvariant(),
             DurationMinutes = pricing.DurationMinutes,
@@ -2501,7 +2559,58 @@ public class GamingSessionService : IGamingSessionService
             CreatedByUserId = adminUserId == Guid.Empty ? null : adminUserId
         };
         await _sessionRepo.AddQuoteAsync(quote, ct);
-        return QuoteToPricing(quote);
+        var result = QuoteToPricing(quote);
+        result.RateDescription = pricing.RateDescription;
+        if (_quoteSigningKey != null)
+        {
+            var payload = JsonSerializer.SerializeToUtf8Bytes(new SignedQuote(quote.Id, request.DeviceId));
+            var mac = HMACSHA256.HashData(_quoteSigningKey, payload);
+            result.QuoteReference = $"GCMS-Q2.{Convert.ToBase64String(payload)}.{Convert.ToBase64String(mac)}";
+        }
+        return result;
+    }
+
+    private static Guid NewQuoteId(bool deviceScoped)
+    {
+        var id = Guid.NewGuid();
+        if (!deviceScoped) return id;
+
+        // UUID v8 distinguishes IDs requiring device proof from the existing random v4 quotes.
+        var bytes = id.ToByteArray(bigEndian: true);
+        bytes[6] = (byte)((bytes[6] & 0x0f) | 0x80);
+        return new Guid(bytes, bigEndian: true);
+    }
+
+    private static bool IsDeviceScopedQuoteId(Guid id)
+    {
+        Span<byte> bytes = stackalloc byte[16];
+        id.TryWriteBytes(bytes, bigEndian: true, out _);
+        return (bytes[6] & 0xf0) == 0x80;
+    }
+
+    private SignedQuote ValidateQuoteReference(string token)
+    {
+        const string invalid = "The session quote is invalid. Refresh the quote.";
+        if (_quoteSigningKey == null || token.Length > 1024)
+            throw new ArgumentException(invalid);
+        var parts = token.Split('.');
+        if (parts.Length != 3 || parts[0] != "GCMS-Q2")
+            throw new ArgumentException(invalid);
+        try
+        {
+            var payload = Convert.FromBase64String(parts[1]);
+            var mac = Convert.FromBase64String(parts[2]);
+            if (!CryptographicOperations.FixedTimeEquals(mac, HMACSHA256.HashData(_quoteSigningKey, payload)))
+                throw new ArgumentException(invalid);
+            var reference = JsonSerializer.Deserialize<SignedQuote>(payload);
+            return reference is { QuoteId: var id } && id != Guid.Empty &&
+                IsDeviceScopedQuoteId(id) == reference.DeviceId.HasValue
+                ? reference : throw new ArgumentException(invalid);
+        }
+        catch (Exception ex) when (ex is FormatException or JsonException)
+        {
+            throw new ArgumentException(invalid);
+        }
     }
 
     public async Task<PriceCalculationResultDto?> GetQuoteAsync(Guid quoteId, CancellationToken ct = default)

@@ -26,6 +26,7 @@ public class UserRepository : IUserRepository
 
     public async Task<User?> GetByUsernameAsync(string username, CancellationToken ct = default)
         => await _db.Users
+            .AsNoTracking()
             .Include(u => u.UserRoles)
             .ThenInclude(ur => ur.Role)
             .FirstOrDefaultAsync(u => u.Username.ToLower() == username.ToLower(), ct);
@@ -45,6 +46,16 @@ public class UserRepository : IUserRepository
 
     public async Task UpdateAsync(User user, CancellationToken ct = default)
     {
+        if (!_db.Database.IsNpgsql())
+        {
+            var wasActive = await _db.Users.AsNoTracking()
+                .Where(u => u.Id == user.Id)
+                .Select(u => (bool?)u.IsActive)
+                .FirstOrDefaultAsync(ct);
+            if (wasActive.HasValue && wasActive.Value != user.IsActive)
+                user.SecurityRevision++;
+        }
+
         user.UpdatedAt = DateTime.UtcNow;
         _db.Users.Update(user);
         await _db.SaveChangesAsync(ct);
@@ -336,7 +347,10 @@ public class CommandRepository : ICommandRepository
     public async Task<List<DeviceCommand>> GetUnresolvedCommandsForDeviceAsync(Guid deviceId, CancellationToken ct = default)
         => await _db.DeviceCommands
             .Where(c => c.DeviceId == deviceId && c.CompletionSessionId == null && c.CommandType != "WAKE" &&
-                (c.CommandStatus == "PENDING" || c.CommandStatus == "DISPATCHED") && c.ExpiresAt > DateTime.UtcNow)
+                (c.CommandStatus == "PENDING" || c.CommandStatus == "DISPATCHED" ||
+                 (c.CommandStatus == "ACKNOWLEDGED" && c.CompletedAt == null &&
+                  c.CommandLogs.Any(log => log.EventType == "ACKNOWLEDGED" && log.Details == DeviceCommandLog.AgentReceipt))) &&
+                c.ExpiresAt > DateTime.UtcNow)
             .OrderBy(c => c.RequestedAt)
             .ToListAsync(ct);
 
@@ -376,7 +390,7 @@ public class CommandRepository : ICommandRepository
     private async Task ExpireReservationsAsync(Guid deviceId, DateTime now, CancellationToken ct)
     {
         var reservations = await _db.DeviceCommands.Where(command => command.DeviceId == deviceId &&
-            command.ExpiresAt <= now && (command.CommandStatus == "PENDING" || command.CommandStatus == "DISPATCHED" || command.CommandStatus == "ACKNOWLEDGED" || command.CommandStatus == "SCHEDULED"))
+            command.ExpiresAt <= now && command.CompletedAt == null && (command.CommandStatus == "PENDING" || command.CommandStatus == "DISPATCHED" || command.CommandStatus == "ACKNOWLEDGED" || command.CommandStatus == "SCHEDULED"))
             .ToListAsync(ct);
         foreach (var reservation in reservations)
         {
@@ -441,11 +455,76 @@ public class LogRepository : ILogRepository
     }
 
     public async Task<List<AuditLog>> GetAuditLogsAsync(int limit = 100, CancellationToken ct = default)
-        => await _db.AuditLogs
-            .Include(a => a.User)
+        => await QueryAuditLogsAsync(0, limit, null, null, null, null, null, ct);
+
+    public async Task<List<AuditLog>> QueryAuditLogsAsync(
+        int offset,
+        int limit,
+        string? action,
+        string? targetType,
+        string? search,
+        DateTime? fromUtc,
+        DateTime? toUtc,
+        CancellationToken ct = default)
+    {
+        var query = _db.AuditLogs.AsNoTracking().Include(a => a.User).AsQueryable();
+        if (!string.IsNullOrWhiteSpace(action))
+        {
+            var normalizedAction = action.Trim().ToLowerInvariant();
+            query = query.Where(a => a.Action.ToLower().Contains(normalizedAction));
+        }
+        if (!string.IsNullOrWhiteSpace(targetType))
+        {
+            var normalizedTarget = targetType.Trim().ToLowerInvariant();
+            query = query.Where(a => a.TargetType != null && a.TargetType.ToLower() == normalizedTarget);
+        }
+        if (!string.IsNullOrWhiteSpace(search) && !_db.Database.IsNpgsql())
+        {
+            var term = search.Trim().ToLowerInvariant();
+            query = query.Where(a =>
+                a.Action.ToLower().Contains(term) ||
+                (a.TargetType != null && a.TargetType.ToLower().Contains(term)) ||
+                (a.Details != null && a.Details.ToLower().Contains(term)) ||
+                (a.User != null && a.User.Username.ToLower().Contains(term)));
+        }
+        if (fromUtc.HasValue)
+        {
+            var f = fromUtc.Value.Kind == DateTimeKind.Utc ? fromUtc.Value : fromUtc.Value.ToUniversalTime();
+            query = query.Where(a => a.OccurredAt >= f);
+        }
+        if (toUtc.HasValue)
+        {
+            var t = toUtc.Value.Kind == DateTimeKind.Utc ? toUtc.Value : toUtc.Value.ToUniversalTime();
+            query = query.Where(a => a.OccurredAt <= t);
+        }
+
+        var ordered = query
             .OrderByDescending(a => a.OccurredAt)
+            .ThenByDescending(a => a.Id);
+
+        if (!string.IsNullOrWhiteSpace(search) && _db.Database.IsNpgsql())
+        {
+            // AuditLog.Details is jsonb on PostgreSQL, where lower(jsonb) is unsupported; filter in memory after indexed SQL filters.
+            var term = search.Trim();
+            var candidates = await ordered
+                .Take(Math.Max(2000, offset + limit))
+                .ToListAsync(ct);
+            return candidates
+                .Where(a =>
+                    a.Action.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                    (a.TargetType != null && a.TargetType.Contains(term, StringComparison.OrdinalIgnoreCase)) ||
+                    (a.Details != null && a.Details.Contains(term, StringComparison.OrdinalIgnoreCase)) ||
+                    (a.User != null && a.User.Username.Contains(term, StringComparison.OrdinalIgnoreCase)))
+                .Skip(offset)
+                .Take(limit)
+                .ToList();
+        }
+
+        return await ordered
+            .Skip(offset)
             .Take(limit)
             .ToListAsync(ct);
+    }
 
     public async Task AddSecurityEventAsync(SecurityEvent securityEvent, CancellationToken ct = default)
     {
@@ -588,7 +667,8 @@ public class SessionRepository : ISessionRepository
         var reservation = await _db.DeviceCommands.AnyAsync(command => command.DeviceId == session.DeviceId &&
             command.ExpiresAt > now &&
             (command.CommandType == "SHUTDOWN" || command.CommandType == "RESTART" || command.CommandType == "SLEEP" || command.CommandType == "HIBERNATE") &&
-            (command.CommandStatus == "PENDING" || command.CommandStatus == "DISPATCHED" || command.CommandStatus == "SCHEDULED" || command.CommandStatus == "UNKNOWN"), ct);
+            (command.CommandStatus == "PENDING" || command.CommandStatus == "DISPATCHED" || command.CommandStatus == "ACKNOWLEDGED" ||
+             command.CommandStatus == "SCHEDULED" || command.CommandStatus == "UNKNOWN"), ct);
         if (reservation)
             throw new InvalidOperationException("A disruptive power command is reserved for this PC; wait for its terminal outcome before starting a session.");
         await SaveSessionAsync(session, auditLog, ct);
@@ -902,6 +982,7 @@ public class SessionRepository : ISessionRepository
         => await _db.SessionEvents
             .Where(e => e.SessionId == sessionId)
             .OrderBy(e => e.OccurredAt)
+            .ThenBy(e => e.Id)
             .ToListAsync(ct);
 
     public async Task<SessionInvoice> CreateInvoiceAsync(SessionInvoice invoice, CancellationToken ct = default)

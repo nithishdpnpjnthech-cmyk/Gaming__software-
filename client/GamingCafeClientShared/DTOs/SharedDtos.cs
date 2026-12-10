@@ -182,7 +182,9 @@ public class CreateQuoteRequestDto
 {
     public string PricingType { get; set; } = string.Empty; // HOURLY, PACKAGE
     public int DurationMinutes { get; set; }
+    public Guid? RateId { get; set; }
     public Guid? PackageId { get; set; }
+    public Guid? DeviceId { get; set; }
     public decimal DiscountAmount { get; set; }
     public Guid? CustomerId { get; set; }
 }
@@ -306,12 +308,10 @@ public class PriceCalculationResultDto
     public string? CustomerType { get; set; }
     public DateTime CalculatedAtUtc { get; set; }
     public Guid? QuoteId { get; set; }
-    public DateTime? QuoteExpiresAtUtc { get; set; }
-    // A03 signed-quote fields (Dev-amr). Merge 5723525 kept these in the tests and the admin UI but dropped the
-    // code that fills them; restored as contract fields only until the A03 owner reconciles the two quote designs.
-    public string TaxPolicy { get; set; } = string.Empty;
     public string? QuoteReference { get; set; }
-    public DateTime QuotedAtUtc { get; set; }
+    public DateTime QuotedAtUtc => CalculatedAtUtc;
+    public string TaxPolicy => FormattableString.Invariant($"Tax {TaxMethod.ToLowerInvariant()} ({GstPercentage:0.##}%)");
+    public DateTime? QuoteExpiresAtUtc { get; set; }
 }
 
 public class SessionExtensionRequestDto

@@ -26,7 +26,12 @@ public sealed class BillingController(BillingService billing) : ControllerBase
         [FromQuery] DateTime? toUtc = null,
         CancellationToken ct = default)
     {
-        try { return Ok((await billing.ListInvoicesAsync(offset, limit, ct, sessionId, status, customerId, search, fromUtc, toUtc)).Select(ToResponse)); }
+        try
+        {
+            var (invoices, totalCount) = await billing.ListInvoicesPagedAsync(offset, limit, ct, sessionId, status, customerId, search, fromUtc, toUtc);
+            Response?.Headers["X-Total-Count"] = totalCount.ToString();
+            return Ok(invoices.Select(ToResponse));
+        }
         catch (ArgumentException ex) { return BadRequest(new { message = ex.Message }); }
     }
 
@@ -46,7 +51,8 @@ public sealed class BillingController(BillingService billing) : ControllerBase
     {
         try
         {
-            var payments = await billing.ListPaymentsAsync(offset, limit, ct, invoiceId, sessionId, customerId, status, paymentMethod, search, fromUtc, toUtc);
+            var (payments, totalCount) = await billing.ListPaymentsPagedAsync(offset, limit, ct, invoiceId, sessionId, customerId, status, paymentMethod, search, fromUtc, toUtc);
+            Response?.Headers["X-Total-Count"] = totalCount.ToString();
             return Ok(payments.Select(p => new
             {
                 p.Id,

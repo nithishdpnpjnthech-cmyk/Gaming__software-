@@ -21,6 +21,10 @@ export const getSignalRConnection = (): signalR.HubConnection => {
         accessTokenFactory: () => localStorage.getItem('gcms_token') || '',
       })
       .withAutomaticReconnect([0, 2000, 5000, 10000])
+      // The server drops a client that is silent for 15 s (ClientTimeoutInterval in
+      // Program.cs). The browser default ping is also 15 s, so a slightly late ping
+      // dropped the connection; ping every 5 s like the server's own keep-alive.
+      .withKeepAliveInterval(5000)
       .configureLogging(signalR.LogLevel.None)
       .build();
     connection.onreconnecting(() => emit('Reconnecting'));

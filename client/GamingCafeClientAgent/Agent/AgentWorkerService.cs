@@ -417,9 +417,18 @@ public class AgentWorkerService : BackgroundService
             {
                 if (activeConnection.State == HubConnectionState.Connected)
                 {
-                    await activeConnection.InvokeAsync("AcknowledgeCommand", ack, ct);
-                    await _commandJournal.MarkAcknowledgedAsync(ack.CommandId);
-                    return true;
+                    var accepted = await activeConnection.InvokeAsync<bool?>("AcknowledgeCommand", ack, ct);
+                    if (accepted.HasValue)
+                    {
+                        if (ack.Status != "ACKNOWLEDGED")
+                        {
+                            if (accepted.Value)
+                                await _commandJournal.MarkAcknowledgedAsync(ack.CommandId);
+                            else
+                                await _commandJournal.MarkRejectedAsync(ack.CommandId);
+                        }
+                        return accepted.Value;
+                    }
                 }
             }
             catch (Exception ex)
@@ -431,7 +440,8 @@ public class AgentWorkerService : BackgroundService
             {
                 if (_currentJwtToken is { } token && await _apiClient.AcknowledgeCommandAsync(ack, token, ct))
                 {
-                    await _commandJournal.MarkAcknowledgedAsync(ack.CommandId);
+                    if (ack.Status != "ACKNOWLEDGED")
+                        await _commandJournal.MarkAcknowledgedAsync(ack.CommandId);
                     return true;
                 }
             }
@@ -456,7 +466,16 @@ public class AgentWorkerService : BackgroundService
             CommandAckDto ack;
             try
             {
-                ack = await _commandJournal.ExecuteOnceAsync(cmd, execute);
+                ack = await _commandJournal.ExecuteOnceAsync(cmd, async () =>
+                {
+                    await DeliverAckAsync(connection, new CommandAckDto
+                    {
+                        CommandId = cmd.CommandId,
+                        DeviceId = cmd.DeviceId,
+                        Status = "ACKNOWLEDGED"
+                    });
+                    return await execute();
+                });
             }
             catch (Exception ex)
             {
@@ -673,8 +692,13 @@ public class AgentWorkerService : BackgroundService
                 ack.ObservationEpoch ??= connection.ConnectionId;
                 try
                 {
-                    await connection.InvokeAsync("AcknowledgeCommand", ack, ct);
-                    await _commandJournal.MarkAcknowledgedAsync(ack.CommandId);
+                    var accepted = await connection.InvokeAsync<bool?>("AcknowledgeCommand", ack, ct);
+                    if (accepted == true ||
+                        (accepted == null && _currentJwtToken is { } fallbackToken &&
+                         await _apiClient.AcknowledgeCommandAsync(ack, fallbackToken, ct)))
+                        await _commandJournal.MarkAcknowledgedAsync(ack.CommandId);
+                    else if (accepted == false)
+                        await _commandJournal.MarkRejectedAsync(ack.CommandId);
                 }
                 catch (Exception ex) when (!ct.IsCancellationRequested)
                 {

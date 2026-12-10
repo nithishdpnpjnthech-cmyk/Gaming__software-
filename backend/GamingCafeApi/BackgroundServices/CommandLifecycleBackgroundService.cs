@@ -32,8 +32,8 @@ public sealed class CommandLifecycleBackgroundService(IServiceScopeFactory scope
 
     internal static async Task ReconcileExpiredCommandsAsync(GamingCafeDbContext db, DateTime now, CancellationToken ct)
     {
-        var stale = await db.DeviceCommands.Where(command => command.CompletionSessionId == null && command.ExpiresAt <= now &&
-            (command.CommandStatus == "PENDING" || command.CommandStatus == "DISPATCHED" || command.CommandStatus == "SCHEDULED"))
+        var stale = await db.DeviceCommands.Where(command => command.CompletionSessionId == null && command.CompletedAt == null && command.ExpiresAt <= now &&
+            (command.CommandStatus == "PENDING" || command.CommandStatus == "DISPATCHED" || command.CommandStatus == "ACKNOWLEDGED" || command.CommandStatus == "SCHEDULED"))
             .OrderBy(command => command.ExpiresAt).Take(100).ToListAsync(ct);
         foreach (var command in stale)
         {

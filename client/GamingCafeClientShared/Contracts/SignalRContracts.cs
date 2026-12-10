@@ -25,7 +25,7 @@ public interface IAgentHubServer
     Task<ClientSessionNotificationDto?> GetCurrentSession();
     Task<OrderedSessionSnapshotDto> GetOrderedSessionSnapshot();
     Task ReplayOutstandingCommands();
-    Task AcknowledgeCommand(CommandAckDto ack);
+    Task<bool> AcknowledgeCommand(CommandAckDto ack);
     Task ForwardLogs(List<AgentLogDto> logs);
     Task RequestSessionExtension(ClientExtensionRequestDto request);
 }

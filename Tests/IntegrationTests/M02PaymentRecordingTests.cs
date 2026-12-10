@@ -52,7 +52,7 @@ public sealed class M02PaymentRecordingTests(M02PaymentDatabaseFixture database)
     [Fact]
     public async Task CashUpiAndCard_AreRecordedAsSeparatePaymentRows_EachWithItsOwnReceipt()
     {
-        var staff = PaymentTestHost.Client(_factory, _admin, "STAFF");
+        var staff = await PaymentTestHost.ClientAsync(_factory, _admin, "STAFF");
         var results = new List<JsonElement>();
         foreach (var (method, reference) in new[] { ("CASH", (string?)null), ("UPI", "UPI-REF-8812"), ("CARD", "CARD-AUTH-4471") })
         {
@@ -77,12 +77,12 @@ public sealed class M02PaymentRecordingTests(M02PaymentDatabaseFixture database)
             Assert.Equal(method, row.PaymentMethod);
             Assert.Equal(reference, row.PaymentReference);
             Assert.Equal("PAID", row.PaymentStatus);
-            Assert.Equal(_admin.Id, row.RecordedByUserId);
+            Assert.Equal(PaymentTestHost.UserIdOf(staff), row.RecordedByUserId);
             Assert.NotNull(row.RequestFingerprint);
             var receipt = await db.PaymentReceipts.AsNoTracking().SingleAsync(r => r.PaymentId == row.Id);
             Assert.Equal((invoice.Id, row.Amount, method, reference, row.PaidAt), (receipt.InvoiceId, receipt.Amount, receipt.PaymentMethod, receipt.PaymentReference, receipt.PaidAtUtc));
             Assert.Equal("PAID", (await db.GamingSessions.AsNoTracking().SingleAsync(s => s.Id == invoice.SessionId)).PaymentStatus);
-            Assert.Contains(await AuditDetailsAsync(db, invoice.Id), a => a.UserId == _admin.Id && a.Details!.Contains(row.Id.ToString()));
+            Assert.Contains(await AuditDetailsAsync(db, invoice.Id), a => a.UserId == PaymentTestHost.UserIdOf(staff) && a.Details!.Contains(row.Id.ToString()));
         }
         Assert.Equal(3, results.Select(r => r.GetProperty("receipt").GetProperty("receiptNumber").GetString()).Distinct().Count());
 
@@ -96,7 +96,7 @@ public sealed class M02PaymentRecordingTests(M02PaymentDatabaseFixture database)
     [Fact]
     public async Task RetryWithSameKeyAndPayload_ReturnsTheOriginalPayment_AndWritesNothingNew()
     {
-        var staff = PaymentTestHost.Client(_factory, _admin, "STAFF");
+        var staff = await PaymentTestHost.ClientAsync(_factory, _admin, "STAFF");
         var invoice = await PaymentTestHost.NewInvoiceAsync(_factory, _admin);
         var key = Key();
         var request = new { amount = invoice.TotalAmount, paymentMethod = "UPI", idempotencyKey = key, reference = "UPI-RETRY-1" };
@@ -134,7 +134,7 @@ public sealed class M02PaymentRecordingTests(M02PaymentDatabaseFixture database)
     [Fact]
     public async Task SameKeyWithADifferentPayload_IsRejected_AndTheOriginalPaymentStands()
     {
-        var staff = PaymentTestHost.Client(_factory, _admin, "STAFF");
+        var staff = await PaymentTestHost.ClientAsync(_factory, _admin, "STAFF");
         var invoice = await PaymentTestHost.NewInvoiceAsync(_factory, _admin);
         var other = await PaymentTestHost.NewInvoiceAsync(_factory, _admin);
         var key = Key();
@@ -168,7 +168,7 @@ public sealed class M02PaymentRecordingTests(M02PaymentDatabaseFixture database)
     [Fact]
     public async Task PartialPayments_TrackTheOutstandingBalance_AndOverpaymentIsRejected()
     {
-        var staff = PaymentTestHost.Client(_factory, _admin, "STAFF");
+        var staff = await PaymentTestHost.ClientAsync(_factory, _admin, "STAFF");
         var invoice = await PaymentTestHost.NewInvoiceAsync(_factory, _admin);
         var total = invoice.TotalAmount;
         var first = decimal.Round(total / 3, 2);
@@ -220,8 +220,8 @@ public sealed class M02PaymentRecordingTests(M02PaymentDatabaseFixture database)
     [Fact]
     public async Task RefundsVoidsAndCorrections_AppendLinkedRows_KeepHistory_AndNeedAnAdministrator()
     {
-        var staff = PaymentTestHost.Client(_factory, _admin, "STAFF");
-        var admin = PaymentTestHost.Client(_factory, _admin, "ADMIN");
+        var staff = await PaymentTestHost.ClientAsync(_factory, _admin, "STAFF");
+        var admin = await PaymentTestHost.ClientAsync(_factory, _admin, "ADMIN");
 
         // Refund part of a card payment: money goes back on the card, the invoice stays settled.
         var cardInvoice = await PaymentTestHost.NewInvoiceAsync(_factory, _admin);
@@ -297,7 +297,7 @@ public sealed class M02PaymentRecordingTests(M02PaymentDatabaseFixture database)
     [Fact]
     public async Task ReceiptsAreUniquePerPayment_AndCanBeLookedUpByNumber()
     {
-        var staff = PaymentTestHost.Client(_factory, _admin, "STAFF");
+        var staff = await PaymentTestHost.ClientAsync(_factory, _admin, "STAFF");
         var invoice = await PaymentTestHost.NewInvoiceAsync(_factory, _admin);
         var half = decimal.Round(invoice.TotalAmount / 2, 2);
         var a = await Pay(staff, invoice.Id, half, "CASH", null, allowPartial: true);
@@ -308,7 +308,7 @@ public sealed class M02PaymentRecordingTests(M02PaymentDatabaseFixture database)
         var byNumber = await (await staff.GetAsync($"/api/billing/receipts/{numbers[1]}")).Content.ReadFromJsonAsync<JsonElement>();
         Assert.Equal(Id(b, "payment"), byNumber.GetProperty("paymentId").GetGuid());
         Assert.Equal("UPI-RC-2", byNumber.GetProperty("paymentReference").GetString());
-        Assert.Equal(_admin.Id, byNumber.GetProperty("issuedByUserId").GetGuid());
+        Assert.Equal(PaymentTestHost.UserIdOf(staff), byNumber.GetProperty("issuedByUserId").GetGuid());
         var listed = await (await staff.GetAsync($"/api/billing/invoices/{invoice.Id}/receipts")).Content.ReadFromJsonAsync<JsonElement>();
         Assert.Equal(numbers, listed.EnumerateArray().Select(r => r.GetProperty("receiptNumber").GetString()));
 
@@ -335,7 +335,7 @@ public sealed class M02PaymentRecordingTests(M02PaymentDatabaseFixture database)
     [Fact]
     public async Task AFailureInsideTheTransaction_RollsBackThePaymentReceiptAuditAndStatus()
     {
-        var staff = PaymentTestHost.Client(_factory, _admin, "STAFF");
+        var staff = await PaymentTestHost.ClientAsync(_factory, _admin, "STAFF");
         var invoice = await PaymentTestHost.NewInvoiceAsync(_factory, _admin);
         var probe = $"ROLLBACK-PROBE-{Guid.NewGuid():N}"[..40];
         var key = Key();
@@ -380,7 +380,7 @@ public sealed class M02PaymentRecordingTests(M02PaymentDatabaseFixture database)
     [Fact]
     public async Task ConcurrentRequests_NeverDuplicateOrOverpay()
     {
-        var staff = PaymentTestHost.Client(_factory, _admin, "STAFF");
+        var staff = await PaymentTestHost.ClientAsync(_factory, _admin, "STAFF");
 
         // The same request sent eight times at once: one payment, every caller gets it.
         var invoice = await PaymentTestHost.NewInvoiceAsync(_factory, _admin);
@@ -451,8 +451,8 @@ public sealed class M02PaymentReconciliationTests
             admin = await IntegrationTestUser.CreateAsync(db);
             await PaymentTestHost.SetTaxFixtureAsync(scope.ServiceProvider);
         }
-        var staff = PaymentTestHost.Client(factory, admin, "STAFF");
-        var manager = PaymentTestHost.Client(factory, admin, "ADMIN");
+        var staff = await PaymentTestHost.ClientAsync(factory, admin, "STAFF");
+        var manager = await PaymentTestHost.ClientAsync(factory, admin, "ADMIN");
         var today = CafeClock.Today(DateTime.UtcNow).ToString("yyyy-MM-dd");
 
         // Opening cash and a drawer shift (A03 cash drawer).
@@ -544,8 +544,8 @@ public sealed class M02PaymentReconciliationTests
             admin = await IntegrationTestUser.CreateAsync(db);
             await PaymentTestHost.SetTaxFixtureAsync(scope.ServiceProvider);
         }
-        var staff = PaymentTestHost.Client(factory, admin, "STAFF");
-        var manager = PaymentTestHost.Client(factory, admin, "ADMIN");
+        var staff = await PaymentTestHost.ClientAsync(factory, admin, "STAFF");
+        var manager = await PaymentTestHost.ClientAsync(factory, admin, "ADMIN");
         var today = CafeClock.Today(DateTime.UtcNow).ToString("yyyy-MM-dd");
         var shiftId = (await (await manager.PostAsJsonAsync("/api/cash-drawer/shifts/open", new { openingBalance = 100m })).Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetGuid();
         var invoice = await PaymentTestHost.NewInvoiceAsync(factory, admin);
@@ -579,13 +579,28 @@ internal static class PaymentTestHost
             host.ConfigureServices(services => services.RemoveAll<IHostedService>());
         });
 
-    public static HttpClient Client(WebApplicationFactory<Program> factory, User user, string role)
+    /// <summary>
+    /// A client signed in with <paramref name="role"/>. Roles are resolved from the database on every request, so a
+    /// role other than <paramref name="admin"/>'s ADMIN gets its own user holding exactly that role.
+    /// </summary>
+    public static async Task<HttpClient> ClientAsync(WebApplicationFactory<Program> factory, User admin, string role)
     {
+        await using var scope = factory.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+        var userId = role == "ADMIN" ? admin.Id : (await IntegrationTestUser.CreateAsync(db, role)).Id;
+        var user = await db.Users.AsNoTracking().SingleAsync(u => u.Id == userId); // current security revision
         var client = factory.CreateClient();
         var tokens = factory.Services.GetRequiredService<IJwtTokenService>();
         client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", tokens.GenerateUserToken(user, [role], []));
+        SignedInUsers.AddOrUpdate(client, user.Id);
         return client;
     }
+
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<HttpClient, object> SignedInUsers = new();
+
+    /// <summary>The user a client from <see cref="ClientAsync"/> is signed in as.</summary>
+    public static Guid UserIdOf(HttpClient client) =>
+        SignedInUsers.TryGetValue(client, out var id) ? (Guid)id : throw new InvalidOperationException("Client was not created by ClientAsync.");
 
     public static async Task SetTaxFixtureAsync(IServiceProvider services)
     {

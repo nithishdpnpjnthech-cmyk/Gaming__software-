@@ -90,7 +90,19 @@ public sealed class LayoutsController(LayoutService service) : ControllerBase
             200 => Ok(new { result.Id }),
             204 => NoContent(),
             404 => NotFound(),
-            _ => Conflict(new { message = "The layout revision, station name, position or device assignment conflicts with current state." })
+            _ => Conflict(new { code = result.Code ?? LayoutConflictCodes.RevisionChanged, message = ConflictMessage(result.Code) })
         };
     }
+
+    private static string ConflictMessage(string? code) => code switch
+    {
+        LayoutConflictCodes.DuplicateStationName => "Another station in this layout already has that name.",
+        LayoutConflictCodes.StationOverlap => "The station overlaps another station in this layout.",
+        LayoutConflictCodes.StationHasDevice => "Unassign the PC before removing this station.",
+        LayoutConflictCodes.StationAlreadyMapped => "This station already has a PC assigned.",
+        LayoutConflictCodes.DeviceNotApproved => "Only approved PCs can be placed on the floor.",
+        LayoutConflictCodes.DeviceMappedElsewhere or LayoutConflictCodes.DuplicateMapping =>
+            "That PC is already assigned to another station.",
+        _ => "Someone else changed this layout. Reload it and review the latest version before saving again."
+    };
 }

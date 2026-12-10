@@ -34,7 +34,8 @@ public sealed class DatabaseSchemaCompatibility(GamingCafeDbContext db, IHostEnv
                         ('cash_drawer_shifts'),('cash_drawer_movements'),('expense_categories'),('expenses'),('offers'),
                         ('offer_applications'),('pos_categories'),('pos_products'),('pos_orders'),('pos_order_items'),
                         ('pos_stock_movements'),('station_bookings'),('games'),('game_devices'),('tournaments'),
-                        ('tournament_participants'),('session_transfers'),('player_messages')) AS tables(name)
+                        ('tournament_participants'),('session_transfers'),('player_messages'),
+                        ('user_notifications'),('customer_wallets'),('wallet_transactions')) AS tables(name)
                       WHERE to_regclass(format('%I.%I', current_schema(), name)) IS NULL
                       UNION ALL
                       SELECT 'column', expected.table_name || '.' || expected.column_name FROM (VALUES

@@ -29,9 +29,10 @@ import {
 } from "lucide-react";
 import { z } from "zod";
 import { apiClient } from "../../src/services/api";
+import { getUnreadNotificationCount } from "../../src/services/notifications-api";
 import { useLiveUpdates } from "./services/live";
 import { BrandLogo } from "../../shared-ui/src/BrandLogo";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { AppShell, FormField, PageHeading } from "../../shared-ui/src/ui";
@@ -262,7 +263,7 @@ const modules: Module[] = [
     path: "/settings",
     icon: <Settings size={17} />,
     Screen: SystemSettingsPage,
-    allowed: ["Owner"],
+    allowed: ["Owner", "Manager"],
   },
   {
     label: "Notifications",
@@ -406,6 +407,21 @@ function Dashboard() {
   const closeCheckout = useSessionCheckout((s) => s.close);
   const query = useCafe();
   const data = query.data;
+  const cache = useQueryClient();
+  const unreadQuery = useQuery({
+    queryKey: ["notifications", "unread-count"],
+    queryFn: ({ signal }) => getUnreadNotificationCount(signal).catch(() => 0),
+    enabled: !!user,
+    staleTime: 15_000,
+    retry: false,
+  });
+  useEffect(() => {
+    const refreshUnread = () => {
+      void cache.invalidateQueries({ queryKey: ["notifications", "unread-count"] });
+    };
+    window.addEventListener("gcms:notifications-changed", refreshUnread);
+    return () => window.removeEventListener("gcms:notifications-changed", refreshUnread);
+  }, [cache]);
   const loadError = query.isError ? readApiError(query.error) : undefined;
   const permitted = (module: Module) =>
     !module.allowed || (!!user && module.allowed.includes(user.role));
@@ -450,7 +466,7 @@ function Dashboard() {
     <AppShell
       key={branch}
       groups={groups}
-      unread={data?.notices.filter((notice) => !notice.read).length ?? 0}
+      unread={unreadQuery.data ?? data?.notices.filter((notice) => !notice.read).length ?? 0}
       onQuickStart={data && canStart ? () => setStarting(true) : undefined}
       quickActions={quickActions}
       searchItems={searchItems}
@@ -493,7 +509,9 @@ function Dashboard() {
             {modules.map(({ Screen, ...module }) => (
               <Route
                 key={module.path}
-                path={module.path}
+                // One route for the floor and a selected station, so opening a
+                // station keeps the page (and keyboard focus) instead of remounting it.
+                path={module.path === "/floor" ? "/floor/:stationId?" : module.path}
                 element={
                   permitted({ ...module, Screen }) ? (
                     unavailableDemoPaths.has(module.path) ? (
@@ -511,7 +529,6 @@ function Dashboard() {
             <Route path="/dashboard" element={<Overview data={data} />} />
             <Route path="/login" element={<Navigate to="/" replace />} />
             <Route path="/members/:id" element={<Navigate to="/customers" replace />} />
-            <Route path="/floor/:stationId" element={<Floor data={data} />} />
             <Route path="*" element={<EmptyState title="Page not found" detail="Choose a page from the navigation." />} />
           </>
         ) : (

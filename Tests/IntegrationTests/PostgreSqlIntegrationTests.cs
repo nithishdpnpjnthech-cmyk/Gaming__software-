@@ -58,7 +58,7 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
         var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
         var jwt = scope.ServiceProvider.GetRequiredService<IJwtTokenService>();
         var deviceId = Guid.NewGuid(); var firstId = Guid.NewGuid(); var secondId = Guid.NewGuid(); var thirdId = Guid.NewGuid();
-        var adminId = Guid.Parse("00000000-0000-0000-0000-000000000100");
+        var adminId = (await IntegrationTestUser.CreateAsync(db, ct)).Id;
         var localId = Guid.NewGuid(); var thumb = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
         var device = new Device { Id = deviceId, DeviceCode = $"ORDER-{deviceId:N}"[..15], DisplayName = "Ordering test", RegistrationStatus = "APPROVED",
             Credentials = [new DeviceCredential { CertificateThumbprint = thumb, CredentialStatus = "ACTIVE" }] };
@@ -561,7 +561,7 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
 
         try
         {
-            var adminUser = new User { Id = Guid.NewGuid(), Username = "maintenance-test" };
+            var adminUser = await IntegrationTestUser.CreateAsync(db, "ADMIN", timeout.Token);
             await using var admin = Connect(jwt.GenerateUserToken(adminUser, ["ADMIN"], []));
             await using var agent = Connect(jwt.GenerateDeviceToken(device, thumbprint));
             await admin.StartAsync(timeout.Token);
@@ -647,7 +647,7 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
         using var seed = _factory.Services.CreateScope();
         var db = seed.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
         var deviceId = Guid.NewGuid();
-        var adminId = Guid.Parse("00000000-0000-0000-0000-000000000100");
+        var adminId = (await IntegrationTestUser.CreateAsync(db)).Id;
         db.Devices.Add(new Device { Id = deviceId, DeviceCode = $"RACE-{deviceId:N}"[..15],
             DisplayName = "Lifecycle race", RegistrationStatus = "APPROVED" });
         await db.SaveChangesAsync();
@@ -986,13 +986,14 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
     {
         using var client = _factory.CreateClient();
         using var scope = _factory.Services.CreateScope();
-        var jwt = scope.ServiceProvider.GetRequiredService<IJwtTokenService>();
         var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
-        var admin = await IntegrationTestUser.CreateAsync(db);
+        var jwt = scope.ServiceProvider.GetRequiredService<IJwtTokenService>();
+        var admin = await IntegrationTestUser.CreateAsync(db, "SUPER_ADMIN");
+        var staff = await IntegrationTestUser.CreateAsync(db, "STAFF");
         var request = new SaveCustomerRequest($"Customer {Guid.NewGuid():N}", "+91 9876543210", "customer@example.test");
 
         (await client.GetAsync("/api/customers")).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
-        client.DefaultRequestHeaders.Authorization = new("Bearer", jwt.GenerateUserToken(admin, ["STAFF"], []));
+        client.DefaultRequestHeaders.Authorization = new("Bearer", jwt.GenerateUserToken(staff, ["STAFF"], []));
         (await client.PostAsJsonAsync("/api/customers", request)).StatusCode.Should().Be(HttpStatusCode.Forbidden);
 
         client.DefaultRequestHeaders.Authorization = new("Bearer", jwt.GenerateUserToken(admin, ["SUPER_ADMIN"], []));
@@ -1002,7 +1003,7 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
 
         var updated = await client.PutAsJsonAsync($"/api/customers/{customer.Id}", request with { IsActive = false });
         updated.StatusCode.Should().Be(HttpStatusCode.OK);
-        client.DefaultRequestHeaders.Authorization = new("Bearer", jwt.GenerateUserToken(admin, ["STAFF"], []));
+        client.DefaultRequestHeaders.Authorization = new("Bearer", jwt.GenerateUserToken(staff, ["STAFF"], []));
         var matches = await client.GetFromJsonAsync<List<CustomerDto>>($"/api/customers?search={Uri.EscapeDataString(customer.CustomerCode)}");
         matches.Should().ContainSingle(c => c.Id == customer.Id && !c.IsActive);
         var sessions = await client.GetFromJsonAsync<List<CustomerSessionDto>>($"/api/customers/{customer.Id}/sessions");
@@ -1200,7 +1201,7 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
         var previousTax = await settings.GetSettingValueAsync("billing.tax_percent");
         await settings.SetSettingValueAsync("billing.tax_percent", "18");
         await settings.SetSettingValueAsync("billing.tax_method", "\"INCLUSIVE\"");
-        var adminId = Guid.Parse("00000000-0000-0000-0000-000000000100");
+        var adminId = (await IntegrationTestUser.CreateAsync(db, ct)).Id;
         var deviceId = Guid.NewGuid();
         var localId = Guid.NewGuid();
         var thumb = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
@@ -1318,7 +1319,7 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
         var previousTax2 = await settings.GetSettingValueAsync("billing.tax_percent");
         await settings.SetSettingValueAsync("billing.tax_percent", "18");
         await settings.SetSettingValueAsync("billing.tax_method", "\"INCLUSIVE\"");
-        var adminId = Guid.Parse("00000000-0000-0000-0000-000000000100");
+        var adminId = (await IntegrationTestUser.CreateAsync(db, ct)).Id;
         var deviceId = Guid.NewGuid();
         var thumb = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
 
@@ -1411,5 +1412,50 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
             else { var row = await db.SystemSettings.FindAsync("billing.tax_percent"); if (row != null) { db.SystemSettings.Remove(row); await db.SaveChangesAsync(); } }
             directory.Delete(true);
         }
+    }
+
+    [Fact]
+    public async Task UsersAndCustomers_EnforceRbacEscalationGuards_AndDuplicateValidation_OverHttp()
+    {
+        using var client = _factory.CreateClient();
+        using var scope = _factory.Services.CreateScope();
+        var jwt = scope.ServiceProvider.GetRequiredService<IJwtTokenService>();
+        var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+        var owner = await IntegrationTestUser.CreateAsync(db);
+        var manager = await IntegrationTestUser.CreateAsync(db);
+
+        // STAFF cannot list or create users
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", jwt.GenerateUserToken(manager, ["STAFF"], []));
+        (await client.GetAsync("/api/users")).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+
+        // ADMIN cannot create ADMIN/SUPER_ADMIN, but can create STAFF
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", jwt.GenerateUserToken(manager, ["ADMIN"], []));
+        var escalateResp = await client.PostAsJsonAsync("/api/users", new UsersController.CreateUserRequest($"esc_{Guid.NewGuid():N}"[..16], null, "StrongPass1!", ["ADMIN"]));
+        escalateResp.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+
+        var staffUsername = $"staff_{Guid.NewGuid():N}"[..16];
+        var createStaffResp = await client.PostAsJsonAsync("/api/users", new UsersController.CreateUserRequest(staffUsername, $"{staffUsername}@gcms.test", "StrongPass1!", ["STAFF"]));
+        createStaffResp.StatusCode.Should().Be(HttpStatusCode.Created);
+        var createdUser = await createStaffResp.Content.ReadFromJsonAsync<JsonElement>();
+        var staffId = createdUser.GetProperty("id").GetGuid();
+
+        // SUPER_ADMIN can filter/list users, update email+role (STAFF -> ADMIN), and toggle status
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", jwt.GenerateUserToken(owner, ["SUPER_ADMIN"], []));
+        var listed = await client.GetFromJsonAsync<List<JsonElement>>($"/api/users?search={Uri.EscapeDataString(staffUsername)}&role=STAFF&offset=0&limit=10");
+        listed.Should().ContainSingle(u => u.GetProperty("id").GetGuid() == staffId);
+
+        var promoteResp = await client.PutAsJsonAsync($"/api/users/{staffId}", new UsersController.UpdateUserRequest($"{staffUsername}.mgr@gcms.test", true, ["ADMIN"]));
+        promoteResp.StatusCode.Should().Be(HttpStatusCode.OK);
+        var promotedBody = await promoteResp.Content.ReadFromJsonAsync<JsonElement>();
+        promotedBody.GetProperty("roles").EnumerateArray().Select(r => r.GetString()).Should().Contain("ADMIN");
+
+        // Customer duplicate phone/email returns 409 Conflict
+        var uniqueSuffix = Guid.NewGuid().ToString("N")[..10];
+        var phone1 = $"+91 9{Random.Shared.Next(100000000, 999999999)}";
+        var phone2 = $"+91 8{Random.Shared.Next(100000000, 999999999)}";
+        var c1Resp = await client.PostAsJsonAsync("/api/customers", new SaveCustomerRequest($"Cust {uniqueSuffix}", phone1, $"{uniqueSuffix}@gcms.test"));
+        c1Resp.StatusCode.Should().Be(HttpStatusCode.Created);
+        var dupResp = await client.PostAsJsonAsync("/api/customers", new SaveCustomerRequest($"Dup {uniqueSuffix}", phone2, $"{uniqueSuffix}@gcms.test"));
+        dupResp.StatusCode.Should().Be(HttpStatusCode.Conflict);
     }
 }

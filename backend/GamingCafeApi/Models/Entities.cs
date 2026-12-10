@@ -12,6 +12,7 @@ public class User
     public string? Email { get; set; }
     public string PasswordHash { get; set; } = string.Empty;
     public bool IsActive { get; set; } = true;
+    public long SecurityRevision { get; set; } = 1;
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
     public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
 
@@ -516,4 +517,77 @@ public class PricingQuote
     public Guid? CreatedByUserId { get; set; }
     public Guid? ConsumedBySessionId { get; set; }
     public DateTime? ConsumedAtUtc { get; set; }
+}
+
+public class Branch
+{
+    public static readonly Guid DefaultBranchId = Guid.Parse("8d96b9bb-59c0-4ec9-8516-8fd899b79f31");
+
+    public Guid Id { get; set; } = DefaultBranchId;
+    public string Code { get; set; } = "DEFAULT";
+    public string Name { get; set; } = "Default";
+    public string TimeZone { get; set; } = "Asia/Kolkata";
+    public decimal TaxPercent { get; set; } = 18.00m;
+    public bool TaxInclusive { get; set; } = true;
+    public bool IsActive { get; set; } = true;
+    public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
+    public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
+}
+
+public class UserNotification
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public Guid RecipientUserId { get; set; }
+    public User? RecipientUser { get; set; }
+    public Guid? SourceOutboxId { get; set; }
+    public string Title { get; set; } = string.Empty;
+    public string Message { get; set; } = string.Empty;
+    public string NotificationType { get; set; } = "SYSTEM";
+    public string? EntityType { get; set; }
+    public Guid? EntityId { get; set; }
+    public string? MetadataJson { get; set; }
+    public string Status { get; set; } = "UNREAD"; // UNREAD, READ
+    public bool IsRead { get; set; }
+    public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
+    public DateTime? ReadAtUtc { get; set; }
+}
+
+public class CustomerWallet
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public Guid CustomerId { get; set; }
+    public Customer? Customer { get; set; }
+    public string Currency { get; set; } = "INR";
+    public decimal Balance { get; set; }
+    public string Status { get; set; } = "ACTIVE"; // ACTIVE, FROZEN
+    public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
+    public DateTime UpdatedAtUtc { get; set; } = DateTime.UtcNow;
+    public int RowVersion { get; set; } = 1;
+
+    public ICollection<WalletTransaction> Transactions { get; set; } = new List<WalletTransaction>();
+}
+
+public class WalletTransaction
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public Guid WalletId { get; set; }
+    public CustomerWallet? Wallet { get; set; }
+    public Guid CustomerId { get; set; }
+    public Customer? Customer { get; set; }
+    public string TransactionType { get; set; } = "TOP_UP"; // TOP_UP, DEBIT, REFUND, REVERSAL
+    public decimal Amount { get; set; }
+    public decimal BalanceBefore { get; set; }
+    public decimal BalanceAfter { get; set; }
+    public string Currency { get; set; } = "INR";
+    public string PaymentMethod { get; set; } = "WALLET"; // CASH, WALLET
+    public string? ReferenceCode { get; set; }
+    public string? Reason { get; set; }
+    public string IdempotencyKey { get; set; } = string.Empty;
+    public Guid? InvoiceId { get; set; }
+    public Guid? SessionId { get; set; }
+    public Guid? SessionPaymentId { get; set; }
+    public Guid? RelatedWalletTransactionId { get; set; }
+    public Guid? RecordedByUserId { get; set; }
+    public User? RecordedByUser { get; set; }
+    public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
 }

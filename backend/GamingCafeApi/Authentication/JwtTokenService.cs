@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IdentityModel.Tokens.Jwt;
 using System.Security.Claims;
 using System.Text;
@@ -43,7 +44,8 @@ public class JwtTokenService : IJwtTokenService
             new(JwtRegisteredClaimNames.Sub, user.Id.ToString()),
             new(JwtRegisteredClaimNames.UniqueName, user.Username),
             new(ClaimTypes.Name, user.Username),
-            new("token_type", "user")
+            new("token_type", "user"),
+            new("security_revision", user.SecurityRevision.ToString(CultureInfo.InvariantCulture))
         };
 
         if (!string.IsNullOrEmpty(user.Email))
