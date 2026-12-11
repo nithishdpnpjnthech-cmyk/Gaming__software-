@@ -152,7 +152,9 @@ public partial class RecoveryCenterWindow : Window
             return;
         }
 
-        var result = _recovery.UpdateServerEndpoint(TxtServerHost.Text.Trim(), port);
+        var host = TxtServerHost.Text.Trim();
+        TxtServerDiagnostics.Text = "Verifying the new HTTPS endpoint before saving...";
+        var result = await _recovery.UpdateServerEndpointVerifiedAsync(host, port);
         TxtServerDiagnostics.Text = result.Message;
         if (result.Succeeded)
             await _ipc.SendMessageAsync(new LockScreenIpcMessage { MessageType = "RECOVERY_RECONNECT", TimestampUtc = DateTime.UtcNow });
@@ -179,7 +181,7 @@ public partial class RecoveryCenterWindow : Window
         };
         if (dlg.ShowDialog(this) != true) return;
 
-        var res = RecoveryCenterService.InstallPublicTrustCertificate(dlg.FileName);
+        var res = RecoveryCenterService.InstallPublicTrustCertificate(dlg.FileName, TxtCertificateSha256.Text, ChkCertificateAuthorized.IsChecked == true);
         TxtCertStatus.Text = res.Message;
     }
 

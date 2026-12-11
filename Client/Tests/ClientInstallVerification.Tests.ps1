@@ -143,4 +143,22 @@ Assert-That (-not $verdict.Complete) 'healthy protection cannot complete a deplo
 $verdict = New-Verdict -Override @{ AgentBinaryPresent = $false; LockScreenBinaryPresent = $false; ServiceRunning = $false; IdentityPresent = $false } -Protection $healthyState
 Assert-That (-not $verdict.Deployed -and $verdict.Problems.Count -eq 4) 'missing binaries, a stopped service and a lost identity are all listed together'
 
+# ---------------------------------------------------------------- a paid session is not cut off by an upgrade (R03.06)
+# The script itself needs elevation and a service, so these read it as text and check the shape that matters: the guard exists,
+# it runs before anything is changed or stopped, and each exit code from the Agent has the intended consequence.
+$installerText = [IO.File]::ReadAllText((Resolve-Path -LiteralPath $installer))
+$guard = $installerText.IndexOf('--check-session-guard')
+Assert-That ($guard -gt 0) 'the installer asks the Agent whether a session is in progress'
+Assert-That ($installerText -match '\[switch\]\$AllowSessionInterruption') 'cutting a session off needs an explicit switch'
+foreach ($change in @('New-Item -ItemType Directory -Path $agentInstallDir', 'Set-Acl -LiteralPath $dataDir', 'Stop-Service -Name $serviceName', 'Stop-Process -InputObject', 'Copy-Item -LiteralPath $agentInstallDir', 'sc.exe create')) {
+    $first = $installerText.IndexOf($change)
+    Assert-That ($first -lt 0 -or $guard -lt $first) "the session guard runs before '$change'"
+}
+$block = $installerText.Substring($guard, [Math]::Min(2600, $installerText.Length - $guard))
+Assert-That ($block -match '\$sessionGuard -eq 3\)\s*\{\s*if \(-not \$AllowSessionInterruption\)\s*\{\s*throw') 'an active or paused session stops the install unless the switch was passed'
+Assert-That ($block -match '\$sessionGuard -eq 4\)\s*\{\s*if \(-not \$AllowSessionInterruption\)\s*\{\s*throw') 'an unknown session blocks unless the administrator explicitly authorizes interruption'
+Assert-That ($block -match '\$sessionGuard -ne 0\)\s*\{\s*throw') 'any other exit code from the guard stops the install with the old version left in place'
+Assert-That ($installerText -match 'if \(\$preserveEnforcement\)\s*\{\s*\$sessionGuard') 'existing installations are checked even when the service is stopped or missing'
+Assert-That ($installerText.Contains('The installer did not stop the service or the Lock Screen and changed nothing')) 'the refusal says that nothing was changed'
+
 "PASS: $script:checks checks"

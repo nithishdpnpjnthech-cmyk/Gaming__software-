@@ -11,6 +11,10 @@ namespace GamingCafe.IntegrationTests;
 internal static class TestHostDefaults
 {
     [ModuleInitializer]
-    internal static void DisableSharedSessionTimer() =>
+    internal static void DisableSharedSessionTimer()
+    {
         Environment.SetEnvironmentVariable("BackgroundServices__SessionTimer__Enabled", "false");
+        // Same reason: an alert raised by one host's evaluator would show up in another test's outbox.
+        Environment.SetEnvironmentVariable("BackgroundServices__OperationalAlerts__Enabled", "false");
+    }
 }

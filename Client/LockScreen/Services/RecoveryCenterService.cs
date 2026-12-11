@@ -168,6 +168,14 @@ public sealed class RecoveryCenterService
         }
     }
 
+    public async Task<(bool Succeeded, string Message)> UpdateServerEndpointVerifiedAsync(
+        string host, int port, Func<string, int, Task<ConnectionTestResult>>? testConnection = null)
+    {
+        var result = await (testConnection is null ? TestServerConnectionAsync(host, port) : testConnection(host, port));
+        if (!result.Succeeded) return (false, "Endpoint was not changed. " + result.Summary);
+        return UpdateServerEndpoint(host, port);
+    }
+
     public static async Task<ConnectionTestResult> TestServerConnectionAsync(
         string host,
         int port,
@@ -207,7 +215,7 @@ public sealed class RecoveryCenterService
         var sw = Stopwatch.StartNew();
         try
         {
-            var uri = new UriBuilder(Uri.UriSchemeHttps, trimmedHost, port, "/health").Uri;
+            var uri = new UriBuilder(Uri.UriSchemeHttps, trimmedHost, port, "/api/health/ready").Uri;
             using var req = new HttpRequestMessage(HttpMethod.Get, uri);
             using var response = await client.SendAsync(req, ct);
             sw.Stop();
@@ -255,22 +263,26 @@ public sealed class RecoveryCenterService
         }
     }
 
-    public static (bool Succeeded, string Message) InstallPublicTrustCertificate(string cerPath)
+    public static (bool Succeeded, string Message) InstallPublicTrustCertificate(string cerPath, string? expectedSha256 = null, bool administratorAuthorized = false)
     {
-        var inspection = ValidatePublicCertificateFile(cerPath);
-        if (!inspection.IsValid)
-            return (false, inspection.ErrorMessage);
-
-        if (!IsElevatedAdministrator())
-            return (false, "Installing trusted root certificates into LocalMachine\\Root requires an elevated Windows Administrator.");
-
         try
         {
-            using var cert = X509CertificateLoader.LoadCertificateFromFile(cerPath);
+            if (!string.Equals(Path.GetExtension(cerPath), ".cer", StringComparison.OrdinalIgnoreCase))
+                return (false, "Select a public .cer certificate, not a private key container.");
+            var encoded = File.ReadAllBytes(cerPath);
+            if (X509Certificate2.GetCertContentType(encoded) != X509ContentType.Cert)
+                return (false, "Only a single public X.509 certificate may be imported.");
+            using var cert = X509CertificateLoader.LoadCertificate(encoded);
+            var validation = PublicCertificateTrust.Validate(cert, expectedSha256, administratorAuthorized);
+            if (!validation.Succeeded) return (false, validation.Message);
+            if (!IsElevatedAdministrator())
+                return (false, "Installing trusted root certificates into LocalMachine\\Root requires an elevated Windows Administrator.");
             using var store = new X509Store(StoreName.Root, StoreLocation.LocalMachine);
             store.Open(OpenFlags.ReadWrite);
+            if (store.Certificates.Find(X509FindType.FindByThumbprint, cert.Thumbprint, validOnly: false).Count > 0)
+                return (true, $"Approved public trust certificate (SHA-256 {validation.Thumbprint}) is already installed.");
             store.Add(cert);
-            return (true, $"Installed public trust certificate ({cert.Thumbprint}) into LocalMachine\\Root.");
+            return (true, $"Installed public trust certificate (SHA-256 {validation.Thumbprint}) into LocalMachine\\Root.");
         }
         catch (Exception ex)
         {

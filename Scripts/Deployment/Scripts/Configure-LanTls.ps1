@@ -2,7 +2,7 @@
 .SYNOPSIS
     Generates a LAN HTTPS certificate with Subject Alternative Names (DNS + LAN IP) for the GCMS Server.
 .DESCRIPTION
-    Creates a 2048-bit RSA TLS certificate in LocalMachine\My and exports the public .cer file
+    Creates a 3072-bit RSA TLS certificate in LocalMachine\My and exports the public .cer file
     so gaming PCs and admin PCs can import it into LocalMachine\Root.
 #>
 [CmdletBinding()]
@@ -40,7 +40,7 @@ $cert = New-SelfSignedCertificate `
     -Subject "CN=$ServerHostname" `
     -CertStoreLocation "Cert:\LocalMachine\My" `
     -KeyAlgorithm RSA `
-    -KeyLength 2048 `
+    -KeyLength 3072 `
     -KeyExportPolicy NonExportable `
     -HashAlgorithm SHA256 `
     -NotAfter (Get-Date).AddYears(2) `

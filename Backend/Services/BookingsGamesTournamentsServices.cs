@@ -30,7 +30,8 @@ public sealed class BookingService(GamingCafeDbContext db, IGamingSessionService
             ?? throw new KeyNotFoundException("Approved gaming station not found.");
         if (customer.BranchId != device.BranchId)
             throw new InvalidOperationException("Customer and gaming station must belong to the same branch.");
-        if (device.IsMaintenance)
+        // Expiry-aware: a lease that has run out must not keep blocking a booking while the expiry sweep is catching up.
+        if (DeviceState.IsInMaintenance(device, DateTime.UtcNow))
             throw new InvalidOperationException("Station is in maintenance mode.");
 
         bool overlaps = await db.StationBookings.AnyAsync(b =>

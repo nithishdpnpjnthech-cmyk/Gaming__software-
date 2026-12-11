@@ -5,6 +5,7 @@ using System.IO.Compression;
 using System.Linq;
 using System.Reflection;
 using System.Security.AccessControl;
+using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Security.Principal;
 using System.Text.Json;
@@ -40,15 +41,18 @@ public sealed record InstallExecutionResult(
     bool IdentityPreserved,
     ClientHealthState? Health = null);
 
+public sealed record SiteConnection(string ServerHost, int ServerPort, string? CertificateSha256 = null);
+
 public class InstallerService
 {
     public const string EmbeddedPayloadResourceName = "GamingCafe.ClientPayload.zip";
     public const string EmbeddedServerTrustResourceName = "GamingCafe.ServerPublicTrust.cer";
+    public const string EmbeddedSiteConnectionResourceName = "GamingCafe.SiteConnection.json";
     private static readonly string InstallDir = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "GamingCafe", "Agent");
     private static readonly string LockInstallDir = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "GamingCafe", "LockScreen");
-    private static readonly string DataDir = Path.Combine(
+    internal static readonly string DataDir = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "GamingCafe");
     public const string ServiceName = "GamingCafeClientAgent";
 
@@ -64,7 +68,74 @@ public class InstallerService
         return stream != null;
     }
 
-    public static (bool Succeeded, string Message, string? Thumbprint) InstallEmbeddedPublicTrustCertificate()
+    public static SiteConnection? ReadEmbeddedSiteConnection()
+    {
+        using var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream(EmbeddedSiteConnectionResourceName);
+        return stream is null ? null : ParseSiteConnection(stream);
+    }
+
+    internal static SiteConnection ParseSiteConnection(Stream stream)
+    {
+        using var doc = JsonDocument.Parse(stream);
+        var root = doc.RootElement;
+        // serverCertificateSha256 is optional: the pin the site administrator verified when the installer was built.
+        var hasPin = root.ValueKind == JsonValueKind.Object && root.TryGetProperty("serverCertificateSha256", out _);
+        if (root.ValueKind != JsonValueKind.Object || root.EnumerateObject().Count() != (hasPin ? 3 : 2) ||
+            !root.TryGetProperty("serverHost", out var hostValue) || hostValue.ValueKind != JsonValueKind.String ||
+            !root.TryGetProperty("serverPort", out var portValue) || portValue.ValueKind != JsonValueKind.Number || !portValue.TryGetInt32(out var port))
+            throw new InvalidDataException("The embedded site connection configuration is invalid.");
+        string? pin = null;
+        if (hasPin)
+        {
+            pin = root.GetProperty("serverCertificateSha256").ValueKind == JsonValueKind.String ? root.GetProperty("serverCertificateSha256").GetString() : null;
+            if (pin is null || pin.Length != 64 || !pin.All(Uri.IsHexDigit))
+                throw new InvalidDataException("The embedded site certificate fingerprint is invalid.");
+            pin = pin.ToUpperInvariant();
+        }
+        var host = hostValue.GetString();
+        if (string.IsNullOrWhiteSpace(host) || host != host.Trim() || host.Length > 253 ||
+            Uri.CheckHostName(host) == UriHostNameType.Unknown || port is < 1 or > 65535)
+            throw new InvalidDataException("The embedded site server hostname or port is invalid.");
+        return new SiteConnection(host, port, pin);
+    }
+
+    /// <summary>
+    /// The certificate pin that may be used without typing a fingerprint, or null when manual verification is required.
+    /// Both conditions must hold: the site installer carries a build-time pin that matches the embedded certificate, and the
+    /// installer itself has a valid signature from a publisher this PC already trusts (established independently).
+    /// </summary>
+    internal static string? ResolveAutomaticTrustPin(SiteConnection? site, X509Certificate2 embedded, bool installerSignatureTrusted)
+    {
+        if (site?.CertificateSha256 is not { Length: 64 } pin || !installerSignatureTrusted) return null;
+        var expected = Convert.FromHexString(pin);
+        return CryptographicOperations.FixedTimeEquals(expected, embedded.GetCertHash(HashAlgorithmName.SHA256)) ? pin : null;
+    }
+
+    /// <summary>Automatic provisioning of the embedded site certificate. Attempted is false when manual verification is needed.</summary>
+    public static (bool Attempted, bool Succeeded, string Message) TryAutomaticEmbeddedTrust(string? serverHost)
+    {
+        using var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream(EmbeddedServerTrustResourceName);
+        if (stream is null) return (false, false, "No approved server certificate is embedded in this installer.");
+        SiteConnection? site;
+        try { site = ReadEmbeddedSiteConnection(); }
+        catch (Exception ex) when (ex is InvalidDataException or JsonException) { return (false, false, "The embedded site connection is invalid."); }
+        if (site?.CertificateSha256 is null) return (false, false, "This installer has no build-time certificate pin; verify the fingerprint manually.");
+        using var memory = new MemoryStream();
+        stream.CopyTo(memory);
+        var encoded = memory.ToArray();
+        if (X509Certificate2.GetCertContentType(encoded) != X509ContentType.Cert)
+            return (false, false, "Only a single public X.509 certificate may be imported.");
+        using var cert = X509CertificateLoader.LoadCertificate(encoded);
+        var signatureTrusted = InstallerSignature.IsOwnSignatureTrusted(out var signatureReason);
+        var pin = ResolveAutomaticTrustPin(site, cert, signatureTrusted);
+        if (pin is null)
+            return (false, false, signatureTrusted ? "The embedded certificate does not match this installer's approved fingerprint; verify it manually."
+                : signatureReason + " Verify the certificate fingerprint manually.");
+        var result = InstallPublicTrustCertificate(cert, pin, administratorAuthorized: true, serverHost);
+        return (true, result.Succeeded, result.Message);
+    }
+
+    public static (bool Succeeded, string Message, string? Thumbprint) InstallEmbeddedPublicTrustCertificate(string? expectedSha256, bool administratorAuthorized, string? serverHost = null)
     {
         using var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream(EmbeddedServerTrustResourceName);
         if (stream == null)
@@ -74,8 +145,11 @@ public class InstallerService
         {
             using var memory = new MemoryStream();
             stream.CopyTo(memory);
-            using var cert = X509CertificateLoader.LoadCertificate(memory.ToArray());
-            return InstallPublicTrustCertificate(cert);
+            var encoded = memory.ToArray();
+            if (X509Certificate2.GetCertContentType(encoded) != X509ContentType.Cert)
+                return (false, "Only a single public X.509 certificate may be imported.", null);
+            using var cert = X509CertificateLoader.LoadCertificate(encoded);
+            return InstallPublicTrustCertificate(cert, expectedSha256, administratorAuthorized, serverHost);
         }
         catch (Exception ex)
         {
@@ -83,7 +157,7 @@ public class InstallerService
         }
     }
 
-    public static (bool Succeeded, string Message, string? Thumbprint) InstallPublicTrustCertificate(string cerPath)
+    public static (bool Succeeded, string Message, string? Thumbprint) InstallPublicTrustCertificate(string cerPath, string? expectedSha256 = null, bool administratorAuthorized = false, string? serverHost = null)
     {
         if (string.IsNullOrWhiteSpace(cerPath) || !File.Exists(cerPath))
             return (false, "Select an existing public .cer certificate file.", null);
@@ -96,8 +170,11 @@ public class InstallerService
 
         try
         {
-            using var cert = X509CertificateLoader.LoadCertificateFromFile(cerPath);
-            return InstallPublicTrustCertificate(cert);
+            var encoded = File.ReadAllBytes(cerPath);
+            if (X509Certificate2.GetCertContentType(encoded) != X509ContentType.Cert)
+                return (false, "Only a single public X.509 certificate may be imported; private key containers are prohibited.", null);
+            using var cert = X509CertificateLoader.LoadCertificate(encoded);
+            return InstallPublicTrustCertificate(cert, expectedSha256, administratorAuthorized, serverHost);
         }
         catch (Exception ex)
         {
@@ -105,19 +182,50 @@ public class InstallerService
         }
     }
 
-    private static (bool Succeeded, string Message, string? Thumbprint) InstallPublicTrustCertificate(X509Certificate2 cert)
+    internal static (bool Succeeded, string Message, string? Thumbprint) ValidatePublicTrustCertificate(
+        X509Certificate2 cert, string? expectedSha256, bool administratorAuthorized) =>
+        GamingCafe.Shared.Security.PublicCertificateTrust.Validate(cert, expectedSha256, administratorAuthorized);
+
+    internal static (bool Succeeded, string Message, string? Thumbprint) ValidateServerTrustCertificate(
+        X509Certificate2 cert, string? expectedSha256, bool administratorAuthorized, string? serverHost)
     {
-        if (cert.HasPrivateKey)
-            return (false, "Certificates containing a private key are prohibited on gaming stations.", null);
+        var validation = ValidatePublicTrustCertificate(cert, expectedSha256, administratorAuthorized);
+        if (!validation.Succeeded) return validation;
+        if (string.IsNullOrWhiteSpace(serverHost) || Uri.CheckHostName(serverHost) == UriHostNameType.Unknown ||
+            !cert.MatchesHostname(serverHost, allowWildcards: false, allowCommonName: false))
+            return (false, "The certificate SAN does not match the server hostname or IP.", validation.Thumbprint);
+        var ekus = cert.Extensions.OfType<X509EnhancedKeyUsageExtension>().ToArray();
+        if (ekus.Length != 1 || !ekus[0].EnhancedKeyUsages.Cast<System.Security.Cryptography.Oid>()
+            .Any(oid => oid.Value == "1.3.6.1.5.5.7.3.1"))
+            return (false, "The certificate does not permit Server Authentication.", validation.Thumbprint);
+        if (cert.Extensions.OfType<X509BasicConstraintsExtension>().Any(extension => extension.CertificateAuthority))
+            return (false, "A certificate authority cannot be installed through the server-certificate workflow.", validation.Thumbprint);
+        if (!cert.SubjectName.RawData.AsSpan().SequenceEqual(cert.IssuerName.RawData))
+            return (false, "Only an approved self-signed server certificate can be installed as a trust anchor.", validation.Thumbprint);
+        using var chain = new X509Chain();
+        chain.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
+        chain.ChainPolicy.CustomTrustStore.Add(cert);
+        chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+        chain.ChainPolicy.DisableCertificateDownloads = true;
+        chain.ChainPolicy.ApplicationPolicy.Add(new System.Security.Cryptography.Oid("1.3.6.1.5.5.7.3.1"));
+        if (!chain.Build(cert))
+            return (false, "The approved server certificate chain could not be validated.", validation.Thumbprint);
+        return validation;
+    }
+
+    private static (bool Succeeded, string Message, string? Thumbprint) InstallPublicTrustCertificate(X509Certificate2 cert, string? expectedSha256, bool administratorAuthorized, string? serverHost)
+    {
+        var validation = ValidateServerTrustCertificate(cert, expectedSha256, administratorAuthorized, serverHost);
+        if (!validation.Succeeded) return validation;
         if (!IsElevatedAdministrator())
-            return (false, "Installing trusted certificates into LocalMachine\\Root requires elevated Administrator rights.", cert.Thumbprint);
+            return (false, "Installing trusted certificates into LocalMachine\\Root requires elevated Administrator rights.", validation.Thumbprint);
 
         using var store = new X509Store(StoreName.Root, StoreLocation.LocalMachine);
         store.Open(OpenFlags.ReadWrite);
         if (store.Certificates.Find(X509FindType.FindByThumbprint, cert.Thumbprint, validOnly: false).Count > 0)
-            return (true, $"Approved public server certificate ({cert.Thumbprint}) is already trusted in LocalMachine\\Root.", cert.Thumbprint);
+            return (true, $"Approved public server certificate (SHA-256 {validation.Thumbprint}) is already trusted in LocalMachine\\Root.", validation.Thumbprint);
         store.Add(cert);
-        return (true, $"Trusted public server certificate ({cert.Thumbprint}) installed in LocalMachine\\Root.", cert.Thumbprint);
+        return (true, $"Trusted public server certificate (SHA-256 {validation.Thumbprint}) installed in LocalMachine\\Root.", validation.Thumbprint);
     }
 
     public static bool IsElevatedAdministrator()
@@ -265,7 +373,7 @@ public class InstallerService
         }
     }
 
-    private static void CreateProtectedStagingDirectory(string path)
+    internal static void CreateProtectedStagingDirectory(string path)
     {
         Directory.CreateDirectory(DataDir);
         if (!IsElevatedAdministrator())

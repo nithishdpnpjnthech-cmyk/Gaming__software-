@@ -709,7 +709,8 @@ describe('Session Manager', () => {
     async outcome => {
       responses['/sessions/sess-1'] = outcome === 'refresh failure' ? new Error('Session refresh failed')
         : { ...activeSession, ...(outcome === 'expired deadline'
-          ? { endTimeUtc: new Date(Date.now() - 1000).toISOString() }
+          // The server reports an expired session as zero remaining; the browser clock is not used for this.
+          ? { endTimeUtc: new Date(Date.now() - 1000).toISOString(), remainingSeconds: 0 }
           : { sessionStatus: outcome }) };
       renderSessions();
       fireEvent.click(await screen.findByRole('button', { name: /^Extend$/ }));

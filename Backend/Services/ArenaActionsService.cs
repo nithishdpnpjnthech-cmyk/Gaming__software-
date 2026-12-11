@@ -32,7 +32,8 @@ public sealed class ArenaActionsService(
             ?? throw new KeyNotFoundException("Destination device not found.");
         if (targetDevice.RegistrationStatus != "APPROVED")
             throw new InvalidOperationException("Destination PC is not approved.");
-        if (targetDevice.IsMaintenance)
+        // Expiry-aware: a lease that has run out must not keep blocking a transfer while the expiry sweep is catching up.
+        if (DeviceState.IsInMaintenance(targetDevice, DateTime.UtcNow))
             throw new InvalidOperationException("Destination PC is in maintenance mode.");
         if (!IsConnected(targetDeviceId))
             throw new InvalidOperationException("Destination PC must be online to receive a transferred session.");

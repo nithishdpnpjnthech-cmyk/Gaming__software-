@@ -290,6 +290,8 @@ export interface InvoiceDetail {
   discountAmount: number;
   taxAmount: number;
   taxPercentageSnapshot: number | null;
+  /** INCLUSIVE: tax is inside the total. EXCLUSIVE: tax is added on top. Older servers do not send it (inclusive). */
+  taxMethod?: 'INCLUSIVE' | 'EXCLUSIVE' | string;
   totalAmount: number;
   paidAmount?: number;
   remainingBalance?: number;

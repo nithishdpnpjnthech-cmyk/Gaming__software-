@@ -58,28 +58,28 @@ public class MainViewModel : INotifyPropertyChanged
     public int CurrentStep
     {
         get => _currentStep;
-        set { _currentStep = value; OnPropertyChanged(); UpdateNavState(); }
+        set { _currentStep = value; if (value == 4) RefreshKioskPolicyState(); OnPropertyChanged(); UpdateNavState(); }
     }
 
     private string _serverIp = "127.0.0.1";
     public string ServerIp
     {
         get => _serverIp;
-        set { _serverIp = value; OnPropertyChanged(); OnPropertyChanged(nameof(BaseUrl)); }
+        set { if (_serverIp != value) IsConnectionValid = false; _serverIp = value; OnPropertyChanged(); OnPropertyChanged(nameof(BaseUrl)); }
     }
 
     private string _serverPort = "5022";
     public string ServerPort
     {
         get => _serverPort;
-        set { _serverPort = value; OnPropertyChanged(); OnPropertyChanged(nameof(BaseUrl)); }
+        set { if (_serverPort != value) IsConnectionValid = false; _serverPort = value; OnPropertyChanged(); OnPropertyChanged(nameof(BaseUrl)); }
     }
 
     private bool _useHttps = true;
     public bool UseHttps
     {
         get => _useHttps;
-        set { _useHttps = value; OnPropertyChanged(); OnPropertyChanged(nameof(BaseUrl)); }
+        set { if (_useHttps != value) IsConnectionValid = false; _useHttps = value; OnPropertyChanged(); OnPropertyChanged(nameof(BaseUrl)); }
     }
 
     private string _connectionStatus = "Not tested";
@@ -94,6 +94,20 @@ public class MainViewModel : INotifyPropertyChanged
     {
         get => _certificateStatus;
         set { _certificateStatus = value; OnPropertyChanged(); }
+    }
+
+    private string _expectedCertificateSha256 = string.Empty;
+    public string ExpectedCertificateSha256
+    {
+        get => _expectedCertificateSha256;
+        set { _expectedCertificateSha256 = value; OnPropertyChanged(); }
+    }
+
+    private bool _certificateTrustAuthorized;
+    public bool CertificateTrustAuthorized
+    {
+        get => _certificateTrustAuthorized;
+        set { _certificateTrustAuthorized = value; OnPropertyChanged(); }
     }
 
     private bool _isConnectionValid;
@@ -212,6 +226,44 @@ public class MainViewModel : INotifyPropertyChanged
         set { _lockScreenActive = value; OnPropertyChanged(); }
     }
 
+    // ---- Windows kiosk policy (R03.05) -------------------------------------------------------------------------------------
+    // Never applied automatically: the administrator ticks the authorization box, and the box is cleared after every action
+    // so each apply or revert needs a fresh, explicit authorization.
+    private bool _kioskPolicyAuthorized;
+    public bool KioskPolicyAuthorized
+    {
+        get => _kioskPolicyAuthorized;
+        set { _kioskPolicyAuthorized = value; OnPropertyChanged(); CommandManager.InvalidateRequerySuggested(); }
+    }
+
+    private string _kioskPolicyStatusText = "Not checked";
+    public string KioskPolicyStatusText
+    {
+        get => _kioskPolicyStatusText;
+        set { _kioskPolicyStatusText = value; OnPropertyChanged(); }
+    }
+
+    private string _kioskPolicyMessage = string.Empty;
+    public string KioskPolicyMessage
+    {
+        get => _kioskPolicyMessage;
+        set { _kioskPolicyMessage = value; OnPropertyChanged(); }
+    }
+
+    private bool _kioskPolicyAnyApplied;
+    public bool KioskPolicyAnyApplied
+    {
+        get => _kioskPolicyAnyApplied;
+        set { _kioskPolicyAnyApplied = value; OnPropertyChanged(); CommandManager.InvalidateRequerySuggested(); }
+    }
+
+    private bool _kioskPolicyCanForceRemove;
+    public bool KioskPolicyCanForceRemove
+    {
+        get => _kioskPolicyCanForceRemove;
+        set { _kioskPolicyCanForceRemove = value; OnPropertyChanged(); CommandManager.InvalidateRequerySuggested(); }
+    }
+
     private CancellationTokenSource? _recoveryWatchCts;
 
     public bool CanFinishStaged => IsStep3 && NeedsRecoveryVerification && !IsBusy;
@@ -260,6 +312,7 @@ public class MainViewModel : INotifyPropertyChanged
     public ICommand NextCommand { get; }
     public ICommand BackCommand { get; }
     public ICommand ImportCertificateCommand { get; }
+    public ICommand ImportEmbeddedCertificateCommand { get; }
     public ICommand TestConnectionCommand { get; }
     public ICommand RegisterDeviceCommand { get; }
     public ICommand CheckApprovalCommand { get; }
@@ -268,6 +321,9 @@ public class MainViewModel : INotifyPropertyChanged
     public ICommand LaunchLockScreenVerifyCommand { get; }
     public ICommand ActivateKioskProtectionCommand { get; }
     public ICommand FinishStagedCommand { get; }
+    public ICommand ApplyKioskPolicyCommand { get; }
+    public ICommand RevertKioskPolicyCommand { get; }
+    public ICommand ForceRemoveKioskPolicyCommand { get; }
     public ICommand FinishCommand { get; }
 
     public MainViewModel()
@@ -275,6 +331,7 @@ public class MainViewModel : INotifyPropertyChanged
         NextCommand = new RelayCommand(() => { if (CanGoNext) CurrentStep = 2; }, () => CanGoNext);
         BackCommand = new RelayCommand(() => { if (CanGoBack) CurrentStep = 1; }, () => CanGoBack);
         ImportCertificateCommand = new RelayCommand(ImportPublicCertificate, () => !IsBusy);
+        ImportEmbeddedCertificateCommand = new RelayCommand(ImportEmbeddedCertificate, () => !IsBusy && InstallerService.HasEmbeddedServerTrustCertificate());
         TestConnectionCommand = new RelayCommand(async () => await TestConnectionAsync(), () => !IsBusy);
         RegisterDeviceCommand = new RelayCommand(async () => await RegisterDeviceAsync(), () => !IsBusy);
         CheckApprovalCommand = new RelayCommand(async () => await CheckApprovalStatusAsync(), () => !IsBusy && BackendDeviceId != Guid.Empty);
@@ -283,6 +340,9 @@ public class MainViewModel : INotifyPropertyChanged
         LaunchLockScreenVerifyCommand = new RelayCommand(async () => await LaunchLockScreenForVerificationAsync(), () => !IsBusy);
         ActivateKioskProtectionCommand = new RelayCommand(async () => await ActivateKioskProtectionAsync(), () => !IsBusy);
         FinishStagedCommand = new RelayCommand(FinishAsStagedOnly, () => CanFinishStaged);
+        ApplyKioskPolicyCommand = new RelayCommand(async () => await ApplyKioskPolicyAsync(), () => IsStep4 && !IsBusy && KioskPolicyAuthorized);
+        RevertKioskPolicyCommand = new RelayCommand(async () => await RevertKioskPolicyAsync(forceRemove: false), () => IsStep4 && !IsBusy && KioskPolicyAuthorized && KioskPolicyAnyApplied);
+        ForceRemoveKioskPolicyCommand = new RelayCommand(async () => await RevertKioskPolicyAsync(forceRemove: true), () => IsStep4 && !IsBusy && KioskPolicyAuthorized && KioskPolicyCanForceRemove);
         FinishCommand = new RelayCommand(FinishSetup, () => !IsBusy);
 
         LoadInitialData();
@@ -305,11 +365,20 @@ public class MainViewModel : INotifyPropertyChanged
         try
         {
             if (InstallerService.HasEmbeddedServerTrustCertificate())
+                CertificateStatus = "A public certificate is included. A validly signed site installer verifies and installs it automatically when you test HTTPS; otherwise enter its independently verified SHA-256 fingerprint and authorize trust.";
+
+            // A site installer supplies defaults only. Upgrades retain the existing endpoint.
+            if (!File.Exists(ConfigPath))
             {
-                var trust = InstallerService.InstallEmbeddedPublicTrustCertificate();
-                if (!trust.Succeeded)
-                    throw new InvalidOperationException(trust.Message);
-                CertificateStatus = trust.Message;
+                try
+                {
+                    var site = InstallerService.ReadEmbeddedSiteConnection();
+                    if (site is not null) { ServerIp = site.ServerHost; ServerPort = site.ServerPort.ToString(); }
+                }
+                catch (Exception ex) when (ex is InvalidDataException or JsonException)
+                {
+                    StatusMessage = "The embedded site connection is invalid; enter the approved server address manually.";
+                }
             }
 
             Directory.CreateDirectory(StorageDir);
@@ -407,11 +476,18 @@ public class MainViewModel : INotifyPropertyChanged
         };
         if (dialog.ShowDialog() != true) return;
 
-        var (ok, msg, _) = InstallerService.InstallPublicTrustCertificate(dialog.FileName);
+        var (ok, msg, _) = InstallerService.InstallPublicTrustCertificate(dialog.FileName, ExpectedCertificateSha256, CertificateTrustAuthorized, ServerIp.Trim());
         CertificateStatus = msg;
         StatusMessage = msg;
-        if (ok)
-            _ = TestConnectionAsync();
+        if (ok) { CertificateTrustAuthorized = false; _ = TestConnectionAsync(); }
+    }
+
+    private void ImportEmbeddedCertificate()
+    {
+        var (ok, msg, _) = InstallerService.InstallEmbeddedPublicTrustCertificate(ExpectedCertificateSha256, CertificateTrustAuthorized, ServerIp.Trim());
+        CertificateStatus = msg;
+        StatusMessage = msg;
+        if (ok) { CertificateTrustAuthorized = false; _ = TestConnectionAsync(); }
     }
 
     public async Task TestConnectionAsync()
@@ -424,6 +500,24 @@ public class MainViewModel : INotifyPropertyChanged
             IsConnectionValid = false;
             StatusMessage = "Enter a valid server hostname or IP address and port (1 - 65535).";
             return;
+        }
+
+        if (InstallerService.HasEmbeddedServerTrustCertificate() && !CertificateTrustAuthorized)
+        {
+            // An approved site installer provisions its own certificate: no typing or importing on each gaming PC.
+            var automatic = InstallerService.TryAutomaticEmbeddedTrust(ServerIp.Trim());
+            if (automatic.Attempted)
+            {
+                CertificateStatus = automatic.Message;
+                if (!automatic.Succeeded) { IsConnectionValid = false; ConnectionStatus = "Certificate verification failed"; StatusMessage = automatic.Message; return; }
+            }
+        }
+        if (InstallerService.HasEmbeddedServerTrustCertificate() && CertificateTrustAuthorized)
+        {
+            var (ok, message, _) = InstallerService.InstallEmbeddedPublicTrustCertificate(ExpectedCertificateSha256, true, ServerIp.Trim());
+            CertificateStatus = message;
+            CertificateTrustAuthorized = false;
+            if (!ok) { IsConnectionValid = false; ConnectionStatus = "Certificate verification failed"; StatusMessage = message; return; }
         }
 
         IsBusy = true;
@@ -461,7 +555,7 @@ public class MainViewModel : INotifyPropertyChanged
         }
         catch (HttpRequestException ex) when (ex.HttpRequestError == HttpRequestError.SecureConnectionError)
         {
-            StatusMessage = "TLS validation failed. Click 'Import Server Public .cer' to trust the LAN server certificate.";
+            StatusMessage = "TLS validation failed. Verify the server name and independently approved certificate before authorizing trust.";
         }
         catch (SocketException ex) when (ex.SocketErrorCode is SocketError.HostNotFound or SocketError.NoData or SocketError.TryAgain)
         {
@@ -489,6 +583,12 @@ public class MainViewModel : INotifyPropertyChanged
         if (baseUrl.Length == 0)
         {
             StatusMessage = "Enter a valid server hostname/IP and port first.";
+            return;
+        }
+
+        if (!IsConnectionValid)
+        {
+            StatusMessage = "Verify the current trusted HTTPS server connection before registration.";
             return;
         }
 
@@ -862,6 +962,55 @@ public class MainViewModel : INotifyPropertyChanged
         }
     }
 
+    private void RefreshKioskPolicyState()
+    {
+        var status = KioskPolicyService.ReadStatus();
+        KioskPolicyAnyApplied = status.AnyApplied;
+        KioskPolicyStatusText = KioskPolicyService.Describe(status);
+    }
+
+    private async Task ApplyKioskPolicyAsync()
+    {
+        if (IsBusy) return;
+        IsBusy = true;
+        try
+        {
+            // The Agent's own report, read now: a cached "healthy" from earlier in the wizard is not enough to restrict a PC.
+            var health = InstallerService.ReadClientHealthState();
+            var result = await KioskPolicyService.ApplyAsync(KioskPolicyAuthorized, health.Protection);
+            KioskPolicyMessage = result.Message;
+            KioskPolicyCanForceRemove = result.CanForceRemove;
+            RefreshKioskPolicyState();
+            HealthCheckSummary = FormatHealthSummary(InstallerService.ReadClientHealthState());
+        }
+        finally
+        {
+            KioskPolicyAuthorized = false;
+            IsBusy = false;
+            UpdateNavState();
+        }
+    }
+
+    private async Task RevertKioskPolicyAsync(bool forceRemove)
+    {
+        if (IsBusy) return;
+        IsBusy = true;
+        try
+        {
+            var result = await KioskPolicyService.RevertAsync(forceRemove);
+            KioskPolicyMessage = result.Message;
+            KioskPolicyCanForceRemove = result.CanForceRemove;
+            RefreshKioskPolicyState();
+            HealthCheckSummary = FormatHealthSummary(InstallerService.ReadClientHealthState());
+        }
+        finally
+        {
+            KioskPolicyAuthorized = false;
+            IsBusy = false;
+            UpdateNavState();
+        }
+    }
+
     private void FinishAsStagedOnly()
     {
         StopRecoveryWatch();
@@ -917,7 +1066,8 @@ public class MainViewModel : INotifyPropertyChanged
             $"Agent Version: {health.DeployedAgentVersion ?? "Unknown"}  |  Service Running: {(health.ServiceRunning ? "YES" : "NO")}  |  " +
             $"LockScreen Running: {(health.LockScreenRunning ? "YES" : "NO")}\n" +
             $"Server Enrollment: {enrollmentNote}  |  Maintenance Credential: {(health.Protection is null ? "UNVERIFIED" : health.HasMaintenanceCredential ? "PROVISIONED" : "MISSING")}  |  " +
-            $"Recovery Verified: {(health.Protection is null ? "UNVERIFIED" : health.RecoveryVerified ? "YES" : "PENDING")}  |  Kiosk Protection: {InstallerService.DescribeProtection(health)}";
+            $"Recovery Verified: {(health.Protection is null ? "UNVERIFIED" : health.RecoveryVerified ? "YES" : "PENDING")}  |  Kiosk Protection: {InstallerService.DescribeProtection(health)}\n" +
+            $"Windows Kiosk Policy: {KioskPolicyService.Describe(KioskPolicyService.ReadStatus())}";
     }
 
     private bool SaveConfig()

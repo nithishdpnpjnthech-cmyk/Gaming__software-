@@ -136,8 +136,11 @@ public sealed class NotificationService(GamingCafeDbContext db)
     {
         if (items.Count == 0) return 0;
 
+        // Alerts are raised for one branch (target "AdminBranch:<id>") yet still need an inbox entry, so they
+        // are picked up here as well as the rows that target the whole dashboard.
         var adminItems = items
-            .Where(o => string.Equals(o.TargetGroup, "AdminDashboard", StringComparison.OrdinalIgnoreCase))
+            .Where(o => string.Equals(o.TargetGroup, "AdminDashboard", StringComparison.OrdinalIgnoreCase) ||
+                        OperationalAlertTypes.IsAlert(o.EventType))
             .ToList();
         if (adminItems.Count == 0) return 0;
 
@@ -146,6 +149,7 @@ public sealed class NotificationService(GamingCafeDbContext db)
             .Select(u => new
             {
                 u.Id,
+                u.BranchId,
                 Roles = u.UserRoles.Select(ur => ur.Role!.Code).ToList()
             })
             .Where(u => u.Roles.Any(r => r == "SUPER_ADMIN" || r == "ADMIN" || r == "STAFF"))
@@ -166,12 +170,20 @@ public sealed class NotificationService(GamingCafeDbContext db)
         foreach (var item in adminItems)
         {
             var adminOnly = AdminOnlyOutboxEvents.Contains(item.EventType);
+            var isAlert = OperationalAlertTypes.IsAlert(item.EventType);
+            var alertBranch = isAlert ? AlertBranchId(item) : Guid.Empty;
             var (title, message, entityType, entityId) = DescribeOutboxEvent(item);
             foreach (var recipient in activeRecipients)
             {
-                var eligible = adminOnly
-                    ? recipient.Roles.Any(r => r == "SUPER_ADMIN" || r == "ADMIN")
-                    : recipient.Roles.Any(r => r == "SUPER_ADMIN" || r == "ADMIN" || r == "STAFF");
+                // An alert goes to the owner and to the managers of the PC's own branch. It never goes to
+                // cashiers (who cannot act on it) or to managers of another branch; an alert without a
+                // branch reaches nobody but the owner.
+                var eligible = isAlert
+                    ? recipient.Roles.Contains("SUPER_ADMIN") ||
+                      (alertBranch != Guid.Empty && recipient.BranchId == alertBranch && recipient.Roles.Contains("ADMIN"))
+                    : adminOnly
+                        ? recipient.Roles.Any(r => r == "SUPER_ADMIN" || r == "ADMIN")
+                        : recipient.Roles.Any(r => r == "SUPER_ADMIN" || r == "ADMIN" || r == "STAFF");
                 if (!eligible) continue;
                 if (existingSet.Contains((item.Id, recipient.Id))) continue;
 
@@ -210,8 +222,9 @@ public sealed class NotificationService(GamingCafeDbContext db)
     {
         for (var attempt = 1; attempt <= MaxSyncAttempts; attempt++)
         {
+            var alertTypes = OperationalAlertTypes.All;
             var unlinkedOutbox = await db.NotificationOutbox.AsNoTracking()
-                .Where(o => o.TargetGroup == "AdminDashboard" &&
+                .Where(o => (o.TargetGroup == "AdminDashboard" || alertTypes.Contains(o.EventType)) &&
                             !db.UserNotifications.Any(un => un.SourceOutboxId == o.Id))
                 .OrderByDescending(o => o.CreatedAtUtc)
                 .Take(50)
@@ -235,6 +248,20 @@ public sealed class NotificationService(GamingCafeDbContext db)
             }
         }
         // Still contending after several reads: the next inbox request syncs again, nothing is lost.
+    }
+
+    private static Guid AlertBranchId(NotificationOutbox item)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(item.PayloadJson);
+            return doc.RootElement.TryGetProperty("branchId", out var value) && value.ValueKind == JsonValueKind.String &&
+                   Guid.TryParse(value.GetString(), out var id) ? id : Guid.Empty;
+        }
+        catch (JsonException)
+        {
+            return Guid.Empty;
+        }
     }
 
     private static (string Title, string Message, string? EntityType, Guid? EntityId) DescribeOutboxEvent(NotificationOutbox item)
@@ -276,6 +303,19 @@ public sealed class NotificationService(GamingCafeDbContext db)
                 customerName = custEl.GetString();
             if (root.TryGetProperty("reason", out var reasonEl) && reasonEl.ValueKind == JsonValueKind.String)
                 reason = reasonEl.GetString();
+
+            // Operational alerts carry their own wording, written for the person who has to act on them.
+            if (OperationalAlertTypes.IsAlert(item.EventType) &&
+                root.TryGetProperty("title", out var titleEl) && titleEl.ValueKind == JsonValueKind.String &&
+                root.TryGetProperty("message", out var messageEl) && messageEl.ValueKind == JsonValueKind.String)
+            {
+                if (root.TryGetProperty("commandId", out var cmdEl) && cmdEl.ValueKind == JsonValueKind.String && Guid.TryParse(cmdEl.GetString(), out var cmdId))
+                {
+                    entityId = cmdId;
+                    entityType = "DeviceCommand";
+                }
+                return (titleEl.GetString() ?? item.EventType, messageEl.GetString() ?? string.Empty, entityType, entityId);
+            }
         }
         catch (JsonException)
         {

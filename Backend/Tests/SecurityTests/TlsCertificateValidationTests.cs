@@ -289,6 +289,70 @@ public class TlsCertificateValidationTests
         }
     }
 
+    [Theory]
+    [InlineData("enabled")]
+    [InlineData("thumbprint")]
+    [InlineData("kestrel")]
+    [InlineData("override")]
+    [InlineData("root")]
+    [InlineData("leaf")]
+    [InlineData("manager")]
+    public async Task ExistingTlsBindingOrExport_RejectsProvisioningWithoutChangingExistingFiles(string existing)
+    {
+        var temp = Directory.CreateTempSubdirectory("gcms-no-rotation-");
+        try
+        {
+            var certs = Path.Combine(temp.FullName, "certs");
+            Directory.CreateDirectory(certs);
+            var values = new Dictionary<string, string?> { ["LanTls:ExportDirectory"] = certs };
+            string? sentinel = existing switch
+            {
+                "override" => Path.Combine(temp.FullName, "appsettings.LanTls.json"),
+                "root" => Path.Combine(certs, "gcms-lan-root.cer"),
+                "leaf" => Path.Combine(certs, "gcms-lan-server.cer"),
+                "manager" => Path.Combine(certs, "approved-lan-binding.json"),
+                _ => null
+            };
+            if (existing == "enabled") values["LanTls:Enabled"] = "true";
+            if (existing == "thumbprint") values["LanTls:Thumbprint"] = new string('A', 40);
+            if (existing == "kestrel") values["Kestrel:Endpoints:Https:Url"] = "https://0.0.0.0:5022";
+            if (sentinel is not null) await File.WriteAllTextAsync(sentinel, "preserve existing data");
+            var environment = new Moq.Mock<Microsoft.Extensions.Hosting.IHostEnvironment>();
+            environment.SetupGet(x => x.ContentRootPath).Returns(temp.FullName);
+            environment.SetupGet(x => x.EnvironmentName).Returns("Development");
+            var service = new GamingCafe.Api.Services.LanCertificateService(
+                new ConfigurationBuilder().AddInMemoryCollection(values).Build(), environment.Object,
+                Microsoft.Extensions.Logging.Abstractions.NullLogger<GamingCafe.Api.Services.LanCertificateService>.Instance);
+
+            var action = async () => await service.ProvisionOrRotateAsync(new GamingCafe.Shared.DTOs.LanTlsProvisionRequestDto { Host = "localhost", Port = 5022 });
+            await action.Should().ThrowAsync<InvalidOperationException>().WithMessage("*Rotation requires*no changes were made*");
+            if (sentinel is not null) (await File.ReadAllTextAsync(sentinel)).Should().Be("preserve existing data");
+            Directory.GetFiles(certs).Length.Should().Be(sentinel is not null && Path.GetDirectoryName(sentinel) == certs ? 1 : 0);
+        }
+        finally { temp.Delete(true); }
+    }
+
+    [Fact]
+    public async Task ConcurrentLocalManagerPreventsBackendProvisioning()
+    {
+        var temp = Directory.CreateTempSubdirectory("gcms-cert-lock-");
+        try
+        {
+            var certs = Path.Combine(temp.FullName, "certs");
+            Directory.CreateDirectory(certs);
+            using var processLock = new FileStream(Path.Combine(certs, ".gcms-tls-provision.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> { ["LanTls:ExportDirectory"] = certs }).Build();
+            var environment = new Moq.Mock<Microsoft.Extensions.Hosting.IHostEnvironment>();
+            environment.SetupGet(x => x.ContentRootPath).Returns(temp.FullName);
+            var service = new GamingCafe.Api.Services.LanCertificateService(config, environment.Object,
+                Microsoft.Extensions.Logging.Abstractions.NullLogger<GamingCafe.Api.Services.LanCertificateService>.Instance);
+            var action = async () => await service.ProvisionOrRotateAsync(new GamingCafe.Shared.DTOs.LanTlsProvisionRequestDto { Host = "localhost", Port = 5022 });
+            await action.Should().ThrowAsync<InvalidOperationException>().WithMessage("*in progress*no changes were made*");
+            Directory.GetFiles(certs).Should().ContainSingle().Which.Should().EndWith(".gcms-tls-provision.lock");
+        }
+        finally { temp.Delete(true); }
+    }
+
     private static void RemoveStoreCert(StoreName name, StoreLocation location, string? thumbprint)
     {
         if (string.IsNullOrWhiteSpace(thumbprint)) return;

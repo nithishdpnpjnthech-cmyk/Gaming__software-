@@ -24,6 +24,8 @@
   <ItemGroup>
     <Compile Include="..\Setup\Services\AtomicConfigurationWriter.cs" Link="Setup\AtomicConfigurationWriter.cs" />
     <Compile Include="..\Setup\Services\InstallerService.cs" Link="Setup\InstallerService.cs" />
+    <Compile Include="..\Setup\Services\InstallerSignature.cs" Link="Setup\InstallerSignature.cs" />
+    <Compile Include="..\Setup\Services\KioskPolicyService.cs" Link="Setup\KioskPolicyService.cs" />
     <ProjectReference Include="..\Agent\GamingCafe.ClientAgent.csproj" />
     <ProjectReference Include="..\LockScreen\GamingCafe.LockScreen.csproj" />
   </ItemGroup>

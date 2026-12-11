@@ -98,7 +98,10 @@ public sealed class ReportsController(
 
         var paymentsQuery = db.SessionPayments.AsNoTracking()
             .Include(p => p.Session)
-            .Where(p => p.PaidAt >= since && p.PaidAt <= until && (p.PaymentStatus == "PAID" || p.PaymentStatus == "REFUNDED"));
+            .Where(p => p.PaidAt >= since && p.PaidAt <= until && (p.PaymentStatus == "PAID" || p.PaymentStatus == "REFUNDED")
+                // A legacy discount row (negative PAID adjustment) lowers what an invoice owes; it is not money taken,
+                // so it must not lower revenue either (the method breakdown already left it out).
+                && !(p.PaymentType == "ADJUSTMENT" && p.Amount < 0 && p.PaymentStatus == "PAID"));
         if (branchId.HasValue)
             paymentsQuery = paymentsQuery.Where(p => p.Session != null && EF.Property<Guid>(p.Session, "BranchId") == branchId.Value);
 
@@ -163,7 +166,6 @@ public sealed class ReportsController(
         var outstandingBalanceTotal = invoicesInRange.Sum(CalculateInvoiceOutstanding);
 
         var paymentMethodBreakdown = payments
-            .Where(p => !(p.PaymentType == "ADJUSTMENT" && p.Amount < 0 && p.PaymentStatus == "PAID"))
             .GroupBy(p => p.PaymentMethod)
             .Select(g => new { paymentMethod = g.Key, netAmount = g.Sum(x => x.Amount), count = g.Count() })
             .OrderByDescending(x => x.netAmount)
@@ -488,16 +490,11 @@ public sealed class ReportsController(
     private sealed record InvoicePaymentSlice(string PaymentType, decimal Amount, string PaymentStatus);
     private sealed record InvoiceReportSlice(Guid Id, string InvoiceStatus, decimal TotalAmount, Guid BranchId, List<InvoicePaymentSlice> Payments);
 
-    private static decimal CalculateInvoiceOutstanding(InvoiceReportSlice invoice)
-    {
-        var legacyDiscounts = -invoice.Payments
-            .Where(p => p.PaymentType == "ADJUSTMENT" && p.Amount < 0 && p.PaymentStatus == "PAID")
-            .Sum(p => p.Amount);
-        var paid = invoice.Payments
-            .Where(p => (p.PaymentStatus == "PAID" || p.PaymentStatus == "REFUNDED") && !(p.PaymentType == "ADJUSTMENT" && p.Amount < 0 && p.PaymentStatus == "PAID"))
-            .Sum(p => p.Amount);
-        return Math.Max(0m, invoice.TotalAmount - legacyDiscounts - paid);
-    }
+    // The same rule as the invoice screens and the receipt, so the report cannot owe money they say is settled
+    // (a refunded invoice is closed; a legacy discount row lowers the amount owed).
+    private static decimal CalculateInvoiceOutstanding(InvoiceReportSlice invoice) =>
+        InvoiceBalance.Remaining(invoice.InvoiceStatus, invoice.TotalAmount,
+            invoice.Payments.Select(p => (p.PaymentType, p.Amount, p.PaymentStatus)));
 
     private static bool TryResolveWindow(
         string range,
@@ -544,7 +541,7 @@ public sealed class ReportsController(
 
     private static string EscapeCsv(string value)
     {
-        var safe = value.Length > 0 && value[0] is '=' or '+' or '-' or '@' ? "'" + value : value;
+        var safe = value.Length > 0 && value[0] is '=' or '+' or '-' or '@' or '\t' or '\r' ? "'" + value : value;
         return $"\"{safe.Replace("\"", "\"\"")}\"";
     }
 }

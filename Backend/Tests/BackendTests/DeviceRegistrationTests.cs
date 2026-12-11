@@ -252,6 +252,66 @@ public class DeviceRegistrationTests
         db.AuditLogs.Should().Contain(log => log.Action == "STATION_ASSIGNMENT_RESTORED_AFTER_REENROLLMENT" && log.TargetId == station.Id);
     }
 
+    // K01.03: a PC that is re-enrolled gets its own station back, and never takes one from another PC or branch.
+    // The two "legacy" cases are revocations recorded before the audit row carried PriorStationId: the station is then
+    // found by the old rule (its id equals the device id). The same-branch one proves that rule still works; the
+    // other proves it also stays inside the branch.
+    [Theory]
+    [InlineData("assigned-to-another-device", false)]
+    [InlineData("station-in-another-branch", false)]
+    [InlineData("legacy-id-in-another-branch", false)]
+    [InlineData("legacy-id-in-same-branch", true)]
+    public async Task AuthorizedReenrollment_NeverTakesAStationThatBelongsToAnotherDeviceOrBranch(string scenario, bool restored)
+    {
+        using var db = CreateInMemoryDbContext();
+        var service = new DeviceService(new DeviceRepository(db), new LogRepository(db), db: db);
+        var adminId = Guid.NewGuid();
+        var branchId = Guid.NewGuid();
+        var registration = await service.RegisterDeviceAsync(new DeviceRegistrationRequestDto
+        {
+            DeviceCode = "PC-03", DisplayName = "PC-03", CertificateThumbprint = "OLD-CERTIFICATE"
+        });
+        var device = await db.Devices.SingleAsync(value => value.Id == registration.BackendDeviceId);
+        device.BranchId = branchId;
+        await db.SaveChangesAsync();
+        await service.ApproveDeviceAsync(device.Id, adminId);
+
+        var otherDevice = new Device
+        {
+            Id = Guid.NewGuid(), BranchId = branchId, DeviceCode = "PC-OTHER", DisplayName = "PC-OTHER",
+            RegistrationStatus = RegistrationStatuses.Approved
+        };
+        db.Devices.Add(otherDevice);
+        var legacy = scenario.StartsWith("legacy", StringComparison.Ordinal);
+        var station = new Station
+        {
+            Id = legacy ? device.Id : Guid.NewGuid(), BranchId = branchId, Code = "PC-03", DisplayName = "PC-03", IsActive = true,
+            DeviceId = device.Id, CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow
+        };
+        db.Stations.Add(station);
+        await db.SaveChangesAsync();
+
+        await service.RevokeDeviceAsync(device.Id, adminId);
+        if (legacy)
+            foreach (var log in db.AuditLogs.Where(value => value.Action == "DEVICE_REVOKED" && value.TargetId == device.Id).ToList())
+                log.Details = "{}";
+        // PostgreSQL's approved-device trigger clears the link on revocation; then the world moves on.
+        station.DeviceId = scenario == "assigned-to-another-device" ? otherDevice.Id : null;
+        if (scenario is "station-in-another-branch" or "legacy-id-in-another-branch") station.BranchId = Guid.NewGuid();
+        await db.SaveChangesAsync();
+
+        await service.AuthorizeReenrollmentAsync(device.Id, adminId);
+        await service.RegisterDeviceAsync(new DeviceRegistrationRequestDto
+        {
+            DeviceCode = "PC-03", DisplayName = "PC-03", CertificateThumbprint = "REPLACEMENT-CERTIFICATE"
+        });
+        await service.ApproveDeviceAsync(device.Id, adminId, enrollmentRevision: 2);
+
+        var after = await db.Stations.SingleAsync(value => value.Id == station.Id);
+        after.DeviceId.Should().Be(restored ? device.Id : scenario == "assigned-to-another-device" ? otherDevice.Id : null);
+        db.AuditLogs.Any(log => log.Action == "STATION_ASSIGNMENT_RESTORED_AFTER_REENROLLMENT").Should().Be(restored);
+    }
+
     [Fact]
     public async Task DashboardSummary_CorrectlyComputesOnlineVsOfflineDevices()
     {

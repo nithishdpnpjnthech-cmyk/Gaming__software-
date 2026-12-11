@@ -1,4 +1,6 @@
 using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
@@ -42,6 +44,20 @@ internal static class LanTls
         try
         {
             Validate(certificate, host, config["Subject"], builder.Environment.IsProduction());
+            var expectedIp = config["ExpectedIp"];
+            if (!string.IsNullOrWhiteSpace(expectedIp))
+            {
+                var localAddresses = NetworkInterface.GetAllNetworkInterfaces()
+                    .Where(n => n.OperationalStatus == OperationalStatus.Up)
+                    .SelectMany(n => n.GetIPProperties().UnicastAddresses)
+                    .Select(a => a.Address);
+                ValidateExpectedIp(certificate, expectedIp, localAddresses);
+            }
+            var remaining = certificate.NotAfter.ToUniversalTime() - DateTime.UtcNow;
+            if (remaining <= TimeSpan.FromDays(7))
+                Console.Error.WriteLine("WARNING: The approved LAN TLS certificate expires within 7 days. Plan an authorized Client trust migration.");
+            else if (remaining <= TimeSpan.FromDays(30))
+                Console.Error.WriteLine("WARNING: The approved LAN TLS certificate expires within 30 days. Plan an authorized Client trust migration.");
         }
         catch
         {
@@ -59,6 +75,16 @@ internal static class LanTls
                 SslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13
             }));
         });
+    }
+
+    internal static void ValidateExpectedIp(X509Certificate2 certificate, string expectedIp, IEnumerable<IPAddress> localAddresses)
+    {
+        if (!IPAddress.TryParse(expectedIp, out var address) || address.AddressFamily != AddressFamily.InterNetwork || IPAddress.IsLoopback(address))
+            throw new InvalidOperationException("LanTls:ExpectedIp must be the selected LAN IPv4 address.");
+        if (!localAddresses.Any(address.Equals))
+            throw new InvalidOperationException("The approved LAN IP is no longer present on an active adapter. Use the certificate manager to review the endpoint.");
+        if (!certificate.MatchesHostname(address.ToString(), allowCommonName: false))
+            throw new InvalidOperationException("The certificate SAN does not match the approved LAN IP. A verified certificate migration is required.");
     }
 
     internal static void Validate(X509Certificate2 certificate, string host, string? subject, bool production)

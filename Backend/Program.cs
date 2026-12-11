@@ -205,6 +205,9 @@ builder.Services.AddHostedService<DeviceTimeoutBackgroundService>();
 if (builder.Configuration.GetValue("BackgroundServices:SessionTimer:Enabled", true))
     builder.Services.AddHostedService<GamingCafe.Api.BackgroundServices.SessionTimerBackgroundService>();
 builder.Services.AddHostedService<CommandLifecycleBackgroundService>();
+// On by default; integration-test hosts share one database and turn it off (see TestHostDefaults).
+if (builder.Configuration.GetValue("BackgroundServices:OperationalAlerts:Enabled", true))
+    builder.Services.AddHostedService<GamingCafe.Api.BackgroundServices.OperationalAlertBackgroundService>();
 builder.Services.AddSingleton<SessionCompletionLockDispatcher>();
 builder.Services.AddHostedService<NotificationOutboxDispatcher>();
 

@@ -15,6 +15,8 @@ public class AgentConfig
     public int MaintenanceTimeoutMinutes { get; set; } = 30;
     public int TokenRefreshMarginSeconds { get; set; } = 180;
     public Guid? BackendDeviceId { get; set; }
+    // SHA-256 hashes of explicitly approved update-signing certificates. Empty disables signed updates.
+    public string[] TrustedUpdateSignerSha256 { get; set; } = Array.Empty<string>();
     [System.Text.Json.Serialization.JsonExtensionData]
     public System.Collections.Generic.Dictionary<string, JsonElement>? AdditionalSettings { get; set; }
 

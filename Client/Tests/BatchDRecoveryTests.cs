@@ -81,6 +81,8 @@ public class BatchDRecoveryTests
             var pfxCheck = RecoveryCenterService.ValidatePublicCertificateFile(pfxPath);
             pfxCheck.IsValid.Should().BeFalse();
             pfxCheck.ErrorMessage.Should().Contain("Private key");
+            RecoveryCenterService.InstallPublicTrustCertificate(cerPath, new string('0', 64), true).Succeeded.Should().BeFalse();
+            RecoveryCenterService.InstallPublicTrustCertificate(cerPath, cert.GetCertHashString(HashAlgorithmName.SHA256), false).Succeeded.Should().BeFalse();
         }
         finally
         {
@@ -179,18 +181,48 @@ public class BatchDRecoveryTests
     [Fact]
     public async Task RecoveryCenterService_TestServerConnectionReportsHttpStatusCleanly()
     {
+        var handler = new StubHandler(HttpStatusCode.OK);
         var result = await RecoveryCenterService.TestServerConnectionAsync(
             "127.0.0.1",
             5022,
-            _ => new HttpMessageInvoker(new StubHandler(HttpStatusCode.OK)));
+            _ => new HttpMessageInvoker(handler));
 
         result.Succeeded.Should().BeTrue();
         result.StatusCode.Should().Be(200);
+        handler.RequestUri!.AbsolutePath.Should().Be("/api/health/ready");
+    }
+
+    [Fact]
+    public async Task RecoveryCenterService_EndpointChangeRequiresSuccessfulConnectionAndPreservesIdentity()
+    {
+        var dir = Directory.CreateTempSubdirectory("gcms-verified-endpoint-");
+        try
+        {
+            var config = Path.Combine(dir.FullName, "agent_config.json");
+            var identity = Guid.NewGuid();
+            var original = JsonSerializer.Serialize(new { ServerHost = "old.example", ServerPort = 5022, UseHttps = true, BackendDeviceId = identity });
+            File.WriteAllText(config, original);
+            var service = new RecoveryCenterService(dir.FullName);
+            var failed = await service.UpdateServerEndpointVerifiedAsync("new.example", 5022,
+                (_, _) => Task.FromResult(new ConnectionTestResult(false, "TLS failed", null, null, null, null, 0)));
+            failed.Succeeded.Should().BeFalse();
+            File.ReadAllText(config).Should().Be(original);
+            var ok = await service.UpdateServerEndpointVerifiedAsync("new.example", 5022,
+                (_, _) => Task.FromResult(new ConnectionTestResult(true, "Ready", 200, null, null, null, 1)));
+            ok.Succeeded.Should().BeTrue();
+            service.LoadConfigSummary().BackendDeviceId.Should().Be(identity);
+            service.LoadConfigSummary().ServerHost.Should().Be("new.example");
+        }
+        finally { dir.Delete(true); }
     }
 
     private sealed class StubHandler(HttpStatusCode statusCode) : HttpMessageHandler
     {
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
-            Task.FromResult(new HttpResponseMessage(statusCode));
+        public Uri? RequestUri { get; private set; }
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            RequestUri = request.RequestUri;
+            return Task.FromResult(new HttpResponseMessage(statusCode));
+        }
     }
 }

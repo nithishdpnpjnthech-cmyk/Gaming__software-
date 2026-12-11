@@ -88,6 +88,9 @@
                             <StackPanel>
                                 <TextBlock Text="Public Certificate Trust &amp; Service Repair" FontSize="15" FontWeight="Bold" Foreground="#F1F5F9" Margin="0,0,0,6" />
                                 <TextBlock Text="Import ONLY the public .cer trust certificate from the server. Private keys are strictly rejected." Foreground="#94A3B8" FontSize="12" TextWrapping="Wrap" Margin="0,0,0,10" />
+                                <TextBlock Text="Independently verified SHA-256 fingerprint" Foreground="#94A3B8" FontSize="12" />
+                                <TextBox x:Name="TxtCertificateSha256" Padding="8,6" Margin="0,4,0,6" Background="#0B0D12" Foreground="#F1F5F9" BorderBrush="#262F42" />
+                                <CheckBox x:Name="ChkCertificateAuthorized" Content="I verified this fingerprint and authorize Windows trust" Foreground="#F1F5F9" Margin="0,0,0,8" />
                                 <StackPanel Orientation="Horizontal">
                                     <Button Content="Import Public .cer Trust Cert" Click="BtnImportCert_Click" Style="{StaticResource SecondaryDarkButtonStyle}" Margin="0,0,8,0" />
                                     <Button Content="Restart Client Agent Service" Click="BtnRestartService_Click" Style="{StaticResource SecondaryDarkButtonStyle}" />

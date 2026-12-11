@@ -9,6 +9,17 @@ param(
     # recorded in RELEASE-MANIFEST.json and RELEASE_STATUS.md. It is a package label, not an assembly version stamp.
     [string]$ReleaseLabel,
     [string]$ServerPublicCertificatePath,
+    [string]$SiteServerHost,
+    [ValidateRange(1, 65535)][int]$SiteServerPort = 5022,
+    [string]$ExpectedServerCertificateSha256,
+    # Use the certificate this server's Certificate Manager approved (ProgramData\GamingCafe\Certs): its host, port and
+    # recorded SHA-256 become the site settings. SiteServerHost may still be given to name the server by hostname.
+    [switch]$UseApprovedServerBinding,
+    [string]$SigningCertificateThumbprint,
+    [ValidateSet('None', 'Internal', 'Commercial')][string]$SigningMode = 'None',
+    [ValidateSet('CurrentUser', 'LocalMachine')][string]$SigningStoreLocation = 'CurrentUser',
+    [switch]$AuthorizeInternalSigningCertificateGeneration,
+    [string]$TimestampUrl,
     # Enforces a signed release only after organizational signing has been configured.
     # Without it, the package is explicitly classified as an unsigned release candidate.
     [switch]$RequireAuthenticode
@@ -17,6 +28,22 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "ReleasePreflight.ps1")
+. (Join-Path $PSScriptRoot 'Test-SitePublicCertificate.ps1')
+
+if ($RequireAuthenticode -and $SigningMode -eq 'None') { throw 'Required signing needs Internal or Commercial signing mode.' }
+if ($SigningMode -eq 'None' -and $SigningCertificateThumbprint) { throw 'Select a signing mode when specifying a certificate.' }
+if ($SigningMode -eq 'Commercial' -and -not $SigningCertificateThumbprint) { throw 'Commercial signing needs an explicit approved certificate thumbprint.' }
+if ($SigningMode -eq 'Internal' -and $SigningStoreLocation -ne 'CurrentUser') { throw 'Internal automatic certificate selection uses CurrentUser\My only.' }
+if ($AuthorizeInternalSigningCertificateGeneration -and $SigningMode -ne 'Internal') { throw 'Internal key generation authorization applies only to Internal signing mode.' }
+if ($TimestampUrl -and $SigningMode -eq 'None') { throw 'Timestamping requires a signing certificate.' }
+function Sign-GcmsPhase {
+    param([string[]]$Paths)
+    if (-not $SigningCertificateThumbprint) { return }
+    if ($Paths.Count -eq 0) { throw 'A required GCMS signing phase has no artifacts.' }
+    $arguments = @{ LiteralPath = $Paths; CertificateThumbprint = $SigningCertificateThumbprint; StoreLocation = $SigningStoreLocation }
+    if ($TimestampUrl) { $arguments.TimestampUrl = $TimestampUrl }
+    & (Join-Path $PSScriptRoot 'Sign-GcmsReleaseArtifacts.ps1') @arguments
+}
 
 $repoRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSScriptRoot))
 if ($ReleaseLabel -and $ReleaseLabel -cnotmatch '^[0-9A-Za-z][0-9A-Za-z._-]{0,40}\z') {
@@ -35,12 +62,50 @@ $serverOut = Join-Path $releaseRoot "Server"
 $clientOut = Join-Path $releaseRoot "Client"
 $dotnet = "dotnet"
 $apiProject = Join-Path $repoRoot "Backend\GamingCafe.Api.csproj"
-if ($ServerPublicCertificatePath) {
+$siteCertificateBytes = $null
+$siteCertificatePin = $null
+if ($UseApprovedServerBinding) {
+    if ($ExpectedServerCertificateSha256 -or $ServerPublicCertificatePath) { throw 'UseApprovedServerBinding already selects the approved certificate and fingerprint; do not also pass them.' }
+    $certDirectory = Join-Path $env:ProgramData 'GamingCafe\Certs'
+    $bindingFile = Join-Path $certDirectory 'approved-lan-binding.json'
+    if (-not (Test-Path -LiteralPath $bindingFile -PathType Leaf)) { throw 'No approved server certificate binding exists on this computer. Run Generate and Configure in the GCMS Server Certificate Manager first.' }
+    $approvedBinding = Get-Content -LiteralPath $bindingFile -Raw | ConvertFrom-Json
+    if ([string]$approvedBinding.Sha256 -cnotmatch '^[0-9A-F]{64}$') { throw 'The approved binding does not record a valid SHA-256 fingerprint.' }
+    $storeCertificate = Get-Item -LiteralPath ('Cert:\LocalMachine\My\' + [string]$approvedBinding.Thumbprint) -ErrorAction SilentlyContinue
+    if ($storeCertificate) {
+        # On the server itself, the machine store is the independent source of truth for the pin.
+        $storeSha = [Security.Cryptography.SHA256]::Create()
+        try { $storeFingerprint = [BitConverter]::ToString($storeSha.ComputeHash($storeCertificate.RawData)).Replace('-','') } finally { $storeSha.Dispose() }
+        if ($storeFingerprint -cne [string]$approvedBinding.Sha256) { throw 'The certificate in the machine store differs from the approved binding. Inspect it in the GCMS Server Certificate Manager.' }
+    }
+    if (-not $SiteServerHost) { $SiteServerHost = [string]$approvedBinding.IpAddress }
+    elseif ($SiteServerHost -ine [string]$approvedBinding.IpAddress -and ([string]$approvedBinding.Host).Split('.')[0] -ine $SiteServerHost.Split('.')[0]) {
+        throw 'SiteServerHost must be the approved server hostname or LAN IP address.'
+    }
+    $SiteServerPort = [int]$approvedBinding.Port
+    $ExpectedServerCertificateSha256 = [string]$approvedBinding.Sha256
+    $ServerPublicCertificatePath = Join-Path $certDirectory 'gcms-lan-server.cer'
+}
+if ($SiteServerHost -or $ServerPublicCertificatePath -or $ExpectedServerCertificateSha256) {
+    if (-not $SiteServerHost -or -not $ExpectedServerCertificateSha256) {
+        throw 'A site-specific installer requires SiteServerHost and an independently verified ExpectedServerCertificateSha256.'
+    }
+    if (-not $ServerPublicCertificatePath) { $ServerPublicCertificatePath = Join-Path $env:ProgramData 'GamingCafe\Certs\gcms-lan-server.cer' }
     $ServerPublicCertificatePath = [IO.Path]::GetFullPath($ServerPublicCertificatePath)
     if (-not (Test-Path -LiteralPath $ServerPublicCertificatePath -PathType Leaf) -or
         [IO.Path]::GetExtension($ServerPublicCertificatePath) -ine '.cer') {
         throw 'ServerPublicCertificatePath must reference an existing public .cer file.'
     }
+    $siteCertificateBytes = [IO.File]::ReadAllBytes($ServerPublicCertificatePath)
+    if ([Security.Cryptography.X509Certificates.X509Certificate2]::GetCertContentType($siteCertificateBytes) -ne [Security.Cryptography.X509Certificates.X509ContentType]::Cert) {
+        throw 'Only a single public X.509 certificate may be embedded.'
+    }
+    $siteCertificate = New-Object Security.Cryptography.X509Certificates.X509Certificate2 -ArgumentList @(,$siteCertificateBytes)
+    try {
+        $siteCertificatePin = Assert-SitePublicCertificate -Certificate $siteCertificate -ServerHost $SiteServerHost -ExpectedSha256 $ExpectedServerCertificateSha256
+        Assert-SiteCertificateChain -Certificate $siteCertificate
+    }
+    finally { $siteCertificate.Dispose() }
 }
 
 $sdkInfo = & { $ErrorActionPreference = "Continue"; & $dotnet --list-sdks 2>$null }
@@ -66,25 +131,68 @@ finally { Pop-Location }
 try { New-Item -ItemType Directory -Path $releaseRoot | Out-Null }
 catch { throw "Could not reserve '$releaseRoot'. Choose a new writable output directory. $($_.Exception.Message)" }
 
-# 1. Build React Admin Dashboard
-# The hashed bundles are generated and not tracked, so a fresh clone has neither node_modules nor dist.
-Push-Location (Join-Path $repoRoot "Frontend")
-npm.cmd ci
-if ($LASTEXITCODE -ne 0) { Pop-Location; throw "Frontend dependency install (npm ci) failed." }
-npm.cmd run build
-if ($LASTEXITCODE -ne 0) { Pop-Location; throw "Frontend build failed." }
-Pop-Location
+if ($SigningMode -eq 'Internal') {
+    $publisherDirectory = Join-Path $releaseRoot 'Publisher'
+    New-Item -ItemType Directory -Path $publisherDirectory | Out-Null
+    $signingArguments = @{
+        PublicCertificatePath = (Join-Path $publisherDirectory 'gcms-internal-signing.cer')
+        ReuseOnly = (-not $AuthorizeInternalSigningCertificateGeneration)
+        PassThru = $true
+        Confirm = $false
+    }
+    if ($SigningCertificateThumbprint) { $signingArguments.ReuseThumbprint = $SigningCertificateThumbprint }
+    $signingCertificate = & (Join-Path $PSScriptRoot 'New-GcmsCodeSigningCertificate.ps1') @signingArguments
+    if (-not $signingCertificate -or -not $signingCertificate.Thumbprint) { throw 'Internal signing certificate selection failed.' }
+    $SigningCertificateThumbprint = $signingCertificate.Thumbprint
+    Write-Host 'Publisher trust must be established independently; this build does not import trust.'
+}
+
+$siteStaging = $null
+$siteConnectionConfigPath = ''
+if ($siteCertificateBytes) {
+    $siteStaging = Join-Path $releaseRoot '.site-build'
+    New-Item -ItemType Directory -Path $siteStaging | Out-Null
+    # Freeze the bytes we verified so a later change to the input file cannot alter the installer.
+    $ServerPublicCertificatePath = Join-Path $siteStaging 'server.cer'
+    [IO.File]::WriteAllBytes($ServerPublicCertificatePath, $siteCertificateBytes)
+    $siteConnectionConfigPath = Join-Path $siteStaging 'site.json'
+    # The pin lets a validly signed installer provision this certificate without typing; an unsigned one still asks.
+    $siteJson = [ordered]@{ serverHost = $SiteServerHost; serverPort = $SiteServerPort; serverCertificateSha256 = $siteCertificatePin } | ConvertTo-Json -Compress
+    [IO.File]::WriteAllText($siteConnectionConfigPath, $siteJson, [Text.UTF8Encoding]::new($false))
+}
+
+# 1. Build React Admin Dashboard in this release's private staging directory. npm ci removes
+# node_modules, so running it in the working tree can break a running development server.
+$frontendStage = Join-Path $releaseRoot '.frontend-build'
+& robocopy (Join-Path $repoRoot 'Frontend') $frontendStage /E /XD node_modules dist /R:1 /W:1 /NFL /NDL /NJH /NJS /NP
+if ($LASTEXITCODE -ge 8) { throw "Could not stage frontend source (robocopy exit code $LASTEXITCODE)." }
+Push-Location $frontendStage
+try {
+    npm.cmd ci
+    if ($LASTEXITCODE -ne 0) { throw "Frontend dependency install (npm ci) failed." }
+    npm.cmd run build
+    if ($LASTEXITCODE -ne 0) { throw "Frontend build failed." }
+} finally { Pop-Location }
 
 # 2. Publish Server (win-x64 self-contained) + copy frontend dist to wwwroot
 New-Item -ItemType Directory -Path $serverOut -Force | Out-Null
 & $dotnet publish $apiProject -c Release -r win-x64 --self-contained true -p:DebugType=None -p:DebugSymbols=false -m:1 -o $serverOut
 if ($LASTEXITCODE -ne 0) { throw "Server publish failed." }
+& $dotnet publish (Join-Path $repoRoot 'Server\CertificateManager\GamingCafe.ServerCertificateManager.csproj') -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=None -p:DebugSymbols=false -m:1 -o (Join-Path $serverOut 'CertificateManager')
+if ($LASTEXITCODE -ne 0) { throw 'Server Certificate Manager publish failed.' }
 
 $wwwroot = Join-Path $serverOut "wwwroot"
 # Ship only what this build produced: drop whatever the publish step copied from Backend\wwwroot first.
 if (Test-Path -LiteralPath $wwwroot) { Remove-Item -LiteralPath $wwwroot -Recurse -Force }
 New-Item -ItemType Directory -Path $wwwroot -Force | Out-Null
-Copy-Item (Join-Path $repoRoot "Frontend\dist\*") $wwwroot -Recurse -Force
+Copy-Item (Join-Path $frontendStage "dist\*") $wwwroot -Recurse -Force
+# The stage belongs to the newly created release directory. Check the resolved target before
+# removing the temporary dependency tree so it cannot delete another directory.
+$resolvedFrontendStage = (Resolve-Path -LiteralPath $frontendStage).Path
+if ($resolvedFrontendStage -ne [IO.Path]::GetFullPath((Join-Path $releaseRoot '.frontend-build'))) {
+    throw 'Unexpected frontend staging path; refusing to remove it.'
+}
+Remove-Item -LiteralPath $resolvedFrontendStage -Recurse -Force
 $dbOut = Join-Path $serverOut "Database"
 New-Item -ItemType Directory -Path (Join-Path $dbOut "Scripts"), (Join-Path $dbOut "Seeds") -Force | Out-Null
 Copy-Item (Join-Path $repoRoot "Scripts\Database\Scripts\*") (Join-Path $dbOut "Scripts") -Recurse -Force
@@ -138,6 +246,12 @@ finally {
 }
 Copy-Item (Join-Path $repoRoot "Scripts\Deployment\Scripts\Apply-Migrations.ps1") (Join-Path $serverOut "Scripts") -Force
 
+# Sign the server after publishing and migration bundling; no final checksum is produced yet.
+$serverSigningTargets = @((Join-Path $serverOut 'GamingCafe.Api.exe'), (Join-Path $serverOut 'GamingCafe.Migrations.exe'), (Join-Path $serverOut 'CertificateManager\GCMS-Server-Certificate-Manager.exe'))
+$serverSigningTargets += @(Get-ChildItem -LiteralPath $serverOut -File -Filter 'GamingCafe*.dll' | ForEach-Object { $_.FullName })
+$serverSigningTargets += @(Get-ChildItem -LiteralPath (Join-Path $serverOut 'Scripts'), (Join-Path $serverOut 'Firewall'), (Join-Path $serverOut 'CertificateManager\Scripts') -Recurse -File -Filter '*.ps1' | ForEach-Object { $_.FullName })
+Sign-GcmsPhase -Paths $serverSigningTargets
+
 $documentationOut = Join-Path $releaseRoot "Documentation"
 New-Item -ItemType Directory -Path $documentationOut -Force | Out-Null
 foreach ($document in @(
@@ -172,6 +286,18 @@ foreach ($script in @("Install-ClientSuite.ps1", "Uninstall-ClientSuite.ps1", "A
 }
 Copy-Item (Join-Path $repoRoot "Scripts\Deployment\Templates\agent_config.template.json") (Join-Path $clientOut "Configuration\agent_config.template.json") -Force
 
+# The same content restrictions must apply before the files are embedded, not only
+# after the standalone release folders have been cleaned up.
+Get-ChildItem -LiteralPath $clientOut -Recurse -File -Filter 'appsettings.Development.json' |
+    ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force }
+Assert-ReleaseContent -Root $clientOut
+
+# The payload must contain the signed components and scripts, so sign before creating the ZIP.
+$clientSigningTargets = @((Join-Path $clientOut 'Agent\GamingCafe.ClientAgent.exe'), (Join-Path $clientOut 'LockScreen\GamingCafe.LockScreen.exe'))
+$clientSigningTargets += @(Get-ChildItem -LiteralPath (Join-Path $clientOut 'LockScreen') -File -Filter 'GamingCafe*.dll' | ForEach-Object { $_.FullName })
+$clientSigningTargets += @(Get-ChildItem -LiteralPath (Join-Path $clientOut 'Scripts') -File -Filter '*.ps1' | ForEach-Object { $_.FullName })
+Sign-GcmsPhase -Paths $clientSigningTargets
+
 $clientPayloadZip = Join-Path ([IO.Path]::GetTempPath()) ("gcms-client-payload-" + [Guid]::NewGuid().ToString("N") + ".zip")
 try {
     $payloadStaging = Join-Path ([IO.Path]::GetTempPath()) ("gcms-client-stage-" + [Guid]::NewGuid().ToString("N"))
@@ -184,16 +310,19 @@ try {
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         if (Test-Path -LiteralPath $clientPayloadZip) { Remove-Item -LiteralPath $clientPayloadZip -Force }
         [System.IO.Compression.ZipFile]::CreateFromDirectory($payloadStaging, $clientPayloadZip, [System.IO.Compression.CompressionLevel]::Optimal, $false)
+        Assert-ClientPayloadMatchesPublishedFiles -ZipPath $clientPayloadZip -ClientRoot $clientOut
     } finally {
         if (Test-Path -LiteralPath $payloadStaging) { Remove-Item -LiteralPath $payloadStaging -Recurse -Force -ErrorAction SilentlyContinue }
     }
 
-    & $dotnet publish (Join-Path $repoRoot "Client\Setup\GamingCafe.AgentSetup.csproj") -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:DebugType=None -p:DebugSymbols=false -p:AgentPayloadPath="$agentPublishDir\GamingCafe.ClientAgent.exe" -p:ClientPayloadZip="$clientPayloadZip" -p:ServerPublicCertificatePath="$ServerPublicCertificatePath" -m:1 -o (Join-Path $clientOut "Setup")
+    & $dotnet publish (Join-Path $repoRoot "Client\Setup\GamingCafe.AgentSetup.csproj") -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:DebugType=None -p:DebugSymbols=false -p:AgentPayloadPath="$agentPublishDir\GamingCafe.ClientAgent.exe" -p:ClientPayloadZip="$clientPayloadZip" -p:ServerPublicCertificatePath="$ServerPublicCertificatePath" -p:SiteConnectionConfigPath="$siteConnectionConfigPath" -m:1 -o (Join-Path $clientOut "Setup")
     if ($LASTEXITCODE -ne 0) { throw "AgentSetup publish failed." }
 } finally {
     if (Test-Path -LiteralPath $clientPayloadZip) { Remove-Item -LiteralPath $clientPayloadZip -Force -ErrorAction SilentlyContinue }
+    if ($siteStaging -and (Test-Path -LiteralPath $siteStaging)) { Remove-Item -LiteralPath $siteStaging -Recurse -Force }
 }
 Copy-Item -LiteralPath (Join-Path $clientOut "Setup\GamingCafeAgentSetup-x64.exe") -Destination (Join-Path $clientOut "Setup\GCMS-Client-Setup.exe") -Force
+Sign-GcmsPhase -Paths @((Join-Path $clientOut 'Setup\GamingCafeAgentSetup-x64.exe'), (Join-Path $clientOut 'Setup\GCMS-Client-Setup.exe'))
 
 # The Agent must receive only its production configuration. Do not distribute a
 # development environment file even when it contains no credentials.
@@ -203,6 +332,7 @@ Get-ChildItem -LiteralPath $clientOut -Recurse -File -Filter "appsettings.Develo
 $requiredArtifacts = @(
     (Join-Path $serverOut "GamingCafe.Api.exe"),
     (Join-Path $serverOut "GamingCafe.Migrations.exe"),
+    (Join-Path $serverOut "CertificateManager\GCMS-Server-Certificate-Manager.exe"),
     (Join-Path $clientOut "Agent\GamingCafe.ClientAgent.exe"),
     (Join-Path $clientOut "LockScreen\GamingCafe.LockScreen.exe"),
     (Join-Path $clientOut "Setup\GamingCafeAgentSetup-x64.exe"),
@@ -220,6 +350,7 @@ foreach ($entry in @("index.html", "operations.html")) {
 }
 
 $requiredFiles = @('Server\Scripts\DatabaseTargetGuard.ps1', 'Server\Scripts\Apply-Migrations.ps1',
+    'Server\CertificateManager\Scripts\Invoke-GcmsServerCertificateManager.ps1', 'Server\CertificateManager\Scripts\GcmsServerCertificateHelpers.ps1',
     'Server\Scripts\Backup-Database.ps1', 'Server\Scripts\Restore-Database.ps1',
     'Server\Scripts\Test-LanCertificate.ps1', 'Server\Firewall\Configure-Firewall.ps1',
     'Server\Database\Scripts\11_command_lifecycle.sql', 'Server\Database\Scripts\12_command_observation.sql',
@@ -257,7 +388,7 @@ Run `Scripts\\Install-Server.ps1` from an elevated PowerShell session, then appl
 @"
 # Gaming Cafe Client
 
-Copy this directory to the gaming PC. Trust the public server certificate first, then use `Scripts\\Install-ClientSuite.ps1 -ServerHost <server DNS name or LAN IP>`. The configuration template is in `Configuration\\agent_config.template.json`.
+Run `Setup\\GCMS-Client-Setup.exe` as an authorized administrator on the gaming PC. Independently verify the server certificate SHA-256 fingerprint before authorizing trust in the wizard. The Setup executable contains the Client payload; the separate directories and scripts are provided for diagnostics and recovery. Physical acceptance remains pending.
 "@ | Set-Content -LiteralPath (Join-Path $clientOut "README.md") -Encoding utf8
 
 @"
@@ -321,8 +452,11 @@ $source | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $release
 $nodeVersion = & { $ErrorActionPreference = "Continue"; (& node.exe --version 2>$null) -join '' }
 $npmVersion = & { $ErrorActionPreference = "Continue"; (& npm.cmd --version 2>$null) -join '' }
 $releaseManifest = New-ReleaseManifest -Root $releaseRoot -Source $source -SignatureResults $signatureResults `
-    -MigrationOrder $migrationOrder -ReleaseLabel $ReleaseLabel `
+    -MigrationOrder $migrationOrder -ReleaseLabel $ReleaseLabel -SigningMode $SigningMode `
     -Tools ([ordered]@{ dotnetSdk = [string]$sdkVersion; efCli = (($efVersion -match '^10\.') -join ', '); node = $nodeVersion; npm = $npmVersion })
+if ($SigningCertificateThumbprint -and $releaseManifest.componentsNotValidlySigned.Count -gt 0) {
+    throw 'Required GCMS component signatures did not all verify; the signed release is incomplete.'
+}
 $releaseManifestJson = $releaseManifest | ConvertTo-Json -Depth 8
 [void]($releaseManifestJson | ConvertFrom-Json)   # the manifest must parse before it is shipped
 [IO.File]::WriteAllText((Join-Path $releaseRoot "RELEASE-MANIFEST.json"), $releaseManifestJson, [Text.UTF8Encoding]::new($false))

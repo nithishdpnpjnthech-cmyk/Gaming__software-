@@ -27,14 +27,14 @@ try {
         New-Item -ItemType Directory -Path (Split-Path -Parent $path) -Force | Out-Null
         [IO.File]::WriteAllText($path, $Text, [Text.UTF8Encoding]::new($false))
     }
-    function Get-ManifestJson([object[]]$Signatures) {
+    function Get-ManifestJson([object[]]$Signatures, [string]$SigningMode = 'None') {
         $source = [ordered]@{ baseCommit = ('ab' * 20); hasUncommittedChanges = $true; workingTreeSha256 = ('CD' * 32); fingerprintScope = 'test scope' }
         $manifest = New-ReleaseManifest -Root $root -Source $source -SignatureResults $Signatures -MigrationOrder @('m1', 'm2') -ReleaseLabel '9.9.9-test' `
-            -Tools ([ordered]@{ dotnetSdk = '10.0.0' })
+            -Tools ([ordered]@{ dotnetSdk = '10.0.0' }) -SigningMode $SigningMode
         return ($manifest | ConvertTo-Json -Depth 8)
     }
 
-    $componentPaths = @('Server/GamingCafe.Api.exe', 'Server/GamingCafe.Api.dll', 'Server/GamingCafe.Migrations.exe',
+    $componentPaths = @('Server/GamingCafe.Api.exe', 'Server/GamingCafe.Api.dll', 'Server/GamingCafe.Migrations.exe', 'Server/CertificateManager/GCMS-Server-Certificate-Manager.exe',
         'Client/Agent/GamingCafe.ClientAgent.exe', 'Client/LockScreen/GamingCafe.LockScreen.exe', 'Client/LockScreen/GamingCafe.LockScreen.dll',
         'Client/Setup/GamingCafeAgentSetup-x64.exe', 'Client/Setup/GCMS-Client-Setup.exe')
     foreach ($component in $componentPaths) { New-StandIn $component "stand-in for $component" }
@@ -52,6 +52,7 @@ try {
     New-StandIn 'Client/Scripts/Install-ClientSuite.ps1' 'Write-Host 1'
     New-StandIn 'Client/Scripts/Apply-LockScreenHardening.ps1' 'Write-Host 2'
     New-StandIn 'Server/Scripts/Install-Server.ps1' 'Write-Host 3'
+    New-StandIn 'Server/CertificateManager/Scripts/Invoke-GcmsServerCertificateManager.ps1' 'Write-Host 4'
 
     # --- 1. What the manifest says --------------------------------------------------------------------------------------
     $signatures = @(Test-ReleaseAuthenticodeSignature -Root $root)
@@ -82,7 +83,7 @@ try {
     Assert-True ($manifest.adminDashboard.fileCount -eq 4 -and $manifest.adminDashboard.indexHtmlSha256 -ceq (Get-FileHash -LiteralPath (Join-Path $root 'Server\wwwroot\index.html') -Algorithm SHA256).Hash) 'the Admin dashboard build is recorded (file count and index.html digest)'
     Assert-True ($manifest.database.scriptCount -eq 2) 'the database digest covers the .sql scripts, including maintenance scripts, and not the README'
     Assert-True ((@($manifest.database.migrationOrder) -join ',') -ceq 'm1,m2') 'the migration order is carried through in order'
-    Assert-True (@($manifest.deploymentScripts).Count -eq 3 -and (@($manifest.deploymentScripts | ForEach-Object { $_.path }) -join ',') -ceq 'Client/Scripts/Apply-LockScreenHardening.ps1,Client/Scripts/Install-ClientSuite.ps1,Server/Scripts/Install-Server.ps1') `
+    Assert-True (@($manifest.deploymentScripts).Count -eq 4 -and (@($manifest.deploymentScripts | ForEach-Object { $_.path }) -join ',') -ceq 'Client/Scripts/Apply-LockScreenHardening.ps1,Client/Scripts/Install-ClientSuite.ps1,Server/Scripts/Install-Server.ps1,Server/CertificateManager/Scripts/Invoke-GcmsServerCertificateManager.ps1') `
         'every client and server deployment script is listed with its digest'
 
     $expected = New-Object 'System.Collections.Generic.List[string]'
@@ -145,6 +146,16 @@ try {
     $setup = @($signed.components | Where-Object { $_.path -eq 'Client/Setup/GCMS-Client-Setup.exe' })[0]
     Assert-True ($setup.authenticode.status -eq 'Valid' -and $setup.authenticode.signer -eq 'CN=Test Signer') 'a component takes its Authenticode status and signer from the release-wide inspection'
     Assert-True ((@($signed.componentsNotValidlySigned) -join ',') -ceq 'Server/GamingCafe.Api.dll,Client/LockScreen/GamingCafe.LockScreen.dll') 'components the release-wide scan does not cover (the .dll files) are listed when they are not validly signed'
+    $incompleteInternal = (Get-ManifestJson $allValid 'Internal') | ConvertFrom-Json
+    Assert-True ($incompleteInternal.classification -ceq 'unsigned internal testing candidate') 'missing DLL signatures cannot be classified as internally signed'
+    $allOwnedValid = $allValid + @(
+        [pscustomobject]@{ RelativePath = 'Server/GamingCafe.Api.dll'; Status = 'Valid'; Signer = 'CN=Test Signer' },
+        [pscustomobject]@{ RelativePath = 'Client/LockScreen/GamingCafe.LockScreen.dll'; Status = 'Valid'; Signer = 'CN=Test Signer' }
+    )
+    $internal = (Get-ManifestJson $allOwnedValid 'Internal') | ConvertFrom-Json
+    Assert-True ($internal.classification -ceq 'internally signed testing candidate') 'internal signing is never called publicly trusted'
+    $commercial = (Get-ManifestJson $allOwnedValid 'Commercial') | ConvertFrom-Json
+    Assert-True ($commercial.classification -ceq 'signed release candidate; public trust not independently verified') 'commercial mode alone does not prove public trust'
 }
 finally { Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue }
 

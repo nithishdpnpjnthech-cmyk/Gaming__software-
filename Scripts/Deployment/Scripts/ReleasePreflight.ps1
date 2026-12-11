@@ -1,3 +1,44 @@
+function Assert-ClientPayloadMatchesPublishedFiles {
+    param([Parameter(Mandatory = $true)][string]$ZipPath, [Parameter(Mandatory = $true)][string]$ClientRoot)
+
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $expected = @{}
+    foreach ($directory in @('Agent', 'LockScreen', 'Scripts', 'Configuration')) {
+        $base = Join-Path $ClientRoot $directory
+        if (-not (Test-Path -LiteralPath $base -PathType Container)) { throw "Missing published Client directory: $directory" }
+        foreach ($file in Get-ChildItem -LiteralPath $base -Recurse -File -Force) {
+            if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Client payload contains a reparse point: $($file.FullName)" }
+            $name = $file.FullName.Substring($ClientRoot.TrimEnd('\', '/').Length + 1).Replace('\', '/')
+            $expected[$name] = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash
+        }
+    }
+    foreach ($required in @('Agent/GamingCafe.ClientAgent.exe', 'LockScreen/GamingCafe.LockScreen.exe',
+        'LockScreen/GamingCafe.LockScreen.dll', 'Scripts/Install-ClientSuite.ps1',
+        'Scripts/Apply-LockScreenHardening.ps1', 'Configuration/agent_config.template.json')) {
+        if (-not $expected.ContainsKey($required)) { throw "Missing required Client payload component: $required" }
+    }
+    $seen = @{}
+    $archive = [IO.Compression.ZipFile]::OpenRead($ZipPath)
+    try {
+        foreach ($entry in $archive.Entries) {
+            $name = $entry.FullName.Replace('\', '/')
+            if ($name.EndsWith('/')) { continue }
+            if ($name.StartsWith('/') -or $name -match '(^|/)(\.\.?|)(/|$)' -or
+                $seen.ContainsKey($name) -or -not $expected.ContainsKey($name)) {
+                throw "Unexpected or duplicate Client payload entry: $name"
+            }
+            $stream = $entry.Open()
+            $sha = [Security.Cryptography.SHA256]::Create()
+            try { $hash = [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '') }
+            finally { $sha.Dispose(); $stream.Dispose() }
+            if ($hash -cne $expected[$name]) { throw "Client payload hash mismatch: $name" }
+            $seen[$name] = $true
+        }
+    } finally { $archive.Dispose() }
+    if ($seen.Count -ne $expected.Count) { throw 'Client payload is missing one or more published files.' }
+    Write-Host "[OK] Client payload matches $($seen.Count) published files."
+}
+
 function Get-ReleaseSource {
     param([string]$Repository, [string]$OutputDirectory)
 
@@ -281,6 +322,10 @@ function Test-ReleaseAuthenticodeSignature {
             RelativePath = $file.FullName.Substring($Root.Length + 1)
             Status = [string]$sig.Status
             Signer = if ($sig.SignerCertificate) { $sig.SignerCertificate.Subject } else { $null }
+            Thumbprint = if ($sig.SignerCertificate) { $sig.SignerCertificate.Thumbprint } else { $null }
+            ValidFromUtc = if ($sig.SignerCertificate) { $sig.SignerCertificate.NotBefore.ToUniversalTime().ToString('o') } else { $null }
+            ValidUntilUtc = if ($sig.SignerCertificate) { $sig.SignerCertificate.NotAfter.ToUniversalTime().ToString('o') } else { $null }
+            Timestamp = if ($sig.TimeStamperCertificate) { $sig.TimeStamperCertificate.Subject } else { $null }
         }
     }
     $invalid = @($results | Where-Object { $_.Status -ne 'Valid' })
@@ -306,7 +351,8 @@ function New-ReleaseManifest {
         [Parameter(Mandatory = $true)][AllowEmptyCollection()][object[]]$SignatureResults,
         [string[]]$MigrationOrder = @(),
         [string]$ReleaseLabel,
-        [System.Collections.IDictionary]$Tools = @{}
+        [System.Collections.IDictionary]$Tools = @{},
+        [ValidateSet('None', 'Internal', 'Commercial')][string]$SigningMode = 'None'
     )
 
     # Test-ReleaseAuthenticodeSignature reports paths relative to the root with the platform separator.
@@ -318,12 +364,22 @@ function New-ReleaseManifest {
 
     function Get-SignatureSummary([string]$RelativePath, [string]$FullPath) {
         $entry = $signatures[$RelativePath.ToLowerInvariant()]
-        if ($null -ne $entry) { return [ordered]@{ status = [string]$entry.Status; signer = $entry.Signer } }
+        if ($null -ne $entry) {
+            return [ordered]@{ status = [string]$entry.Status; signer = $entry.Signer;
+                thumbprint = $(if ($entry.PSObject.Properties['Thumbprint']) { $entry.Thumbprint } else { $null });
+                validFromUtc = $(if ($entry.PSObject.Properties['ValidFromUtc']) { $entry.ValidFromUtc } else { $null });
+                validUntilUtc = $(if ($entry.PSObject.Properties['ValidUntilUtc']) { $entry.ValidUntilUtc } else { $null });
+                timestampAuthority = $(if ($entry.PSObject.Properties['Timestamp']) { $entry.Timestamp } else { $null }) }
+        }
         # The release-wide inspection covers .exe and .ps1 files; any other listed component (the .dll files) is inspected here.
         $direct = Get-AuthenticodeSignature -LiteralPath $FullPath
         return [ordered]@{
             status = [string]$direct.Status
             signer = $(if ($direct.SignerCertificate) { $direct.SignerCertificate.Subject } else { $null })
+            thumbprint = $(if ($direct.SignerCertificate) { $direct.SignerCertificate.Thumbprint } else { $null })
+            validFromUtc = $(if ($direct.SignerCertificate) { $direct.SignerCertificate.NotBefore.ToUniversalTime().ToString('o') } else { $null })
+            validUntilUtc = $(if ($direct.SignerCertificate) { $direct.SignerCertificate.NotAfter.ToUniversalTime().ToString('o') } else { $null })
+            timestampAuthority = $(if ($direct.TimeStamperCertificate) { $direct.TimeStamperCertificate.Subject } else { $null })
         }
     }
 
@@ -372,6 +428,7 @@ function New-ReleaseManifest {
         (Get-FileRecord 'Server/GamingCafe.Api.exe' 'Backend API host' 'Backend binaries, self-contained win-x64 (entry point)'),
         (Get-FileRecord 'Server/GamingCafe.Api.dll' 'Backend API assembly' 'Backend application code and embedded migrations'),
         (Get-FileRecord 'Server/GamingCafe.Migrations.exe' 'Migration bundle' 'Explicit operator-run schema migration'),
+        (Get-FileRecord 'Server/CertificateManager/GCMS-Server-Certificate-Manager.exe' 'Server certificate manager' 'Administrator-authorized LAN certificate configuration'),
         (Get-FileRecord 'Client/Agent/GamingCafe.ClientAgent.exe' 'Client Agent' 'Windows service: client protocol, kiosk enforcement, IPC server, companion supervision'),
         (Get-FileRecord 'Client/LockScreen/GamingCafe.LockScreen.exe' 'Lock Screen companion' 'Kiosk overlay, game launcher and Recovery Center'),
         (Get-FileRecord 'Client/LockScreen/GamingCafe.LockScreen.dll' 'Lock Screen assembly' 'Lock Screen, kiosk components and Recovery Center code'),
@@ -381,6 +438,7 @@ function New-ReleaseManifest {
     $scripts = @()
     $scripts += Get-ScriptRecords 'Client/Scripts' 'Client installation, hardening or recovery script'
     $scripts += Get-ScriptRecords 'Server/Scripts' 'Server installation or operations script'
+    $scripts += Get-ScriptRecords 'Server/CertificateManager/Scripts' 'Server certificate management script'
 
     $wwwroot = Get-TreeDigest 'Server/wwwroot' ''
     $indexPath = Join-Path $Root 'Server\wwwroot\index.html'
@@ -390,7 +448,8 @@ function New-ReleaseManifest {
     return [ordered]@{
         schema                     = 1
         releaseLabel               = $ReleaseLabel
-        classification             = $(if ($unsigned.Count -gt 0) { 'unsigned internal testing candidate' } else { 'signed release candidate' })
+        classification             = $(if ($unsigned.Count -gt 0 -or ($SigningMode -ne 'None' -and $notValid.Count -gt 0)) { 'unsigned internal testing candidate' } elseif ($SigningMode -eq 'Internal') { 'internally signed testing candidate' } elseif ($SigningMode -eq 'Commercial') { 'signed release candidate; public trust not independently verified' } else { 'signed release candidate' })
+        signingMode                = $SigningMode
         physicalAcceptance         = 'PENDING: see Documentation/TWO_PC_ACCEPTANCE_CHECKLIST.md'
         generatedUtc               = [DateTime]::UtcNow.ToString('o')
         source                     = [ordered]@{

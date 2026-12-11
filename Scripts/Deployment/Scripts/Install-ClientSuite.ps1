@@ -13,7 +13,10 @@ param(
     [string]$ServerHost,
     [int]$ServerPort = 5022,
     [switch]$UseHttps = $true,
-    [switch]$ForceOverwriteConfig
+    [switch]$ForceOverwriteConfig,
+    # An upgrade stops the Agent and the Lock Screen. By default it refuses to do that while a paid session is active or paused
+    # on this PC; pass this only when the administrator accepts that the customer is cut off.
+    [switch]$AllowSessionInterruption
 )
 
 function Restore-ClientCopySnapshot {
@@ -292,6 +295,30 @@ $existingEnforcement = Join-Path $dataDir 'maintenance\enforcement.json'
 $existingRecoveryTest = Join-Path $dataDir 'maintenance\recovery-test.json'
 $preserveEnforcement = [bool]$svc -or $identityCheck -ne 3 -or
     (Test-Path -LiteralPath $existingEnforcement) -or (Test-Path -LiteralPath $existingRecoveryTest)
+
+# 1b. Do not cut off a paying customer. This runs before anything is changed or stopped. The new Agent reads the record the
+# Agent keeps of its session (read-only). Exit 0 = idle, 3 = active or paused, 4 = missing or unreadable.
+# Check existing installations even when the service is stopped: a paid session may still be active on the server.
+if ($preserveEnforcement) {
+    $sessionGuard = & {
+        $PSNativeCommandUseErrorActionPreference = $false
+        & $agentSourceExe --check-session-guard | Out-Host
+        $LASTEXITCODE
+    }
+    if ($sessionGuard -eq 3) {
+        if (-not $AllowSessionInterruption) {
+            throw 'A paid gaming session is active or paused on this PC. The installer did not stop the service or the Lock Screen and changed nothing. End the session (or let it expire), then run the installer again. An administrator who accepts that the customer is cut off can pass -AllowSessionInterruption.'
+        }
+        Write-Warning 'A paid gaming session is active or paused on this PC; continuing because -AllowSessionInterruption was passed.'
+    } elseif ($sessionGuard -eq 4) {
+        if (-not $AllowSessionInterruption) {
+            throw 'The Agent session record is missing or unreadable, so a paid session cannot be ruled out. Existing installation was left in place. Check the session in Admin before retrying; an administrator authorizing interruption for repair can pass -AllowSessionInterruption.'
+        }
+        Write-Warning 'The Agent session record is missing or unreadable; continuing because -AllowSessionInterruption was passed.'
+    } elseif ($sessionGuard -ne 0) {
+        throw "Session guard failed with exit code $sessionGuard. Existing installation was left in place."
+    }
+}
 
 # 2. Create target directories and copy binaries
 New-Item -ItemType Directory -Path $agentInstallDir -Force | Out-Null

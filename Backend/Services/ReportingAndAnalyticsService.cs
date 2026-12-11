@@ -88,6 +88,8 @@ public sealed class ReportingAndAnalyticsService(GamingCafeDbContext db)
             .Include(p => p.Session)
             .Where(p => p.PaidAt >= start && p.PaidAt <= end
                 && (p.PaymentStatus == "PAID" || p.PaymentStatus == "REFUNDED")
+                // A legacy discount row (negative PAID adjustment) lowers what an invoice owes; it is not money taken.
+                && !(p.PaymentType == "ADJUSTMENT" && p.Amount < 0 && p.PaymentStatus == "PAID")
                 && (!branchId.HasValue || (p.Session != null && p.Session.BranchId == branchId.Value)))
             .ToListAsync(ct);
 

@@ -28,6 +28,9 @@
     <EmbeddedResource Include="$(ServerPublicCertificatePath)"
                       LogicalName="GamingCafe.ServerPublicTrust.cer"
                       Condition="'$(ServerPublicCertificatePath)' != '' and Exists('$(ServerPublicCertificatePath)')" />
+    <EmbeddedResource Include="$(SiteConnectionConfigPath)"
+                      LogicalName="GamingCafe.SiteConnection.json"
+                      Condition="'$(SiteConnectionConfigPath)' != '' and Exists('$(SiteConnectionConfigPath)')" />
   </ItemGroup>
 
   <Target Name="RequireWindowsX64ForPublish" BeforeTargets="ComputeFilesToPublish">

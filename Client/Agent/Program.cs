@@ -33,6 +33,8 @@ if (args is ["--check-recovery-verified"])
     return MaintenanceAccess.CheckRecoveryVerified();
 if (args is ["--protection-state"])
     return MaintenanceAccess.ReportProtectionState();
+if (args is ["--check-session-guard"])
+    return InstallSessionGuard.CheckForInstaller();
 
 var logDir = Path.Combine(
     Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "GamingCafe", "logs");
@@ -75,7 +77,9 @@ try
     builder.Services.AddSingleton<MaintenanceAccess>();
     builder.Services.AddSingleton<IHardwareMonitor, HardwareMonitor>();
     builder.Services.AddSingleton<GamingCafe.ClientAgent.Commands.IGameCatalogStore, GamingCafe.ClientAgent.Commands.GameCatalogStore>();
-    builder.Services.AddSingleton<GamingCafe.ClientAgent.Updates.SignedUpdateVerifier>();
+    builder.Services.AddSingleton(sp => new GamingCafe.ClientAgent.Updates.SignedUpdateVerifier(
+        new GamingCafe.ClientAgent.Updates.WindowsAuthenticodeVerifier(
+            () => sp.GetRequiredService<IAgentConfigurationStore>().Config.TrustedUpdateSignerSha256)));
     builder.Services.AddSingleton<GamingCafe.ClientAgent.Updates.ClientUpdateCoordinator>();
     builder.Services.AddSingleton<GamingCafe.ClientAgent.Commands.ICommandExecutionExtensions, GamingCafe.ClientAgent.Commands.CommandExecutionExtensions>();
     builder.Services.AddSingleton<ICommandExecutor, CommandExecutor>();

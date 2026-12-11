@@ -5,6 +5,7 @@ import { AuditLog } from '../types';
 import { RefreshCw, User } from 'lucide-react';
 import { ListPager, ListToolbar, useList } from '../components/ListControls';
 import { useLatestRequest } from '../hooks/useLatestRequest';
+import { endOfDayUtc, startOfDayUtc } from '../services/date-range';
 
 const targetTypes = ['', 'Customer', 'User', 'SessionRate', 'SessionPackage', 'SystemSetting', 'SessionInvoice', 'Device', 'GamingSession'];
 
@@ -44,8 +45,8 @@ export const AuditLogsPage: React.FC = () => {
         targetType: targetType || undefined,
         action: actionFilter.trim() || undefined,
         search: searchQuery.trim() || undefined,
-        fromUtc: fromDate ? `${fromDate}T00:00:00Z` : undefined,
-        toUtc: toDate ? `${toDate}T23:59:59Z` : undefined,
+        fromUtc: fromDate ? startOfDayUtc(fromDate) : undefined,
+        toUtc: toDate ? endOfDayUtc(toDate) : undefined,
       });
       if (isCurrent()) setLogs(res);
     } catch (err) {

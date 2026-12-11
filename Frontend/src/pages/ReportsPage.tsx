@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { apiClient } from '../services/api';
 import { readApiError } from '../services/api-error';
 import { useLatestRequest } from '../hooks/useLatestRequest';
+import { endOfDayUtc, startOfDayUtc } from '../services/date-range';
 
 interface BranchOption {
   id: string;
@@ -205,8 +206,8 @@ export const ReportsPage: React.FC = () => {
   const applyCustomDates = (e: React.FormEvent) => {
     e.preventDefault();
     setAppliedDates({
-      fromUtc: fromDate ? `${fromDate}T00:00:00Z` : undefined,
-      toUtc: toDate ? `${toDate}T23:59:59Z` : undefined,
+      fromUtc: fromDate ? startOfDayUtc(fromDate) : undefined,
+      toUtc: toDate ? endOfDayUtc(toDate) : undefined,
     });
   };
 

@@ -157,7 +157,7 @@ describe('Tasks 8-12 Settings Pricing, Policies, Audit, Notifications, Reports',
           offset: 0,
           limit: 50,
           fromUtc: '2026-12-01T00:00:00Z',
-          toUtc: '2026-12-09T23:59:59Z',
+          toUtc: '2026-12-09T23:59:59.999Z',
         }),
       }))
     );

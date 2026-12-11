@@ -5,5 +5,6 @@
   "HeartbeatIntervalSeconds": 5,
   "MaintenanceTimeoutMinutes": 30,
   "TokenRefreshMarginSeconds": 180,
+  "TrustedUpdateSignerSha256": [],
   "BackendDeviceId": null
 }

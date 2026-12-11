@@ -11,7 +11,17 @@ internal sealed class SessionOrderingStore(string directory)
     internal sealed record Snapshot(int FormatVersion, Guid LocalDeviceId, Guid BackendDeviceId,
         long DeviceRevision, Guid? SessionId, long SessionRevision, string State);
 
-    public Snapshot? Load(Guid localId, Guid backendId)
+    public Snapshot? Load(Guid localId, Guid backendId) =>
+        Read(value => value.LocalDeviceId == localId && value.BackendDeviceId == backendId);
+
+    /// <summary>
+    /// For the installer's "is a paid session in progress?" guard only. Same decryption and shape checks as <see cref="Load"/>,
+    /// but not bound to a device: an installer has no device identity loaded and must be conservative, so a record that belongs
+    /// to another device is still reported rather than ignored.
+    /// </summary>
+    public Snapshot? PeekForInstaller() => Read(_ => true);
+
+    private Snapshot? Read(Func<Snapshot, bool> boundToThisDevice)
     {
         if (!File.Exists(_path)) return null;
         byte[]? clear = null;
@@ -20,7 +30,7 @@ internal sealed class SessionOrderingStore(string directory)
             clear = ProtectedData.Unprotect(File.ReadAllBytes(_path), null, DataProtectionScope.LocalMachine);
             var value = JsonSerializer.Deserialize<Snapshot>(clear);
             if (value is not { FormatVersion: 1, DeviceRevision: >= 0, SessionRevision: >= 0 } ||
-                value.LocalDeviceId != localId || value.BackendDeviceId != backendId ||
+                !boundToThisDevice(value) ||
                 value.State is not ("IDLE" or "ACTIVE" or "PAUSED") ||
                 ((value.State == "IDLE") != (value.SessionId is null)) ||
                 value.SessionId == Guid.Empty)

@@ -482,6 +482,56 @@ public class BusinessModulesTests
         }
     }
 
+    // R03.06: an installer or technician lease is bounded. Once it has expired, the station must be usable again without
+    // waiting for the expiry sweep: booking and the destination of a transfer used to read the raw IsMaintenance flag.
+    [Theory]
+    [InlineData(-5, true)]    // expired five minutes ago: not in maintenance
+    [InlineData(30, false)]   // still running: in maintenance
+    [InlineData(null, false)] // no end time recorded (administrator maintenance): in maintenance until cleared
+    public async Task Maintenance_IsJudgedByItsExpiry_ForBookingsAndTransferDestinations(int? minutesUntilEnd, bool usable)
+    {
+        await using var db = CreateDb();
+        var staff = Guid.NewGuid();
+        var customer = new Customer { Id = Guid.NewGuid(), CustomerCode = "C-M", Name = "Player", IsActive = true };
+        var fromDevice = new Device { Id = Guid.NewGuid(), DeviceCode = "PC-FROM", DisplayName = "From", RegistrationStatus = "APPROVED" };
+        var maintained = new Device
+        {
+            Id = Guid.NewGuid(), DeviceCode = "PC-MAINT", DisplayName = "Maintained", RegistrationStatus = "APPROVED",
+            IsMaintenance = true, MaintenanceReason = "Installer lease",
+            MaintenanceUntilUtc = minutesUntilEnd is int m ? DateTime.UtcNow.AddMinutes(m) : null,
+        };
+        var session = new GamingSession
+        {
+            Id = Guid.NewGuid(), DeviceId = fromDevice.Id, CustomerName = "Gamer", SessionStatus = "ACTIVE",
+            AllocatedDurationMinutes = 60, EndTimeUtc = DateTime.UtcNow.AddMinutes(40),
+        };
+        db.Customers.Add(customer);
+        db.Devices.AddRange(fromDevice, maintained);
+        db.Stations.Add(new Station { Id = Guid.NewGuid(), BranchId = maintained.BranchId, Code = "PC-MAINT", DisplayName = "Maintained", IsActive = true, DeviceId = maintained.Id });
+        db.GamingSessions.Add(session);
+        await db.SaveChangesAsync();
+
+        var bookings = new BookingService(db, new StubSessionService());
+        var tracker = new DeviceConnectionTracker();
+        tracker.Add("conn-maint", maintained.Id);
+        var arena = new ArenaActionsService(db, new NoopHubContext(), tracker);
+
+        var book = () => bookings.CreateBookingAsync(customer.Id, maintained.Id, DateTime.UtcNow.AddHours(3), 60, null, staff);
+        var transfer = () => arena.TransferSessionAsync(session.Id, maintained.Id, "Move", staff);
+
+        if (usable)
+        {
+            (await book()).DeviceId.Should().Be(maintained.Id);
+            (await transfer()).ToDeviceId.Should().Be(maintained.Id);
+        }
+        else
+        {
+            (await FluentActions.Invoking(book).Should().ThrowAsync<InvalidOperationException>()).WithMessage("*maintenance*");
+            (await FluentActions.Invoking(transfer).Should().ThrowAsync<InvalidOperationException>()).WithMessage("*maintenance*");
+            (await db.GamingSessions.FindAsync(session.Id))!.DeviceId.Should().Be(fromDevice.Id, "a refused transfer leaves the session where it was");
+        }
+    }
+
     private sealed class StubSessionService : IGamingSessionService
     {
         public Task<GamingSessionDto> StartSessionAsync(StartSessionRequestDto request, Guid adminUserId, CancellationToken ct = default) =>

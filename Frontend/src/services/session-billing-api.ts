@@ -112,12 +112,18 @@ export function validateServerQuote(
   return { valid: true, expired: false, reason: null, secondsRemaining: null };
 }
 
+// A legacy discount is a negative PAID adjustment row from before discounts had their own field. It lowers what is
+// owed; it is not money collected. (Same rule as the Backend's InvoiceBalance.)
+function isLegacyDiscount(p: { paymentType?: string; paymentStatus?: string; amount?: number }): boolean {
+  return p.paymentType === 'ADJUSTMENT' && p.paymentStatus === 'PAID' && Number(p.amount ?? 0) < 0;
+}
+
 export function resolveInvoicePaidAmount(invoice: InvoiceDetail): number {
   if (typeof invoice.paidAmount === 'number' && Number.isFinite(invoice.paidAmount)) {
     return invoice.paidAmount;
   }
   return (invoice.payments ?? [])
-    .filter(p => p.paymentStatus === 'PAID' || p.paymentStatus === 'REFUNDED')
+    .filter(p => (p.paymentStatus === 'PAID' || p.paymentStatus === 'REFUNDED') && !isLegacyDiscount(p))
     .reduce((sum, p) => sum + Number(p.amount ?? 0), 0);
 }
 
@@ -125,7 +131,12 @@ export function resolveInvoiceRemainingBalance(invoice: InvoiceDetail): number {
   if (typeof invoice.remainingBalance === 'number' && Number.isFinite(invoice.remainingBalance)) {
     return invoice.remainingBalance;
   }
-  return Math.max(0, Number(invoice.totalAmount) - resolveInvoicePaidAmount(invoice));
+  // Same rule as the Backend: a voided or refunded invoice is closed and owes nothing.
+  if (invoice.invoiceStatus === 'CANCELLED' || invoice.invoiceStatus === 'REFUNDED') return 0;
+  const legacyDiscounts = -(invoice.payments ?? [])
+    .filter(isLegacyDiscount)
+    .reduce((sum, p) => sum + Number(p.amount ?? 0), 0);
+  return Math.max(0, Number(invoice.totalAmount) - legacyDiscounts - resolveInvoicePaidAmount(invoice));
 }
 
 export function toInvoiceReceipt(invoice: InvoiceDetail): Receipt {
@@ -157,7 +168,9 @@ export function toInvoiceReceipt(invoice: InvoiceDetail): Receipt {
     subtotal: Number(invoice.subtotal),
     discount: Number(invoice.discountAmount),
     tax: Number(invoice.taxAmount),
-    taxPolicy: invoice.taxPercentageSnapshot != null ? `Tax inclusive (${invoice.taxPercentageSnapshot}%)` : undefined,
+    taxPolicy: invoice.taxPercentageSnapshot != null
+      ? `Tax ${invoice.taxMethod === 'EXCLUSIVE' ? 'added' : 'inclusive'} (${invoice.taxPercentageSnapshot}%)`
+      : undefined,
     total: Number(invoice.totalAmount),
     paidAmount,
     remainingBalance: remaining,

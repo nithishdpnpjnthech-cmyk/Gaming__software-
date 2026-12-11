@@ -32,7 +32,9 @@ public sealed record ReceiptDto(
     decimal PaidAmount,
     decimal BalanceDue,
     List<ReceiptLineDto> Lines,
-    List<ReceiptPaymentDto> Payments);
+    List<ReceiptPaymentDto> Payments,
+    // How the tax relates to the total: INCLUSIVE (already in the total) or EXCLUSIVE (added on top of it).
+    string TaxMethod = TaxMethods.Inclusive);
 
 public sealed class ReceiptService(GamingCafeDbContext db)
 {
@@ -74,13 +76,9 @@ public sealed class ReceiptService(GamingCafeDbContext db)
             .Select(p => new ReceiptPaymentDto(p.PaidAt, p.PaymentMethod, p.PaymentStatus, p.Amount))
             .ToList();
 
-        var confirmed = invoice.Payments
-            .Where(p => p.PaymentStatus is "PAID" or "REFUNDED")
-            .Sum(p => p.Amount);
-        // A cancelled or refunded invoice is closed; the original total is
-        // retained for the audit trail but is no longer an amount to collect.
-        var balance = invoice.InvoiceStatus is "CANCELLED" or "REFUNDED"
-            ? 0m : Math.Max(0m, decimal.Round(invoice.TotalAmount - confirmed, 2));
+        // Same figures as the invoice screens (a closed invoice owes nothing).
+        var confirmed = InvoiceBalance.Paid(invoice);
+        var balance = InvoiceBalance.Remaining(invoice);
 
         return new ReceiptDto(
             invoice.InvoiceNumber,
@@ -100,10 +98,11 @@ public sealed class ReceiptService(GamingCafeDbContext db)
             invoice.TaxAmount,
             invoice.TaxPercentageSnapshot,
             invoice.TotalAmount,
-            decimal.Round(confirmed, 2),
+            confirmed,
             balance,
             lines,
-            payments);
+            payments,
+            invoice.TaxMethodSnapshot ?? TaxMethods.Inclusive);
     }
 
     public async Task<ReceiptDto?> BuildPosOrderReceiptAsync(Guid orderId, CancellationToken ct = default)
@@ -171,7 +170,7 @@ public sealed class ReceiptService(GamingCafeDbContext db)
         lines.Add($"Subtotal: {money(receipt.Subtotal)}");
         lines.Add($"Discount: -{money(receipt.DiscountAmount)}");
         lines.Add(receipt.TaxPercentage.HasValue
-            ? $"Tax ({receipt.TaxPercentage.Value.ToString("F2", CultureInfo.InvariantCulture)}% incl.): {money(receipt.TaxAmount)}"
+            ? $"Tax ({receipt.TaxPercentage.Value.ToString("F2", CultureInfo.InvariantCulture)}% {(receipt.TaxMethod == TaxMethods.Exclusive ? "added" : "incl.")}): {money(receipt.TaxAmount)}"
             : $"Tax: {money(receipt.TaxAmount)}");
         lines.Add($"TOTAL: {money(receipt.TotalAmount)}");
         lines.Add($"Paid: {money(receipt.PaidAmount)}   Balance Due: {money(receipt.BalanceDue)}");

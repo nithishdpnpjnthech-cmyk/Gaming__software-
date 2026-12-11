@@ -19,6 +19,9 @@ public sealed class LanCertificateService(
     IHostEnvironment environment,
     ILogger<LanCertificateService> logger)
 {
+    // Provisioning changes machine trust and a process-wide TLS binding. Serialize requests
+    // within this process so two administrators cannot race through the initial-state check.
+    private static readonly SemaphoreSlim ProvisionGate = new(1, 1);
     public sealed record CertificateProvisionResult(
         ServerTlsStatusDto Status,
         string? PublicCertificatePath,
@@ -115,6 +118,42 @@ public sealed class LanCertificateService(
     }
 
     public async Task<CertificateProvisionResult> ProvisionOrRotateAsync(LanTlsProvisionRequestDto request, CancellationToken ct = default)
+    {
+        await ProvisionGate.WaitAsync(ct);
+        try
+        {
+            AssertNoExistingBinding();
+            Directory.CreateDirectory(GetCertsDirectory());
+            // The local manager takes the same lock; one process at a time may initialize
+            // the certificate store and binding, including across process boundaries.
+            FileStream processLock;
+            try { processLock = new FileStream(Path.Combine(GetCertsDirectory(), ".gcms-tls-provision.lock"),
+                FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+            catch (IOException ex) { throw new InvalidOperationException("Another server certificate operation is in progress. No changes were made.", ex); }
+            using (processLock)
+            {
+            AssertNoExistingBinding();
+            return await ProvisionInitialAsync(request, ct);
+            }
+        }
+        finally { ProvisionGate.Release(); }
+    }
+
+    private void AssertNoExistingBinding()
+    {
+        // A replacement must not take effect until approved clients have received the new
+        // trust and connectivity has been verified. That coordinated workflow does not yet
+        // exist, so never overwrite or silently rotate an existing binding or public export.
+        var section = configuration.GetSection("LanTls");
+        if (section.GetValue<bool>("Enabled") || !string.IsNullOrWhiteSpace(section["Thumbprint"]) ||
+            configuration.GetSection("Kestrel:Endpoints").GetChildren().Any() ||
+            File.Exists(Path.Combine(environment.ContentRootPath, "appsettings.LanTls.json")) ||
+            File.Exists(GetPublicRootExportPath()) || File.Exists(GetPublicTrustExportPath()) ||
+            File.Exists(Path.Combine(GetCertsDirectory(), "approved-lan-binding.json")))
+            throw new InvalidOperationException("An existing server TLS binding or public certificate was found. Rotation requires approved Client trust migration and verified connectivity; no changes were made.");
+    }
+
+    private async Task<CertificateProvisionResult> ProvisionInitialAsync(LanTlsProvisionRequestDto request, CancellationToken ct)
     {
         var (detectedHostname, detectedIps) = DetectServerNetwork();
         var primaryHost = string.IsNullOrWhiteSpace(request.Host) ? detectedHostname : request.Host.Trim();

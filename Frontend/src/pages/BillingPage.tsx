@@ -18,6 +18,7 @@ import {
   type CustomerWalletStatus,
 } from '../services/wallet-api';
 import type { InvoiceDetail, PaymentHistoryRecord } from '../types';
+import { endOfDayUtc, startOfDayUtc } from '../services/date-range';
 
 type BackendReceipt = {
   receiptNumber: string;
@@ -357,8 +358,8 @@ export const BillingPage: React.FC = () => {
       status: statusFilter || undefined,
       customerId: customerIdFilter.trim() || undefined,
       sessionId: sessionIdFilter.trim() || undefined,
-      fromUtc: fromDate ? new Date(`${fromDate}T00:00:00Z`).toISOString() : undefined,
-      toUtc: toDate ? new Date(`${toDate}T23:59:59Z`).toISOString() : undefined,
+      fromUtc: fromDate ? new Date(startOfDayUtc(fromDate)).toISOString() : undefined,
+      toUtc: toDate ? new Date(endOfDayUtc(toDate)).toISOString() : undefined,
     });
   };
 
@@ -531,7 +532,7 @@ export const BillingPage: React.FC = () => {
           {selected.paymentReference ? ` · Ref: ${selected.paymentReference}` : ''}
         </p>
       )}
-      <p>Subtotal: {selected.currency} {selected.subtotal.toFixed(2)} · Discount: {selected.discountAmount.toFixed(2)} · Tax included: {selected.taxAmount.toFixed(2)} {selected.taxPercentageSnapshot == null ? '(rate unavailable)' : `(${selected.taxPercentageSnapshot}%)`}</p>
+      <p>Subtotal: {selected.currency} {selected.subtotal.toFixed(2)} · Discount: {selected.discountAmount.toFixed(2)} · Tax {selected.taxMethod === 'EXCLUSIVE' ? 'added' : 'included'}: {selected.taxAmount.toFixed(2)} {selected.taxPercentageSnapshot == null ? '(rate unavailable)' : `(${selected.taxPercentageSnapshot}%)`}</p>
       <p>Total: {selected.currency} {selected.totalAmount.toFixed(2)} · Paid: {paid.toFixed(2)} · Balance: {balance.toFixed(2)} · {selected.invoiceStatus}</p>
       <h3 className="font-semibold">Payment history</h3>
       {selected.payments?.length ? selected.payments.map(p => (

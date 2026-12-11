@@ -152,12 +152,12 @@ public sealed class BillingController(BillingService billing, IBranchAccessServi
 
     private static object ToResponse(GamingCafe.Api.Models.SessionInvoice invoice)
     {
-        var paidAmount = decimal.Round(invoice.Payments.Where(payment => payment.PaymentStatus is "PAID" or "REFUNDED").Sum(payment => payment.Amount), 2);
+        var paidAmount = InvoiceBalance.Paid(invoice);
         return new
         {
             invoice.Id, invoice.SessionId, invoice.InvoiceNumber, invoice.Subtotal, invoice.DiscountAmount, invoice.TaxAmount,
-            invoice.TaxPercentageSnapshot, invoice.TotalAmount, PaidAmount = paidAmount,
-            RemainingBalance = Math.Max(0m, decimal.Round(invoice.TotalAmount - paidAmount, 2)), invoice.Currency,
+            invoice.TaxPercentageSnapshot, TaxMethod = invoice.TaxMethodSnapshot ?? TaxMethods.Inclusive, invoice.TotalAmount, PaidAmount = paidAmount,
+            RemainingBalance = InvoiceBalance.Remaining(invoice), invoice.Currency,
             invoice.InvoiceStatus, invoice.CreatedAtUtc, CustomerId = invoice.Session?.CustomerId, CustomerName = invoice.Session?.CustomerName,
             CustomerPhone = invoice.Session?.CustomerPhone, DeviceCode = invoice.Session?.Device?.DeviceCode,
             DeviceDisplayName = invoice.Session?.Device?.DisplayName, PricingType = invoice.Session?.PricingType,
