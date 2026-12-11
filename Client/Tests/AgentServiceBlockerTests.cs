@@ -28,21 +28,37 @@ public class AgentServiceBlockerTests
         return id.IsSystem || new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator);
     }
 
+    // AF01: a corrupt agent_config.json used to be the stimulus here. It is no longer a worker
+    // failure: the Agent now degrades to a locked, supervised state instead of crash-looping with
+    // no LockScreen (see FailClosedStartupTests). The invariant this test protects - an
+    // unrecoverable worker failure exits non-zero so Windows service recovery restarts the Agent -
+    // is kept with a stimulus that genuinely cannot be degraded around: the IPC pipe cannot start.
     [Fact]
     public async Task WorkerFailure_SetsNonZeroExitCode_SoServiceRecoveryRestartsTheAgent()
     {
         var config = new Mock<IAgentConfigurationStore>();
-        config.Setup(c => c.LoadAsync()).ThrowsAsync(new InvalidOperationException("ProgramData GamingCafe agent_config.json must contain valid Agent settings."));
+        var ipc = new Mock<ILockScreenIpcServer>();
+        ipc.Setup(server => server.Start()).Throws(new IOException("The named pipe could not be created."));
         var worker = new AgentWorkerService(config.Object, Mock.Of<IDeviceIdentityManager>(), Mock.Of<IApiClient>(),
-            Mock.Of<IHardwareMonitor>(), Mock.Of<ICommandExecutor>(), Mock.Of<ILockScreenIpcServer>(),
+            Mock.Of<IHardwareMonitor>(), Mock.Of<ICommandExecutor>(), ipc.Object,
             NullLogger<AgentWorkerService>.Instance);
         var previous = Environment.ExitCode;
         try
         {
             Environment.ExitCode = 0;
             await worker.StartAsync(CancellationToken.None);
-            await FluentActions.Awaiting(() => worker.ExecuteTask!).Should().ThrowAsync<InvalidOperationException>();
-            Environment.ExitCode.Should().Be(1);
+            try
+            {
+                // Bounded on purpose: if a regression lets the worker keep running instead of failing,
+                // this test must fail within seconds rather than hang the whole test run.
+                await FluentActions.Awaiting(() => worker.ExecuteTask!.WaitAsync(TimeSpan.FromSeconds(10)))
+                    .Should().ThrowAsync<IOException>();
+                Environment.ExitCode.Should().Be(1);
+            }
+            finally
+            {
+                await worker.StopAsync(CancellationToken.None);
+            }
         }
         finally
         {

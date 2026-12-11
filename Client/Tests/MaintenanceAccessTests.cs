@@ -18,13 +18,9 @@ namespace GamingCafe.Agent.Tests;
 
 public class MaintenanceAccessTests
 {
-    [Fact]
-    public void PersistentEnforcementMarker_FailsClosedWhenItsContentsAreInvalid()
-    {
-        MaintenanceAccess.ShouldEnforceLockScreen(markerPresent: false, markerValid: false).Should().BeFalse();
-        MaintenanceAccess.ShouldEnforceLockScreen(markerPresent: true, markerValid: true).Should().BeTrue();
-        MaintenanceAccess.ShouldEnforceLockScreen(markerPresent: true, markerValid: false).Should().BeTrue();
-    }
+    // The former pure-function check (marker absent => open, present => enforced, invalid => enforced)
+    // is replaced by EnforcementStateTests, which creates each of those conditions on disk and
+    // evaluates them with the production evaluator.
 
     [Theory]
     [InlineData("PAUSED")]
@@ -307,7 +303,9 @@ public class MaintenanceAccessTests
             MaintenanceAccess.ConsumeStagedLaunchRequestAt(directory.FullName).Should().BeFalse();
 
             // Must refuse to enable enforcement until MANUAL_RELOCK writes matching recovery-test.json
-            MaintenanceAccess.EnableEnforcementFromSetupAt(directory.FullName).Should().BeFalse();
+            var ledger = new InMemoryLedger();
+            MaintenanceAccess.EnableEnforcementFromSetupAt(directory.FullName, ledger).Should().BeFalse();
+            ledger.Records.Should().Be(0, "a refused enable must not record protection");
             File.Exists(Path.Combine(store, "enforcement.json")).Should().BeFalse();
 
             var cfg = new Mock<IAgentConfigurationStore>();
@@ -318,7 +316,8 @@ public class MaintenanceAccessTests
             access.Authenticate("Setup-Valid-Maintenance-Pass-123").Should().NotBeNull();
             access.End("MANUAL_RELOCK");
 
-            MaintenanceAccess.EnableEnforcementFromSetupAt(directory.FullName).Should().BeTrue();
+            MaintenanceAccess.EnableEnforcementFromSetupAt(directory.FullName, ledger).Should().BeTrue();
+            ledger.Records.Should().Be(1);
             File.Exists(Path.Combine(store, "enforcement.json")).Should().BeTrue();
             MaintenanceAccess.ShouldKeepSetupCompanionRunningAt(directory.FullName).Should().BeFalse(
                 "verified persistent enforcement replaces setup-only companion persistence");

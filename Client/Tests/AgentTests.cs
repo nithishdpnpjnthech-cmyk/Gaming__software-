@@ -228,8 +228,12 @@ public class AgentTests
         }
     }
 
+    // AF01: this test used to assert the opposite (IPC never started, LockScreen never launched
+    // after an invalid identity), which left a protected workstation with an open desktop. The
+    // invariants it was written to protect are kept: the worker stays alive, the backend is never
+    // contacted and nothing is replaced. The IPC server and companion supervision must now run.
     [Fact]
-    public async Task InvalidIdentityKeepsWorkerRunningWithoutLaunchingLockScreenOrStartingIpc()
+    public async Task InvalidIdentityKeepsWorkerRunningAndKeepsTheWorkstationSupervisedWithoutContactingTheBackend()
     {
         var config = new Mock<IAgentConfigurationStore>();
         config.Setup(store => store.LoadAsync()).Returns(Task.CompletedTask);
@@ -243,20 +247,28 @@ public class AgentTests
         });
         var api = new Mock<IApiClient>(MockBehavior.Strict);
         var ipc = new Mock<ILockScreenIpcServer>();
+        var supervised = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var launcher = new Mock<IInteractiveSessionLauncher>();
+        launcher.Setup(launch => launch.EnsureCompanionRunning()).Returns(() => { supervised.TrySetResult(); return true; });
         var maintenance = new MaintenanceAccess(config.Object, identity.Object, NullLogger<MaintenanceAccess>.Instance);
         using var worker = new AgentWorkerService(config.Object, identity.Object, api.Object,
             Mock.Of<IHardwareMonitor>(), Mock.Of<ICommandExecutor>(), ipc.Object,
-            NullLogger<AgentWorkerService>.Instance, launcher.Object, maintenance: maintenance);
+            NullLogger<AgentWorkerService>.Instance, launcher.Object, maintenance: maintenance)
+        {
+            EnforcementProvider = () => new EnforcementDecision(true, EnforcementReason.Healthy),
+            SetupCompanionProvider = () => false,
+            StagedLaunchProvider = () => false,
+        };
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
 
         await worker.StartAsync(timeout.Token);
         await attempted.Task.WaitAsync(timeout.Token);
+        await supervised.Task.WaitAsync(timeout.Token);
         Assert.False(worker.ExecuteTask!.IsCompleted);
         await worker.StopAsync(timeout.Token);
         Assert.True(worker.ExecuteTask.IsCompletedSuccessfully);
-        ipc.Verify(server => server.Start(), Times.Never);
-        launcher.Verify(launch => launch.EnsureCompanionRunning(), Times.Never);
+        ipc.Verify(server => server.Start(), Times.Once);
+        launcher.Verify(launch => launch.EnsureCompanionRunning(), Times.AtLeastOnce);
         api.VerifyNoOtherCalls();
     }
 

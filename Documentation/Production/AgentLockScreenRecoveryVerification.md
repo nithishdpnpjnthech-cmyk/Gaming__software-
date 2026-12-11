@@ -96,10 +96,26 @@ Once the bundle and staging command are verified, re-enable Agent service startu
 | Backend unavailable, Internet disconnected, LAN disconnected | The Agent starts local IPC before attempting backend registration. A valid local identity, credential, and live pipe support offline maintenance. |
 | Registration pending or rejected | Backend approval controls café access. With valid local identity and IPC, maintenance uses the local credential. |
 | Service stopped or crashed, IPC disconnected | New maintenance authentication requires the service and pipe. An existing maintenance session re-locks on disconnect. Use Windows administrator recovery if IPC cannot be restored. |
-| Missing or invalid identity, including `RE_ENROLLMENT_REQUIRED` | A fresh unenrolled Agent may create its first identity. Invalid identity and missing identity on an enrolled Agent preserve enrollment data and prevent IPC and automatic overlay startup. Recover through Windows and use supervised enrollment repair. |
-| Missing or corrupt credential | Maintenance rejects the attempt. Activation and new watchdog launches require a readable credential. An overlay already on screen can require Windows administrator recovery. |
+| Missing or invalid identity, including `RE_ENROLLMENT_REQUIRED`, or an unreadable `agent_config.json` | A fresh unenrolled Agent may create its first identity. For an enrolled Agent the service **stays up in a degraded, locked mode**: the local IPC server and the companion watchdog start first, the overlay keeps being launched and shows that recovery is required, the Backend is not contacted, and the identity file is never rewritten. The Agent re-reads the file every 5 seconds, so a supervised repair (`Repair-AgentEnrollment.ps1` or restoring the file) takes effect without a service restart. Before this change the service ended or idled with the desktop open. |
+| Missing or corrupt credential, enforcement marker or protected-storage ACL | Maintenance rejects the attempt and the workstation **stays enforced**: an existing marker, or the independent protection ledger in `HKLM\SOFTWARE\GamingCafe\ClientAgent` (written before the marker), keeps the watchdog launching the overlay even when the marker file itself is deleted, corrupt, replaced by a folder or unreadable. The overlay shows that recovery is required. Recover with the Windows administrator procedure below, or, if only the protected directory's owner/ACL is invalid, elevated `GamingCafe.ClientAgent.exe --repair-maintenance-storage` (it quarantines the credential material instead of deleting it and never turns protection off) and then provision and verify a new credential. A deliberate `--stage-lockscreen` clears both the marker and the ledger. |
 | Fresh Windows, installation or upgrade failure | The installer disables existing service startup before replacing files, stages off before copying payloads, and restores automatic startup only after the updated service runs. Keep the VM snapshot and use Windows recovery if an older overlay or partial installation remains. |
-| Windows restart | Staged installation stays staged. After activation the watchdog requires a readable credential and initialized identity/IPC. The previous maintenance lease does not carry over. |
+| Windows restart | Staged installation stays staged. After activation the watchdog enforces from the marker or the ledger, with or without a readable credential or identity; damaged state is reported as recovery required, never as unlocked. The previous maintenance lease does not carry over. |
+
+## Reading and repairing protection state (elevated)
+
+| Command | Effect |
+| --- | --- |
+| `GamingCafe.ClientAgent.exe --protection-state` | Read-only. Prints one JSON line with `enforced`, `healthy`, `reason`, `credentialReadable`, `recoveryVerified`. Exit 0 = report printed, exit 2 = could not be determined (not elevated, or the evaluation failed). The installer shows "active" only for `healthy: true`; no answer is shown as unverified. |
+| `GamingCafe.ClientAgent.exe --check-recovery-verified` | Exit 0 only when persistent enforcement is healthy or a recovery test matching the current credential is recorded. `Apply-LockScreenHardening.ps1` runs it before it writes anything. |
+| `GamingCafe.ClientAgent.exe --repair-maintenance-storage` | Secures the `maintenance` directory (owner Administrators, protected ACL for SYSTEM and Administrators) and moves `credential.bin`, `recovery-test.json` and `throttle.json` into `maintenance\quarantine\<timestamp>`. It does not touch the enforcement marker, the ledger or the audit outbox, so protection stays on; provision and verify a new credential afterwards. |
+
+`reason` is one of `Healthy`, `NeverEnabled`, `MarkerInvalid`, `CredentialUnavailable`, `StorageUntrusted`, `MarkerMissingLedgerPresent`, `LedgerUnreadable`.
+Anything other than `Healthy` and `NeverEnabled` is **enforced but needs recovery**.
+
+Restrictive Windows policy (Task Manager, lock workstation, change password, fast user switching, logoff) is applied only by
+`Apply-LockScreenHardening.ps1`, only after `--check-recovery-verified` succeeds, and is undone by `Apply-LockScreenHardening.ps1 -Revert`
+(`-Revert -ForceRemove` if the backup file is gone; it removes just those five values). `Apply-GamingPCPolicy.ps1` records the previous service
+ACL and UAC values before changing them and `Restore-GamingPCPolicy.ps1` puts them back.
 
 Interactive acceptance requires the actual VMware console. Record the guest snapshot, package and installed hashes, service state, IPC log line, successful Windows recovery drill, offline unlock, re-lock and restart results. Never record the maintenance password.
 

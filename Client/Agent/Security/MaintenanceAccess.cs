@@ -205,7 +205,7 @@ public sealed class MaintenanceAccess(
 
     private static byte[]? ReadCredential() => ReadCredentialAt(Credential);
 
-    private static byte[]? ReadCredentialAt(string path)
+    internal static byte[]? ReadCredentialAt(string path)
     {
         if (!File.Exists(path)) return null;
         using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
@@ -238,30 +238,18 @@ public sealed class MaintenanceAccess(
         }
     }
 
-    internal static bool IsEnforcementEnabled()
-    {
-        bool markerPresent = File.Exists(Enforcement);
-        if (!markerPresent) return false;
-        try
-        {
-            EnsureStorage();
-            bool validMarker = Read<string>(Enforcement) == "enabled" && HasReadableCredential(ReadCredential());
-            return ShouldEnforceLockScreen(markerPresent, validMarker);
-        }
-        catch
-        {
-            // An existing persistent-enforcement marker is security state. A
-            // corrupt marker, credential, or ACL must never silently disable
-            // the watchdog. An elevated administrator can deliberately stage
-            // recovery with --stage-lockscreen after investigating the fault.
-            return ShouldEnforceLockScreen(markerPresent, markerValid: false);
-        }
-    }
+    /// <summary>
+    /// The single decision point for kiosk enforcement. An existing marker, or an
+    /// independent ledger record that protection was ever enabled, enforces even
+    /// when the persisted state is missing, corrupt or unreadable; only a
+    /// workstation with no record of protection at all is left open (staged setup).
+    /// </summary>
+    internal static EnforcementDecision EvaluateEnforcement() =>
+        new EnforcementEvaluator(DataDirectory, RegistryProtectionLedger.Production, ValidateSetupStorageAt).Evaluate();
 
-    internal static bool ShouldEnforceLockScreen(bool markerPresent, bool markerValid) =>
-        markerPresent; // Invalid marked state is fail-closed, not disabled.
+    internal static bool IsEnforcementEnabled() => EvaluateEnforcement().Enforce;
 
-    private static bool HasReadableCredential(byte[]? encrypted)
+    internal static bool HasReadableCredential(byte[]? encrypted)
     {
         if (encrypted == null) return false;
         byte[] data;
@@ -465,7 +453,7 @@ public sealed class MaintenanceAccess(
             if (!new WindowsPrincipal(current).IsInRole(WindowsBuiltInRole.Administrator))
                 return 1;
             EnsureStorage();
-            return EnableEnforcementFromSetupAt(DataDirectory) ? 0 : 1;
+            return EnableEnforcementFromSetupAt(DataDirectory, RegistryProtectionLedger.Production) ? 0 : 1;
         }
         catch (Exception ex)
         {
@@ -474,7 +462,7 @@ public sealed class MaintenanceAccess(
         }
     }
 
-    internal static bool EnableEnforcementFromSetupAt(string dataDirectory)
+    internal static bool EnableEnforcementFromSetupAt(string dataDirectory, IProtectionLedger ledger)
     {
         var store = Path.Combine(dataDirectory, "maintenance");
         var credPath = Path.Combine(store, "credential.bin");
@@ -487,10 +475,29 @@ public sealed class MaintenanceAccess(
             Console.Error.WriteLine("Verify recovery unlock and re-lock using the LockScreen first.");
             return false;
         }
+        // Ledger first: whenever the marker exists the ledger exists, so removing
+        // the marker later can never silently turn protection off.
+        ledger.Record();
         Write(enforcementPath, "enabled");
         if (File.Exists(stagedPath)) File.Delete(stagedPath);
         if (File.Exists(setupCompanionPath)) File.Delete(setupCompanionPath);
         return true;
+    }
+
+    /// <summary>
+    /// The deliberate, elevated way to turn persistent enforcement off. Markers go first,
+    /// the independent ledger last, so a failure part-way leaves protection ON.
+    /// </summary>
+    internal static void DisableEnforcementAt(string dataDirectory, IProtectionLedger ledger)
+    {
+        var store = Path.Combine(dataDirectory, "maintenance");
+        foreach (var name in new[] { "enforcement.json", "recovery-test.json", "setup-companion.json" })
+        {
+            var path = Path.Combine(store, name);
+            if (Directory.Exists(path)) Directory.Delete(path, recursive: true); // a directory squatting on the marker name
+            else File.Delete(path);
+        }
+        ledger.Clear();
     }
 
     internal static int ConfigureEnforcement(bool enable)
@@ -505,9 +512,9 @@ public sealed class MaintenanceAccess(
             EnsureStorage();
             if (!enable)
             {
-                File.Delete(Enforcement);
-                File.Delete(RecoveryTest);
-                File.Delete(SetupCompanion);
+                // Deliberate, elevated disable: remove every marker, then the
+                // independent ledger. A failure part-way leaves protection ON.
+                DisableEnforcementAt(DataDirectory, RegistryProtectionLedger.Production);
                 return 0;
             }
 
@@ -520,23 +527,183 @@ public sealed class MaintenanceAccess(
             Console.WriteLine("After testing Windows administrator recovery, type ENABLE to activate persistent Lock Screen enforcement.");
             if (Console.ReadLine() != "ENABLE") return 1;
             if (!MatchesRecoveryTest(ReadCredential(), Read<string>(RecoveryTest))) return 1;
+            RegistryProtectionLedger.Production.Record();
             Write(Enforcement, "enabled");
             return 0;
         }
         catch (IOException ex)
         {
             Console.Error.WriteLine($"Could not change Lock Screen enforcement: {ex.Message}");
+            Console.Error.WriteLine("If the protected maintenance storage permissions are invalid, run --repair-maintenance-storage from an elevated prompt, then retry.");
             return 1;
         }
         catch (UnauthorizedAccessException)
         {
             Console.Error.WriteLine("Could not change Lock Screen enforcement: access to protected maintenance storage was denied.");
+            Console.Error.WriteLine("Run --repair-maintenance-storage from an elevated prompt, then retry.");
             return 1;
         }
         catch
         {
             Console.Error.WriteLine("Could not change Lock Screen enforcement. Check the protected GamingCafe data directory.");
             return 1;
+        }
+    }
+
+    /// <summary>
+    /// Exit 0 only when the recovery path has been proven: persistent enforcement is
+    /// healthy, or a recovery test matching the current credential has been recorded.
+    /// Restrictive Windows policy is applied only after this succeeds.
+    /// </summary>
+    internal static int CheckRecoveryVerified()
+    {
+        var decision = EvaluateEnforcement();
+        if (decision.Reason == EnforcementReason.Healthy || IsRecoveryVerified())
+        {
+            Console.WriteLine("Recovery verified.");
+            return 0;
+        }
+        Console.Error.WriteLine("Recovery is not verified. Provision a maintenance credential and verify unlock and re-lock first.");
+        return 1;
+    }
+
+    /// <summary>
+    /// Read-only, elevated report of the protection state exactly as the service would enforce it,
+    /// printed as one JSON line. The installer asks for it instead of inferring "protection is active"
+    /// from the existence of files. Exit 0 = report printed; exit 2 = state could not be determined
+    /// (not elevated, or the evaluation itself failed), which callers must treat as "unverified".
+    /// </summary>
+    internal static int ReportProtectionState()
+    {
+        try
+        {
+            using var current = WindowsIdentity.GetCurrent();
+            if (!new WindowsPrincipal(current).IsInRole(WindowsBuiltInRole.Administrator))
+            {
+                Console.Error.WriteLine("Reading the protection state requires an elevated administrator.");
+                return 2;
+            }
+            var decision = EvaluateEnforcement();
+            // The credential and the recovery proof are only meaningful once the storage itself is trusted;
+            // HasCredential/IsRecoveryVerified already fail closed (false) on untrusted storage.
+            var report = BuildProtectionStateReport(decision, HasCredential(), IsRecoveryVerified());
+            Console.WriteLine(FormatProtectionState(report));
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"The protection state could not be determined ({ex.GetType().Name}).");
+            return 2;
+        }
+    }
+
+    private static readonly JsonSerializerOptions ProtectionStateJson = new(JsonSerializerDefaults.Web);
+
+    internal static string FormatProtectionState(ProtectionStateReport report) =>
+        JsonSerializer.Serialize(report, ProtectionStateJson);
+
+    internal sealed record ProtectionStateReport(
+        int Schema, bool Enforced, bool Healthy, string Reason, bool CredentialReadable, bool RecoveryVerified);
+
+    /// <summary>
+    /// "Healthy" is deliberately narrower than "enforced": a workstation can be enforced (locked, supervised)
+    /// while its recovery material is unusable. Only a healthy state may be reported as protection being active.
+    /// </summary>
+    internal static ProtectionStateReport BuildProtectionStateReport(
+        EnforcementDecision decision, bool credentialReadable, bool recoveryVerified) =>
+        new(1, decision.Enforce, decision.Enforce && decision.Reason == EnforcementReason.Healthy,
+            decision.Reason.ToString(), credentialReadable, recoveryVerified);
+
+    /// <summary>
+    /// Elevated repair for protected maintenance storage whose owner or ACL is invalid
+    /// (which otherwise blocks every other recovery command). It never turns protection
+    /// off and never deletes anything: material that was exposed to the invalid ACL
+    /// (credential, recovery proof, throttle state) is quarantined inside the secured
+    /// directory, so a new credential must be provisioned and verified afterwards.
+    /// </summary>
+    internal static int RepairStorage()
+    {
+        try
+        {
+            using var current = WindowsIdentity.GetCurrent();
+            if (!new WindowsPrincipal(current).IsInRole(WindowsBuiltInRole.Administrator))
+            {
+                Console.Error.WriteLine("Repairing maintenance storage requires an elevated administrator.");
+                return 1;
+            }
+            var quarantined = RepairStorageAt(DataDirectory, SecureTree, ValidateSetupStorageAt);
+            foreach (var name in quarantined)
+                Console.WriteLine($"Quarantined untrusted file: {name}");
+            Console.WriteLine("Maintenance storage permissions were reset. Enforcement markers were preserved.");
+            if (quarantined.Count > 0)
+                Console.WriteLine("Provision and verify a new maintenance credential (--provision-maintenance), then re-lock.");
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"Could not repair maintenance storage: {ex.Message}");
+            return 1;
+        }
+    }
+
+    private static readonly string[] UntrustedAfterAclBreach = ["credential.bin", "recovery-test.json", "throttle.json"];
+
+    internal static IReadOnlyList<string> RepairStorageAt(string dataDirectory, Action<string> secureTree, Action<string> validate)
+    {
+        var store = Path.Combine(dataDirectory, "maintenance");
+        Directory.CreateDirectory(store);
+        Directory.CreateDirectory(Path.Combine(store, "outbox"));
+        secureTree(store);
+        validate(dataDirectory);
+
+        var moved = new List<string>();
+        var quarantine = Path.Combine(store, "quarantine", DateTimeOffset.UtcNow.ToString("yyyyMMddHHmmss"));
+        foreach (var name in UntrustedAfterAclBreach)
+        {
+            var source = Path.Combine(store, name);
+            if (!File.Exists(source)) continue;
+            Directory.CreateDirectory(quarantine);
+            File.Move(source, Path.Combine(quarantine, name));
+            moved.Add(name);
+        }
+        return moved;
+    }
+
+    private static void SecureTree(string root)
+    {
+        void Apply(string path, bool directory)
+        {
+            if (directory)
+            {
+                var security = new DirectorySecurity();
+                security.SetOwner(AdminSid);
+                security.SetAccessRuleProtection(true, false);
+                foreach (var sid in new[] { SystemSid, AdminSid })
+                    security.AddAccessRule(new FileSystemAccessRule(sid, FileSystemRights.FullControl,
+                        InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                        PropagationFlags.None, AccessControlType.Allow));
+                new DirectoryInfo(path).SetAccessControl(security);
+            }
+            else
+            {
+                var security = new FileSecurity();
+                security.SetOwner(AdminSid);
+                security.SetAccessRuleProtection(true, false);
+                foreach (var sid in new[] { SystemSid, AdminSid })
+                    security.AddAccessRule(new FileSystemAccessRule(sid, FileSystemRights.FullControl, AccessControlType.Allow));
+                new FileInfo(path).SetAccessControl(security);
+            }
+        }
+
+        if ((File.GetAttributes(root) & FileAttributes.ReparsePoint) != 0)
+            throw new IOException("Maintenance storage must be a local directory.");
+        Apply(root, directory: true);
+        foreach (var entry in Directory.EnumerateFileSystemEntries(root, "*", SearchOption.AllDirectories))
+        {
+            var attributes = File.GetAttributes(entry);
+            if ((attributes & FileAttributes.ReparsePoint) != 0)
+                throw new IOException("Maintenance storage must not contain links.");
+            Apply(entry, (attributes & FileAttributes.Directory) != 0);
         }
     }
 
@@ -665,7 +832,7 @@ public sealed class MaintenanceAccess(
         }
     }
 
-    private static T? Read<T>(string path) where T : class
+    internal static T? Read<T>(string path) where T : class
     {
         if (!File.Exists(path)) return null;
         return JsonSerializer.Deserialize<T>(File.ReadAllBytes(path)) ?? throw new InvalidDataException();

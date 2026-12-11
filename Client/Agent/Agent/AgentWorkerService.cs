@@ -173,37 +173,42 @@ public class AgentWorkerService : BackgroundService
         }
     }
 
+    // How often a damaged agent_config.json or device identity is re-read while the
+    // workstation stays locked in degraded mode.
+    internal TimeSpan StartupRepairInterval { get; set; } = TimeSpan.FromSeconds(5);
+
+    // Evaluates the persisted kiosk state for the companion watchdog. Replaceable so the
+    // supervision loop can be driven by real files in an isolated directory in tests.
+    internal Func<EnforcementDecision> EnforcementProvider { get; set; } = MaintenanceAccess.EvaluateEnforcement;
+    internal Func<bool> SetupCompanionProvider { get; set; } = MaintenanceAccess.ShouldKeepSetupCompanionRunning;
+    internal Func<bool> StagedLaunchProvider { get; set; } = MaintenanceAccess.ConsumeStagedLaunchRequest;
+
     private async Task RunAgentAsync(CancellationToken stoppingToken)
     {
         _logger.LogInformation("Gaming Cafe Client Agent Service starting (v{Version})...", AgentVersion);
 
-        await _configStore.LoadAsync();
         try
         {
-            await _identityManager.InitializeAsync(allowNewIdentity: !_configStore.Config.BackendDeviceId.HasValue);
-        }
-        catch (InvalidDataException ex)
-        {
-            _logger.LogError("RE_ENROLLMENT_REQUIRED: {Reason} Preserve the existing identity, follow supervised re-enrollment, then restart the service.",
-                ex.Message);
-            try { await Task.Delay(Timeout.Infinite, stoppingToken); }
-            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
-            return;
-        }
-        _ipcServer.Start();
-        await PublishConnectionStatusAsync(null, AgentBackendConnectionState.Unavailable);
-        await _ipcServer.BroadcastMessageAsync(DeviceEnrollmentSnapshot.MessageType, _enrollment);
-        if (_sessionLauncher != null && _maintenance != null)
-        {
-            _companionWatchdogCancellation = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
-            _companionWatchdogTask = RunCompanionWatchdogAsync(_companionWatchdogCancellation.Token);
-        }
+            // FAIL-CLOSED STARTUP (AF01). The kiosk overlay is owned by the LockScreen
+            // companion and only this service launches and supervises it. The local IPC
+            // server and the companion watchdog therefore start BEFORE anything that can
+            // fail (agent_config.json, device identity, network). A damaged configuration
+            // or identity can no longer end or idle the service while the desktop is open.
+            _ipcServer.Start();
+            if (_sessionLauncher != null && _maintenance != null)
+            {
+                _companionWatchdogCancellation = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+                _companionWatchdogTask = RunCompanionWatchdogAsync(_companionWatchdogCancellation.Token);
+            }
+            await PublishConnectionStatusAsync(null, AgentBackendConnectionState.Unavailable);
+            await _ipcServer.BroadcastMessageAsync(DeviceEnrollmentSnapshot.MessageType, _enrollment);
 
-        _logger.LogInformation("Local Device Identity initialized: Code = {DeviceCode}, Thumbprint = {Thumbprint}",
-            _identityManager.Identity.DeviceCode, _identityManager.Identity.CertificateThumbprint);
+            if (!await InitializeConfigurationAndIdentityAsync(stoppingToken))
+                return;
 
-        try
-        {
+            _logger.LogInformation("Local Device Identity initialized: Code = {DeviceCode}, Thumbprint = {Thumbprint}",
+                _identityManager.Identity.DeviceCode, _identityManager.Identity.CertificateThumbprint);
+
             await RunAgentLoopAsync(stoppingToken);
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
@@ -213,6 +218,75 @@ public class AgentWorkerService : BackgroundService
         }
 
         _logger.LogInformation("Gaming Cafe Client Agent Service stopped.");
+    }
+
+    /// <summary>
+    /// Loads the configuration and device identity. A failure is never fatal: the
+    /// service stays up in a degraded, locked state (the companion is already
+    /// supervised), tells the LockScreen that recovery is required, and re-checks
+    /// until an administrator has repaired the fault. Nothing is regenerated or
+    /// overwritten while degraded, so existing identity material is preserved.
+    /// </summary>
+    /// <returns><c>true</c> when ready to run; <c>false</c> when the service is stopping.</returns>
+    private async Task<bool> InitializeConfigurationAndIdentityAsync(CancellationToken ct)
+    {
+        string? reported = null;
+        var recoveryAnnounced = false;
+        while (!ct.IsCancellationRequested)
+        {
+            string? fault = null;
+            try
+            {
+                await _configStore.LoadAsync();
+                try
+                {
+                    await _identityManager.InitializeAsync(allowNewIdentity: !_configStore.Config.BackendDeviceId.HasValue);
+                }
+                catch (InvalidDataException ex)
+                {
+                    fault = $"RE_ENROLLMENT_REQUIRED: {ex.Message}";
+                }
+                if (fault == null)
+                {
+                    if (recoveryAnnounced)
+                        await _ipcServer.BroadcastMessageAsync("RECOVERY_STATUS", new { recoveryRequired = false });
+                    if (reported != null)
+                        _logger.LogWarning("The startup fault was repaired; leaving degraded mode.");
+                    return true;
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                return false;
+            }
+            catch (Exception ex)
+            {
+                fault = ex is InvalidOperationException or UnauthorizedAccessException or IOException
+                    ? $"STARTUP_STATE_UNUSABLE: {ex.Message}"
+                    : $"STARTUP_STATE_UNUSABLE ({ex.GetType().Name}): {ex.Message}";
+            }
+
+            if (!string.Equals(reported, fault, StringComparison.Ordinal))
+            {
+                reported = fault;
+                _logger.LogError("{Fault} The workstation stays locked (fail-closed) and the Agent re-checks every {Seconds}s. " +
+                    "Existing identity and configuration are preserved; follow supervised re-enrollment or repair the file.",
+                    fault, (int)StartupRepairInterval.TotalSeconds);
+            }
+            try
+            {
+                await _ipcServer.BroadcastMessageAsync("RECOVERY_STATUS", new { recoveryRequired = true });
+                recoveryAnnounced = true;
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                _logger.LogDebug(ex, "Could not announce recovery status while degraded.");
+            }
+
+            try { await Task.Delay(StartupRepairInterval, ct); }
+            catch (OperationCanceledException) { return false; }
+        }
+        return false;
     }
 
     private async Task RunAgentLoopAsync(CancellationToken stoppingToken)
@@ -1279,13 +1353,30 @@ public class AgentWorkerService : BackgroundService
     private async Task RunCompanionWatchdogAsync(CancellationToken ct)
     {
         var policy = new LockScreen.UiWatchdogPolicy();
+        EnforcementReason? lastReason = null;
+        var recoveryAnnounced = false;
         while (!ct.IsCancellationRequested)
         {
             try
             {
-                if ((MaintenanceAccess.IsEnforcementEnabled() || MaintenanceAccess.ShouldKeepSetupCompanionRunning()) && _sessionLauncher != null)
+                var decision = EnforcementProvider();
+                if (lastReason != decision.Reason)
+                {
+                    if (decision.RecoveryRequired)
+                        _logger.LogError("Kiosk enforcement stays ON but its persisted state is damaged ({Reason}); an authorized administrator must repair it.", decision.Reason);
+                    else
+                        _logger.LogInformation("Kiosk enforcement state: {Reason} (enforced: {Enforce}).", decision.Reason, decision.Enforce);
+                    lastReason = decision.Reason;
+                }
+
+                if ((decision.Enforce || SetupCompanionProvider()) && _sessionLauncher != null)
                 {
                     _sessionLauncher.EnsureCompanionRunning();
+                    if (decision.RecoveryRequired || recoveryAnnounced)
+                    {
+                        await _ipcServer.BroadcastMessageAsync("RECOVERY_STATUS", new { recoveryRequired = decision.RecoveryRequired });
+                        recoveryAnnounced = decision.RecoveryRequired;
+                    }
                     var processId = _ipcServer.GetConnectedCompanionProcessId() ?? _sessionLauncher.GetTrustedCompanionProcessId();
                     var result = await _ipcServer.ProbeUiAsync(TimeSpan.FromSeconds(3), ct);
                     if (policy.ShouldRestart(result, Environment.TickCount64) && processId is int pid)
@@ -1295,7 +1386,7 @@ public class AgentWorkerService : BackgroundService
                             _sessionLauncher.EnsureCompanionRunning();
                     }
                 }
-                else if (_sessionLauncher != null && MaintenanceAccess.ConsumeStagedLaunchRequest())
+                else if (_sessionLauncher != null && StagedLaunchProvider())
                 {
                     _logger.LogInformation("Launching staged LockScreen companion for setup verification in interactive session.");
                     if (_sessionLauncher.EnsureCompanionRunning())

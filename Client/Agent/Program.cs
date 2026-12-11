@@ -27,6 +27,12 @@ if (args is ["--enable-lockscreen-setup"])
     return MaintenanceAccess.EnableEnforcementFromSetup();
 if (args is ["--check-identity"])
     return await new DeviceIdentityManager().InspectAsync();
+if (args is ["--repair-maintenance-storage"])
+    return MaintenanceAccess.RepairStorage();
+if (args is ["--check-recovery-verified"])
+    return MaintenanceAccess.CheckRecoveryVerified();
+if (args is ["--protection-state"])
+    return MaintenanceAccess.ReportProtectionState();
 
 var logDir = Path.Combine(
     Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "GamingCafe", "logs");
