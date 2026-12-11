@@ -115,6 +115,86 @@ Also in this change set:
   caught) runs in CI together with the other script tests. Not done: making the audit tables append-only for the role (no runtime code updates
   or deletes them; recommendation only).
 
+## Core bug-fix pass: AF01 (kiosk fail-closed) and AF02 (session ordering), 2026-12-10
+
+Work items come from `Documentation/Functional-Audit/` (AF01 P0, AF02 P1). Everything below is local: committed on `Dev-roo` and not pushed.
+
+### AF01, kiosk fail-closed recovery: code complete, verified locally, physical proof pending
+
+| Defect | Fix | Proof |
+|---|---|---|
+| A damaged `agent_config.json` or device identity ended or idled the Agent before its IPC server and companion watchdog started, leaving the desktop open | `RunAgentAsync` starts the IPC server and the watchdog first, then waits in a degraded loop (`InitializeConfigurationAndIdentityAsync`) that never rewrites identity, never contacts the Backend, re-reads every 5 s and tells the LockScreen `RECOVERY_STATUS` | `FailClosedStartupTests` (8). `AgentTests.InvalidIdentity…` was rewritten: its old assertions (`ipc.Start` never, companion never) encoded the fail-open behaviour |
+| A missing enforcement marker meant "not enforced", with no independent record that protection was ever enabled | `EnforcementEvaluator`: marker, credential and storage trust decide; an HKLM ledger (`SOFTWARE\GamingCafe\ClientAgent`, recorded **before** the marker) keeps a deleted marker enforced; the deliberate disable (`--stage-lockscreen`) clears both | `EnforcementStateTests` (34) |
+| A directory or an unreadable file squatting on the marker name counted as "absent" (`File.Exists`) | probe with `File.GetAttributes`; only not-found is absent | `DirectoryOccupyingTheMarkerName_StillEnforces` |
+| Recovery dead end when the maintenance directory owner/ACL was invalid | elevated `--repair-maintenance-storage`: secures the tree, quarantines exposed credential material, never touches markers or the audit outbox, never turns protection off | 4 repair tests |
+| `Apply-LockScreenHardening.ps1` was not gated and its revert needed a backup; `Apply-GamingPCPolicy.ps1` kept no UAC/service-ACL backup and `Restore-GamingPCPolicy.ps1` claimed "Administrative tools unlocked" | hardening runs only after `--check-recovery-verified`, reverts only the five values it owns (`-Revert -ForceRemove` when the backup is gone); the PC policy records and restores the service SDDL and the UAC values and reports partial failure honestly | `LockScreenHardening.Tests.ps1` (functional, HKCU test hive), `GamingPcPolicyReversibility.Tests.ps1` |
+| Setup printed "Kiosk protection is active" because `enforcement.json` existed | elevated read-only `--protection-state` JSON from the Agent's own evaluation; Setup believes only a healthy report, no answer or a hung Agent (killed after 10 s) means "unverified" | `ProtectionStateReportTests` (57) |
+
+Already covered before this pass and re-checked: administrative lock survives restart, a revoked or denied enrolment relocks and blocks
+maintenance authentication, a trusted paid session is not interrupted by maintenance authentication (`LockScreenTests`).
+
+Evidence: 10 mutations of the Agent code were each caught by the new tests (marker probe, ledger, three fail-open variants, fatal startup, IPC order,
+ledger order, repair deleting the marker, disable keeping the ledger), plus 12 mutations of the installer and ordering code and 5 of the hardening
+script. One mutation exposed a test that hung instead of failing; it is now bounded (`AgentServiceBlockerTests`). Full Client suite: 301 passed, 0 failed
+(170 before this pass).
+
+Not done in AF01: restrictive Windows policy is still **not applied by the installer** (`Install-ClientSuite.ps1` does not call
+`Apply-LockScreenHardening.ps1`); that belongs to the installer integration task. Physical two-PC confirmation is pending.
+
+### AF02, authoritative same-session ordering: reviewed, contract written, one gap fixed, verified on PostgreSQL
+
+The existing design (database revision triggers `13_*`/`14_*`, authoritative snapshot, DPAPI ordering record, event hints) already handled the
+required scenarios and has real-SignalR + PostgreSQL integration coverage. Findings and changes:
+
+- **Contract documented**: `Documentation/Production/SessionOrderingContract.md` (authority, counters, snapshot, acceptance rule, scenario table with proof,
+  failure behaviour, restore procedure, compatibility rules). No wire change was needed or made.
+- **Gap fixed**: a transfer that raced a pause, resume, extension or end surfaced as an unhandled error (HTTP 500). `ArenaActionsService.TransferSessionAsync`
+  now maps the optimistic-concurrency failure to `SessionConflictException` (HTTP 409); the transaction rolls back, nothing moves, no hint is sent.
+  Proof: two in-memory unit tests and two PostgreSQL tests (`SessionTransferRaceTests`: pause wins, end wins, full rollback, retry judged on the new state);
+  both mutations (translation removed, conflict swallowed) are caught by both sets.
+- **Divergent dead code removed**: `SessionSyncService` carried an unused, weaker copy of the ordering rule (it accepted PAUSED to ACTIVE at an unchanged
+  revision) and other duplicates. Only `AgentWorkerService.IsOrderingCompatible` remains; `SessionOrderingContractTests` (27) pin 22 scenarios plus the
+  completion-lock rule and fail if a second copy reappears.
+- **Known limit, documented, no code**: restoring a database older than the PCs' ordering records makes every Agent refuse snapshots and stay locked
+  (deliberate). The runbook gives the per-PC procedure (stop service, move `session-ordering.bin` aside, start).
+- PostgreSQL run (throwaway cluster, scratch database): transfer race 2/2, real-SignalR ordering 1/1, extension vs expiry 1/1, paused-session IPC restart and
+  backend outage 1/1, transition and stale-write 1/1, concurrent pause and termination 1/1.
+
+### AF05, React hook-dependency warnings in the Admin frontend: fixed (no suppression), verified locally
+
+Cause: each of the five pages (`AuditLogsPage`, `NotificationsPage`, `ReportsPage`, `SettingsPage`, `UsersPage`) defined its loader inside the component, so the
+loader was re-created on every render, and the effect listed the loader's inputs instead of the loader. That is what `react-hooks/exhaustive-deps` was
+reporting, and it hid four real defects:
+
+| Defect | Fix | Proof |
+|---|---|---|
+| Nothing ignored a superseded response. The audit log sends a request per keystroke; a slow answer to an older search could land after the answer to the current one and replace it, so the screen showed rows for filters that were no longer selected (same for the report range, the user list, the inbox and the outbox) | new `src/hooks/useLatestRequest.ts` ("latest request wins": `begin()` returns an `isCurrent()` check; a newer load or leaving the page supersedes). Loaders are `useCallback` with their real inputs, the effects depend on the loader, and a superseded request writes nothing (data, error or the loading flag) | `LoaderOrdering.test.tsx` (12 page tests: out-of-order answers, a superseded failure, the loading flag, the users request being cancelled) and `useLatestRequest.test.tsx` (4) |
+| `ReportsPage` never cleared the "operational finance report" error after a later load succeeded, so the red banner stayed next to correct figures | `load` clears it when it starts | `the finance-report error goes away once a later load succeeds` |
+| Inbox "Refresh" on page 2 or later sent two requests, one for the page being left (stale closure) and one for page 1, and either could win | Refresh only resets the offset when it is not 0 (the effect then loads page 1) and reloads directly otherwise | `Refresh on a later page goes back to the first page with a single request`, `Refresh on the first page reloads it` |
+| One effect reloaded the inbox when an outbox-only input changed, and `SettingsPage` re-read settings, branches and certificate status (overwriting unsaved edits) whenever the role changed | separate effects per loader; settings, branches and certificate status load once, pricing loads when the role is known and again if it changes | `a change of role does not reload the inbox`, `loads pricing when the role becomes administrator, without reloading settings, branches or certificates` |
+
+Evidence: `eslint .` 0 warnings and 0 errors (5 warnings before), `tsc --noEmit` clean, `npm run build` passes, Admin vitest 288 passed (272 before, +16), the node
+adapter contract test `tests/service-adapters.test.mjs` 10/10. All 15 mutations of the new code (guards removed, error not cleared, Refresh reverted, effects merged,
+hook unmount/stability/supersede broken) are caught by the intended test. One mutation (an unstable `begin`) made the page tests loop forever; the harness now
+runs those against the hook test only and kills its own process tree on a timeout.
+
+Admin control wiring (device approve/reject/revoke/re-enroll, station assignment, maintenance, lock/unlock and the other remote commands, session
+start/pause/resume/extend/end, transfer): a static cross-check of every URL and verb the Admin frontend can call against the controller routes found **0 mismatches in 186
+resolved call sites** (7 call sites forward a variable path and are covered through their callers). This proves the wiring, not behaviour on real PCs; the credentialed
+role-by-role run and the physical outcomes stay in the acceptance checklist.
+
+### Completion pass, 2026-12-11: installer verification, dependency advisory, release provenance, integrated regression
+
+The master list is `Documentation/GCMS-FINAL-COMPLETION-TRACKER.md` (every subtask, status, evidence and blocker). Summary of what changed in this pass:
+
+- **Installer (R03.04).** `Install-ClientSuite.ps1` now applies failure actions on every install, clears delayed start, and after the service starts verifies automatic start, crash recovery (restart after 5, 10 and 30 s), the installed Agent and Lock Screen, and the device identity, rolling back on failure. It reports protection only from the Agent's own `--protection-state` JSON and says plainly that it does not verify the overlay on the interactive desktop. `InstallerService.ParseProtectionState` rejected nothing for a trailing newline (`$` instead of `\z`); fixed. Evidence: `Client/Tests/ClientInstallVerification.Tests.ps1` (55 checks, 12 mutations caught), `ProtectionStateReportTests` +1.
+- **Dependency advisory (K04.04).** The API resolved transitive `Microsoft.Bcl.Cryptography` 10.0.2 (High, CVE-2026-128145) and `Directory.Build.props` hid NU1901-NU1904. Pinned `Microsoft.Bcl.Cryptography` and `System.Text.Json` 10.0.16 in `Backend/GamingCafe.Api.csproj`, removed the suppression. NuGet scan clean in 9 of 9 projects, `npm audit` 0 in 477. The self-contained release still embeds the .NET 10.0.15 runtime; install the 10.0.16 SDK on the build host before any wider use.
+- **Release provenance (R04.05).** `Build-ProductionRelease.ps1` takes `-ReleaseLabel` (default folder `Release\GCMS-<label>-<timestamp>`), the unsigned status heading is now "UNSIGNED INTERNAL TESTING CANDIDATE", and `RELEASE-MANIFEST.json` records the source commit, working-tree fingerprint, tool and component versions, SHA-256, Authenticode status, Admin and database digests and the migration order. `Complete-Pc1Deployment.ps1` looked for the old heading to demand its acknowledgement phrase and would have gone quiet; it now matches both. Evidence: `Scripts/Tests/ReleaseManifest.Tests.ps1` (61 checks, 21 mutations caught).
+- **Audit items.** AF06 (Overview games and bookings) is fixed by uncommitted edits to nine `Frontend/AdminDashboard/src` files that were already in the working tree, are not part of these commits and were not made in this pass (author unconfirmed); they are preserved and covered by `live.test.ts` and `OverviewWidgets.test.tsx`. AF04 (two TLS tests needing elevation) did not reproduce: 21 of 21 security tests passed without elevation, and no certificate was left in any store. Not implemented, recorded as gaps: server-side operational alerts (K05.02), a graphical kiosk activation workflow (R03.05).
+- **Regression (one run, after all repairs).** Backend unit 285, Client 302, security 21, PostgreSQL integration 215 on a fresh scratch database, Admin vitest 292 (34 files), eslint 0 warnings, tsc clean, node adapter test 10, PowerShell script tests all passing.
+- **Release build (written after the build; not covered by its working-tree digest).** `Build-ProductionRelease.ps1 -ReleaseLabel 1.0.1-rc1` produced `Release\GCMS-1.0.1-rc1-20261211-101631` (unsigned internal testing candidate, 941 files, all checksums and manifest digests verified independently), with `Client\Setup\GCMS-Client-Setup.exe` inside it. The first attempt failed after minutes of publishing: `ReleasePreflight.ps1` demanded exactly 18 migrations while the source compiles 24 (AF11). The list is now a function with all 24 and `Scripts/Tests/ReleaseMigrationList.Tests.ps1` (17 checks, 6 of 6 mutations caught) compares it with the `[Migration]` attributes. The package embeds the .NET 10.0.15 runtime; the 10.0.16 SDK is needed on the build host for the patched runtime. Physical acceptance is still PENDING.
+- Documentation edited: `TWO_PC_ACCEPTANCE_CHECKLIST.md` (24 items, all PENDING), `TWO_PC_INSTALLATION_GUIDE.md`, `RELEASE_BUILD_REPORT.md`, `AgentLockScreenRecoveryVerification.md`, `AdminLanTlsVerification.md`.
+
 ## Next
 
 - Stage 2: Agent / LockScreen / Admin communication.
