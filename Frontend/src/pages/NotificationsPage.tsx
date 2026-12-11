@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { apiClient } from '../services/api';
 import { readApiError } from '../services/api-error';
 import { useAuth } from '../contexts/AuthContext';
@@ -9,6 +9,7 @@ import {
   type UserNotificationItem,
 } from '../services/notifications-api';
 import { ListPager, ListToolbar, useList } from '../components/ListControls';
+import { useLatestRequest } from '../hooks/useLatestRequest';
 
 interface OutboxItem {
   id: string;
@@ -53,7 +54,14 @@ export const NotificationsPage: React.FC = () => {
     ],
   });
 
-  const loadInbox = async () => {
+  // The inbox and the outbox are independent loaders, so each has its own "latest request wins" guard.
+  const beginInboxRequest = useLatestRequest();
+  const beginOutboxRequest = useLatestRequest();
+
+  // Rebuilt only when the inbox page or its filters change, so the effect below runs exactly then. The mark-read
+  // handlers call it again after a change; whichever load started last is the one shown.
+  const loadInbox = useCallback(async () => {
+    const isCurrent = beginInboxRequest();
     setInboxLoading(true);
     setInboxError('');
     try {
@@ -63,39 +71,44 @@ export const NotificationsPage: React.FC = () => {
         status: inboxStatusFilter,
         type: inboxTypeFilter.trim() || undefined,
       });
-      setInboxItems(page.items);
-      setUnreadCount(page.unreadCount);
-      setTotalCount(page.totalCount);
+      if (isCurrent()) {
+        setInboxItems(page.items);
+        setUnreadCount(page.unreadCount);
+        setTotalCount(page.totalCount);
+      }
     } catch (err) {
-      setInboxError(readApiError(err).message || 'Could not load your notification inbox.');
+      if (isCurrent()) setInboxError(readApiError(err).message || 'Could not load your notification inbox.');
     } finally {
-      setInboxLoading(false);
+      if (isCurrent()) setInboxLoading(false);
     }
-  };
+  }, [beginInboxRequest, inboxOffset, inboxStatusFilter, inboxTypeFilter]);
 
-  const loadOutbox = async () => {
+  const loadOutbox = useCallback(async () => {
     if (!isAdmin) return;
+    const isCurrent = beginOutboxRequest();
     setOutboxLoading(true);
     setOutboxError('');
     try {
       const res = await apiClient.get<OutboxItem[]>('/reports/notifications', {
         params: { limit: 200, status: outboxStatusFilter || undefined },
       });
-      setOutboxItems(Array.isArray(res?.data) ? res.data : []);
+      if (isCurrent()) setOutboxItems(Array.isArray(res?.data) ? res.data : []);
     } catch (err) {
-      setOutboxError(readApiError(err).message || 'Could not load notification outbox history.');
+      if (isCurrent()) setOutboxError(readApiError(err).message || 'Could not load notification outbox history.');
     } finally {
-      setOutboxLoading(false);
+      if (isCurrent()) setOutboxLoading(false);
     }
-  };
+  }, [beginOutboxRequest, isAdmin, outboxStatusFilter]);
+
+  // Each list reloads for its own inputs only. (One effect for both used to reload the inbox whenever an outbox-only
+  // input such as the delivery-status filter changed.)
+  useEffect(() => {
+    if (tab === 'inbox') void loadInbox();
+  }, [tab, loadInbox]);
 
   useEffect(() => {
-    if (tab === 'inbox') {
-      void loadInbox();
-    } else if (tab === 'outbox' && isAdmin) {
-      void loadOutbox();
-    }
-  }, [tab, inboxOffset, inboxStatusFilter, inboxTypeFilter, outboxStatusFilter, isAdmin]);
+    if (tab === 'outbox' && isAdmin) void loadOutbox();
+  }, [tab, isAdmin, loadOutbox]);
 
   const handleMarkRead = async (id: string) => {
     setInboxBusy(true);
@@ -188,8 +201,10 @@ export const NotificationsPage: React.FC = () => {
               <button
                 type="button"
                 onClick={() => {
-                  setInboxOffset(0);
-                  void loadInbox();
+                  // Refresh goes back to the first page. When the page changes, the effect above reloads it; calling
+                  // loadInbox() as well would send a second request for the page being left.
+                  if (inboxOffset !== 0) setInboxOffset(0);
+                  else void loadInbox();
                 }}
                 className="px-3.5 py-2 rounded-lg bg-slate-800 text-xs font-semibold text-slate-200"
               >

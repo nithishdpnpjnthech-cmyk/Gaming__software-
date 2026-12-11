@@ -1,6 +1,7 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { apiClient } from '../services/api';
 import { readApiError } from '../services/api-error';
+import { useLatestRequest } from '../hooks/useLatestRequest';
 
 interface BranchOption {
   id: string;
@@ -129,10 +130,17 @@ export const ReportsPage: React.FC = () => {
     return () => controller.abort();
   }, []);
 
-  const load = async () => {
+  const beginRequest = useLatestRequest();
+
+  // Rebuilt only when the range, branch, dates or movement filter change, so the effect below runs exactly then. A load
+  // that has been superseded stops at its next step and writes nothing, so a slow answer for the previous range can no
+  // longer replace (or fail over) the report for the current one.
+  const load = useCallback(async () => {
+    const isCurrent = beginRequest();
     setLoading(true);
     setError('');
     setInventoryError('');
+    setAnalyticsError('');
     try {
       const summaryParams: Record<string, string | undefined> = {
         range,
@@ -141,8 +149,10 @@ export const ReportsPage: React.FC = () => {
         toUtc: appliedDates.toUtc,
       };
       const summaryRes = await apiClient.get<ReportSummary>('/reports/summary', { params: summaryParams });
+      if (!isCurrent()) return;
       setSummary(summaryRes.data);
     } catch (err) {
+      if (!isCurrent()) return;
       setError(readApiError(err).message || 'Could not load reports from backend.');
       setSummary(null);
     }
@@ -156,10 +166,12 @@ export const ReportsPage: React.FC = () => {
           toUtc: appliedDates.toUtc,
         },
       });
+      if (!isCurrent()) return;
       // Only render the finance block for a real analytics payload (never for an empty or partial body).
       const payload = analyticsRes?.data;
       setAnalytics(payload && typeof payload.netOperatingRevenue === 'number' && payload.customerAnalytics ? payload : null);
     } catch (err) {
+      if (!isCurrent()) return;
       setAnalytics(null);
       setAnalyticsError(readApiError(err).message || 'Could not load the operational finance report.');
     }
@@ -173,21 +185,22 @@ export const ReportsPage: React.FC = () => {
           limit: 50,
         },
       });
+      if (!isCurrent()) return;
       if (invRes?.data?.summary) {
         setInventory(invRes.data);
       } else {
         setInventory(null);
       }
     } catch (err) {
-      setInventoryError(readApiError(err).message || 'Could not load inventory report.');
+      if (isCurrent()) setInventoryError(readApiError(err).message || 'Could not load inventory report.');
     } finally {
-      setLoading(false);
+      if (isCurrent()) setLoading(false);
     }
-  };
+  }, [beginRequest, range, selectedBranchId, appliedDates, movementTypeFilter]);
 
   useEffect(() => {
     void load();
-  }, [range, selectedBranchId, appliedDates, movementTypeFilter]);
+  }, [load]);
 
   const applyCustomDates = (e: React.FormEvent) => {
     e.preventDefault();

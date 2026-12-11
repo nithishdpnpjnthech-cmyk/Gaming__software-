@@ -1,9 +1,10 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { devices as deviceService } from '../services/devices';
 import { readApiError } from '../services/api-error';
 import { AuditLog } from '../types';
 import { RefreshCw, User } from 'lucide-react';
 import { ListPager, ListToolbar, useList } from '../components/ListControls';
+import { useLatestRequest } from '../hooks/useLatestRequest';
 
 const targetTypes = ['', 'Customer', 'User', 'SessionRate', 'SessionPackage', 'SystemSetting', 'SessionInvoice', 'Device', 'GamingSession'];
 
@@ -27,7 +28,13 @@ export const AuditLogsPage: React.FC = () => {
     ],
   });
 
-  const fetchLogs = async () => {
+  const beginRequest = useLatestRequest();
+
+  // Rebuilt only when a filter, the page or the page size changes, so the effect below runs exactly then. Every call (a
+  // filter change, a keystroke in the search box or the Refresh button) supersedes the one before it, so a slow answer
+  // to an older search can no longer replace the rows for the current one.
+  const fetchLogs = useCallback(async () => {
+    const isCurrent = beginRequest();
     setIsLoading(true);
     setErrorMessage('');
     try {
@@ -40,17 +47,17 @@ export const AuditLogsPage: React.FC = () => {
         fromUtc: fromDate ? `${fromDate}T00:00:00Z` : undefined,
         toUtc: toDate ? `${toDate}T23:59:59Z` : undefined,
       });
-      setLogs(res);
+      if (isCurrent()) setLogs(res);
     } catch (err) {
-      setErrorMessage(readApiError(err).message || 'Unable to load audit logs.');
+      if (isCurrent()) setErrorMessage(readApiError(err).message || 'Unable to load audit logs.');
     } finally {
-      setIsLoading(false);
+      if (isCurrent()) setIsLoading(false);
     }
-  };
+  }, [beginRequest, offset, pageSize, targetType, actionFilter, searchQuery, fromDate, toDate]);
 
   useEffect(() => {
     void fetchLogs();
-  }, [offset, pageSize, targetType, actionFilter, searchQuery, fromDate, toDate]);
+  }, [fetchLogs]);
 
   const pageNumber = Math.floor(offset / pageSize) + 1;
 

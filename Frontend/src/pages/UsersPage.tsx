@@ -1,6 +1,7 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { apiClient } from '../services/api';
 import { readApiError } from '../services/api-error';
+import { useLatestRequest } from '../hooks/useLatestRequest';
 import { useAuth } from '../contexts/AuthContext';
 import { ModalFrame } from '../components/ModalFrame';
 import { BranchSummary, User } from '../types';
@@ -62,7 +63,13 @@ export const UsersPage: React.FC = () => {
   const [editActive, setEditActive] = useState(true);
   const [editError, setEditError] = useState('');
 
-  const fetchUsers = async (signal?: AbortSignal) => {
+  const beginRequest = useLatestRequest();
+
+  // Rebuilt only when the filters, sort or paging change, so the effect below runs exactly then. The signal cancels the
+  // request when the filters move on; the ticket also covers the refreshes after adding, editing or deactivating a user
+  // (those pass no signal), so whichever load started last is the one shown.
+  const fetchUsers = useCallback(async (signal?: AbortSignal) => {
+    const isCurrent = beginRequest();
     setLoading(true);
     setLoadError('');
     try {
@@ -82,26 +89,27 @@ export const UsersPage: React.FC = () => {
         apiClient.get<User[]>('/users', { params, signal }),
         apiClient.get<BranchSummary[]>('/branches', { signal }).catch(() => ({ data: [] as BranchSummary[] })),
       ]);
+      if (!isCurrent()) return;
       setUsers(Array.isArray(res.data) ? res.data : []);
       setBranches(branchResponse.data);
       setNewBranchId(current => current || branchResponse.data[0]?.id || '');
       setTotalUsers(readTotalCountHeader(res.headers));
     } catch (err) {
-      if (!signal?.aborted) {
+      if (isCurrent() && !signal?.aborted) {
         setLoadError(`Users could not be loaded. ${readApiError(err).message.replace(/\.$/, '')}.`);
       }
     } finally {
-      if (!signal?.aborted) {
+      if (isCurrent() && !signal?.aborted) {
         setLoading(false);
       }
     }
-  };
+  }, [beginRequest, searchQuery, roleFilter, statusFilter, sortOption, offset, pageSize]);
 
   useEffect(() => {
     const controller = new AbortController();
     void fetchUsers(controller.signal);
     return () => controller.abort();
-  }, [searchQuery, roleFilter, statusFilter, sortOption, offset, pageSize]);
+  }, [fetchUsers]);
 
   const canModifyTarget = (target: User) =>
     isSuperAdmin || !target.roles?.some(r => r === 'SUPER_ADMIN' || r === 'ADMIN');

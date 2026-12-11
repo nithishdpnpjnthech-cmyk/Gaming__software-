@@ -1,6 +1,7 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { apiClient } from '../services/api';
 import { readApiError } from '../services/api-error';
+import { useLatestRequest } from '../hooks/useLatestRequest';
 import {
   createPricingPackage,
   createPricingRate,
@@ -127,20 +128,27 @@ export const SettingsPage: React.FC = () => {
     }
   };
 
-  const loadPricing = async () => {
+  const beginPricingRequest = useLatestRequest();
+
+  // Rebuilt only when the signed-in role changes (the one value it reads), so the pricing effect below runs exactly then.
+  // The save handlers call it again after every change; whichever load started last is the one shown.
+  const loadPricing = useCallback(async () => {
     if (!canManagePricing) return;
+    const isCurrent = beginPricingRequest();
     setPricingLoading(true);
     setPricingError('');
     try {
       const [rateRows, pkgRows] = await Promise.all([listPricingRates(), listPricingPackages()]);
-      setRates(rateRows);
-      setPackages(pkgRows);
+      if (isCurrent()) {
+        setRates(rateRows);
+        setPackages(pkgRows);
+      }
     } catch (err) {
-      setPricingError(readApiError(err).message || 'Could not load pricing rates and packages.');
+      if (isCurrent()) setPricingError(readApiError(err).message || 'Could not load pricing rates and packages.');
     } finally {
-      setPricingLoading(false);
+      if (isCurrent()) setPricingLoading(false);
     }
-  };
+  }, [beginPricingRequest, canManagePricing]);
 
   const loadBranches = async () => {
     try {
@@ -223,12 +231,18 @@ export const SettingsPage: React.FC = () => {
     }
   };
 
+  // Settings, branches and the certificate status do not depend on who is signed in, so they load once on arrival
+  // (they used to reload, and overwrite unsaved form edits, whenever the role changed).
   useEffect(() => {
     void loadSettings();
-    void loadPricing();
     void loadBranches();
     void loadTlsStatus();
-  }, [canManagePricing]);
+  }, []);
+
+  // Pricing is for administrators only: it loads once the role is known and again if the role changes.
+  useEffect(() => {
+    void loadPricing();
+  }, [loadPricing]);
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
