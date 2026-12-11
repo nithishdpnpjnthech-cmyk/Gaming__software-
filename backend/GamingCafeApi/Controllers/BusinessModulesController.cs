@@ -175,14 +175,32 @@ public class BusinessModulesController(
     public async Task<IActionResult> ListStockMovements([FromQuery] Guid? productId, CancellationToken ct) =>
         Ok(await pos.ListStockMovementsAsync(productId, ct));
 
+    [HttpPost("pos/orders/quote")]
+    public async Task<IActionResult> QuotePosOrder([FromBody] PosQuoteRequest req, CancellationToken ct)
+    {
+        try { return Ok(await pos.QuoteOrderAsync(ReadPosItems(req.Items), ct)); }
+        catch (PosStockException ex) { return StockConflict(ex); }
+        catch (KeyNotFoundException ex) { return NotFound(new { message = ex.Message }); }
+        catch (ArgumentException ex) { return BadRequest(new { message = ex.Message }); }
+        catch (InvalidOperationException ex) { return Conflict(new { message = ex.Message }); }
+    }
+
+    private IActionResult StockConflict(PosStockException ex) =>
+        Conflict(new { code = "INSUFFICIENT_STOCK", message = ex.Message, ex.ProductId, ex.RequestedQuantity, ex.AvailableQuantity });
+
+    private static List<(Guid ProductId, int Quantity)> ReadPosItems(List<PosOrderItemInput?>? items) =>
+        (items ?? []).Select(item => item == null
+            ? throw new ArgumentException("Order lines must contain a product and quantity.")
+            : (item.ProductId, item.Quantity)).ToList();
+
     [HttpPost("pos/orders")]
     public async Task<IActionResult> CreatePosOrder([FromBody] CreatePosOrderRequest req, CancellationToken ct)
     {
         try
         {
-            var items = (req.Items ?? []).Select(i => (i.ProductId, i.Quantity)).ToList();
-            return Ok(await pos.CreateOrderAsync(items, req.PaymentMethod, req.CustomerId, req.SessionId, CurrentUserId(), ct));
+            return Ok(await pos.CreateOrderAsync(ReadPosItems(req.Items), req.PaymentMethod, req.CustomerId, req.SessionId, CurrentUserId(), ct, req.RequestId, req.ExpectedTotal));
         }
+        catch (PosStockException ex) { return StockConflict(ex); }
         catch (KeyNotFoundException ex) { return NotFound(new { message = ex.Message }); }
         catch (ArgumentException ex) { return BadRequest(new { message = ex.Message }); }
         catch (InvalidOperationException ex) { return Conflict(new { message = ex.Message }); }
@@ -200,8 +218,30 @@ public class BusinessModulesController(
 
     // --- Bookings ---
     [HttpGet("bookings")]
-    public async Task<IActionResult> ListBookings([FromQuery] string? status, [FromQuery] DateTime? fromUtc, [FromQuery] DateTime? toUtc, CancellationToken ct) =>
-        Ok(await bookings.ListBookingsAsync(status, fromUtc, toUtc, ct));
+    public async Task<IActionResult> ListBookings(
+        [FromQuery] string? status,
+        [FromQuery] DateTime? fromUtc,
+        [FromQuery] DateTime? toUtc,
+        [FromQuery] Guid? deviceId,
+        [FromQuery] Guid? customerId,
+        CancellationToken ct) =>
+        Ok(await bookings.ListBookingsAsync(status, fromUtc, toUtc, deviceId, customerId, ct));
+
+    [HttpGet("bookings/availability")]
+    public async Task<IActionResult> CheckBookingAvailability(
+        [FromQuery] DateTime? startTimeUtc,
+        [FromQuery] int durationMinutes = 60,
+        [FromQuery] Guid? deviceId = null,
+        [FromQuery] Guid? excludeBookingId = null,
+        CancellationToken ct = default)
+    {
+        if (!startTimeUtc.HasValue)
+            return BadRequest(new { message = "startTimeUtc is required." });
+
+        try { return Ok(await bookings.CheckAvailabilityAsync(startTimeUtc.Value, durationMinutes, deviceId, excludeBookingId, ct)); }
+        catch (KeyNotFoundException ex) { return NotFound(new { message = ex.Message }); }
+        catch (ArgumentException ex) { return BadRequest(new { message = ex.Message }); }
+    }
 
     [HttpPost("bookings")]
     public async Task<IActionResult> CreateBooking([FromBody] CreateBookingRequest req, CancellationToken ct)
@@ -209,6 +249,17 @@ public class BusinessModulesController(
         try { return Ok(await bookings.CreateBookingAsync(req.CustomerId, req.DeviceId, req.StartTimeUtc, req.DurationMinutes, req.Notes, CurrentUserId(), ct)); }
         catch (KeyNotFoundException ex) { return NotFound(new { message = ex.Message }); }
         catch (ArgumentException ex) { return BadRequest(new { message = ex.Message }); }
+        catch (BookingConflictException ex) { return Conflict(new { message = ex.Message, conflicts = ex.Conflicts }); }
+        catch (InvalidOperationException ex) { return Conflict(new { message = ex.Message }); }
+    }
+
+    [HttpPut("bookings/{id:guid}")]
+    public async Task<IActionResult> UpdateBooking(Guid id, [FromBody] CreateBookingRequest req, CancellationToken ct)
+    {
+        try { return Ok(await bookings.UpdateBookingAsync(id, req.CustomerId, req.DeviceId, req.StartTimeUtc, req.DurationMinutes, req.Notes, CurrentUserId(), ct)); }
+        catch (KeyNotFoundException ex) { return NotFound(new { message = ex.Message }); }
+        catch (ArgumentException ex) { return BadRequest(new { message = ex.Message }); }
+        catch (BookingConflictException ex) { return Conflict(new { message = ex.Message, conflicts = ex.Conflicts }); }
         catch (InvalidOperationException ex) { return Conflict(new { message = ex.Message }); }
     }
 
@@ -217,6 +268,7 @@ public class BusinessModulesController(
     {
         try { return Ok(await bookings.ConfirmBookingAsync(id, CurrentUserId(), ct)); }
         catch (KeyNotFoundException ex) { return NotFound(new { message = ex.Message }); }
+        catch (BookingConflictException ex) { return Conflict(new { message = ex.Message, conflicts = ex.Conflicts }); }
         catch (InvalidOperationException ex) { return Conflict(new { message = ex.Message }); }
     }
 
@@ -237,6 +289,7 @@ public class BusinessModulesController(
             return Ok(new { booking, session });
         }
         catch (KeyNotFoundException ex) { return NotFound(new { message = ex.Message }); }
+        catch (ArgumentException ex) { return BadRequest(new { message = ex.Message }); }
         catch (InvalidOperationException ex) { return Conflict(new { message = ex.Message }); }
     }
 
@@ -323,9 +376,10 @@ public class BusinessModulesController(
     public record ToggleActiveRequest(bool IsActive);
     public record ApplyOfferRequest(string Code);
     public record CreatePosProductRequest(Guid CategoryId, string Name, decimal SellingPrice, int StockQuantity, bool IsAvailable = true);
-    public record UpdatePosProductRequest(string Name, decimal SellingPrice, bool IsAvailable, int? RestockDelta, string? Reason);
+    public record UpdatePosProductRequest(string? Name, decimal? SellingPrice, bool? IsAvailable, int? RestockDelta, string? Reason);
     public record PosOrderItemInput(Guid ProductId, int Quantity);
-    public record CreatePosOrderRequest(List<PosOrderItemInput> Items, string PaymentMethod, Guid? CustomerId, Guid? SessionId);
+    public record PosQuoteRequest(List<PosOrderItemInput?> Items);
+    public record CreatePosOrderRequest(List<PosOrderItemInput?> Items, string PaymentMethod, Guid? CustomerId, Guid? SessionId, Guid? RequestId = null, decimal? ExpectedTotal = null);
     public record CreateBookingRequest(Guid CustomerId, Guid DeviceId, DateTime StartTimeUtc, int DurationMinutes, string? Notes);
     public record SaveGameRequest(string Title, string Category, string? Publisher, bool IsAvailable, List<Guid>? DeviceIds);
     public record CreateTournamentRequest(string Name, Guid GameId, DateTime ScheduledAtUtc, int MaxParticipants);

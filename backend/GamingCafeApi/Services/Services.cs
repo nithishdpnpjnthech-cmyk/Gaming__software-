@@ -1461,6 +1461,8 @@ public class PricingEngine : IPricingEngine
 
         if (!pricingType.Equals("HOURLY", StringComparison.OrdinalIgnoreCase))
             throw new ArgumentException("Pricing type must be HOURLY or PACKAGE.", nameof(pricingType));
+        if (durationMinutes > 720)
+            throw new ArgumentException("Hourly session duration cannot exceed 720 minutes.", nameof(durationMinutes));
 
         if (durationMinutes > 720)
             throw new ArgumentException("Hourly duration must be between 1 and 720 minutes.", nameof(durationMinutes));

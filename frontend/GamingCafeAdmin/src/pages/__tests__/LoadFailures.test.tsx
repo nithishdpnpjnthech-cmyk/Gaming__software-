@@ -8,6 +8,9 @@ import { UsersPage } from '../UsersPage';
 
 vi.mock('../../services/api', () => ({ apiClient: { get: vi.fn(), put: vi.fn(), post: vi.fn() } }));
 vi.mock('../../services/devices', () => ({ devices: { securityEvents: vi.fn() } }));
+vi.mock('../../contexts/AuthContext', () => ({
+  useAuth: () => ({ user: { id: 'admin-1', username: 'admin', roles: ['SUPER_ADMIN'] } }),
+}));
 
 // What a failed axios call looks like: the request config carries the bearer token.
 const failure = Object.assign(new Error('Request failed with status code 403'), {
@@ -49,11 +52,11 @@ describe('pages report load failures on screen, never in the console', () => {
   it('the add-user dialog is labelled, its fields are labelled and Escape closes it', async () => {
     vi.mocked(apiClient.get).mockResolvedValue({ data: [] });
     render(<UsersPage />);
-    fireEvent.click(await screen.findByRole('button', { name: /Add Administrator/i }));
+    fireEvent.click(await screen.findByRole('button', { name: /Add Staff \/ Admin/i }));
     const dialog = screen.getByRole('dialog', { name: 'Create New Admin User' });
     expect(dialog).toHaveAttribute('aria-modal', 'true');
-    expect(within(dialog).getByLabelText('Username')).toHaveFocus();
-    for (const label of ['Username', 'Email', 'Password', 'Role']) expect(within(dialog).getByLabelText(label)).toBeTruthy();
+    expect(within(dialog).getByLabelText('New username')).toHaveFocus();
+    for (const label of ['New username', 'New email', 'New password', 'New user role']) expect(within(dialog).getByLabelText(label)).toBeTruthy();
     fireEvent.keyDown(window, { key: 'Escape' });
     expect(screen.queryByRole('dialog')).toBeNull();
   });

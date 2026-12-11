@@ -10,7 +10,7 @@ import { useCafe } from "../../services/cafe";
 
 export function Display() {
   const { data, isError, refetch } = useCafe();
-  if (!data)
+  if (!data || isError)
     return (
       <main className="standalone">
         <QueryState error={isError} retry={() => void refetch()} />
@@ -51,19 +51,6 @@ export function Display() {
                   )?.name ?? session.station}
                 </span>
                 <SessionTimer ends={session.ends} />
-              </div>
-            ))}
-        </ChartCard>
-        <ChartCard title="Top players">
-          {[...data.members]
-            .sort((a, b) => b.points - a.points)
-            .slice(0, 5)
-            .map((member, index) => (
-              <div className="row spread" key={member.id}>
-                <span>
-                  {index + 1}. {member.name.split(" ")[0]}
-                </span>
-                <strong>{member.points} points</strong>
               </div>
             ))}
         </ChartCard>

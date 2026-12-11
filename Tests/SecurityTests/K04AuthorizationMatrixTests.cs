@@ -53,6 +53,10 @@ public class K04AuthorizationMatrixTests
         GetEffectiveRoles(typeof(ReportsController), nameof(ReportsController.ExportInventoryCsv)).Should().Be("SUPER_ADMIN,ADMIN");
         GetEffectiveRoles(typeof(BusinessModulesController), nameof(BusinessModulesController.CreateOffer)).Should().Be("SUPER_ADMIN,ADMIN");
         GetEffectiveRoles(typeof(BusinessModulesController), nameof(BusinessModulesController.ToggleOffer)).Should().Be("SUPER_ADMIN,ADMIN");
+        GetEffectiveRoles(typeof(BusinessModulesController), nameof(BusinessModulesController.CreatePosCategory)).Should().Be("SUPER_ADMIN,ADMIN");
+        GetEffectiveRoles(typeof(BusinessModulesController), nameof(BusinessModulesController.CreatePosProduct)).Should().Be("SUPER_ADMIN,ADMIN");
+        GetEffectiveRoles(typeof(BusinessModulesController), nameof(BusinessModulesController.UpdatePosProduct)).Should().Be("SUPER_ADMIN,ADMIN");
+        GetEffectiveRoles(typeof(BusinessModulesController), nameof(BusinessModulesController.CancelPosOrder)).Should().Be("SUPER_ADMIN,ADMIN");
         GetEffectiveRoles(typeof(DeviceApprovalController), nameof(DeviceApprovalController.Approve)).Should().Be("SUPER_ADMIN,ADMIN");
         GetEffectiveRoles(typeof(DeviceApprovalController), nameof(DeviceApprovalController.Reject)).Should().Be("SUPER_ADMIN,ADMIN");
         GetEffectiveRoles(typeof(DeviceApprovalController), nameof(DeviceApprovalController.Revoke)).Should().Be("SUPER_ADMIN,ADMIN");
@@ -64,6 +68,9 @@ public class K04AuthorizationMatrixTests
         GetEffectiveRoles(typeof(WalletController), nameof(WalletController.GetWallet)).Should().Be("SUPER_ADMIN,ADMIN,STAFF");
         GetEffectiveRoles(typeof(WalletController), nameof(WalletController.DebitForInvoice)).Should().Be("SUPER_ADMIN,ADMIN,STAFF");
         GetEffectiveRoles(typeof(CustomerController), nameof(CustomerController.Search)).Should().Be("SUPER_ADMIN,ADMIN,STAFF");
+        GetEffectiveRoles(typeof(BusinessModulesController), nameof(BusinessModulesController.QuotePosOrder)).Should().Be("SUPER_ADMIN,ADMIN,STAFF");
+        GetEffectiveRoles(typeof(BusinessModulesController), nameof(BusinessModulesController.CreatePosOrder)).Should().Be("SUPER_ADMIN,ADMIN,STAFF");
+        GetEffectiveRoles(typeof(BusinessModulesController), nameof(BusinessModulesController.ListPosOrders)).Should().Be("SUPER_ADMIN,ADMIN,STAFF");
     }
 
     [Fact]

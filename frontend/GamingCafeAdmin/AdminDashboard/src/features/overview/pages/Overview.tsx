@@ -388,7 +388,7 @@ export function Overview({ data }: { data: Cafe }) {
             icon={<Users size={18} />}
             detail={
               <Sparkline
-                label="New members over the last seven days"
+                label={data.liveSummary ? "New customer profiles over the last seven days" : "New members over the last seven days"}
                 values={history("joins")}
               />
             }

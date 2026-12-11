@@ -41,9 +41,8 @@ export const AuditLogsPage: React.FC = () => {
         toUtc: toDate ? `${toDate}T23:59:59Z` : undefined,
       });
       setLogs(res);
-      setLoadError(false);
-    } catch {
-      setLoadError(true);
+    } catch (err) {
+      setErrorMessage(readApiError(err).message || 'Unable to load audit logs.');
     } finally {
       setIsLoading(false);
     }

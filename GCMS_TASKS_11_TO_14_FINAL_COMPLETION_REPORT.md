@@ -1,3 +1,62 @@
+# GCMS Tasks 11–14 final completion report
+
+10 December 2026 · `Dev-amr` · starting and final HEAD `04f2bf4` · 15 ahead, 0 behind `origin/Dev-amr`.
+
+| Task | Status | Work and open acceptance |
+|---|---|---|
+| 11 · API coordination | PENDING EXTERNAL APPROVAL | Recorded routes, DTOs, role boundaries, persistence, failure responses and exact decisions for Manjunath. Verified conversion against the current contract. [API coordination](GCMS_API_COORDINATION_TASK_11.md) |
+| 12 · Module coordination | PARTIALLY COMPLETED | Revalidated wallet persistence and existing POS and session billing. Jira identifies Manjunath as M05 and M06 assignee, both To Do with zero visible comments or issue links. J01 remains In Progress and its earlier shell review is recorded. M01, Project Lead/M05, M06 and current J01 approvals remain open. [Module coordination](GCMS_MODULE_COORDINATION_TASK_12.md) |
+| 13 · Persistence verification | PARTIALLY COMPLETED | Actual login, booking conversion, duplicate suppression, invoice linkage and database re-fetch passed. Membership, loyalty and standalone POS invoice persistence remain blocked by external contracts. [Persistence matrix](GCMS_PERSISTENCE_VERIFICATION_TASK_13.md) |
+| 14 · Testing and documentation | PARTIALLY COMPLETED | Completed builds, suites and failure analysis. Two backend and three security baseline failures remain. |
+
+## Implementation and persistence
+
+Booking conversion previously committed session creation before saving the booking link. Conversion now locks the booking row and commits the existing session start, session invoice, booking update and audit together on PostgreSQL. Edit, confirm and cancel participate in booking row locking. Existing post-commit session actions are deferred until the database commit. A repeated conversion follows the existing 409 state contract. [Booking service](backend/GamingCafeApi/Services/BookingsGamesTournamentsServices.cs) · [Session service](backend/GamingCafeApi/Services/Services.cs)
+
+The conversion integration test logs in through `POST /api/auth/login` as Staff. It verifies 409 for a pending booking, 400 for a confirmed booking above the hourly session limit, and one 200 plus one 409 for concurrent valid conversions. The failed 400 leaves the confirmed booking with zero sessions. Direct database reads confirm exactly one session for the booking's device, the saved `CONVERTED` status and session UUID, and the linked session invoice with an 18% rate snapshot and matching total. The fresh booking GET returns the persisted session UUID. The session invoice belongs to the existing gaming session billing flow. [Integration test](Tests/IntegrationTests/Tasks11To14PostgreSqlTests.cs)
+
+Wallet top-up replay returns the stored transaction ID. Concurrent debit accepts one operation, and the refund restores the persisted balance. Stock and POS assertions verify safe replays, cancellation reversal, stock conflict containment, and fresh API reads. [Integration test suite](Tests/IntegrationTests/Tasks11To14PostgreSqlTests.cs)
+
+The final selected suite used `gcms_pos_test_730256653c854ca0b52983f6a2dc79c8`. Migrations and seed succeeded and the harness dropped the database. The initial conversion run used and dropped `gcms_pos_test_f7c75f0fda0842af9f655b791c96ae50`. Production `gamingcafe_` stayed outside all test runs.
+
+## Live browser verification
+
+**COMPLETED for the recorded role and reload checks.** Chrome ran the real Vite frontend and ASP.NET API with temporary Owner, Manager and Cashier accounts in `gcms_pos_test_e1cb8a4869f0492e95fe51bd8a29adfe`. Each role signed in through the rendered form, visited the dashboard shell, bookings, Food & POS and Session Manager, opened the customer directory through the legacy member link, reloaded the customer page and signed out through the shell. After reload, browser network events showed successful fresh GETs of the customer's wallet and transaction history. Each role saw INR 137.00 and ledger reference `BROWSER-GCMS`. PostgreSQL independently returned balance 137.00 and one ledger entry.
+
+Cashier saw restricted Settings access and no user-management navigation or customer save button. Authenticated API requests returned 403 for Cashier user listing, customer creation, wallet credit and POS category creation. Settings reads returned 200 for all roles. A settings write returned 200 for Owner and 403 for Manager and Cashier. Requests without an authenticated session returned 401. The legacy member link resolved to Customers without rendering a membership plan or loyalty-point ledger. The browser run checked route access and wallet readback. Conversion, POS writes, inventory concurrency and session invoice persistence were verified in the PostgreSQL integration suite.
+
+The guarded harness launched the Release API with `dotnet bin/Release/net10.0/GamingCafe.Api.dll --urls http://127.0.0.1:15268`, Vite with `node node_modules/vite/bin/vite.js --host 127.0.0.1 --port 15173 --strictPort`, and a temporary Chrome DevTools client with Node. The isolated headless Chrome process needed its internal sandbox disabled to run inside the workspace runner; browser requests stayed on loopback. The temporary processes stopped and the database was dropped. Earlier browser attempts also ran on disposable databases, which the harness dropped.
+
+## Failure analysis
+
+- **Fixed** `PricingEngine_SelectsRequestedRateAndIncludesSignedQuoteMetadata`. The hourly limit present in the existing frontend and historical backend was missing from the current server path. Restored the shared 720-minute check for hourly pricing. Package pricing retains its existing branch. Booking conversion maps its validation failure to HTTP 400. The independent pricing reproduction passed after the fix.
+- **Unchanged** `AcknowledgeCommand_EnforcesWakeScheduledAndDistinctFailureRejectedUnsupportedRules` and `RemoteCommandsAndAcknowledgements_DoNotAlterActiveOrPausedSessionTimers`. Both independently reproduced the legacy `ACKNOWLEDGED` expectation. Current command processing requires an allowed outcome and preserves R01/R02 correlation and status validation. The repository already documents this contract difference. [Device flow contract](docs/DEVICE-FLOW-CHECK.md) · [Prior K04 verification](Documentation/Verification/Task_1103_K04_Security_Verification.md)
+- **Unchanged** all three `TlsCertificateValidationTests` fail during the Windows default-key-storage import of an in-memory PKCS#12 leaf fixture at line 66. Export and import both use the empty-password path. Failure precedes the application HTTPS, hostname, trust, rotation and ACL assertions. This is consistent with a Windows key-store or runner dependency. The precise Windows provisioning dependency could not be isolated. Application TLS, fixture key flags and security assertions were preserved. [TLS fixture](Tests/SecurityTests/TlsCertificateValidationTests.cs)
+
+## Commands and actual results
+
+| Command | Previous | Final |
+|---|---:|---:|
+| `npm.cmd test` from `frontend/GamingCafeAdmin` | 277 passed | 277 passed, 31 files |
+| `npm.cmd run build` from `frontend/GamingCafeAdmin` | Passed | TypeScript and Vite passed |
+| `dotnet build backend/GamingCafeApi -c Release` | Passed | Passed, 0 warnings and errors |
+| `dotnet test Tests/BackendTests -c Release` | 219 passed, 3 failed | 220 passed, 2 failed |
+| `dotnet test Tests/SecurityTests -c Release` | 17 passed, 3 failed | 17 passed, 3 failed |
+| `dotnet test Tests/IntegrationTests/GamingCafe.IntegrationTests.csproj -c Release --no-restore --filter 'FullyQualifiedName~PostgreSql\|FullyQualifiedName~M02FinalInvoice'` | 38 passed | 39 passed, 0 failed or skipped |
+| `git diff --check` | Passed | Passed |
+
+Independent reproductions used `dotnet test Tests/BackendTests -c Release --no-build --filter FullyQualifiedName~<test name>` for each backend case, and `dotnet test Tests/SecurityTests -c Release --no-build --filter FullyQualifiedName~TlsCertificateValidationTests` for the TLS fixture class. Scratch schema setup used `dotnet ef database update --project backend/GamingCafeApi --configuration Release --no-build` and `psql -f Database/Seeds/02_seeds.sql` against the guarded scratch target. The same backend assembly was run again with `--no-build` to confirm the final backend count. No suite regression was observed.
+
+## External dependencies
+
+Manjunath's recorded API decisions are still required. M01 wallet technical coverage awaits sign-off. Project Lead/M05 approval needs a membership lifecycle and loyalty accrual/redemption/expiry contract. M06 needs the standalone order/payment/invoice reference, number issuance and uniqueness, tax/discount rules and reversal or void behavior. J01 current-build sign-off remains open after the earlier review. No messages or approvals were recorded on behalf of an owner.
+
+## Files and Git
+
+Preserved prior working-tree updates and the historical report reproduced below. This follow-up changes the booking service, conversion controller, hourly pricing service and integration tests. It updates this report and the four reports from the previous run. The prior [Bookings UI](frontend/GamingCafeAdmin/AdminDashboard/src/features/bookings/pages/Bookings.tsx) and historical acceptance cross-references remain in the worktree. Final state is eight modified tracked files and four untracked reports. Nothing was staged, committed, merged, rebased or pushed.
+
+---
+
 # GCMS – Tasks 11–14 Final Completion Report (Notifications, M04 Reporting, K04 Permissions & Customer Wallet)
 
 - **Project:** Gaming Café Management System (GCMS)
@@ -128,3 +187,7 @@ No live Playwright/browser end-to-end run was executed in this turn; perform the
 4. On `/roles`, verify `K04 Backend & UI Capability Matrix` renders cleanly.
 5. On `/customers`, provision wallet and top up cash; on `/sessions/manage`, select the registered customer, confirm `Prepaid Wallet` settlement option is enabled (and disabled for walk-in guests), start quoted session, settle via `Pay with Prepaid Wallet`; on `/billing`, verify wallet ledger, payment history, receipt print, and `Refund to Prepaid Wallet`.
 
+
+## External dependency follow-up
+
+The subsequent frontend unavailable-state checks passed 283 Vitest tests and the production build. See the external dependency checklist for approval requests and current release follow-up. [External dependency and sign-off checklist](GCMS_TASKS_11_TO_14_EXTERNAL_DEPENDENCY_CHECKLIST.md)

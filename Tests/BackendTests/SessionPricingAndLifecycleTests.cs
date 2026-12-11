@@ -728,7 +728,7 @@ public class SessionPricingAndLifecycleTests
         lockCmd.Should().NotBeNull();
         statusCmd.Should().NotBeNull();
 
-        // Simulate DISPATCHED -> ACKNOWLEDGED -> FAILED without touching session timers
+        // A legacy receipt leaves the command dispatched. Its execution outcome completes it.
         lockCmd!.CommandStatus = "DISPATCHED";
         lockCmd.DispatchedAt = DateTime.UtcNow;
         await db.SaveChangesAsync();
@@ -737,7 +737,9 @@ public class SessionPricingAndLifecycleTests
             CommandId = lockCmd.Id,
             DeviceId = deviceId,
             Status = "ACKNOWLEDGED"
-        })).Should().BeTrue();
+        })).Should().BeFalse();
+        lockCmd.CommandStatus.Should().Be("DISPATCHED");
+        lockCmd.CompletedAt.Should().BeNull();
         (await cmdService.AcknowledgeCommandAsync(new Shared.DTOs.CommandAckDto
         {
             CommandId = lockCmd.Id,
@@ -745,6 +747,7 @@ public class SessionPricingAndLifecycleTests
             Status = "FAILED",
             ErrorMessage = "Lock rejected"
         })).Should().BeTrue();
+        (await db.DeviceCommands.FindAsync(lockCmd.Id))!.CommandStatus.Should().Be("FAILED");
 
         var afterActive = (await sessionService.GetSessionByIdAsync(active.Id))!;
         afterActive.SessionStatus.Should().Be("ACTIVE");

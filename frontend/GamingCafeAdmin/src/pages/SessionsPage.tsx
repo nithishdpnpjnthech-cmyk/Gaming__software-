@@ -139,6 +139,7 @@ export const SessionsPage: React.FC = () => {
   const [discountAmount, setDiscountAmount] = useState(0);
   const [settlementMode, setSettlementMode] = useState<'POSTPAID' | 'CASH_NOW' | 'WALLET_NOW'>('POSTPAID');
   const [selectedCustomerWallet, setSelectedCustomerWallet] = useState<CustomerWalletStatus | null>(null);
+  const [selectedWalletUnavailable, setSelectedWalletUnavailable] = useState(false);
   const [quote, setQuote] = useState<PriceQuote | null>(null);
   const [quoteLoading, setQuoteLoading] = useState(false);
   const [quoteError, setQuoteError] = useState('');
@@ -321,11 +322,16 @@ export const SessionsPage: React.FC = () => {
 
   useEffect(() => {
     setSelectedCustomerWallet(null);
+    setSelectedWalletUnavailable(false);
     if (!customer?.id || !isStartModalOpen) return;
     const controller = new AbortController();
     getCustomerWallet(customer.id, controller.signal)
-      .then(w => { if (w) setSelectedCustomerWallet(w); })
-      .catch(() => {});
+      .then(wallet => {
+        if (controller.signal.aborted) return;
+        if (wallet?.customerId === customer.id) setSelectedCustomerWallet(wallet);
+        else setSelectedWalletUnavailable(true);
+      })
+      .catch(() => { if (!controller.signal.aborted) setSelectedWalletUnavailable(true); });
     return () => controller.abort();
   }, [customer?.id, isStartModalOpen]);
 
@@ -899,7 +905,12 @@ export const SessionsPage: React.FC = () => {
                   </select>
                 </div>
               </div>
-              <p className="text-xs text-slate-400">{PREPAID_WALLET_STATUS.detail}</p>
+              <p className="text-xs text-slate-400" role="status">
+                {customer?.id && selectedWalletUnavailable ? 'Customer wallet status is unavailable. Verify the wallet before taking payment.'
+                  : customer?.id && !selectedCustomerWallet ? 'Loading customer wallet status…'
+                  : selectedCustomerWallet && !selectedCustomerWallet.provisioned ? 'This customer has no prepaid wallet.'
+                  : PREPAID_WALLET_STATUS.detail}
+              </p>
 
               {/* Server Quote Breakdown */}
               <div className="bg-slate-950 border border-slate-800 rounded-xl p-3 space-y-1.5 text-xs">

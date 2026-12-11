@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { act, render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { CustomerPage } from '../customerPage';
 import { UsersPage } from '../UsersPage';
@@ -488,6 +488,93 @@ describe('UsersPage and RolesPage staff/RBAC integration', () => {
     expect(screen.queryByText('Add Staff / Admin')).toBeNull();
     expect((screen.getByRole('button', { name: /Edit/i }) as HTMLButtonElement).disabled).toBe(true);
     expect((screen.getByRole('button', { name: /Deactivate/i }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('filters CustomerPage wallet transactions by type via backend params', async () => {
+    authState.user = { id: 'owner-1', username: 'owner', roles: ['SUPER_ADMIN'] };
+    const alice = { id: 'cust-1', customerCode: 'CUST-0001', name: 'Alice Gamer', phone: '+91 9876543210', email: 'alice@example.com', isActive: true };
+    (apiClient.get as any).mockImplementation((url: string, config?: any) => {
+      if (url === '/customers') return Promise.resolve({ data: [alice], headers: { 'x-total-count': '1' } });
+      if (url === '/customers/cust-1/wallet') {
+        return Promise.resolve({ data: { provisioned: true, walletId: 'w-1', customerId: 'cust-1', customerCode: 'CUST-0001', customerName: 'Alice Gamer', customerIsActive: true, currency: 'INR', balance: 300, status: 'ACTIVE' } });
+      }
+      if (url === '/customers/cust-1/wallet/transactions') {
+        return Promise.resolve({ data: { totalCount: 1, offset: config?.params?.offset ?? 0, limit: 25, items: [] } });
+      }
+      return Promise.resolve({ data: [], headers: {} });
+    });
+
+    render(
+      <MemoryRouter>
+        <CustomerPage />
+      </MemoryRouter>
+    );
+    fireEvent.click(await screen.findByText('Alice Gamer'));
+    fireEvent.change(await screen.findByLabelText('Wallet transaction type filter'), { target: { value: 'DEBIT' } });
+    await waitFor(() =>
+      expect(apiClient.get).toHaveBeenCalledWith('/customers/cust-1/wallet/transactions', expect.objectContaining({
+        params: expect.objectContaining({ offset: 0, type: 'DEBIT' }),
+      }))
+    );
+  });
+
+  it('keeps a late wallet top-up response with the customer it belongs to', async () => {
+    const alice = { id: 'cust-a', name: 'Alice Gamer', isActive: true };
+    const bri = { id: 'cust-b', name: 'Bri Gamer', isActive: true };
+    const wallet = (customerId: string, balance: number) => ({ customerId, balance, status: 'ACTIVE', currency: 'INR', provisioned: true });
+    vi.mocked(apiClient.get).mockImplementation(async (url: string) => {
+      if (url === '/customers') return { data: [alice, bri], headers: {} };
+      if (url === '/customers/cust-a/wallet') return { data: wallet(alice.id, 10) };
+      if (url === '/customers/cust-b/wallet') return { data: wallet(bri.id, 20) };
+      if (url.endsWith('/wallet/transactions')) return { data: { items: [], totalCount: 0 } };
+      return { data: [], headers: {} };
+    });
+    let confirmTopUp!: (value: { data: { wallet: ReturnType<typeof wallet> } }) => void;
+    vi.mocked(apiClient.post).mockImplementationOnce(() => new Promise(resolve => { confirmTopUp = resolve; }));
+    render(<MemoryRouter><CustomerPage /></MemoryRouter>);
+    fireEvent.click(await screen.findByRole('button', { name: /Alice Gamer/ }));
+    expect(await screen.findByText('INR 10.00')).toBeVisible();
+    fireEvent.change(screen.getByLabelText('Wallet top-up amount'), { target: { value: '5.50' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Top up cash' }));
+    expect(apiClient.post).toHaveBeenCalledWith('/customers/cust-a/wallet/top-ups', expect.objectContaining({ amount: 5.5 }));
+    fireEvent.click(screen.getByRole('button', { name: /Bri Gamer/ }));
+    expect(await screen.findByText('INR 20.00')).toBeVisible();
+    await act(async () => { confirmTopUp({ data: { wallet: wallet(alice.id, 15.5) } }); });
+    expect(screen.getByText('INR 20.00')).toBeVisible();
+    expect(screen.queryByText(/Wallet credited/)).toBeNull();
+    expect(screen.getByLabelText('Wallet top-up amount')).toHaveValue(null);
+  });
+
+  it('shows unavailable membership, loyalty and wallet history without a false empty ledger', async () => {
+    authState.user = { id: 'owner-1', username: 'owner', roles: ['SUPER_ADMIN'] };
+    vi.mocked(apiClient.get).mockImplementation(async (url: string) => {
+      if (url === '/customers') return { data: [{ id: 'cust-1', name: 'Alice Gamer', isActive: true }], headers: {} };
+      if (url.endsWith('/wallet')) return { data: { customerId: 'cust-1', provisioned: true, status: 'ACTIVE', currency: 'INR', balance: 137 }, headers: {} };
+      if (url.endsWith('/wallet/transactions')) return { data: null, headers: {} };
+      return { data: [], headers: {} };
+    });
+    render(<MemoryRouter><CustomerPage /></MemoryRouter>);
+    fireEvent.click(await screen.findByText('Alice Gamer'));
+    expect(screen.getByText(/Membership plans and loyalty balances are unavailable/)).toBeVisible();
+    expect(await screen.findByText(/Wallet ledger unavailable/)).toHaveAttribute('role', 'alert');
+    expect(screen.getByText('INR 137.00')).toBeVisible();
+    expect(screen.queryByText('No wallet transactions recorded yet.')).toBeNull();
+  });
+
+  it('shows an unavailable wallet response without displaying a zero balance or offering provisioning', async () => {
+    authState.user = { id: 'owner-1', username: 'owner', roles: ['SUPER_ADMIN'] };
+    const alice = { id: 'cust-1', customerCode: 'CUST-0001', name: 'Alice Gamer', isActive: true };
+    vi.mocked(apiClient.get).mockImplementation(async (url: string) => {
+      if (url === '/customers') return { data: [alice], headers: { 'x-total-count': '1' } };
+      if (url === '/customers/cust-1/wallet') throw new Error('Wallet service unavailable');
+      return { data: [], headers: {} };
+    });
+    render(<MemoryRouter><CustomerPage /></MemoryRouter>);
+    fireEvent.click(await screen.findByText('Alice Gamer'));
+    expect(await screen.findByText('Wallet service unavailable')).toHaveAttribute('role', 'alert');
+    expect(screen.queryByText('INR 0.00')).toBeNull();
+    expect(screen.queryByText('NOT_PROVISIONED')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Provision Wallet' })).toBeNull();
   });
 });
 

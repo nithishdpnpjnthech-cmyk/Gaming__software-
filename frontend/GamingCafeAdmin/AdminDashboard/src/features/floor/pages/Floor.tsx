@@ -3,7 +3,7 @@ import { verifySessionAction } from "../../../../../src/services/session-actions
 import { apiClient } from "../../../../../src/services/api";
 import { arenaApi } from "../../../services/modulesApi";
 import { useSessionAction } from "../../../services/live";
-import { useState, type MouseEvent } from "react";
+import { useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import {
   FormField,
@@ -35,7 +35,7 @@ import { ServerArenaPlan } from "../components/ServerArenaPlan";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { deviceOperationsKeys } from "../../../services/device-operations";
 import { layoutsApi, layoutRows } from "../../../services/layouts";
-import { GroupBooking, floorStatus } from "../components/GroupBooking";
+import { floorStatus } from "../components/floorStatus";
 
 import { useToasts } from "../../../../../shared-ui/src/store";
 import { ArenaPlan } from "../components/ArenaPlan";
@@ -57,7 +57,6 @@ export function Floor({ data }: { data: Cafe }) {
   const { stationId: id = "" } = useParams();
   const setId = (value: string) =>
     navigate(value ? "/floor/" + value : "/floor");
-  const [group, setGroup] = useState<FloorSelection | null>(null);
   const [editing, setEditing] = useState(false);
   // The database is the source of truth for layouts. The choice of layout is
   // only kept for this page visit; without one the first saved layout is shown.
@@ -71,7 +70,6 @@ export function Floor({ data }: { data: Cafe }) {
   const [status, setStatus] = useState<Status | "All">("All");
   const [slot, setSlot] = useState("");
   const [hours, setHours] = useState(1);
-  const [extra, setExtra] = useState<string[]>([]);
   const notify = useToasts((s) => s.notify);
   const role = useAuth((s) => s.user?.role);
   // Matches the server: only SUPER_ADMIN (Owner) and ADMIN (Manager) may edit layouts.
@@ -164,7 +162,7 @@ export function Floor({ data }: { data: Cafe }) {
           : undefined,
     };
   });
-  const selectedIds = id ? [id, ...extra.filter((value) => value !== id)] : [];
+  const selectedIds = id ? [id] : [];
   const selected = selectedIds.flatMap((value) =>
     items.filter((s) => s.id === value),
   );
@@ -186,42 +184,10 @@ export function Floor({ data }: { data: Cafe }) {
   const typed = items;
   const visible = typed.filter((s) => status === "All" || s.status === status);
   function clear() {
-    setExtra([]);
     setId("");
   }
-  function pick(value: string, event?: MouseEvent) {
-    if (
-      !(
-        event &&
-        (event.shiftKey || event.ctrlKey || event.metaKey)
-      ) ||
-      !id
-    ) {
-      setExtra([]);
-      setId(value);
-      return;
-    }
-    if (selectedIds.includes(value)) {
-      remove(value);
-      return;
-    }
-    if (selectedIds.length >= 10) {
-      notify("Choose up to 10 stations for a group.");
-      return;
-    }
-    if (
-      selected.some((s) => s.status !== "Available") ||
-      items.find((s) => s.id === value)?.status !== "Available"
-    ) {
-      notify("Group bookings require available stations.");
-      return;
-    }
-    setExtra([...extra, value]);
-  }
-  function remove(value: string) {
-    const rest = selectedIds.filter((s) => s !== value);
-    setExtra(rest.slice(1));
-    if (value === id) setId(rest[0] ?? "");
+  function pick(value: string) {
+    setId(value);
   }
   function markAvailable() {
     if (data.liveSummary) {
@@ -405,9 +371,6 @@ export function Floor({ data }: { data: Cafe }) {
                   onStop={stop}
                 />
               )}
-              <small>
-                Shift- or Ctrl-click available stations to create a group.
-              </small>
             </div>
             <ArenaDetails
               data={data}
@@ -419,18 +382,7 @@ export function Floor({ data }: { data: Cafe }) {
               now={now}
               busy={busy}
               onClose={clear}
-              onRemove={remove}
-              onBook={() => {
-                if (data.liveSummary) {
-                  navigate(id ? `/bookings?deviceId=${id}` : "/bookings");
-                  return;
-                }
-                if (slot && Date.parse(slot) <= Date.now()) {
-                  notify("Choose a future booking slot.");
-                  return;
-                }
-                setGroup(selection);
-              }}
+              onBook={() => navigate(id ? `/bookings?deviceId=${id}&new=1` : "/bookings?new=1")}
               onStart={canStart ? () => setStarting(true) : undefined}
               canDispatchCommands={canStart}
               onAction={(next) => {
@@ -446,17 +398,6 @@ export function Floor({ data }: { data: Cafe }) {
             />
           </div>
         </>
-      )}
-      {group && (
-        <GroupBooking
-          data={data}
-          selection={group}
-          close={() => setGroup(null)}
-          done={() => {
-            setGroup(null);
-            clear();
-          }}
-        />
       )}
       {canStart && starting && <StartForm data={data} station={id} close={() => setStarting(false)} />}
       {action === "extend" && session && (

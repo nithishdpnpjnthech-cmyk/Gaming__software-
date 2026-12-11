@@ -33,7 +33,6 @@ interface Props {
   now: number;
   busy: boolean;
   onClose: () => void;
-  onRemove: (id: string) => void;
   onBook: () => void;
   onStart?: (member: string, mode: "Prepaid" | "Postpaid") => void;
   canDispatchCommands: boolean;
@@ -321,13 +320,13 @@ function Live({ item, props }: { item: ArenaStation; props: Props }) {
         <span className="avatar">{initials(name)}</span>
         <div>
           <strong>{name}</strong>
-          <div>
-            {item.member && (
+          {item.member?.tier && (
+            <div>
               <span className="tier-badge" data-tier={item.member.tier}>
                 {item.member.tier}
               </span>
-            )}
-          </div>
+            </div>
+          )}
         </div>
       </div>
       <div className="arena-session-time">
@@ -451,39 +450,6 @@ export function ArenaDetails(props: Props) {
         </div>
         {!item ? (
           <Summary data={data} stations={stations} now={now} />
-        ) : selected.length > 1 ? (
-          <>
-            <h2 ref={heading} tabIndex={-1}>Group checkout</h2>
-            <div className="row arena-chips">
-              {selected.map((s) => (
-                <button
-                  className="secondary"
-                  key={s.id}
-                  onClick={() => props.onRemove(s.id)}
-                  aria-label={"Remove " + stationLabel(s)}
-                >
-                  {stationLabel(s)} ×
-                </button>
-              ))}
-            </div>
-            <Duration value={props.hours} onChange={props.setHours} />
-            {props.selection.ids.length < selected.length && (
-              <small role="status">
-                Some selected stations are unavailable for this slot.
-              </small>
-            )}
-            {!data.liveSummary && <strong>
-              {money(props.selection.total)} <small>including tax</small>
-            </strong>}
-            <button
-              className="primary"
-              disabled={!!data.liveSummary || props.selection.ids.length !== selected.length}
-              title={data.liveSummary ? "Bookings are not connected to the server." : undefined}
-              onClick={props.onBook}
-            >
-              Book {selected.length} stations
-            </button>
-          </>
         ) : (
           <>
             <div className="row">

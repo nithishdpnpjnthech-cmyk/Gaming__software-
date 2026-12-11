@@ -88,7 +88,7 @@ export function endSession(
   if (payload.coupon.trim() && !bill.couponValid)
     throw new Error("Enter a valid coupon or remove it.");
   const member = data.members.find((m) => m.id === s.member);
-  if (payload.payment === "Wallet" && (!member || member.wallet < bill.balance))
+  if (payload.payment === "Wallet" && (member?.wallet === undefined || member.wallet < bill.balance))
     throw new Error(
       member
         ? "This wallet has insufficient funds."
@@ -114,11 +114,8 @@ export function endSession(
     payments: settlement,
     time: now,
   };
-  if (member) {
-    if (payload.payment === "Wallet")
-      member.wallet = round(member.wallet - bill.balance);
-    member.points += Math.floor(bill.total / 10);
-  }
+  if (payload.payment === "Wallet" && member?.wallet !== undefined)
+    member.wallet = round(member.wallet - bill.balance);
   for (const order of data.orders)
     if (bill.food.some((o) => o.id === order.id)) {
       order.invoiceId = invoice.id;

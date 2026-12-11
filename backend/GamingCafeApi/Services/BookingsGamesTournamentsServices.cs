@@ -1,3 +1,4 @@
+using System.Data;
 using System.Text.Json;
 using GamingCafe.Api.Data;
 using GamingCafe.Api.Models;
@@ -6,100 +7,286 @@ using Microsoft.EntityFrameworkCore;
 
 namespace GamingCafe.Api.Services;
 
-public sealed class BookingService(GamingCafeDbContext db, IGamingSessionService sessionService)
+public sealed record BookingConflictSlotDto(
+    string Source,
+    Guid ReferenceId,
+    Guid DeviceId,
+    string Status,
+    DateTime StartTimeUtc,
+    DateTime EndTimeUtc,
+    string? CustomerName);
+
+public sealed record StationAvailabilityDto(
+    Guid DeviceId,
+    string DeviceCode,
+    string DisplayName,
+    bool IsMaintenance,
+    bool Available,
+    string? UnavailableReason,
+    IReadOnlyList<BookingConflictSlotDto> Conflicts);
+
+public sealed record BookingAvailabilityResponseDto(
+    DateTime StartTimeUtc,
+    DateTime EndTimeUtc,
+    int DurationMinutes,
+    IReadOnlyList<StationAvailabilityDto> Stations);
+
+public sealed class BookingConflictException(string message, IReadOnlyList<BookingConflictSlotDto> conflicts)
+    : InvalidOperationException(message)
 {
-    public async Task<List<StationBooking>> ListBookingsAsync(string? status, DateTime? fromUtc, DateTime? toUtc, CancellationToken ct = default)
+    public IReadOnlyList<BookingConflictSlotDto> Conflicts { get; } = conflicts;
+}
+
+public sealed class BookingService(GamingCafeDbContext db, IGamingSessionService sessionService, SessionPostCommitActions? postCommit = null)
+{
+    public async Task<List<StationBooking>> ListBookingsAsync(
+        string? status,
+        DateTime? fromUtc,
+        DateTime? toUtc,
+        Guid? deviceId = null,
+        Guid? customerId = null,
+        CancellationToken ct = default)
     {
         var query = db.StationBookings.AsNoTracking().Include(b => b.Customer).Include(b => b.Device).AsQueryable();
         if (!string.IsNullOrWhiteSpace(status)) query = query.Where(b => b.Status == status.Trim().ToUpperInvariant());
         if (fromUtc.HasValue) query = query.Where(b => b.EndTimeUtc >= fromUtc.Value);
         if (toUtc.HasValue) query = query.Where(b => b.StartTimeUtc <= toUtc.Value);
+        if (deviceId.HasValue) query = query.Where(b => b.DeviceId == deviceId.Value);
+        if (customerId.HasValue) query = query.Where(b => b.CustomerId == customerId.Value);
         return await query.OrderByDescending(b => b.StartTimeUtc).Take(200).ToListAsync(ct);
     }
 
-    public async Task<StationBooking> CreateBookingAsync(Guid customerId, Guid deviceId, DateTime startTimeUtc, int durationMinutes, string? notes, Guid userId, CancellationToken ct = default)
+    public async Task<BookingAvailabilityResponseDto> CheckAvailabilityAsync(
+        DateTime startTimeUtc,
+        int durationMinutes,
+        Guid? deviceId = null,
+        Guid? excludeBookingId = null,
+        CancellationToken ct = default)
     {
-        if (durationMinutes <= 0) throw new ArgumentException("Duration must be positive.");
-        var start = startTimeUtc.Kind == DateTimeKind.Utc ? startTimeUtc : startTimeUtc.ToUniversalTime();
+        if (durationMinutes <= 0 || durationMinutes > 1440)
+            throw new ArgumentException("Duration must be between 1 and 1440 minutes.");
+
+        var start = NormalizeUtc(startTimeUtc);
         var end = start.AddMinutes(durationMinutes);
 
-        if (!await db.Customers.AnyAsync(c => c.Id == customerId && c.IsActive, ct))
-            throw new KeyNotFoundException("Active customer not found.");
-        var device = await db.Devices.FirstOrDefaultAsync(d => d.Id == deviceId && d.RegistrationStatus == "APPROVED", ct)
-            ?? throw new KeyNotFoundException("Approved gaming station not found.");
-        if (device.IsMaintenance)
-            throw new InvalidOperationException("Station is in maintenance mode.");
+        var devicesQuery = db.Devices.AsNoTracking()
+            .Where(d => d.RegistrationStatus == "APPROVED");
+        if (deviceId.HasValue)
+            devicesQuery = devicesQuery.Where(d => d.Id == deviceId.Value);
 
-        bool overlaps = await db.StationBookings.AnyAsync(b =>
-            b.DeviceId == deviceId &&
-            (b.Status == "CONFIRMED" || b.Status == "PENDING") &&
-            b.StartTimeUtc < end && b.EndTimeUtc > start, ct);
-        if (overlaps)
-            throw new InvalidOperationException("Selected station already has an overlapping booking in this time window.");
+        var devices = await devicesQuery
+            .OrderBy(d => d.DisplayName)
+            .ThenBy(d => d.DeviceCode)
+            .ToListAsync(ct);
 
-        var now = DateTime.UtcNow;
-        var booking = new StationBooking
+        if (deviceId.HasValue && devices.Count == 0)
+            throw new KeyNotFoundException("Approved gaming station not found.");
+
+        var deviceIds = devices.Select(d => d.Id).ToList();
+        var conflictsByDevice = await FindConflictsByDeviceAsync(deviceIds, start, end, excludeBookingId, ct);
+
+        var stations = devices.Select(d =>
         {
-            Id = Guid.NewGuid(),
-            CustomerId = customerId,
-            DeviceId = deviceId,
-            StartTimeUtc = start,
-            DurationMinutes = durationMinutes,
-            EndTimeUtc = end,
-            Status = "PENDING",
-            Notes = notes?.Trim(),
-            CreatedByUserId = userId,
-            CreatedAtUtc = now,
-            UpdatedAtUtc = now
-        };
-        db.StationBookings.Add(booking);
-        db.AuditLogs.Add(new AuditLog { UserId = userId, Action = "BOOKING_CREATED", TargetType = "StationBooking", TargetId = booking.Id, Details = JsonSerializer.Serialize(new { deviceId, start, durationMinutes }), OccurredAt = now });
-        await db.SaveChangesAsync(ct);
-        return booking;
+            conflictsByDevice.TryGetValue(d.Id, out var conflicts);
+            conflicts ??= [];
+            var available = !d.IsMaintenance && conflicts.Count == 0;
+            string? reason = d.IsMaintenance
+                ? "Station is in maintenance mode."
+                : conflicts.Count > 0
+                    ? FormatConflictMessage(conflicts[0])
+                    : null;
+            return new StationAvailabilityDto(
+                d.Id,
+                d.DeviceCode,
+                string.IsNullOrWhiteSpace(d.DisplayName) ? d.DeviceCode : d.DisplayName,
+                d.IsMaintenance,
+                available,
+                reason,
+                conflicts);
+        }).ToList();
+
+        return new BookingAvailabilityResponseDto(start, end, durationMinutes, stations);
+    }
+
+    public Task<StationBooking> CreateBookingAsync(Guid customerId, Guid deviceId, DateTime startTimeUtc, int durationMinutes, string? notes, Guid userId, CancellationToken ct = default)
+    {
+        if (durationMinutes <= 0 || durationMinutes > 1440)
+            throw new ArgumentException("Duration must be between 1 and 1440 minutes.");
+        var start = NormalizeUtc(startTimeUtc);
+        if (start < DateTime.UtcNow.AddMinutes(-5))
+            throw new ArgumentException("Booking start time cannot be in the past.");
+        var end = start.AddMinutes(durationMinutes);
+
+        return ExecuteBookingWriteAsync([deviceId], async token =>
+        {
+            if (!await db.Customers.AnyAsync(c => c.Id == customerId && c.IsActive, token))
+                throw new KeyNotFoundException("Active customer not found.");
+            var device = await db.Devices.FirstOrDefaultAsync(d => d.Id == deviceId && d.RegistrationStatus == "APPROVED", token)
+                ?? throw new KeyNotFoundException("Approved gaming station not found.");
+            if (device.IsMaintenance)
+                throw new InvalidOperationException("Station is in maintenance mode.");
+
+            var conflicts = await FindDeviceConflictsAsync(deviceId, start, end, excludeBookingId: null, token);
+            if (conflicts.Count > 0)
+                throw new BookingConflictException(FormatConflictMessage(conflicts[0]), conflicts);
+
+            var now = DateTime.UtcNow;
+            var booking = new StationBooking
+            {
+                Id = Guid.NewGuid(),
+                CustomerId = customerId,
+                DeviceId = deviceId,
+                StartTimeUtc = start,
+                DurationMinutes = durationMinutes,
+                EndTimeUtc = end,
+                Status = "PENDING",
+                Notes = TrimNotes(notes),
+                CreatedByUserId = userId,
+                CreatedAtUtc = now,
+                UpdatedAtUtc = now
+            };
+            db.StationBookings.Add(booking);
+            db.AuditLogs.Add(new AuditLog { UserId = userId, Action = "BOOKING_CREATED", TargetType = "StationBooking", TargetId = booking.Id, Details = JsonSerializer.Serialize(new { customerId, deviceId, start, durationMinutes }), OccurredAt = now });
+            await db.SaveChangesAsync(token);
+            return await LoadBookingAsync(booking.Id, token);
+        }, ct);
+    }
+
+    public async Task<StationBooking> UpdateBookingAsync(
+        Guid bookingId,
+        Guid customerId,
+        Guid deviceId,
+        DateTime startTimeUtc,
+        int durationMinutes,
+        string? notes,
+        Guid userId,
+        CancellationToken ct = default)
+    {
+        if (durationMinutes <= 0 || durationMinutes > 1440)
+            throw new ArgumentException("Duration must be between 1 and 1440 minutes.");
+        var start = NormalizeUtc(startTimeUtc);
+        if (start < DateTime.UtcNow.AddMinutes(-5))
+            throw new ArgumentException("Booking start time cannot be in the past.");
+        var end = start.AddMinutes(durationMinutes);
+
+        var existingDeviceId = await db.StationBookings.AsNoTracking()
+            .Where(b => b.Id == bookingId)
+            .Select(b => (Guid?)b.DeviceId)
+            .FirstOrDefaultAsync(ct)
+            ?? throw new KeyNotFoundException("Booking not found.");
+
+        return await ExecuteBookingWriteAsync([existingDeviceId, deviceId], async token =>
+        {
+            var booking = await LoadBookingForWriteAsync(bookingId, token);
+            if (booking.DeviceId != existingDeviceId)
+                throw new InvalidOperationException("Booking station changed. Refresh and retry.");
+            if (booking.Status is not ("PENDING" or "CONFIRMED"))
+                throw new InvalidOperationException("Only pending or confirmed bookings can be modified.");
+
+            if (!await db.Customers.AnyAsync(c => c.Id == customerId && c.IsActive, token))
+                throw new KeyNotFoundException("Active customer not found.");
+            var device = await db.Devices.FirstOrDefaultAsync(d => d.Id == deviceId && d.RegistrationStatus == "APPROVED", token)
+                ?? throw new KeyNotFoundException("Approved gaming station not found.");
+            if (device.IsMaintenance)
+                throw new InvalidOperationException("Station is in maintenance mode.");
+
+            var conflicts = await FindDeviceConflictsAsync(deviceId, start, end, excludeBookingId: booking.Id, token);
+            if (conflicts.Count > 0)
+                throw new BookingConflictException(FormatConflictMessage(conflicts[0]), conflicts);
+
+            var now = DateTime.UtcNow;
+            booking.CustomerId = customerId;
+            booking.DeviceId = deviceId;
+            booking.StartTimeUtc = start;
+            booking.DurationMinutes = durationMinutes;
+            booking.EndTimeUtc = end;
+            booking.Notes = TrimNotes(notes);
+            booking.UpdatedAtUtc = now;
+
+            db.AuditLogs.Add(new AuditLog
+            {
+                UserId = userId,
+                Action = "BOOKING_UPDATED",
+                TargetType = "StationBooking",
+                TargetId = booking.Id,
+                Details = JsonSerializer.Serialize(new { customerId, deviceId, start, durationMinutes }),
+                OccurredAt = now
+            });
+            await db.SaveChangesAsync(token);
+            return await LoadBookingAsync(booking.Id, token);
+        }, ct);
     }
 
     public async Task<StationBooking> ConfirmBookingAsync(Guid bookingId, Guid userId, CancellationToken ct = default)
     {
-        var booking = await db.StationBookings.FirstOrDefaultAsync(b => b.Id == bookingId, ct)
+        var targetDeviceId = await db.StationBookings.AsNoTracking()
+            .Where(b => b.Id == bookingId)
+            .Select(b => (Guid?)b.DeviceId)
+            .FirstOrDefaultAsync(ct)
             ?? throw new KeyNotFoundException("Booking not found.");
-        if (booking.Status != "PENDING")
-            throw new InvalidOperationException("Only pending bookings can be confirmed.");
 
-        bool overlapsConfirmed = await db.StationBookings.AnyAsync(b =>
-            b.Id != booking.Id && b.DeviceId == booking.DeviceId && b.Status == "CONFIRMED" &&
-            b.StartTimeUtc < booking.EndTimeUtc && b.EndTimeUtc > booking.StartTimeUtc, ct);
-        if (overlapsConfirmed)
-            throw new InvalidOperationException("Cannot confirm: another confirmed booking overlaps this slot.");
+        return await ExecuteBookingWriteAsync([targetDeviceId], async token =>
+        {
+            var booking = await LoadBookingForWriteAsync(bookingId, token);
+            if (booking.DeviceId != targetDeviceId)
+                throw new InvalidOperationException("Booking station changed. Refresh and retry.");
+            if (booking.Status != "PENDING")
+                throw new InvalidOperationException("Only pending bookings can be confirmed.");
 
-        booking.Status = "CONFIRMED";
-        booking.UpdatedAtUtc = DateTime.UtcNow;
-        db.AuditLogs.Add(new AuditLog { UserId = userId, Action = "BOOKING_CONFIRMED", TargetType = "StationBooking", TargetId = booking.Id, OccurredAt = booking.UpdatedAtUtc });
-        await db.SaveChangesAsync(ct);
-        return booking;
+            var device = await db.Devices.AsNoTracking().FirstOrDefaultAsync(d => d.Id == booking.DeviceId && d.RegistrationStatus == "APPROVED", token)
+                ?? throw new KeyNotFoundException("Approved gaming station not found.");
+            if (device.IsMaintenance)
+                throw new InvalidOperationException("Station is in maintenance mode.");
+
+            var conflicts = await FindDeviceConflictsAsync(booking.DeviceId, booking.StartTimeUtc, booking.EndTimeUtc, excludeBookingId: booking.Id, token);
+            if (conflicts.Count > 0)
+                throw new BookingConflictException($"Cannot confirm: {FormatConflictMessage(conflicts[0])}", conflicts);
+
+            booking.Status = "CONFIRMED";
+            booking.UpdatedAtUtc = DateTime.UtcNow;
+            db.AuditLogs.Add(new AuditLog { UserId = userId, Action = "BOOKING_CONFIRMED", TargetType = "StationBooking", TargetId = booking.Id, OccurredAt = booking.UpdatedAtUtc });
+            await db.SaveChangesAsync(token);
+            return await LoadBookingAsync(booking.Id, token);
+        }, ct);
     }
 
-    public async Task<StationBooking> CancelBookingAsync(Guid bookingId, string? reason, Guid userId, CancellationToken ct = default)
-    {
-        var booking = await db.StationBookings.FirstOrDefaultAsync(b => b.Id == bookingId, ct)
-            ?? throw new KeyNotFoundException("Booking not found.");
-        if (booking.Status is "CANCELLED" or "CONVERTED")
-            throw new InvalidOperationException("Booking cannot be cancelled in its current state.");
+    public Task<StationBooking> CancelBookingAsync(Guid bookingId, string? reason, Guid userId, CancellationToken ct = default) =>
+        ExecuteBookingWriteAsync([], async token =>
+        {
+            var booking = await LoadBookingForWriteAsync(bookingId, token);
+            if (booking.Status is "CANCELLED" or "CONVERTED")
+                throw new InvalidOperationException("Booking cannot be cancelled in its current state.");
 
-        booking.Status = "CANCELLED";
-        booking.UpdatedAtUtc = DateTime.UtcNow;
-        if (!string.IsNullOrWhiteSpace(reason)) booking.Notes = $"{booking.Notes} [Cancelled: {reason.Trim()}]".Trim();
-        db.AuditLogs.Add(new AuditLog { UserId = userId, Action = "BOOKING_CANCELLED", TargetType = "StationBooking", TargetId = booking.Id, Details = JsonSerializer.Serialize(new { reason }), OccurredAt = booking.UpdatedAtUtc });
-        await db.SaveChangesAsync(ct);
-        return booking;
-    }
+            booking.Status = "CANCELLED";
+            booking.UpdatedAtUtc = DateTime.UtcNow;
+            if (!string.IsNullOrWhiteSpace(reason)) booking.Notes = TrimNotes($"{booking.Notes} [Cancelled: {reason.Trim()}]");
+            db.AuditLogs.Add(new AuditLog { UserId = userId, Action = "BOOKING_CANCELLED", TargetType = "StationBooking", TargetId = booking.Id, Details = JsonSerializer.Serialize(new { reason }), OccurredAt = booking.UpdatedAtUtc });
+            await db.SaveChangesAsync(token);
+            return await LoadBookingAsync(booking.Id, token);
+        }, ct);
 
     public async Task<(StationBooking Booking, GamingSessionDto Session)> ConvertToSessionAsync(Guid bookingId, Guid userId, CancellationToken ct = default)
     {
-        var booking = await db.StationBookings.Include(b => b.Customer).FirstOrDefaultAsync(b => b.Id == bookingId, ct)
-            ?? throw new KeyNotFoundException("Booking not found.");
+        postCommit?.Begin();
+        try
+        {
+            var result = await ExecuteBookingWriteAsync([], token => ConvertBookingAsync(bookingId, userId, token), ct);
+            if (postCommit != null) await postCommit.RunAsync();
+            return result;
+        }
+        finally
+        {
+            postCommit?.Discard();
+        }
+    }
+
+    private async Task<(StationBooking Booking, GamingSessionDto Session)> ConvertBookingAsync(Guid bookingId, Guid userId, CancellationToken ct)
+    {
+        var booking = await LoadBookingForWriteAsync(bookingId, ct);
         if (booking.Status != "CONFIRMED")
             throw new InvalidOperationException("Only confirmed bookings can be converted into a gaming session.");
 
+        await db.Entry(booking).Reference(b => b.Customer).LoadAsync(ct);
         var session = await sessionService.StartSessionAsync(new StartSessionRequestDto
         {
             DeviceId = booking.DeviceId,
@@ -109,15 +296,160 @@ public sealed class BookingService(GamingCafeDbContext db, IGamingSessionService
             PricingType = "HOURLY",
             DurationMinutes = booking.DurationMinutes,
             Notes = $"Converted from booking {booking.Id}"
-        }, userId);
+        }, userId, ct);
 
         booking.Status = "CONVERTED";
         booking.ConvertedSessionId = session.Id;
         booking.UpdatedAtUtc = DateTime.UtcNow;
         db.AuditLogs.Add(new AuditLog { UserId = userId, Action = "BOOKING_CONVERTED_TO_SESSION", TargetType = "StationBooking", TargetId = booking.Id, Details = JsonSerializer.Serialize(new { sessionId = session.Id }), OccurredAt = booking.UpdatedAtUtc });
         await db.SaveChangesAsync(ct);
-        return (booking, session);
+        return (await LoadBookingAsync(booking.Id, ct), session);
     }
+
+    private async Task<StationBooking> LoadBookingForWriteAsync(Guid id, CancellationToken ct)
+    {
+        if (db.Database.IsNpgsql())
+            await db.Database.ExecuteSqlInterpolatedAsync($"SELECT id FROM station_bookings WHERE id = {id} FOR UPDATE", ct);
+
+        return await db.StationBookings.FirstOrDefaultAsync(b => b.Id == id, ct)
+            ?? throw new KeyNotFoundException("Booking not found.");
+    }
+
+    private async Task<StationBooking> LoadBookingAsync(Guid id, CancellationToken ct) =>
+        await db.StationBookings.AsNoTracking()
+            .Include(b => b.Customer)
+            .Include(b => b.Device)
+            .FirstAsync(b => b.Id == id, ct);
+
+    private async Task<List<BookingConflictSlotDto>> FindDeviceConflictsAsync(
+        Guid deviceId,
+        DateTime start,
+        DateTime end,
+        Guid? excludeBookingId,
+        CancellationToken ct)
+    {
+        var map = await FindConflictsByDeviceAsync([deviceId], start, end, excludeBookingId, ct);
+        return map.TryGetValue(deviceId, out var list) ? list : [];
+    }
+
+    private async Task<Dictionary<Guid, List<BookingConflictSlotDto>>> FindConflictsByDeviceAsync(
+        IReadOnlyCollection<Guid> deviceIds,
+        DateTime start,
+        DateTime end,
+        Guid? excludeBookingId,
+        CancellationToken ct)
+    {
+        if (deviceIds.Count == 0) return [];
+
+        var bookingQuery = db.StationBookings.AsNoTracking()
+            .Include(b => b.Customer)
+            .Where(b => deviceIds.Contains(b.DeviceId) &&
+                        (b.Status == "PENDING" || b.Status == "CONFIRMED") &&
+                        b.StartTimeUtc < end &&
+                        b.EndTimeUtc > start);
+        if (excludeBookingId.HasValue)
+            bookingQuery = bookingQuery.Where(b => b.Id != excludeBookingId.Value);
+
+        var overlappingBookings = await bookingQuery
+            .OrderBy(b => b.StartTimeUtc)
+            .ToListAsync(ct);
+
+        var activeSessions = await db.GamingSessions.AsNoTracking()
+            .Where(s => deviceIds.Contains(s.DeviceId) &&
+                        (s.SessionStatus == "ACTIVE" || s.SessionStatus == "PAUSED"))
+            .ToListAsync(ct);
+
+        var result = new Dictionary<Guid, List<BookingConflictSlotDto>>();
+        foreach (var b in overlappingBookings)
+        {
+            if (!result.TryGetValue(b.DeviceId, out var list))
+            {
+                list = [];
+                result[b.DeviceId] = list;
+            }
+            list.Add(new BookingConflictSlotDto(
+                "BOOKING",
+                b.Id,
+                b.DeviceId,
+                b.Status,
+                b.StartTimeUtc,
+                b.EndTimeUtc,
+                b.Customer?.Name));
+        }
+
+        foreach (var s in activeSessions)
+        {
+            var sStart = s.StartTimeUtc ?? s.CreatedAt;
+            var sEnd = s.EndTimeUtc ?? sStart.AddMinutes(Math.Max(1, s.AllocatedDurationMinutes));
+            if (sStart < end && sEnd > start)
+            {
+                if (!result.TryGetValue(s.DeviceId, out var list))
+                {
+                    list = [];
+                    result[s.DeviceId] = list;
+                }
+                list.Add(new BookingConflictSlotDto(
+                    "ACTIVE_SESSION",
+                    s.Id,
+                    s.DeviceId,
+                    s.SessionStatus,
+                    sStart,
+                    sEnd,
+                    s.CustomerName));
+            }
+        }
+
+        return result;
+    }
+
+    private async Task<T> ExecuteBookingWriteAsync<T>(
+        IEnumerable<Guid> deviceIds,
+        Func<CancellationToken, Task<T>> operation,
+        CancellationToken ct)
+    {
+        if (!db.Database.IsNpgsql() || db.Database.CurrentTransaction != null)
+            return await operation(ct);
+
+        var orderedIds = deviceIds.Distinct().OrderBy(id => id).ToList();
+        await using var tx = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
+        try
+        {
+            foreach (var id in orderedIds)
+            {
+                var lockKey = $"gcms_booking:{id:D}";
+                await db.Database.ExecuteSqlInterpolatedAsync($"SELECT pg_advisory_xact_lock(hashtext({lockKey}))", ct);
+            }
+
+            var result = await operation(ct);
+            await tx.CommitAsync(ct);
+            return result;
+        }
+        catch
+        {
+            await tx.RollbackAsync(ct);
+            throw;
+        }
+    }
+
+    private static DateTime NormalizeUtc(DateTime value) =>
+        value.Kind switch
+        {
+            DateTimeKind.Utc => value,
+            DateTimeKind.Local => value.ToUniversalTime(),
+            _ => DateTime.SpecifyKind(value, DateTimeKind.Utc),
+        };
+
+    private static string? TrimNotes(string? notes)
+    {
+        if (string.IsNullOrWhiteSpace(notes)) return null;
+        var trimmed = notes.Trim();
+        return trimmed.Length > 400 ? trimmed[..400] : trimmed;
+    }
+
+    private static string FormatConflictMessage(BookingConflictSlotDto conflict) =>
+        conflict.Source == "ACTIVE_SESSION"
+            ? $"Selected station has an active gaming session until {conflict.EndTimeUtc:HH:mm} UTC."
+            : $"Selected station already has a {conflict.Status.ToLowerInvariant()} booking from {conflict.StartTimeUtc:HH:mm} to {conflict.EndTimeUtc:HH:mm} UTC.";
 }
 
 public sealed class GameLibraryService(GamingCafeDbContext db)

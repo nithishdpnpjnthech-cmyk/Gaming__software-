@@ -46,6 +46,34 @@ describe('BillingPage', () => {
     vi.restoreAllMocks();
   });
 
+  it('distinguishes unavailable invoice and payment lists from successful empty results', async () => {
+    vi.mocked(apiClient.get).mockImplementation(async (url) => {
+      if (url === '/billing/invoices') throw new Error('Invoice service offline');
+      return { data: null };
+    });
+    render(<BillingPage />);
+    expect(await screen.findByText(/Invoices unavailable/)).toHaveAttribute('role', 'alert');
+    expect(screen.queryByText('No invoices found.')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Payment history' }));
+    expect(await screen.findByText(/Payment history unavailable/)).toHaveAttribute('role', 'alert');
+    expect(screen.queryByText('No payments found.')).toBeNull();
+    expect(screen.queryByText(/Invoices unavailable/)).toBeNull();
+  });
+
+  it('reports an unavailable invoice wallet and disables wallet debit', async () => {
+    const invoice = { id: 'inv-1', customerId: 'cust-1', invoiceNumber: 'INV-1', invoiceStatus: 'ISSUED',
+      createdAtUtc: '2026-12-09T00:00:00Z', currency: 'INR', subtotal: 40, discountAmount: 0, taxAmount: 0, totalAmount: 40, payments: [] };
+    vi.mocked(apiClient.get).mockImplementation(async (url) => {
+      if (url.endsWith('/wallet')) throw new Error('Wallet is offline');
+      return { data: url.endsWith('/inv-1') ? invoice : [invoice] };
+    });
+    render(<BillingPage />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Details' }));
+    expect(await screen.findByText(/Wallet unavailable.*Wallet is offline/)).toBeVisible();
+    expect(screen.getByRole('button', { name: /Pay with Prepaid Wallet/ })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /Confirm cash received/ })).toBeEnabled();
+  });
+
   it('BillingPage reloads invoices when a payment event arrives', async () => {
     (apiClient.get as any).mockResolvedValue({ data: [] });
     render(<BillingPage />);
@@ -1502,6 +1530,14 @@ describe('Session Manager', () => {
     expect(await screen.findByText(/Selected hourly rate no longer matches the quote/)).toBeVisible();
     expect(submitBtn).toBeDisabled();
     expect(apiClient.post).not.toHaveBeenCalled();
+  });
+
+  it('reports unavailable customer wallet data in Session Manager', async () => {
+    responses['/customers/customer-1/wallet'] = null;
+    renderSessions({ customer: true });
+    fireEvent.click(await screen.findByRole('button', { name: 'Start Session' }));
+    expect(await screen.findByText(/Customer wallet status is unavailable/)).toHaveAttribute('role', 'status');
+    expect(screen.queryByRole('option', { name: /Prepaid Wallet \(INR 0\.00\)/ })).toBeNull();
   });
 
   it('enables WALLET_NOW settlement option when registered customer wallet is loaded while keeping guest sessions blocked', async () => {

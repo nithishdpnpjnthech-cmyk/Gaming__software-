@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { apiClient } from "../../../../../src/services/api";
 import { devices } from "../../../../../src/services/devices";
@@ -25,7 +25,13 @@ function serve(api: Api) {
 
 function showFloor(cafe: Cafe) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  render(<QueryClientProvider client={client}><MemoryRouter><Floor data={cafe} /></MemoryRouter></QueryClientProvider>);
+  render(
+    <QueryClientProvider client={client}>
+      <MemoryRouter initialEntries={["/floor"]}>
+        <Routes><Route path="/floor/:stationId?" element={<Floor data={cafe} />} /></Routes>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
 }
 
 describe("PC-only Gaming Floor with server data", () => {
@@ -59,6 +65,14 @@ describe("PC-only Gaming Floor with server data", () => {
     expect(screen.queryByRole("group", { name: "Station type" })).toBeNull();
   });
 
+  it("keeps tier and loyalty balance absent for server-backed customers", async () => {
+    serve({ "/customers": [{ id: "real-customer", name: "Ravi", isActive: true }] });
+    const cafe = await loadLiveCafe(emptyCafe());
+    expect(cafe.members).toEqual([expect.objectContaining({ id: "real-customer", name: "Ravi" })]);
+    expect(cafe.members[0]).not.toHaveProperty("tier");
+    expect(cafe.members[0]).not.toHaveProperty("points");
+  });
+
   it("failed API rejects the load instead of returning fabricated data", async () => {
     serve({ "/devices": new Error("Network Error") });
     await expect(loadLiveCafe(emptyCafe())).rejects.toThrow("Network Error");
@@ -79,17 +93,25 @@ describe("PC-only Gaming Floor with server data", () => {
         { id: "pc-2", displayName: "PC 02", registrationStatus: "APPROVED", isOnline: false },
         { id: "pc-3", displayName: "PC 03", registrationStatus: "PENDING", isOnline: true },
         { id: "pc-4", displayName: "PC 04", registrationStatus: "REJECTED", isOnline: false },
+        { id: "pc-5", displayName: "PC 05", registrationStatus: "APPROVED", isOnline: true },
       ],
       "/stations": [{ id: "st-2", deviceId: "pc-2", code: "PS-02", displayName: "PC 02", stationType: "XBOX", isActive: true }],
+      "/customers": [{ id: "customer-1", name: "Ravi", isActive: true }],
       "/sessions/active": [{
-        id: "s-2", deviceId: "pc-2", customerName: "Ravi", sessionStatus: "ACTIVE",
+        id: "s-2", deviceId: "pc-2", customerName: "Guest", sessionStatus: "ACTIVE",
+        startTimeUtc: new Date().toISOString(), endTimeUtc: soon, createdAt: new Date().toISOString(), remainingSeconds: 1800, totalAmount: 0,
+      }, {
+        id: "s-5", deviceId: "pc-5", customerId: "customer-1", customerName: "Ravi", sessionStatus: "ACTIVE",
         startTimeUtc: new Date().toISOString(), endTimeUtc: soon, createdAt: new Date().toISOString(), remainingSeconds: 1800, totalAmount: 0,
       }],
     });
     const cafe = await loadLiveCafe(emptyCafe());
+    expect(cafe.members).toEqual([expect.objectContaining({ id: "customer-1", name: "Ravi" })]);
+    expect(cafe.members[0]).not.toHaveProperty("tier");
     expect(cafe.stations.map(s => [s.name, s.type, s.status])).toEqual([
       ["PC 01", "PC", "Maintenance"],
       ["PC 02", "PC", "Offline"],
+      ["PC 05", "PC", "In Use"],
     ]);
 
     showFloor(cafe);
@@ -101,6 +123,9 @@ describe("PC-only Gaming Floor with server data", () => {
     const second = within(screen.getByRole("heading", { name: "PC 02" }).closest("article")!);
     expect(second.getAllByText("Offline").length).toBeGreaterThan(0);
     expect(second.getByText("Active")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Details for PC 05" }));
+    expect(screen.getByText("Ravi", { selector: "strong" })).toBeInTheDocument();
+    expect(screen.queryByText("Bronze")).not.toBeInTheDocument();
     expect(document.body.textContent).not.toMatch(/PS5|Xbox|\/hr/);
   });
 });

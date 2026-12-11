@@ -240,7 +240,8 @@ export async function listInvoices(
 ): Promise<InvoiceDetail[]> {
   const res = await apiClient.get<InvoiceDetail[]>('/billing/invoices', { params, signal });
   onTotalCount?.(parseTotalCountHeader(res.headers as Record<string, unknown>));
-  return Array.isArray(res.data) ? res.data : [];
+  if (!Array.isArray(res.data)) throw new Error('Invoice history response was unavailable.');
+  return res.data;
 }
 
 export async function listPaymentHistory(
@@ -261,7 +262,8 @@ export async function listPaymentHistory(
 ): Promise<PaymentHistoryRecord[]> {
   const res = await apiClient.get<PaymentHistoryRecord[]>('/billing/invoices/payments', { params, signal });
   onTotalCount?.(parseTotalCountHeader(res.headers as Record<string, unknown>));
-  return Array.isArray(res.data) ? res.data : [];
+  if (!Array.isArray(res.data)) throw new Error('Payment history response was unavailable.');
+  return res.data;
 }
 
 export async function getInvoice(invoiceId: string, signal?: AbortSignal): Promise<InvoiceDetail> {

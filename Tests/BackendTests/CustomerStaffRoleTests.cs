@@ -235,5 +235,18 @@ public class CustomerStaffRoleTests
         firstPageJson.GetArrayLength().Should().Be(1);
         firstPageJson[0].GetProperty("Username").GetString().Should().Be("cashier_a");
     }
+
+    [Fact]
+    public void MembershipPlansContract_RemainsAbsentUntilApproved()
+    {
+        var apiAssembly = typeof(UsersController).Assembly;
+        var membershipControllers = apiAssembly.GetTypes()
+            .Where(t => typeof(ControllerBase).IsAssignableFrom(t) && t.Name.Contains("Membership", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        membershipControllers.Should().BeEmpty();
+
+        var customerProps = typeof(Customer).GetProperties().Select(p => p.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        customerProps.Should().NotContain(["MembershipPlanId", "MembershipTier", "LoyaltyPoints"]);
+    }
 }
 

@@ -27,6 +27,8 @@ export const BillingPage: React.FC = () => {
   const [selected, setSelected] = useState<InvoiceDetail | null>(null);
   const [receiptInvoice, setReceiptInvoice] = useState<InvoiceDetail | null>(null);
   const [error, setError] = useState('');
+  const [invoiceListError, setInvoiceListError] = useState('');
+  const [paymentListError, setPaymentListError] = useState('');
   const [feedback, setFeedback] = useState('');
   const [loading, setLoading] = useState(true);
   const [paymentsLoading, setPaymentsLoading] = useState(false);
@@ -56,26 +58,28 @@ export const BillingPage: React.FC = () => {
   const [refundReason, setRefundReason] = useState('');
   const [voidReason, setVoidReason] = useState('');
   const [customerWallet, setCustomerWallet] = useState<CustomerWalletStatus | null>(null);
+  const [walletLookupError, setWalletLookupError] = useState('');
   const keys = useRef<Record<string, string>>({});
   const inFlight = useRef(false);
   const canConfirm = user?.roles?.some(role => ['SUPER_ADMIN', 'ADMIN', 'STAFF'].includes(role)) ?? false;
   const canRefund = user?.roles?.some(role => ['SUPER_ADMIN', 'ADMIN'].includes(role)) ?? false;
 
   const load = useCallback(async () => {
-    setLoading(true); setError('');
+    setLoading(true); setInvoiceListError('');
     try {
       const response = await apiClient.get<InvoiceDetail[]>('/billing/invoices', {
         params: { offset, limit: 50, ...appliedFilters },
       });
+      if (!Array.isArray(response.data)) throw new Error('Invoice history response was unavailable.');
       setInvoices(response.data);
     }
-    catch (err) { setError(readApiError(err).message || 'Could not load invoices. Please retry.'); }
+    catch (err) { setInvoiceListError(readApiError(err).message); }
     finally { setLoading(false); }
   }, [offset, appliedFilters]);
   useEffect(() => { void load(); }, [load]);
 
   const loadPayments = useCallback(async () => {
-    setPaymentsLoading(true); setError('');
+    setPaymentsLoading(true); setPaymentListError('');
     try {
       const rows = await listPaymentHistory({
         offset: paymentOffset,
@@ -90,7 +94,7 @@ export const BillingPage: React.FC = () => {
       });
       setPayments(rows);
     } catch (err) {
-      setError(readApiError(err).message || 'Could not load payment history. Please retry.');
+      setPaymentListError(readApiError(err).message);
     } finally {
       setPaymentsLoading(false);
     }
@@ -119,17 +123,29 @@ export const BillingPage: React.FC = () => {
   const open = async (id: string) => {
     setError('');
     setCustomerWallet(null);
+    setWalletLookupError('');
     try {
       const response = await apiClient.get<InvoiceDetail>(`/billing/invoices/${id}`);
       setSelected(response.data);
       const rem = Math.round(resolveInvoiceRemainingBalance(response.data) * 100) / 100;
       setCashAmountInput(rem.toFixed(2));
-      if (response.data.customerId) {
-        getCustomerWallet(response.data.customerId).then(w => { if (w) setCustomerWallet(w); }).catch(() => {});
-      }
     }
     catch (err) { setError(readApiError(err).message || 'Could not load invoice details.'); }
   };
+
+  useEffect(() => {
+    if (!selected?.customerId) return;
+    const { customerId } = selected;
+    const request = new AbortController();
+    getCustomerWallet(customerId, request.signal)
+      .then(wallet => {
+        if (request.signal.aborted) return;
+        if (wallet?.customerId !== customerId) throw new Error('Wallet data could not be verified.');
+        setCustomerWallet(wallet);
+      })
+      .catch(err => { if (!request.signal.aborted) setWalletLookupError(readApiError(err).message); });
+    return () => request.abort();
+  }, [selected]);
 
   const paid = selected ? resolveInvoicePaidAmount(selected) : 0;
   const balance = selected ? Math.round(resolveInvoiceRemainingBalance(selected) * 100) / 100 : 0;
@@ -417,7 +433,7 @@ export const BillingPage: React.FC = () => {
 
     {view === 'invoices' ? (
       <>
-        {loading ? <p role="status">Loading invoices…</p> : invoices.length === 0 ? <p className="text-slate-400">No invoices found.</p> :
+        {loading ? <p role="status">Loading invoices…</p> : invoiceListError ? <p role="alert">Invoices unavailable. {invoiceListError}</p> : invoices.length === 0 ? <p className="text-slate-400">No invoices found.</p> :
           <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-x-auto"><table className="w-full text-sm text-left">
             <thead className="text-slate-400"><tr><th className="p-4">Invoice</th><th>Customer / Station</th><th>Created</th><th>Total</th><th>Paid</th><th>Balance</th><th>Status</th><th /></tr></thead>
             <tbody>{invoices.map(i => {
@@ -435,11 +451,11 @@ export const BillingPage: React.FC = () => {
               </tr>;
             })}</tbody>
           </table></div>}
-        <div className="flex gap-4"><button disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - 50))}>Previous</button><button disabled={invoices.length < 50} onClick={() => setOffset(offset + 50)}>Next</button></div>
+        {!loading && !invoiceListError && <div className="flex gap-4"><button disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - 50))}>Previous</button><button disabled={invoices.length < 50} onClick={() => setOffset(offset + 50)}>Next</button></div>}
       </>
     ) : (
       <>
-        {paymentsLoading ? <p role="status">Loading payment history…</p> : payments.length === 0 ? <p className="text-slate-400">No payments found.</p> :
+        {paymentsLoading ? <p role="status">Loading payment history…</p> : paymentListError ? <p role="alert">Payment history unavailable. {paymentListError}</p> : payments.length === 0 ? <p className="text-slate-400">No payments found.</p> :
           <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-x-auto"><table className="w-full text-sm text-left">
             <thead className="text-slate-400"><tr><th className="p-4">Timestamp</th><th>Invoice</th><th>Customer</th><th>Session / PC</th><th>Method</th><th>Type</th><th>Reference</th><th>Amount</th><th>Status</th><th>Actor</th></tr></thead>
             <tbody>{payments.map(p => (
@@ -457,7 +473,7 @@ export const BillingPage: React.FC = () => {
               </tr>
             ))}</tbody>
           </table></div>}
-        <div className="flex gap-4"><button disabled={paymentOffset === 0} onClick={() => setPaymentOffset(Math.max(0, paymentOffset - 50))}>Previous</button><button disabled={payments.length < 50} onClick={() => setPaymentOffset(paymentOffset + 50)}>Next</button></div>
+        {!paymentsLoading && !paymentListError && <div className="flex gap-4"><button disabled={paymentOffset === 0} onClick={() => setPaymentOffset(Math.max(0, paymentOffset - 50))}>Previous</button><button disabled={payments.length < 50} onClick={() => setPaymentOffset(paymentOffset + 50)}>Next</button></div>}
       </>
     )}
 
@@ -521,14 +537,14 @@ export const BillingPage: React.FC = () => {
             />
             <button disabled={saving || balance <= 0} onClick={() => void confirmCash()} className="px-4 py-2 bg-emerald-700 rounded-lg disabled:opacity-50">{saving ? 'Recording…' : 'Confirm cash received'}</button>
             {selected.customerId && (
-              <button disabled={saving || balance <= 0} onClick={() => void confirmWalletDebit()} className="px-4 py-2 bg-indigo-700 hover:bg-indigo-600 rounded-lg disabled:opacity-50">
+              <button disabled={saving || balance <= 0 || !customerWallet?.provisioned} onClick={() => void confirmWalletDebit()} className="px-4 py-2 bg-indigo-700 hover:bg-indigo-600 rounded-lg disabled:opacity-50">
                 Pay with Prepaid Wallet{customerWallet?.provisioned ? ` (${customerWallet.currency} ${customerWallet.balance.toFixed(2)})` : ''}
               </button>
             )}
             <button disabled={saving || balance <= 0} onClick={() => void recordFailure()} className="px-4 py-2 bg-rose-800 rounded-lg disabled:opacity-50">Record payment failure</button>
           </div>
           <p className="text-xs text-slate-400">
-            {PREPAID_WALLET_STATUS.label}: {selected.customerId ? (customerWallet?.provisioned ? `Wallet balance ${customerWallet.currency} ${customerWallet.balance.toFixed(2)}.` : PREPAID_WALLET_STATUS.detail) : 'Guest session (wallet unavailable without registered customer).'} UPI, Card &amp; Split settlement remain disabled until gateway endpoints are implemented.
+            {PREPAID_WALLET_STATUS.label}: {selected.customerId ? (customerWallet?.provisioned ? `Wallet balance ${customerWallet.currency} ${customerWallet.balance.toFixed(2)}.` : customerWallet ? 'No prepaid wallet has been provisioned.' : walletLookupError ? `Wallet unavailable. ${walletLookupError}` : 'Loading wallet status…') : 'Guest session (wallet unavailable without registered customer).'} UPI, Card &amp; Split settlement remain disabled until gateway endpoints are implemented.
           </p>
         </div>
       )}

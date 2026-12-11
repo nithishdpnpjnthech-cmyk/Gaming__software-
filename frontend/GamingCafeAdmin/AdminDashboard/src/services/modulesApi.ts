@@ -52,7 +52,7 @@ export interface PosCategoryDto { id: string; name: string; isActive: boolean; }
 export interface PosProductDto {
   id: string;
   categoryId: string;
-  category?: { name: string };
+  category?: { name: string; isActive?: boolean };
   name: string;
   sellingPrice: number;
   stockQuantity: number;
@@ -68,6 +68,8 @@ export interface PosOrderItemDto {
 }
 export interface PosOrderDto {
   id: string;
+  customerId?: string | null;
+  customer?: { name: string } | null;
   orderNumber: string;
   totalAmount: number;
   paymentMethod: string;
@@ -76,6 +78,18 @@ export interface PosOrderDto {
   createdAtUtc: string;
   items: PosOrderItemDto[];
 }
+export interface PosOrderLineInput { productId: string; quantity: number; }
+export interface PosOrderInput {
+  items: PosOrderLineInput[];
+  paymentMethod: string;
+  customerId?: string;
+  requestId: string;
+  expectedTotal: number;
+}
+export interface PosQuoteDto {
+  items: { productId: string; productName: string; quantity: number; unitPrice: number; lineTotal: number }[];
+  totalAmount: number;
+}
 export interface PosStockMovementDto {
   id: string;
   productId: string;
@@ -83,6 +97,7 @@ export interface PosStockMovementDto {
   movementType: string;
   quantityDelta: number;
   reason: string;
+  referenceId?: string | null;
   occurredAtUtc: string;
 }
 
@@ -98,6 +113,33 @@ export interface StationBookingDto {
   status: "PENDING" | "CONFIRMED" | "CANCELLED" | "CONVERTED";
   convertedSessionId?: string | null;
   notes?: string | null;
+}
+
+export interface BookingConflictSlotDto {
+  source: "BOOKING" | "ACTIVE_SESSION" | string;
+  referenceId: string;
+  deviceId: string;
+  status: string;
+  startTimeUtc: string;
+  endTimeUtc: string;
+  customerName?: string | null;
+}
+
+export interface StationAvailabilityDto {
+  deviceId: string;
+  deviceCode: string;
+  displayName: string;
+  isMaintenance: boolean;
+  available: boolean;
+  unavailableReason?: string | null;
+  conflicts: BookingConflictSlotDto[];
+}
+
+export interface BookingAvailabilityResponseDto {
+  startTimeUtc: string;
+  endTimeUtc: string;
+  durationMinutes: number;
+  stations: StationAvailabilityDto[];
 }
 
 export interface GameDto {
@@ -197,19 +239,30 @@ export const posApi = {
   products: () => apiClient.get<PosProductDto[]>("/pos/products").then(r => r.data),
   createProduct: (payload: { categoryId: string; name: string; sellingPrice: number; stockQuantity: number; isAvailable: boolean }) =>
     apiClient.post<PosProductDto>("/pos/products", payload).then(r => r.data),
-  updateProduct: (id: string, payload: { name: string; sellingPrice: number; isAvailable: boolean; restockDelta?: number; reason?: string }) =>
+  updateProduct: (id: string, payload:
+    | { name: string; sellingPrice: number; isAvailable: boolean; restockDelta?: number; reason?: string }
+    | { restockDelta: number; reason: string }) =>
     apiClient.put<PosProductDto>(`/pos/products/${id}`, payload).then(r => r.data),
   orders: () => apiClient.get<PosOrderDto[]>("/pos/orders").then(r => r.data),
   movements: (productId?: string) => apiClient.get<PosStockMovementDto[]>("/pos/stock-movements", { params: { productId } }).then(r => r.data),
-  createOrder: (payload: { items: { productId: string; quantity: number }[]; paymentMethod: string; customerId?: string }) =>
+  quote: (items: PosOrderLineInput[], signal?: AbortSignal) =>
+    apiClient.post<PosQuoteDto>("/pos/orders/quote", { items }, { signal }).then(r => r.data),
+  createOrder: (payload: PosOrderInput) =>
     apiClient.post<PosOrderDto>("/pos/orders", payload).then(r => r.data),
   cancelOrder: (id: string, reason: string) => apiClient.post<PosOrderDto>(`/pos/orders/${id}/cancel`, { reason }).then(r => r.data),
 };
 
 export const bookingsApi = {
-  list: (status?: string) => apiClient.get<StationBookingDto[]>("/bookings", { params: { status } }).then(r => r.data),
+  list: (filter?: string | { status?: string; fromUtc?: string; toUtc?: string; deviceId?: string; customerId?: string }) => {
+    const params = typeof filter === "string" ? { status: filter } : filter;
+    return apiClient.get<StationBookingDto[]>("/bookings", { params }).then(r => r.data);
+  },
+  availability: (params: { startTimeUtc: string; durationMinutes: number; deviceId?: string; excludeBookingId?: string }) =>
+    apiClient.get<BookingAvailabilityResponseDto>("/bookings/availability", { params }).then(r => r.data),
   create: (payload: { customerId: string; deviceId: string; startTimeUtc: string; durationMinutes: number; notes?: string }) =>
     apiClient.post<StationBookingDto>("/bookings", payload).then(r => r.data),
+  update: (id: string, payload: { customerId: string; deviceId: string; startTimeUtc: string; durationMinutes: number; notes?: string }) =>
+    apiClient.put<StationBookingDto>(`/bookings/${id}`, payload).then(r => r.data),
   confirm: (id: string) => apiClient.post<StationBookingDto>(`/bookings/${id}/confirm`).then(r => r.data),
   cancel: (id: string, reason?: string) => apiClient.post<StationBookingDto>(`/bookings/${id}/cancel`, { reason }).then(r => r.data),
   convertToSession: (id: string) => apiClient.post(`/bookings/${id}/convert-session`).then(r => r.data),

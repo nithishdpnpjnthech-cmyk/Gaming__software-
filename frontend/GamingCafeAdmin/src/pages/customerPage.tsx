@@ -60,13 +60,20 @@ export function CustomerPage() {
   const [paymentsError, setPaymentsError] = useState('');
   const [walletStatus, setWalletStatus] = useState<CustomerWalletStatus | null>(null);
   const [walletTransactions, setWalletTransactions] = useState<WalletTransactionItem[]>([]);
+  const [walletTxTotal, setWalletTxTotal] = useState<number>(0);
+  const [walletTxOffset, setWalletTxOffset] = useState(0);
+  const [walletTxType, setWalletTxType] = useState<string>('');
   const [walletError, setWalletError] = useState('');
+  const [walletLedgerError, setWalletLedgerError] = useState('');
+  const [walletLedgerLoading, setWalletLedgerLoading] = useState(true);
   const [walletFeedback, setWalletFeedback] = useState('');
   const [walletBusy, setWalletBusy] = useState(false);
   const [topUpAmount, setTopUpAmount] = useState('');
   const [topUpReference, setTopUpReference] = useState('');
   const [topUpReason, setTopUpReason] = useState('');
   const walletKeys = useRef<Record<string, string>>({});
+  const activeWalletCustomer = useRef<string | undefined>(undefined);
+  const walletWriteInFlight = useRef(false);
 
   useEffect(() => {
     const request = new AbortController();
@@ -137,57 +144,94 @@ export function CustomerPage() {
     const request = new AbortController();
     setWalletStatus(null);
     setWalletTransactions([]);
+    setWalletTxTotal(0);
     setWalletError('');
 
     getCustomerWallet(customerId, request.signal)
-      .then(wallet => { if (wallet) setWalletStatus(wallet); })
+      .then(wallet => {
+        if (request.signal.aborted) return;
+        if (!wallet || wallet.customerId !== customerId) {
+          setWalletError('Wallet status could not be loaded.');
+          return;
+        }
+        setWalletStatus(wallet);
+      })
       .catch(err => { if (!request.signal.aborted) setWalletError(readApiError(err).message || 'Wallet status could not be loaded.'); });
-
-    listWalletTransactions(customerId, { offset: 0, limit: 25 }, request.signal)
-      .then(page => setWalletTransactions(page.items))
-      .catch(() => { /* Wait for wallet check / keep ledger clean when unprovisioned */ });
 
     return () => request.abort();
   }, [customerId, historyRevision]);
 
+  useEffect(() => {
+    if (!customerId) return;
+    const request = new AbortController();
+
+    setWalletLedgerLoading(true);
+    setWalletLedgerError('');
+    setWalletTransactions([]);
+    setWalletTxTotal(0);
+    listWalletTransactions(
+      customerId,
+      { offset: walletTxOffset, limit: pageSize, ...(walletTxType ? { type: walletTxType } : {}) },
+      request.signal,
+    )
+      .then(page => {
+        if (request.signal.aborted) return;
+        setWalletTransactions(page.items);
+        setWalletTxTotal(page.totalCount);
+      })
+      .catch(err => {
+        if (!request.signal.aborted) setWalletLedgerError(readApiError(err).message);
+      })
+      .finally(() => { if (!request.signal.aborted) setWalletLedgerLoading(false); });
+
+    return () => request.abort();
+  }, [customerId, walletTxOffset, walletTxType, pageSize, historyRevision]);
+
   async function handleProvisionWallet() {
-    if (!selected || !canEdit || walletBusy) return;
+    if (!selected || !canEdit || walletWriteInFlight.current) return;
+    walletWriteInFlight.current = true;
     setWalletBusy(true);
     setWalletError('');
     setWalletFeedback('');
     try {
       const created = await provisionCustomerWallet(selected.id, 'INR');
+      if (activeWalletCustomer.current !== selected.id) return;
       setWalletStatus(created);
       setWalletFeedback('Prepaid customer wallet provisioned.');
       setHistoryRevision(v => v + 1);
     } catch (err) {
-      setWalletError(readApiError(err).message || 'Could not provision customer wallet.');
+      if (activeWalletCustomer.current === selected.id)
+        setWalletError(readApiError(err).message || 'Could not provision customer wallet.');
     } finally {
+      walletWriteInFlight.current = false;
       setWalletBusy(false);
     }
   }
 
   async function handleTopUpCash(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    if (!selected || !canEdit || walletBusy) return;
+    if (!selected || !canEdit || walletWriteInFlight.current) return;
     const parsed = Number(topUpAmount);
-    if (!Number.isFinite(parsed) || parsed <= 0) {
-      setWalletError('Enter a positive wallet top-up amount.');
+    const amount = Math.round(parsed * 100) / 100;
+    if (!Number.isFinite(amount) || amount <= 0 || amount !== parsed) {
+      setWalletError('Enter a positive wallet top-up amount with at most two decimal places.');
       return;
     }
+    walletWriteInFlight.current = true;
     setWalletBusy(true);
     setWalletError('');
     setWalletFeedback('');
-    const keyName = `topup:${selected.id}:${parsed}`;
+    const keyName = `topup:${selected.id}:${amount}`;
     const idempotencyKey = walletKeys.current[keyName] ??= createIdempotencyKey();
     try {
       const result = await topUpCustomerWalletCash(selected.id, {
-        amount: Math.round(parsed * 100) / 100,
+        amount,
         idempotencyKey,
         reference: topUpReference.trim() || undefined,
         reason: topUpReason.trim() || undefined,
       });
       delete walletKeys.current[keyName];
+      if (activeWalletCustomer.current !== selected.id) return;
       setWalletStatus(result.wallet);
       setTopUpAmount('');
       setTopUpReference('');
@@ -195,17 +239,30 @@ export function CustomerPage() {
       setWalletFeedback(`Wallet credited: ${result.wallet.currency} ${result.wallet.balance.toFixed(2)} available.`);
       setHistoryRevision(v => v + 1);
     } catch (err) {
-      setWalletError(`${readApiError(err).message || 'Cash top-up failed.'} Retry uses the same key.`);
+      if (activeWalletCustomer.current === selected.id)
+        setWalletError(`${readApiError(err).message || 'Cash top-up failed.'} Retry uses the same key.`);
     } finally {
+      walletWriteInFlight.current = false;
       setWalletBusy(false);
     }
   }
 
   function select(customer: Customer | null) {
+    activeWalletCustomer.current = customer?.id;
     setSelected(customer);
+    if (customer?.id !== selected?.id) {
+      setWalletStatus(null);
+      setWalletError('');
+      setWalletFeedback('');
+      setTopUpAmount('');
+      setTopUpReference('');
+      setTopUpReason('');
+    }
     setHistoryOffset(0);
     setInvoiceOffset(0);
     setPaymentOffset(0);
+    setWalletTxOffset(0);
+    setWalletTxType('');
     setSessionsTotal(null);
     setInvoicesTotal(null);
     setPaymentsTotal(null);
@@ -374,6 +431,7 @@ export function CustomerPage() {
           )}
           {selected && (
             <div className="space-y-4 border-t border-slate-800 pt-3">
+              <p className="text-xs text-slate-400">Membership plans and loyalty balances are unavailable pending approval of those services.</p>
               <div className="flex flex-wrap items-center justify-between gap-2">
                 {canEdit && selected.isActive && (
                   <Link className="text-emerald-400 underline" to="/sessions/manage" state={{ customer: selected }}>Choose a PC for this customer</Link>
@@ -453,13 +511,14 @@ export function CustomerPage() {
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <h2 className="font-semibold">Prepaid Wallet</h2>
-                    <p className="text-xs text-slate-400">
-                      Status: <span className="font-mono text-slate-200">{walletStatus?.status ?? 'NOT_PROVISIONED'}</span>
-                      {' · '}
-                      Balance: <span className="font-semibold text-emerald-400">{walletStatus?.currency ?? 'INR'} {(walletStatus?.balance ?? 0).toFixed(2)}</span>
-                    </p>
+                    {walletStatus?.customerId === selected.id ? (
+                      <p className="text-xs text-slate-400">
+                        Status: <span className="font-mono text-slate-200">{walletStatus.status}</span>
+                        {walletStatus.provisioned && <> · Balance: <span className="font-semibold text-emerald-400">{walletStatus.currency} {walletStatus.balance.toFixed(2)}</span></>}
+                      </p>
+                    ) : !walletError && <p role="status" className="text-xs text-slate-400">Loading wallet status…</p>}
                   </div>
-                  {canEdit && selected.isActive && (!walletStatus || !walletStatus.provisioned) && (
+                  {canEdit && selected.isActive && walletStatus?.customerId === selected.id && !walletStatus.provisioned && (
                     <button
                       type="button"
                       disabled={walletBusy}
@@ -469,12 +528,20 @@ export function CustomerPage() {
                       Provision Wallet
                     </button>
                   )}
+                  <button
+                    type="button"
+                    disabled={walletBusy}
+                    onClick={() => setHistoryRevision(v => v + 1)}
+                    className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-300 hover:bg-slate-800 disabled:opacity-50"
+                  >
+                    Refresh wallet
+                  </button>
                 </div>
 
                 {walletError && <p role="alert" className="text-xs text-rose-400">{walletError}</p>}
                 {walletFeedback && <p role="status" className="text-xs text-emerald-400">{walletFeedback}</p>}
 
-                {canEdit && selected.isActive && (
+                {canEdit && selected.isActive && walletStatus?.customerId === selected.id && (
                   <form onSubmit={e => void handleTopUpCash(e)} className="flex flex-wrap items-end gap-2 text-xs">
                     <label className="flex flex-col gap-1">
                       Top-up cash (INR)
@@ -514,9 +581,30 @@ export function CustomerPage() {
                   </form>
                 )}
 
-                <div className="space-y-1">
-                  <div className="text-xs font-semibold text-slate-400">Wallet Ledger</div>
-                  {walletTransactions.length === 0 ? (
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="font-semibold text-slate-400">Wallet Ledger</span>
+                    <label className="flex items-center gap-1.5 text-slate-400">
+                      Type
+                      <select
+                        aria-label="Wallet transaction type filter"
+                        value={walletTxType}
+                        onChange={e => { setWalletTxType(e.target.value); setWalletTxOffset(0); }}
+                        className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-white"
+                      >
+                        <option value="">All types</option>
+                        <option value="TOP_UP">TOP_UP</option>
+                        <option value="DEBIT">DEBIT</option>
+                        <option value="REFUND">REFUND</option>
+                        <option value="REVERSAL">REVERSAL</option>
+                      </select>
+                    </label>
+                  </div>
+                  {walletLedgerLoading ? (
+                    <p role="status">Loading wallet transactions…</p>
+                  ) : walletLedgerError ? (
+                    <p role="alert">Wallet ledger unavailable. {walletLedgerError}</p>
+                  ) : walletTransactions.length === 0 ? (
                     <p className="text-xs text-slate-500">No wallet transactions recorded yet.</p>
                   ) : (
                     <ul className="space-y-1 text-xs">
@@ -534,6 +622,25 @@ export function CustomerPage() {
                       ))}
                     </ul>
                   )}
+                  {!walletLedgerLoading && !walletLedgerError && <div className="flex flex-wrap items-center gap-4 text-xs">
+                    <button
+                      type="button"
+                      disabled={walletTxOffset === 0}
+                      onClick={() => setWalletTxOffset(Math.max(0, walletTxOffset - pageSize))}
+                    >
+                      Previous wallet transactions
+                    </button>
+                    <span className="text-slate-400">
+                      Page {Math.floor(walletTxOffset / pageSize) + 1} of {Math.max(1, Math.ceil(walletTxTotal / pageSize))} · {walletTxTotal} total
+                    </span>
+                    <button
+                      type="button"
+                      disabled={walletTxOffset + walletTransactions.length >= walletTxTotal}
+                      onClick={() => setWalletTxOffset(walletTxOffset + pageSize)}
+                    >
+                      Next wallet transactions
+                    </button>
+                  </div>}
                 </div>
               </div>
             </div>
