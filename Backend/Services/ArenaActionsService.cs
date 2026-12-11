@@ -1,6 +1,7 @@
 using System.Text.Json;
 using GamingCafe.Api.Data;
 using GamingCafe.Api.Hubs;
+using GamingCafe.Api.Interfaces;
 using GamingCafe.Api.Models;
 using GamingCafe.Shared.DTOs;
 using Microsoft.AspNetCore.SignalR;
@@ -97,8 +98,19 @@ public sealed class ArenaActionsService(
             OccurredAt = now
         });
 
-        await db.SaveChangesAsync(ct);
-        if (tx != null) await tx.CommitAsync(ct);
+        try
+        {
+            await db.SaveChangesAsync(ct);
+            if (tx != null) await tx.CommitAsync(ct);
+        }
+        catch (DbUpdateConcurrencyException ex)
+        {
+            // The session carries optimistic tokens (status, end time, device, updated-at). Another action
+            // (pause, resume, extend, end or an earlier transfer) changed it after it was read above, so nothing
+            // was moved and no entitlement may be granted on the destination from the stale read. Report a
+            // conflict (HTTP 409) instead of an unhandled error; the admin refreshes and retries.
+            throw new SessionConflictException("The session changed while it was being transferred; refresh and retry.", ex);
+        }
 
         await hubContext.Clients.Group($"device_{fromDeviceId}").SendAsync("SessionEnded", new ClientSessionEndedNotificationDto
         {

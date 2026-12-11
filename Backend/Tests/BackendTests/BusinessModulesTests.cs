@@ -1,11 +1,14 @@
 using FluentAssertions;
 using GamingCafe.Api.Data;
 using GamingCafe.Api.Hubs;
+using GamingCafe.Api.Interfaces;
 using GamingCafe.Api.Models;
 using GamingCafe.Api.Services;
 using GamingCafe.Shared.DTOs;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.EntityFrameworkCore.Storage;
 
 namespace GamingCafe.Api.Tests;
 
@@ -355,6 +358,128 @@ public class BusinessModulesTests
         await FluentActions.Invoking(() => arena.TransferSessionAsync(session.Id, target.Id, "Move", staff))
             .Should().ThrowAsync<InvalidOperationException>().WithMessage("*active, paused, or reserved*");
         (await db.GamingSessions.FindAsync(session.Id))!.DeviceId.Should().Be(source.Id);
+    }
+
+    // AF02: a transfer is decided from a read of the session. If a pause, resume, extension or end
+    // lands between that read and the save, the optimistic tokens must reject the transfer: the session
+    // does not move, no hint reaches either PC, and the caller gets a conflict (HTTP 409) rather than an
+    // unhandled error.
+    [Theory]
+    [InlineData("PAUSED")]
+    [InlineData("COMPLETED")]
+    public async Task ArenaActions_TransferRacingAnotherSessionChange_IsRejectedAsAConflictAndMovesNothing(string concurrentStatus)
+    {
+        var store = new InMemoryDatabaseRoot();
+        var name = Guid.NewGuid().ToString();
+        var race = new RaceBeforeSaveInterceptor();
+        var raceOptions = new DbContextOptionsBuilder<GamingCafeDbContext>()
+            .UseInMemoryDatabase(name, store).AddInterceptors(race).Options;
+        var plainOptions = new DbContextOptionsBuilder<GamingCafeDbContext>()
+            .UseInMemoryDatabase(name, store).Options;
+
+        var staff = Guid.NewGuid();
+        var source = new Device { Id = Guid.NewGuid(), DeviceCode = "PC-SRC", DisplayName = "Source", RegistrationStatus = "APPROVED" };
+        var target = new Device { Id = Guid.NewGuid(), DeviceCode = "PC-DST", DisplayName = "Target", RegistrationStatus = "APPROVED" };
+        var session = new GamingSession
+        {
+            Id = Guid.NewGuid(), DeviceId = source.Id, CustomerName = "Gamer", SessionStatus = "ACTIVE",
+            AllocatedDurationMinutes = 60, EndTimeUtc = DateTime.UtcNow.AddMinutes(45)
+        };
+        await using (var seed = new GamingCafeDbContext(plainOptions))
+        {
+            seed.Devices.AddRange(source, target);
+            seed.Stations.Add(new Station { Id = Guid.NewGuid(), BranchId = target.BranchId, Code = "PC-DST", DisplayName = "Target", IsActive = true, DeviceId = target.Id });
+            seed.GamingSessions.Add(session);
+            await seed.SaveChangesAsync();
+        }
+
+        var hub = new RecordingHubContext();
+        var tracker = new DeviceConnectionTracker();
+        tracker.Add("dst", target.Id);
+        await using var db = new GamingCafeDbContext(raceOptions);
+        var arena = new ArenaActionsService(db, hub, tracker);
+
+        // Another admin action wins the race: it is committed after the transfer has read the session
+        // and before the transfer saves.
+        race.Arm(async () =>
+        {
+            await using var other = new GamingCafeDbContext(plainOptions);
+            var racing = await other.GamingSessions.SingleAsync(s => s.Id == session.Id);
+            racing.SessionStatus = concurrentStatus;
+            racing.PausedAtUtc = concurrentStatus == "PAUSED" ? DateTime.UtcNow : null;
+            racing.UpdatedAt = DateTime.UtcNow;
+            await other.SaveChangesAsync();
+        });
+
+        await FluentActions.Invoking(() => arena.TransferSessionAsync(session.Id, target.Id, "Move", staff))
+            .Should().ThrowAsync<SessionConflictException>()
+            .WithMessage("*changed while it was being transferred*");
+        race.Fired.Should().BeTrue("the competing change must really have landed between the read and the save");
+
+        await using var verify = new GamingCafeDbContext(plainOptions);
+        var stored = await verify.GamingSessions.AsNoTracking().SingleAsync(s => s.Id == session.Id);
+        stored.DeviceId.Should().Be(source.Id, "the losing transfer must not move the session");
+        stored.SessionStatus.Should().Be(concurrentStatus, "the winning change stays authoritative");
+        hub.Sent.Should().BeEmpty("no SessionStarted/SessionEnded hint may be sent for a transfer that did not commit");
+        // The in-memory provider has no transactions, so whether the transfer's side rows (transfer, event, audit,
+        // desired kiosk state) were rolled back is proven against real PostgreSQL in
+        // Backend/Tests/IntegrationTests/SessionTransferRaceTests.cs.
+    }
+
+    [Fact]
+    public void SessionConflict_IsAnInvalidOperation_SoEveryControllerThatMapsConflictsReturns409()
+    {
+        // ArenaActionsController maps InvalidOperationException to 409 Conflict; the transfer conflict
+        // relies on that inheritance rather than a separate catch.
+        typeof(InvalidOperationException).IsAssignableFrom(typeof(SessionConflictException)).Should().BeTrue();
+    }
+
+    /// <summary>Runs an action once, just before the first SaveChanges of the context it is attached to.</summary>
+    private sealed class RaceBeforeSaveInterceptor : SaveChangesInterceptor
+    {
+        private Func<Task>? _race;
+        public bool Fired { get; private set; }
+        public void Arm(Func<Task> race) => _race = race;
+
+        public override async ValueTask<InterceptionResult<int>> SavingChangesAsync(
+            DbContextEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            var race = Interlocked.Exchange(ref _race, null);
+            if (race != null)
+            {
+                await race();
+                Fired = true;
+            }
+            return result;
+        }
+    }
+
+    private sealed class RecordingHubContext : IHubContext<AgentHub>
+    {
+        public System.Collections.Concurrent.ConcurrentQueue<string> Sent { get; } = new();
+        public IHubClients Clients => new RecordingClients(Sent);
+        public IGroupManager Groups => throw new NotImplementedException();
+        private sealed class RecordingClients(System.Collections.Concurrent.ConcurrentQueue<string> sent) : IHubClients
+        {
+            private IClientProxy Proxy() => new RecordingProxy(sent);
+            public IClientProxy Group(string groupName) => Proxy();
+            public IClientProxy All => Proxy();
+            public IClientProxy AllExcept(IReadOnlyList<string> excludedConnectionIds) => Proxy();
+            public IClientProxy Client(string connectionId) => Proxy();
+            public IClientProxy Clients(IReadOnlyList<string> connectionIds) => Proxy();
+            public IClientProxy GroupExcept(string groupName, IReadOnlyList<string> excludedConnectionIds) => Proxy();
+            public IClientProxy Groups(IReadOnlyList<string> groupNames) => Proxy();
+            public IClientProxy User(string userId) => Proxy();
+            public IClientProxy Users(IReadOnlyList<string> userIds) => Proxy();
+        }
+        private sealed class RecordingProxy(System.Collections.Concurrent.ConcurrentQueue<string> sent) : IClientProxy
+        {
+            public Task SendCoreAsync(string method, object?[] args, CancellationToken cancellationToken = default)
+            {
+                sent.Enqueue(method);
+                return Task.CompletedTask;
+            }
+        }
     }
 
     private sealed class StubSessionService : IGamingSessionService
