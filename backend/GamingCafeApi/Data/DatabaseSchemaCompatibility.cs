@@ -29,7 +29,7 @@ public sealed class DatabaseSchemaCompatibility(GamingCafeDbContext db, IHostEnv
                         ('roles'),('permissions'),('users'),('user_roles'),('role_permissions'),('audit_logs'),('system_settings'),
                         ('devices'),('device_credentials'),('device_status'),('device_connection_logs'),('device_commands'),
                         ('gaming_sessions'),('session_events'),('session_operations'),('session_extension_requests'),('customers'),('session_rates'),('session_packages'),
-                        ('session_invoices'),('session_invoice_finalizations'),('session_final_invoices'),('session_final_invoice_lines'),('session_payments'),('branches'),('stations'),('notification_outbox'),
+                        ('session_invoices'),('session_invoice_finalizations'),('session_final_invoices'),('session_final_invoice_lines'),('session_payments'),('payment_receipts'),('payment_reconciliations'),('branches'),('stations'),('notification_outbox'),
                         ('pc_layouts'),('pc_stations'),('device_telemetry'),('maintenance_audit_events'),
                         ('cash_drawer_shifts'),('cash_drawer_movements'),('expense_categories'),('expenses'),('offers'),
                         ('offer_applications'),('pos_categories'),('pos_products'),('pos_orders'),('pos_order_items'),
@@ -46,7 +46,8 @@ public sealed class DatabaseSchemaCompatibility(GamingCafeDbContext db, IHostEnv
                         ('notification_outbox','status'),('notification_outbox','next_attempt_at_utc'),
                         ('pc_layouts','revision'),('device_telemetry','payload'),
                         ('gaming_sessions','station_id'),('gaming_sessions','branch_id'),('customers','branch_id'),
-                        ('session_rates','branch_id'),('session_packages','branch_id'),('session_invoices','tax_percentage_snapshot')
+                        ('session_rates','branch_id'),('session_packages','branch_id'),('session_invoices','tax_percentage_snapshot'),
+                        ('session_payments','request_fingerprint'),('session_payments','related_payment_id')
                       ) AS expected(table_name,column_name)
                       WHERE NOT EXISTS (SELECT 1 FROM information_schema.columns c WHERE c.table_schema=current_schema()
                         AND c.table_name=expected.table_name AND c.column_name=expected.column_name)
@@ -55,7 +56,8 @@ public sealed class DatabaseSchemaCompatibility(GamingCafeDbContext db, IHostEnv
                         ('uq_single_active_session_per_station'),('uq_stations_device'),('pk_session_operations'),
                         ('uq_device_commands_completion_session'),('idx_device_commands_completion_due'),
                         ('uq_session_invoice_finalizations_session'),
-                        ('uq_session_final_invoices_session'),('uq_session_final_invoice_lines_source')) AS required(name)
+                        ('uq_session_final_invoices_session'),('uq_session_final_invoice_lines_source'),
+                        ('uq_session_payments_single_void'),('uq_payment_receipts_payment'),('uq_payment_receipts_number')) AS required(name)
                       WHERE NOT EXISTS (SELECT 1 FROM pg_index i WHERE i.indexrelid=to_regclass(format('%I.%I',current_schema(),name)) AND i.indisvalid)
                       UNION ALL
                       SELECT 'trigger', expected.name FROM (VALUES ('devices','trg_devices_sync_station'),

@@ -58,6 +58,9 @@ public sealed class StationMigrationTests : IAsyncLifetime
         // Apply the actual migration SQL to this disposable scratch schema.
         foreach (var operation in new K01LayoutsAndTelemetry().UpOperations.OfType<SqlOperation>())
             await ExecuteAsync(_db, operation.Sql);
+        // M02 payment ledger columns, receipts and reconciliations, which the current SessionPayment model maps.
+        foreach (var operation in new PaymentRecordingAndReconciliation().UpOperations.OfType<SqlOperation>())
+            await ExecuteAsync(_db, operation.Sql);
         await ExecuteAsync(_db, PostgreSqlMigrationSql.Load("GamingCafe.Api.Database.Migrations.16_auth_refresh_and_branch_scope.sql"));
         await ExecuteAsync(_db, """
             ALTER TABLE users ADD COLUMN IF NOT EXISTS security_revision bigint NOT NULL DEFAULT 1;

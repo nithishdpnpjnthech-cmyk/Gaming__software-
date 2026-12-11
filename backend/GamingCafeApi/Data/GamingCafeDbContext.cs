@@ -17,6 +17,8 @@ public class GamingCafeDbContext : DbContext
 
     public DbSet<SessionFinalInvoice> SessionFinalInvoices => Set<SessionFinalInvoice>();
     public DbSet<SessionFinalInvoiceLine> SessionFinalInvoiceLines => Set<SessionFinalInvoiceLine>();
+    public DbSet<PaymentReceipt> PaymentReceipts => Set<PaymentReceipt>();
+    public DbSet<PaymentReconciliation> PaymentReconciliations => Set<PaymentReconciliation>();
 
     public override int SaveChanges(bool acceptAllChangesOnSuccess)
     {
@@ -1008,6 +1010,95 @@ public class GamingCafeDbContext : DbContext
 
             entity.HasIndex(e => e.InvoiceId).HasDatabaseName("idx_session_payments_invoice");
             entity.HasIndex(e => e.SessionId).HasDatabaseName("idx_session_payments_session");
+
+            entity.Property(e => e.RequestFingerprint).HasColumnName("request_fingerprint").HasMaxLength(64);
+            entity.Property(e => e.RelatedPaymentId).HasColumnName("related_payment_id");
+            entity.Property(e => e.Reason).HasColumnName("reason").HasMaxLength(500);
+            entity.HasOne(e => e.RelatedPayment)
+                .WithMany()
+                .HasForeignKey(e => e.RelatedPaymentId)
+                .OnDelete(DeleteBehavior.Restrict);
+            entity.HasIndex(e => e.RelatedPaymentId).HasDatabaseName("idx_session_payments_related");
+        });
+
+        modelBuilder.Entity<PaymentReceipt>(entity =>
+        {
+            entity.ToTable("payment_receipts");
+            entity.HasKey(e => e.Id);
+            entity.Property(e => e.Id).HasColumnName("id");
+            entity.Property(e => e.ReceiptNumber).HasColumnName("receipt_number").HasMaxLength(40).IsRequired();
+            entity.HasIndex(e => e.ReceiptNumber).IsUnique().HasDatabaseName("uq_payment_receipts_number");
+            entity.Property(e => e.PaymentId).HasColumnName("payment_id");
+            entity.HasIndex(e => e.PaymentId).IsUnique().HasDatabaseName("uq_payment_receipts_payment");
+            entity.Property(e => e.InvoiceId).HasColumnName("invoice_id");
+            entity.HasIndex(e => e.InvoiceId).HasDatabaseName("idx_payment_receipts_invoice");
+            entity.Property(e => e.ReceiptType).HasColumnName("receipt_type").HasMaxLength(20).IsRequired();
+            entity.Property(e => e.Amount).HasColumnName("amount").HasPrecision(10, 2);
+            entity.Property(e => e.Currency).HasColumnName("currency").HasMaxLength(10).IsRequired();
+            entity.Property(e => e.PaymentMethod).HasColumnName("payment_method").HasMaxLength(30).IsRequired();
+            entity.Property(e => e.PaymentReference).HasColumnName("payment_reference").HasMaxLength(100);
+            entity.Property(e => e.PaidAtUtc).HasColumnName("paid_at_utc");
+            entity.Property(e => e.IssuedByUserId).HasColumnName("issued_by_user_id");
+            entity.Property(e => e.InvoiceTotal).HasColumnName("invoice_total").HasPrecision(10, 2);
+            entity.Property(e => e.AmountSettledAfter).HasColumnName("amount_settled_after").HasPrecision(10, 2);
+            entity.Property(e => e.AmountRefundedAfter).HasColumnName("amount_refunded_after").HasPrecision(10, 2);
+            entity.Property(e => e.OutstandingAfter).HasColumnName("outstanding_after").HasPrecision(10, 2);
+            entity.Property(e => e.IssuedAtUtc).HasColumnName("issued_at_utc");
+            if (isNpgsql)
+            {
+                entity.Property(e => e.PaidAtUtc).HasColumnType("timestamptz");
+                entity.Property(e => e.IssuedAtUtc).HasColumnType("timestamptz");
+            }
+            entity.HasOne(e => e.Payment).WithOne(p => p.Receipt).HasForeignKey<PaymentReceipt>(e => e.PaymentId).OnDelete(DeleteBehavior.Restrict);
+            entity.HasOne(e => e.Invoice).WithMany().HasForeignKey(e => e.InvoiceId).OnDelete(DeleteBehavior.Restrict);
+            entity.HasOne(e => e.IssuedByUser).WithMany().HasForeignKey(e => e.IssuedByUserId).OnDelete(DeleteBehavior.Restrict);
+        });
+
+        modelBuilder.Entity<PaymentReconciliation>(entity =>
+        {
+            entity.ToTable("payment_reconciliations");
+            entity.HasKey(e => e.Id);
+            entity.Property(e => e.Id).HasColumnName("id");
+            entity.Property(e => e.BusinessDate).HasColumnName("business_date");
+            entity.HasIndex(e => e.BusinessDate).IsUnique().HasDatabaseName("uq_payment_reconciliations_business_date");
+            entity.Property(e => e.TimeZone).HasColumnName("time_zone").HasMaxLength(64).IsRequired();
+            entity.Property(e => e.WindowStartUtc).HasColumnName("window_start_utc");
+            entity.Property(e => e.WindowEndUtc).HasColumnName("window_end_utc");
+            entity.Property(e => e.InvoiceCount).HasColumnName("invoice_count");
+            entity.Property(e => e.InvoiceTotal).HasColumnName("invoice_total").HasPrecision(12, 2);
+            entity.Property(e => e.InvoiceSettledTotal).HasColumnName("invoice_settled_total").HasPrecision(12, 2);
+            entity.Property(e => e.InvoiceOutstandingTotal).HasColumnName("invoice_outstanding_total").HasPrecision(12, 2);
+            entity.Property(e => e.PaymentCount).HasColumnName("payment_count");
+            entity.Property(e => e.PaymentsTotal).HasColumnName("payments_total").HasPrecision(12, 2);
+            entity.Property(e => e.RefundsTotal).HasColumnName("refunds_total").HasPrecision(12, 2);
+            entity.Property(e => e.VoidsTotal).HasColumnName("voids_total").HasPrecision(12, 2);
+            entity.Property(e => e.AdjustmentsTotal).HasColumnName("adjustments_total").HasPrecision(12, 2);
+            entity.Property(e => e.NetCollected).HasColumnName("net_collected").HasPrecision(12, 2);
+            entity.Property(e => e.ReceiptCount).HasColumnName("receipt_count");
+            entity.Property(e => e.ReceiptsTotal).HasColumnName("receipts_total").HasPrecision(12, 2);
+            entity.Property(e => e.PaymentsWithoutReceipt).HasColumnName("payments_without_receipt");
+            entity.Property(e => e.CashNet).HasColumnName("cash_net").HasPrecision(12, 2);
+            entity.Property(e => e.UpiNet).HasColumnName("upi_net").HasPrecision(12, 2);
+            entity.Property(e => e.CardNet).HasColumnName("card_net").HasPrecision(12, 2);
+            entity.Property(e => e.OtherNet).HasColumnName("other_net").HasPrecision(12, 2);
+            entity.Property(e => e.ShiftCount).HasColumnName("shift_count");
+            entity.Property(e => e.OpeningCash).HasColumnName("opening_cash").HasPrecision(12, 2);
+            entity.Property(e => e.CashAdditions).HasColumnName("cash_additions").HasPrecision(12, 2);
+            entity.Property(e => e.CashWithdrawals).HasColumnName("cash_withdrawals").HasPrecision(12, 2);
+            entity.Property(e => e.ExpectedClosingCash).HasColumnName("expected_closing_cash").HasPrecision(12, 2);
+            entity.Property(e => e.CountedCash).HasColumnName("counted_cash").HasPrecision(12, 2);
+            entity.Property(e => e.CashDifference).HasColumnName("cash_difference").HasPrecision(12, 2);
+            entity.Property(e => e.Status).HasColumnName("status").HasMaxLength(20).IsRequired();
+            entity.Property(e => e.Notes).HasColumnName("notes").HasMaxLength(1000);
+            entity.Property(e => e.ReconciledByUserId).HasColumnName("reconciled_by_user_id");
+            entity.Property(e => e.ReconciledAtUtc).HasColumnName("reconciled_at_utc");
+            if (isNpgsql)
+            {
+                entity.Property(e => e.WindowStartUtc).HasColumnType("timestamptz");
+                entity.Property(e => e.WindowEndUtc).HasColumnType("timestamptz");
+                entity.Property(e => e.ReconciledAtUtc).HasColumnType("timestamptz");
+            }
+            entity.HasOne(e => e.ReconciledByUser).WithMany().HasForeignKey(e => e.ReconciledByUserId).OnDelete(DeleteBehavior.Restrict);
         });
 
         modelBuilder.Entity<PricingQuote>(entity =>
