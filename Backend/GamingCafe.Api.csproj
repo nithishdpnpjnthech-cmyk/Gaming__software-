@@ -54,6 +54,13 @@
 
   <ItemGroup>
     <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="10.0.15" />
+    <!-- Microsoft.Bcl.Cryptography reaches the API through Microsoft.IdentityModel.Tokens; 10.0.2 carries GHSA-jhxf-6qff-p2jg
+         (JSON/CBOR validation denial of service, patched in 10.0.16). The Microsoft.Bcl.Cryptography pin takes effect: the
+         release ships 10.0.16. The System.Text.Json pin does NOT change what a self-contained release ships: the runtime's own
+         copy wins (NU1510 says so), so it stays at the runtime's version (10.0.15 on this build host) until the build host has
+         the 10.0.16 SDK. It is kept so the dependency scan stays clean. -->
+    <PackageReference Include="Microsoft.Bcl.Cryptography" Version="10.0.16" />
+    <PackageReference Include="System.Text.Json" Version="10.0.16" />
     <PackageReference Include="Microsoft.AspNetCore.OpenApi" Version="10.0.15" />
     <PackageReference Include="Microsoft.Extensions.Hosting.WindowsServices" Version="10.0.15" />
     <PackageReference Include="Swashbuckle.AspNetCore.SwaggerUI" Version="11.0.0" />

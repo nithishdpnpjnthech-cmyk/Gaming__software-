@@ -438,7 +438,8 @@ try {
     }
     Test-ReleaseHashes -Root $ReleaseRoot
     $status = Get-Content -LiteralPath (Join-Path $ReleaseRoot 'RELEASE_STATUS.md') -Raw
-    if ($status -match '(?i)UNSIGNED RELEASE CANDIDATE') {
+    # Builds made before the label change say "UNSIGNED RELEASE CANDIDATE"; current builds say "UNSIGNED INTERNAL TESTING CANDIDATE".
+    if ($status -match '(?i)UNSIGNED (?:INTERNAL TESTING|RELEASE) CANDIDATE') {
         Write-Warning 'This release is an unsigned controlled-acceptance candidate, not approved for unrestricted commercial distribution.'
         Confirm-Exact -Phrase 'USE CONTROLLED ACCEPTANCE RELEASE' -Prompt 'Release gate acknowledged.'
     }

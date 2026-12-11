@@ -133,11 +133,12 @@ function Get-ReleaseChecksums {
         }
 }
 
-function Test-ReleaseMigrationSql {
-    param([string]$SqlPath)
-
-    $sql = Get-Content -LiteralPath $SqlPath -Raw
-    $required = @(
+# The migrations a release's offline EF SQL must contain, in the order EF applies them (ordinal by id). The optional membership
+# migration is compiled out of the default build (Backend/GamingCafe.Api.csproj) and is deliberately absent. This list went stale once
+# (18 entries against 24 real migrations) and stopped every release build, so Scripts/Tests/ReleaseMigrationList.Tests.ps1 compares it
+# with the migration sources: add a new migration here in the same change that adds it.
+function Get-RequiredReleaseMigrationIds {
+    @(
         '20261202120000_InitialPostgreSqlSchema'
         '20261203120000_BranchFoundation'
         '20261203120000_PricingSnapshotAndQuotes'
@@ -153,10 +154,23 @@ function Test-ReleaseMigrationSql {
         '20261207120000_SessionOperationIdempotency'
         '20261207130000_DurableSessionCompletionLock'
         '20261207140000_SessionInvoiceFinalization'
+        '20261208100000_AuthRefreshAndBranchScope'
         '20261208100000_SessionEventTypesUnion'
+        '20261208101000_BranchScopeBusinessModules'
         '20261208120000_SessionFinalInvoices'
+        '20261209100000_ApprovedGameLaunchCatalog'
+        '20261209110000_GameCatalogArtwork'
+        '20261209140000_UserNotificationsAndCustomerWallets'
         '20261209180000_HumanSecurityRevision'
+        '20261210120000_ReferentialIntegrityFollowUp'
     )
+}
+
+function Test-ReleaseMigrationSql {
+    param([string]$SqlPath)
+
+    $sql = Get-Content -LiteralPath $SqlPath -Raw
+    $required = @(Get-RequiredReleaseMigrationIds)
     $pattern = '(?is)INSERT\s+INTO\s+"__EFMigrationsHistory"\s*\(\s*"MigrationId"\s*,\s*"ProductVersion"\s*\)\s*VALUES\s*\(\s*''([^'']+)''\s*,\s*''[^'']+''\s*\)\s*;'
     $entries = @([regex]::Matches($sql, $pattern))
     if ($entries.Count -ne $required.Count) {
@@ -275,4 +289,138 @@ function Test-ReleaseAuthenticodeSignature {
         throw "Authenticode signature verification failed for $($invalid.Count) release artifact(s):`n$summary"
     }
     return $results
+}
+
+function New-ReleaseManifest {
+    <#
+    .SYNOPSIS
+        One machine-readable record of what a release candidate is made from: the source commit and working-tree
+        fingerprint, the tool versions, every key component with its version, SHA-256 and Authenticode status, the Admin
+        dashboard build, the database scripts and the migration order. It also states what the package is NOT: an unsigned
+        build is an internal testing candidate, and physical acceptance is always pending.
+        The manifest holds no absolute paths, host names or credentials.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$Root,
+        [Parameter(Mandatory = $true)][System.Collections.IDictionary]$Source,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][object[]]$SignatureResults,
+        [string[]]$MigrationOrder = @(),
+        [string]$ReleaseLabel,
+        [System.Collections.IDictionary]$Tools = @{}
+    )
+
+    # Test-ReleaseAuthenticodeSignature reports paths relative to the root with the platform separator.
+    $signatures = @{}
+    foreach ($signature in $SignatureResults) {
+        $signatures[([string]$signature.RelativePath).Replace('\', '/').ToLowerInvariant()] = $signature
+    }
+    $unsigned = @($SignatureResults | Where-Object { $_.Status -ne 'Valid' })
+
+    function Get-SignatureSummary([string]$RelativePath, [string]$FullPath) {
+        $entry = $signatures[$RelativePath.ToLowerInvariant()]
+        if ($null -ne $entry) { return [ordered]@{ status = [string]$entry.Status; signer = $entry.Signer } }
+        # The release-wide inspection covers .exe and .ps1 files; any other listed component (the .dll files) is inspected here.
+        $direct = Get-AuthenticodeSignature -LiteralPath $FullPath
+        return [ordered]@{
+            status = [string]$direct.Status
+            signer = $(if ($direct.SignerCertificate) { $direct.SignerCertificate.Subject } else { $null })
+        }
+    }
+
+    function Get-FileRecord([string]$RelativePath, [string]$Name, [string]$Role) {
+        $full = Join-Path $Root ($RelativePath.Replace('/', '\'))
+        if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { throw "Release manifest: expected file is missing: $RelativePath" }
+        $item = Get-Item -LiteralPath $full
+        $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($full)
+        return [ordered]@{
+            name           = $Name
+            role           = $Role
+            path           = $RelativePath
+            fileVersion    = $info.FileVersion
+            productVersion = $info.ProductVersion
+            sizeBytes      = $item.Length
+            sha256         = (Get-FileHash -LiteralPath $full -Algorithm SHA256).Hash
+            authenticode   = Get-SignatureSummary $RelativePath $full
+        }
+    }
+
+    function Get-TreeDigest([string]$RelativeDirectory, [string]$Extension) {
+        $directory = Join-Path $Root ($RelativeDirectory.Replace('/', '\'))
+        if (-not (Test-Path -LiteralPath $directory -PathType Container)) { throw "Release manifest: expected folder is missing: $RelativeDirectory" }
+        $entries = New-Object 'System.Collections.Generic.List[string]'
+        foreach ($file in Get-ChildItem -LiteralPath $directory -Recurse -File) {
+            if ($Extension -and $file.Extension -ine $Extension) { continue }
+            $entries.Add($file.FullName.Substring($directory.Length + 1).Replace('\', '/') + [char]0 + (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash)
+        }
+        $entries.Sort([StringComparer]::Ordinal)
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try { $digest = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes(($entries -join [string][char]0)))).Replace('-', '') }
+        finally { $sha.Dispose() }
+        return [ordered]@{ fileCount = $entries.Count; aggregateSha256 = $digest }
+    }
+
+    function Get-ScriptRecords([string]$RelativeDirectory, [string]$Role) {
+        $directory = Join-Path $Root ($RelativeDirectory.Replace('/', '\'))
+        $records = @()
+        foreach ($file in @(Get-ChildItem -LiteralPath $directory -File | Where-Object { $_.Extension -ieq '.ps1' } | Sort-Object Name)) {
+            $records += , (Get-FileRecord ($RelativeDirectory + '/' + $file.Name) $file.Name $Role)
+        }
+        return , $records
+    }
+
+    $components = @(
+        (Get-FileRecord 'Server/GamingCafe.Api.exe' 'Backend API host' 'Backend binaries, self-contained win-x64 (entry point)'),
+        (Get-FileRecord 'Server/GamingCafe.Api.dll' 'Backend API assembly' 'Backend application code and embedded migrations'),
+        (Get-FileRecord 'Server/GamingCafe.Migrations.exe' 'Migration bundle' 'Explicit operator-run schema migration'),
+        (Get-FileRecord 'Client/Agent/GamingCafe.ClientAgent.exe' 'Client Agent' 'Windows service: client protocol, kiosk enforcement, IPC server, companion supervision'),
+        (Get-FileRecord 'Client/LockScreen/GamingCafe.LockScreen.exe' 'Lock Screen companion' 'Kiosk overlay, game launcher and Recovery Center'),
+        (Get-FileRecord 'Client/LockScreen/GamingCafe.LockScreen.dll' 'Lock Screen assembly' 'Lock Screen, kiosk components and Recovery Center code'),
+        (Get-FileRecord 'Client/Setup/GamingCafeAgentSetup-x64.exe' 'Client setup wizard' 'Installer with the client payload embedded'),
+        (Get-FileRecord 'Client/Setup/GCMS-Client-Setup.exe' 'GCMS-Client-Setup.exe' 'Installer entry point (copy of the setup wizard)')
+    )
+    $scripts = @()
+    $scripts += Get-ScriptRecords 'Client/Scripts' 'Client installation, hardening or recovery script'
+    $scripts += Get-ScriptRecords 'Server/Scripts' 'Server installation or operations script'
+
+    $wwwroot = Get-TreeDigest 'Server/wwwroot' ''
+    $indexPath = Join-Path $Root 'Server\wwwroot\index.html'
+    $database = Get-TreeDigest 'Server/Database/Scripts' '.sql'
+    $notValid = @($components | Where-Object { $_.authenticode.status -ne 'Valid' } | ForEach-Object { $_.path })
+
+    return [ordered]@{
+        schema                     = 1
+        releaseLabel               = $ReleaseLabel
+        classification             = $(if ($unsigned.Count -gt 0) { 'unsigned internal testing candidate' } else { 'signed release candidate' })
+        physicalAcceptance         = 'PENDING: see Documentation/TWO_PC_ACCEPTANCE_CHECKLIST.md'
+        generatedUtc               = [DateTime]::UtcNow.ToString('o')
+        source                     = [ordered]@{
+            baseCommit            = $Source['baseCommit']
+            hasUncommittedChanges = $Source['hasUncommittedChanges']
+            workingTreeSha256     = $Source['workingTreeSha256']
+            fingerprintScope      = $Source['fingerprintScope']
+        }
+        tools                      = $Tools
+        components                 = $components
+        adminDashboard             = [ordered]@{
+            path            = 'Server/wwwroot'
+            fileCount       = $wwwroot.fileCount
+            indexHtmlSha256 = (Get-FileHash -LiteralPath $indexPath -Algorithm SHA256).Hash
+            aggregateSha256 = $wwwroot.aggregateSha256
+        }
+        database                   = [ordered]@{
+            scriptPath      = 'Server/Database/Scripts'
+            scriptCount     = $database.fileCount
+            aggregateSha256 = $database.aggregateSha256
+            migrationOrder  = @($MigrationOrder)
+        }
+        deploymentScripts          = $scripts
+        unsignedArtifactCount      = $unsigned.Count
+        componentsNotValidlySigned = $notValid
+        notes                      = @(
+            'A checksum proves integrity, not who published the file.',
+            'Unsigned artifacts are for controlled internal testing only. Sign every executable and PowerShell script, then rebuild with -RequireAuthenticode before any wider use.',
+            'The working-tree fingerprint covers Git-tracked and unignored untracked files at build time. Files added or changed afterwards, such as the tracker entry for this release, are not part of it.',
+            'The release content check rejects key material, credentials, database backups and device identity files; none are packaged.'
+        )
+    }
 }

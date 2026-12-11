@@ -5,6 +5,9 @@
 [CmdletBinding()]
 param(
     [string]$OutputDirectory,
+    # A human-readable version for this candidate (for example 1.0.1-rc1). It names the default output directory and is
+    # recorded in RELEASE-MANIFEST.json and RELEASE_STATUS.md. It is a package label, not an assembly version stamp.
+    [string]$ReleaseLabel,
     [string]$ServerPublicCertificatePath,
     # Enforces a signed release only after organizational signing has been configured.
     # Without it, the package is explicitly classified as an unsigned release candidate.
@@ -16,8 +19,13 @@ $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "ReleasePreflight.ps1")
 
 $repoRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSScriptRoot))
+if ($ReleaseLabel -and $ReleaseLabel -cnotmatch '^[0-9A-Za-z][0-9A-Za-z._-]{0,40}\z') {
+    throw 'ReleaseLabel may contain only letters, digits, dot, underscore and hyphen (for example 1.0.1-rc1).'
+}
 $releaseRoot = if ($OutputDirectory) {
     [IO.Path]::GetFullPath($OutputDirectory)
+} elseif ($ReleaseLabel) {
+    Join-Path $repoRoot ("Release\GCMS-$ReleaseLabel-" + (Get-Date -Format 'yyyyMMdd-HHmmss'))
 } else {
     Join-Path $repoRoot ("Release\GamingCafe-Production-" + (Get-Date -Format 'yyyyMMdd-HHmmss'))
 }
@@ -271,20 +279,31 @@ if ($RequireAuthenticode -and $invalidSignatures.Count -gt 0) {
     throw "Authenticode is required for this build, but $($invalidSignatures.Count) release artifact(s) are not validly signed:`n$summary"
 }
 
+# Complete-Pc1Deployment.ps1 looks for the "UNSIGNED ... CANDIDATE" heading below to demand its acknowledgement phrase;
+# keep the two in step (Scripts/Tests/ReleaseManifest.Tests.ps1 checks this).
+$releaseLabelText = if ($ReleaseLabel) { $ReleaseLabel } else { '(not set)' }
 if ($invalidSignatures.Count -gt 0) {
 @"
-# UNSIGNED RELEASE CANDIDATE — NOT APPROVED FOR UNRESTRICTED COMMERCIAL DISTRIBUTION
+# UNSIGNED INTERNAL TESTING CANDIDATE - NOT APPROVED FOR UNRESTRICTED COMMERCIAL DISTRIBUTION
+
+Release label: $releaseLabelText
 
 Authenticode verification found $($invalidSignatures.Count) unsigned or invalid executable/script artifact(s).
-This package may be used only for controlled acceptance testing. Obtain an approved organizational code-signing certificate, sign all executable and PowerShell deployment artifacts, then rebuild with `-RequireAuthenticode` before commercial deployment.
+This package may be used only for controlled internal acceptance testing. Obtain an approved organizational code-signing certificate, sign all executable and PowerShell deployment artifacts, then rebuild with `-RequireAuthenticode` before commercial deployment.
 
-Physical two-PC acceptance remains a separate required release gate.
+Physical two-PC acceptance remains a separate required release gate. It is PENDING until the checklist in Documentation\TWO_PC_ACCEPTANCE_CHECKLIST.md has been completed on real hardware.
+
+RELEASE-MANIFEST.json lists each component with its version, SHA-256 value and Authenticode status. SOURCE-MANIFEST.json records the source commit and the working-tree fingerprint.
 "@ | Set-Content -LiteralPath (Join-Path $releaseRoot "RELEASE_STATUS.md") -Encoding UTF8
 } else {
 @"
-# SIGNATURES VERIFIED — PHYSICAL ACCEPTANCE STILL REQUIRED
+# SIGNATURES VERIFIED - PHYSICAL ACCEPTANCE STILL REQUIRED
+
+Release label: $releaseLabelText
 
 All executable and PowerShell deployment artifacts passed Authenticode validation during packaging. This does not replace the physical two-PC acceptance gate.
+
+RELEASE-MANIFEST.json lists each component with its version, SHA-256 value and Authenticode status. SOURCE-MANIFEST.json records the source commit and the working-tree fingerprint.
 "@ | Set-Content -LiteralPath (Join-Path $releaseRoot "RELEASE_STATUS.md") -Encoding UTF8
 }
 
@@ -296,6 +315,17 @@ $source["sdkVersion"] = [string]$sdkVersion
 $source["efCliVersion"] = ($efVersion -match '^10\.') -join ', '
 $source["migrationOrder"] = $migrationOrder
 $source | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $releaseRoot "SOURCE-MANIFEST.json") -Encoding UTF8
+
+# One consolidated manifest: source commit and working-tree provenance, tool and component versions, SHA-256 and the
+# Authenticode status of every key component, the Admin build, the database scripts and the migration order.
+$nodeVersion = & { $ErrorActionPreference = "Continue"; (& node.exe --version 2>$null) -join '' }
+$npmVersion = & { $ErrorActionPreference = "Continue"; (& npm.cmd --version 2>$null) -join '' }
+$releaseManifest = New-ReleaseManifest -Root $releaseRoot -Source $source -SignatureResults $signatureResults `
+    -MigrationOrder $migrationOrder -ReleaseLabel $ReleaseLabel `
+    -Tools ([ordered]@{ dotnetSdk = [string]$sdkVersion; efCli = (($efVersion -match '^10\.') -join ', '); node = $nodeVersion; npm = $npmVersion })
+$releaseManifestJson = $releaseManifest | ConvertTo-Json -Depth 8
+[void]($releaseManifestJson | ConvertFrom-Json)   # the manifest must parse before it is shipped
+[IO.File]::WriteAllText((Join-Path $releaseRoot "RELEASE-MANIFEST.json"), $releaseManifestJson, [Text.UTF8Encoding]::new($false))
 Assert-ReleaseContent -Root $releaseRoot
 
 # Checksums are generated only after every release artifact has been written.
