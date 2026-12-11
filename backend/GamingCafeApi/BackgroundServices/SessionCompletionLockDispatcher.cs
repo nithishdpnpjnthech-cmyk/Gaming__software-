@@ -183,8 +183,11 @@ internal sealed class SessionCompletionLockDispatcher(
             recordedAtUtc = now
         });
         AddLog(db, command, status, error, now);
-        DeviceNotifications.Enqueue(db, "SESSION_COMPLETION_LOCK_OUTCOME", "AdminDashboard", "CommandAcknowledged",
-            new { commandId = command.Id, deviceId = command.DeviceId });
+        if (status is "FAILED" or "REJECTED" or "UNSUPPORTED" or "EXPIRED" or "UNKNOWN")
+            DeviceNotifications.RecordCommandOutcome(db, command, deadline: status is "EXPIRED" or "UNKNOWN");
+        else
+            DeviceNotifications.Enqueue(db, "SESSION_COMPLETION_LOCK_OUTCOME", "AdminDashboard", "CommandAcknowledged",
+                new { commandId = command.Id, deviceId = command.DeviceId });
         logger.LogWarning("Completion lock {CommandId} ended as {Status}: {Reason}", command.Id, status, error);
     }
 

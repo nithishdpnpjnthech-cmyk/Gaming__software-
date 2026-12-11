@@ -1,4 +1,5 @@
 using System.Text;
+using GamingCafe.Api.Authentication;
 using GamingCafe.Api.Data;
 using GamingCafe.Api.Models;
 using Microsoft.AspNetCore.Authorization;
@@ -30,7 +31,7 @@ public sealed class ReportsController(GamingCafeDbContext db) : ControllerBase
             })
             .ToListAsync(ct);
 
-        if (branches.Count == 0)
+        if (branches.Count == 0 && db.AuthorizedBranchIds == null)
         {
             return Ok(new[]
             {
@@ -59,6 +60,8 @@ public sealed class ReportsController(GamingCafeDbContext db) : ControllerBase
         [FromQuery] DateTime? toUtc = null,
         CancellationToken ct = default)
     {
+        if (branchId.HasValue && db.AuthorizedBranchIds is { } allowed && !allowed.Contains(branchId.Value))
+            return Forbid();
         if (!TryResolveWindow(range, fromUtc, toUtc, out var since, out var until, out var days, out var error))
             return BadRequest(new { message = error });
 
@@ -111,7 +114,10 @@ public sealed class ReportsController(GamingCafeDbContext db) : ControllerBase
         var totalCustomers = await customersQuery.CountAsync(ct);
         var activeRatesCount = await ratesQuery.CountAsync(ct);
         var activePackagesCount = await packagesQuery.CountAsync(ct);
-        var activeStaffCount = await db.Users.AsNoTracking().CountAsync(u => u.IsActive, ct);
+        var activeStaff = HumanAuthorization.RestrictUserDirectory(db, db.Users.AsNoTracking().Where(u => u.IsActive));
+        if (branchId.HasValue)
+            activeStaff = activeStaff.Where(u => db.UserBranchAssignments.Any(a => a.UserId == u.Id && a.BranchId == branchId.Value));
+        var activeStaffCount = await activeStaff.CountAsync(ct);
 
         var invoicesInRange = await invoicesQuery
             .Select(i => new InvoiceReportSlice(
@@ -359,6 +365,7 @@ public sealed class ReportsController(GamingCafeDbContext db) : ControllerBase
 
         var items = await query
             .OrderByDescending(n => n.CreatedAtUtc)
+            .ThenByDescending(n => n.Id)
             .Take(limit)
             .Select(n => new
             {
@@ -368,13 +375,45 @@ public sealed class ReportsController(GamingCafeDbContext db) : ControllerBase
                 n.MethodName,
                 n.Status,
                 n.AttemptCount,
-                n.LastError,
+                n.PayloadJson,
+                n.MaxAttempts,
+                n.FirstFailureAtUtc,
+                n.LastAttemptAtUtc,
+                NextAttemptAtUtc = n.Status == "PENDING" ? (DateTime?)n.NextAttemptAtUtc : null,
+                n.BranchIds,
+                LastError = n.LastError == null ? null
+                    : n.LastError == "Invalid notification payload." ? "Invalid notification payload."
+                    : "Notification delivery failed.",
                 n.CreatedAtUtc,
                 n.DeliveredAtUtc
             })
             .ToListAsync(ct);
 
-        return Ok(items);
+        return Ok(items.Select(n => new
+        {
+            n.Id, n.EventType, n.TargetGroup, n.MethodName, n.Status, n.AttemptCount, n.MaxAttempts,
+            n.FirstFailureAtUtc, n.LastAttemptAtUtc, n.NextAttemptAtUtc, n.BranchIds, n.LastError,
+            n.CreatedAtUtc, n.DeliveredAtUtc, RelatedResource = ReadNotificationTarget(n.PayloadJson)
+        }));
+    }
+
+    private static object? ReadNotificationTarget(string payload)
+    {
+        try
+        {
+            using var json = System.Text.Json.JsonDocument.Parse(payload);
+            if (json.RootElement.ValueKind != System.Text.Json.JsonValueKind.Object) return null;
+            foreach (var (field, type) in new[] { ("requestId", "SessionExtensionRequest"), ("commandId", "DeviceCommand"),
+                         ("invoiceId", "SessionInvoice"), ("walletId", "CustomerWallet"), ("layoutId", "PcLayout"),
+                         ("sessionId", "GamingSession"), ("deviceId", "Device") })
+            {
+                if (json.RootElement.TryGetProperty(field, out var value) &&
+                    value.ValueKind == System.Text.Json.JsonValueKind.String && value.TryGetGuid(out var id))
+                    return new { type, id };
+            }
+        }
+        catch (System.Text.Json.JsonException) { }
+        return null;
     }
 
     [Authorize(Roles = "SUPER_ADMIN,ADMIN")]
@@ -386,6 +425,9 @@ public sealed class ReportsController(GamingCafeDbContext db) : ControllerBase
         [FromQuery] DateTime? toUtc = null,
         CancellationToken ct = default)
     {
+        if (branchId.HasValue && db.AuthorizedBranchIds is { } allowed && !allowed.Contains(branchId.Value))
+            return Forbid();
+
         var fallbackRange = days <= 1 ? "day" : days <= 7 ? "week" : "month";
         if (!TryResolveWindow(fallbackRange, fromUtc, toUtc, out var since, out var until, out _, out var error, Math.Clamp(days, 1, 365)))
             return BadRequest(new { message = error });

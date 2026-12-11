@@ -326,7 +326,8 @@ public class SessionsController : ControllerBase
     {
         try
         {
-            var result = await _sessionService.RequestExtensionAsync(id, request.AdditionalMinutes);
+            var result = await _sessionService.RequestAttributedExtensionAsync(id, request.AdditionalMinutes,
+                GetCurrentUserId(), null, HttpContext.RequestAborted);
             return Ok(result);
         }
         catch (PricingConfigurationException ex)

@@ -39,6 +39,12 @@ public static class InMemoryDevSeeder
 
     public static void Seed(GamingCafeDbContext db)
     {
+        if (!db.Branches.Any(b => b.Id == Branch.DefaultBranchId))
+        {
+            db.Branches.Add(new Branch { Id = Branch.DefaultBranchId, Code = "DEFAULT", Name = "Default" });
+            db.SaveChanges();
+        }
+
         if (db.Users.Any())
             return;
 

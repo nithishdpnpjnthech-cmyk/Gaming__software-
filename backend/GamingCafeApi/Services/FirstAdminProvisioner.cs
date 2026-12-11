@@ -7,7 +7,7 @@ namespace GamingCafe.Api.Services;
 /// <summary>Local operator bootstrap. There is deliberately no HTTP setup endpoint.</summary>
 public static class FirstAdminProvisioner
 {
-    private const string Marker = "first_admin_provisioned";
+    internal const string Marker = "first_admin_provisioned";
 
     public static async Task ProvisionAsync(GamingCafeDbContext db, bool authorizedLocalOperator,
         string username, string password, CancellationToken ct = default)
@@ -22,7 +22,17 @@ public static class FirstAdminProvisioner
         if (db.Database.IsNpgsql())
             await db.Database.ExecuteSqlRawAsync("SELECT pg_advisory_xact_lock(714513320)", ct);
         if (await db.Users.AnyAsync(ct) || await db.SystemSettings.AnyAsync(x => x.SettingKey == Marker, ct))
+        {
+            db.AuditLogs.Add(new AuditLog
+            {
+                Action = "FIRST_ADMIN_PROVISION",
+                TargetType = "User",
+                Details = """{"ActorType":"LOCAL_OPERATOR","Outcome":"DENIED","Reason":"ALREADY_INITIALIZED"}"""
+            });
+            await db.SaveChangesAsync(ct);
+            if (tx != null) await tx.CommitAsync(ct);
             throw new InvalidOperationException("First administrator provisioning is permanently closed for this installation.");
+        }
 
         var role = await db.Roles.SingleOrDefaultAsync(x => x.Code == "SUPER_ADMIN", ct);
         if (role == null)
@@ -34,6 +44,13 @@ public static class FirstAdminProvisioner
         user.UserRoles.Add(new UserRole { UserId = user.Id, RoleId = role.Id });
         db.Users.Add(user);
         db.SystemSettings.Add(new SystemSetting { SettingKey = Marker, SettingValue = "true" });
+        db.AuditLogs.Add(new AuditLog
+        {
+            Action = "FIRST_ADMIN_PROVISION",
+            TargetType = "User",
+            TargetId = user.Id,
+            Details = """{"ActorType":"LOCAL_OPERATOR","Outcome":"SUCCESS"}"""
+        });
         await db.SaveChangesAsync(ct);
         if (tx != null) await tx.CommitAsync(ct);
     }

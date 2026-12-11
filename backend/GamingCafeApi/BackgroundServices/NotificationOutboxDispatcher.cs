@@ -12,11 +12,16 @@ public sealed class NotificationOutboxDispatcher : BackgroundService
 {
     private readonly IServiceProvider _serviceProvider;
     private readonly ILogger<NotificationOutboxDispatcher> _logger;
+    private readonly OperationalHealth? _health;
+    private readonly OperationalPolicy? _policy;
 
-    public NotificationOutboxDispatcher(IServiceProvider serviceProvider, ILogger<NotificationOutboxDispatcher> logger)
+    public NotificationOutboxDispatcher(IServiceProvider serviceProvider, ILogger<NotificationOutboxDispatcher> logger,
+        OperationalHealth? health = null, OperationalPolicy? policy = null)
     {
         _serviceProvider = serviceProvider;
         _logger = logger;
+        _health = health;
+        _policy = policy;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -27,6 +32,7 @@ public sealed class NotificationOutboxDispatcher : BackgroundService
             try
             {
                 await DispatchPendingAsync(stoppingToken);
+                _health?.Observe("NotificationOutbox", true);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
@@ -34,6 +40,7 @@ public sealed class NotificationOutboxDispatcher : BackgroundService
             }
             catch (Exception ex)
             {
+                _health?.Observe("NotificationOutbox", false);
                 _logger.LogError(ex, "Error in NotificationOutboxDispatcher loop.");
             }
 
@@ -64,18 +71,27 @@ public sealed class NotificationOutboxDispatcher : BackgroundService
                 ORDER BY created_at_utc, id
                 LIMIT 25
                 FOR UPDATE SKIP LOCKED
-                """).ToListAsync(ct)
-            : await db.NotificationOutbox.Where(o => o.Status == "PENDING" && o.NextAttemptAtUtc <= now)
+                """).IgnoreQueryFilters().ToListAsync(ct)
+            : await db.NotificationOutbox.IgnoreQueryFilters().Where(o => o.Status == "PENDING" && o.NextAttemptAtUtc <= now)
                 .OrderBy(o => o.CreatedAtUtc).ThenBy(o => o.Id).Take(25).ToListAsync(ct);
 
         int deliveredCount = 0;
         var deliveredItems = new List<NotificationOutbox>();
         foreach (var item in pending)
         {
+            item.LastAttemptAtUtc = DateTime.UtcNow;
+            item.MaxAttempts = Math.Clamp(item.MaxAttempts, 1, _policy?.MaxDeliveryAttempts ?? 5);
             try
             {
                 using var doc = JsonDocument.Parse(item.PayloadJson);
-                await hub.Clients.Group(item.TargetGroup).SendAsync(item.MethodName, doc.RootElement.Clone(), ct);
+                if (doc.RootElement.ValueKind != JsonValueKind.Object)
+                    throw new JsonException("Expected a notification object.");
+                var target = item.TargetGroup == HumanDashboardLifetimeManager.DashboardGroupName
+                    ? DashboardEvents.Target(item.BranchIds, NotificationService.RequiresAdmin(item.EventType))
+                    : item.TargetGroup;
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                deadline.CancelAfter(TimeSpan.FromSeconds(_policy?.SendTimeoutSeconds ?? 15));
+                await hub.Clients.Group(target).SendAsync(item.MethodName, doc.RootElement.Clone(), deadline.Token);
                 item.Status = "DELIVERED";
                 item.DeliveredAtUtc = DateTime.UtcNow;
                 item.LastError = null;
@@ -85,15 +101,25 @@ public sealed class NotificationOutboxDispatcher : BackgroundService
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {
                 item.AttemptCount++;
-                item.LastError = ex.Message.Length > 500 ? ex.Message[..500] : ex.Message;
-                if (item.AttemptCount >= item.MaxAttempts)
+                item.FirstFailureAtUtc ??= DateTime.UtcNow;
+                // This field is persisted outside the redacting log sink.
+                item.LastError = ex is JsonException ? "Invalid notification payload." : "Notification delivery failed.";
+                if (ex is JsonException || item.AttemptCount >= item.MaxAttempts)
                 {
                     item.Status = "FAILED";
+                    db.AuditLogs.Add(new AuditLog
+                    {
+                        Action = "NOTIFICATION_DELIVERY_FAILED", TargetType = "NotificationOutbox", TargetId = item.Id,
+                        BranchIds = item.BranchIds ?? [],
+                        Details = JsonSerializer.Serialize(new { actorType = "SYSTEM", outcome = "FAILURE",
+                            eventType = item.EventType, attempts = item.AttemptCount, category = item.LastError })
+                    });
                     _logger.LogError(ex, "Outbox notification {Id} ({EventType}) exhausted {Max} attempts.", item.Id, item.EventType, item.MaxAttempts);
                 }
                 else
                 {
-                    int backoffSeconds = Math.Min(300, (int)(5 * Math.Pow(2, item.AttemptCount - 1)));
+                    var backoffSeconds = Math.Min(_policy?.RetryMaxSeconds ?? 300,
+                        (_policy?.RetryBaseSeconds ?? 5) * Math.Pow(2, item.AttemptCount - 1));
                     item.NextAttemptAtUtc = DateTime.UtcNow.AddSeconds(backoffSeconds);
                     _logger.LogWarning(ex, "Outbox notification {Id} delivery failed (attempt {Attempt}); retrying in {Sec}s.", item.Id, item.AttemptCount, backoffSeconds);
                 }
@@ -110,6 +136,20 @@ public sealed class NotificationOutboxDispatcher : BackgroundService
             await db.SaveChangesAsync(ct);
         if (transaction != null)
             await transaction.CommitAsync(ct);
+
+        foreach (var target in deliveredItems.Where(item => item.TargetGroup == HumanDashboardLifetimeManager.DashboardGroupName)
+                     .Select(item => DashboardEvents.Target(item.BranchIds, NotificationService.RequiresAdmin(item.EventType)))
+                     .Distinct(StringComparer.Ordinal))
+        {
+            try
+            {
+                await hub.Clients.Group(target).SendAsync("NotificationsChanged", ct);
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                _logger.LogDebug(ex, "Committed inbox refresh could not be sent.");
+            }
+        }
 
         return deliveredCount;
     }

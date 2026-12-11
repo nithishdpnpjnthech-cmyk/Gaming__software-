@@ -61,6 +61,7 @@ public class RolePermission
 
 public class AuditLog
 {
+    public Guid[] BranchIds { get; set; } = [];
     public long Id { get; set; }
     public Guid? UserId { get; set; }
     public User? User { get; set; }
@@ -69,6 +70,12 @@ public class AuditLog
     public Guid? TargetId { get; set; }
     public string? Details { get; set; } // jsonb
     public DateTime OccurredAt { get; set; } = DateTime.UtcNow;
+}
+
+public sealed class UserBranchAssignment
+{
+    public Guid UserId { get; set; }
+    public Guid BranchId { get; set; }
 }
 
 public class SystemSetting
@@ -229,6 +236,7 @@ public class DeviceCommandLog
 
 public class SecurityEvent
 {
+    public Guid[] BranchIds { get; set; } = [];
     public long Id { get; set; }
     public Guid? DeviceId { get; set; }
     public Device? Device { get; set; }
@@ -420,6 +428,10 @@ public class SessionPayment
 
 public class SessionExtensionRequest
 {
+    [System.ComponentModel.DataAnnotations.Schema.NotMapped]
+    public Guid? RequestingUserId { get; set; }
+    [System.ComponentModel.DataAnnotations.Schema.NotMapped]
+    public Guid? RequestingDeviceId { get; set; }
     public Guid Id { get; set; } = Guid.NewGuid();
     public Guid SessionId { get; set; }
     public GamingSession? Session { get; set; }
@@ -472,6 +484,10 @@ public class SessionEvent
 
 public class NotificationOutbox
 {
+    public DateTime? FirstFailureAtUtc { get; set; }
+    public DateTime? LastAttemptAtUtc { get; set; }
+    // Null means unknown scope. An empty array is an explicitly global event.
+    public Guid[]? BranchIds { get; set; }
     public Guid Id { get; set; } = Guid.NewGuid();
     public string EventType { get; set; } = string.Empty;
     public string TargetGroup { get; set; } = string.Empty;
@@ -536,6 +552,8 @@ public class Branch
 
 public class UserNotification
 {
+    public Guid[]? BranchIds { get; set; }
+    public bool AdminOnly { get; set; }
     public Guid Id { get; set; } = Guid.NewGuid();
     public Guid RecipientUserId { get; set; }
     public User? RecipientUser { get; set; }

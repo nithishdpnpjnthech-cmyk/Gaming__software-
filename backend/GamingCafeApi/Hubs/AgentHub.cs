@@ -18,6 +18,7 @@ using GamingCafe.Shared.Contracts;
 using GamingCafe.Shared.Constants;
 using GamingCafe.Shared.DTOs;
 using GamingCafe.Api.Data;
+using GamingCafe.Diagnostics;
 
 namespace GamingCafe.Api.Hubs;
 
@@ -153,7 +154,8 @@ public class AgentHub : Hub, IAgentHubServer
                     {
                         await _db.SaveChangesAsync(Context.ConnectionAborted);
                         foreach (var wake in wakes)
-                            await Clients.Group("AdminDashboard").SendAsync("CommandAcknowledged", new { CommandId = wake.Id, DeviceId = deviceId });
+                            await Clients.Group(await DashboardEvents.ForResourceAsync(_db, "DeviceCommand", wake.Id, Context.ConnectionAborted))
+                                .SendAsync("CommandAcknowledged", new { CommandId = wake.Id, DeviceId = deviceId });
                     }
                     catch (DbUpdateConcurrencyException)
                     {
@@ -202,7 +204,7 @@ public class AgentHub : Hub, IAgentHubServer
 
             Context.ConnectionAborted.ThrowIfCancellationRequested();
             _connections.Add(Context.ConnectionId, deviceId, Context.Abort);
-            await Clients.Group("AdminDashboard").SendAsync("DeviceConnected", new
+            await Clients.Group(await DashboardEvents.ForResourceAsync(_db, "Device", deviceId, Context.ConnectionAborted)).SendAsync("DeviceConnected", new
             {
                 deviceId,
                 deviceCode = device.DeviceCode,
@@ -222,10 +224,14 @@ public class AgentHub : Hub, IAgentHubServer
             }
 
             if (user != null)
+            {
                 HumanAuthorization.ApplyAuthoritativeClaims(user, validation.Authority);
+                await HumanAuthorization.ApplyBranchScopeAsync(_db, user, Context.ConnectionAborted);
+            }
 
-            await Groups.AddToGroupAsync(Context.ConnectionId, HumanDashboardLifetimeManager.DashboardGroupName);
-            if (_sessions is not null)
+            if (_humanLifetime != null)
+                await _humanLifetime.InitializeDashboardAsync(Context.ConnectionId, Context.ConnectionAborted);
+            else if (_sessions is not null)
             {
                 var ct = Context.ConnectionAborted;
                 var active = await _sessions.GetActiveSessionsAsync(ct);
@@ -592,10 +598,12 @@ public class AgentHub : Hub, IAgentHubServer
                 latest.Payload = JsonSerializer.Serialize(telemetry, JsonSerializerOptions.Web);
                 await _db.SaveChangesAsync(ct);
             }
+            var heartbeatTarget = await DashboardEvents.ForResourceAsync(_db, "Device", deviceId, ct);
             if (transaction != null) await transaction.CommitAsync(ct);
             state.LastSequence = heartbeat.SequenceNumber;
 
-            await Clients.Group("AdminDashboard").SendAsync("HeartbeatReceived", telemetry, ct);
+            await Clients.Group(heartbeatTarget)
+                .SendAsync("HeartbeatReceived", telemetry, ct);
             return Reply(true, "ACCEPTED");
         }
         finally
@@ -653,10 +661,11 @@ public class AgentHub : Hub, IAgentHubServer
         {
             EventId = l.EventId == Guid.Empty ? Guid.NewGuid() : l.EventId,
             DeviceId = deviceId,
-            LogLevel = l.LogLevel,
-            EventType = l.EventType,
-            Message = l.Message,
-            ExceptionDetails = l.ExceptionDetails,
+            LogLevel = Enum.TryParse<Serilog.Events.LogEventLevel>(l.LogLevel, true, out var level) &&
+                Enum.IsDefined(level) ? level.ToString() : "Information",
+            EventType = RedactingLogSink.SanitizeText(l.EventType ?? string.Empty),
+            Message = RedactingLogSink.SanitizeText(l.Message ?? string.Empty),
+            ExceptionDetails = string.IsNullOrEmpty(l.ExceptionDetails) ? null : "[REDACTED]",
             CorrelationId = l.CorrelationId,
             OccurredAt = l.OccurredAt,
             ReceivedAt = DateTime.UtcNow
@@ -686,10 +695,8 @@ public class AgentHub : Hub, IAgentHubServer
                 return;
             }
 
-            var extReq = await sessionService.RequestExtensionAsync(request.SessionId, request.AdditionalMinutes);
-
-            // Broadcast to Admin Dashboard immediately!
-            await Clients.Group("AdminDashboard").SendAsync("ExtensionRequestReceived", extReq);
+            await sessionService.RequestAttributedExtensionAsync(request.SessionId, request.AdditionalMinutes,
+                null, deviceId, Context.ConnectionAborted);
             _logger.LogInformation("Extension request received for Session {SessionId} (+{Minutes}m)", request.SessionId, request.AdditionalMinutes);
         }
     }

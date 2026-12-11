@@ -14,6 +14,7 @@ using System.Threading.Tasks;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.DependencyInjection;
 using GamingCafe.Api.Authentication;
 using GamingCafe.Api.Data;
 using GamingCafe.Api.Hubs;
@@ -38,22 +39,25 @@ public class AuthService : IAuthService
     private readonly ILogRepository _logRepo;
     private readonly IJwtTokenService _jwtService;
     private readonly TimeProvider _clock;
+    private readonly DeviceProofPolicy? _deviceProofPolicy;
 
-    // Challenge cache: Key = DeviceId, Value = (Challenge, Expiry)
-    private static readonly ConcurrentDictionary<Guid, (string Challenge, string Thumbprint, DateTime Expiry)> _challenges = new();
+    private readonly record struct PendingDeviceChallenge(string Challenge, string Thumbprint, DateTime Expiry, bool UseRsaPss);
+    private static readonly ConcurrentDictionary<Guid, PendingDeviceChallenge> _challenges = new();
 
     public AuthService(
         IUserRepository userRepo,
         IDeviceRepository deviceRepo,
         ILogRepository logRepo,
         IJwtTokenService jwtService,
-        TimeProvider? clock = null)
+        TimeProvider? clock = null,
+        DeviceProofPolicy? deviceProofPolicy = null)
     {
         _userRepo = userRepo;
         _deviceRepo = deviceRepo;
         _logRepo = logRepo;
         _jwtService = jwtService;
         _clock = clock ?? TimeProvider.System;
+        _deviceProofPolicy = deviceProofPolicy;
     }
 
     public async Task<(string Token, User User, List<string> Roles, List<string> Permissions)?> LoginUserAsync(
@@ -66,7 +70,9 @@ public class AuthService : IAuthService
             {
                 EventType = "USER_LOGIN_FAILED",
                 Outcome = "FAILURE",
-                Details = $"Failed login attempt for user: {username}"
+                Details = user == null
+                    ? "Unauthenticated login attempt for an unknown account."
+                    : $"Unauthenticated login attempt for inactive user ID {user.Id}."
             }, ct);
             return null;
         }
@@ -78,7 +84,7 @@ public class AuthService : IAuthService
             {
                 EventType = "USER_LOGIN_INVALID_PASSWORD",
                 Outcome = "FAILURE",
-                Details = $"Invalid password attempt for user: {username}"
+                Details = $"Unauthenticated login attempt for user ID {user.Id}."
             }, ct);
             return null;
         }
@@ -92,7 +98,7 @@ public class AuthService : IAuthService
             {
                 EventType = "USER_LOGIN_SUCCESS",
                 Outcome = "SUCCESS",
-                Details = $"User logged in: {username}"
+                Details = $"Human actor user ID {user.Id} authenticated."
             }, ct);
 
         return (token, user, roles, permissions);
@@ -138,12 +144,14 @@ public class AuthService : IAuthService
                 _challenges.TryRemove(pending);
         }
 
-        _challenges[device.Id] = (challengeHex, credential.CertificateThumbprint, expiry);
+        var useRsaPss = _deviceProofPolicy?.RequiresRsaPss(device.Id) == true;
+        _challenges[device.Id] = new PendingDeviceChallenge(challengeHex, credential.CertificateThumbprint, expiry, useRsaPss);
 
         return new DeviceAuthChallengeResponseDto
         {
             Challenge = challengeHex,
-            ExpiresAtUtc = expiry
+            ExpiresAtUtc = expiry,
+            SignatureAlgorithm = useRsaPss ? DeviceAuthChallengeResponseDto.RsaPssSha256 : null
         };
     }
 
@@ -176,7 +184,7 @@ public class AuthService : IAuthService
             return null;
         }
 
-        if (credential.ExpiresAt.HasValue && credential.ExpiresAt.Value < DateTime.UtcNow)
+        if (credential.ExpiresAt <= _clock.GetUtcNow().UtcDateTime)
         {
             credential.CredentialStatus = CredentialStatuses.Expired;
             await _deviceRepo.UpdateCredentialAsync(credential, ct);
@@ -194,9 +202,9 @@ public class AuthService : IAuthService
         // Validate Challenge
         if (!_challenges.TryGetValue(device.Id, out var cached) ||
             cached.Expiry <= _clock.GetUtcNow().UtcDateTime ||
+            cached.UseRsaPss != (_deviceProofPolicy?.RequiresRsaPss(device.Id) == true) ||
             !string.Equals(cached.Thumbprint, credential.CertificateThumbprint, StringComparison.Ordinal) ||
-            !string.Equals(cached.Challenge, request.Challenge, StringComparison.Ordinal) ||
-            !_challenges.TryRemove(new KeyValuePair<Guid, (string, string, DateTime)>(device.Id, cached)))
+            !string.Equals(cached.Challenge, request.Challenge, StringComparison.Ordinal))
         {
             await _logRepo.AddSecurityEventAsync(new SecurityEvent
             {
@@ -209,7 +217,7 @@ public class AuthService : IAuthService
         }
 
         // Validate Signature
-        bool signatureValid = VerifyChallengeSignature(request, credential.CertificateThumbprint);
+        bool signatureValid = VerifyChallengeSignature(request, credential.CertificateThumbprint, cached.UseRsaPss);
         if (!signatureValid)
         {
             await _logRepo.AddSecurityEventAsync(new SecurityEvent
@@ -217,7 +225,20 @@ public class AuthService : IAuthService
                 DeviceId = request.DeviceId,
                 EventType = "DEVICE_AUTH_SIGNATURE_MISMATCH",
                 Outcome = "FAILURE",
-                Details = $"Cryptographic signature verification failed for device {device.DeviceCode}"
+                Details = "Cryptographic proof verification failed for the target device."
+            }, ct);
+            return null;
+        }
+
+        if (cached.Expiry <= _clock.GetUtcNow().UtcDateTime ||
+            !_challenges.TryRemove(new KeyValuePair<Guid, PendingDeviceChallenge>(device.Id, cached)))
+        {
+            await _logRepo.AddSecurityEventAsync(new SecurityEvent
+            {
+                DeviceId = device.Id,
+                EventType = "DEVICE_AUTH_INVALID_CHALLENGE",
+                Outcome = "FAILURE",
+                Details = "Challenge expired, was replaced, or was already consumed."
             }, ct);
             return null;
         }
@@ -229,7 +250,7 @@ public class AuthService : IAuthService
             DeviceId = device.Id,
             EventType = "DEVICE_AUTH_SUCCESS",
             Outcome = "SUCCESS",
-            Details = $"Device authenticated successfully: {device.DeviceCode}"
+            Details = "Device actor authenticated as the recorded device."
         }, ct);
 
         return new DeviceAuthResponseDto
@@ -242,7 +263,7 @@ public class AuthService : IAuthService
         };
     }
 
-    private static bool VerifyChallengeSignature(DeviceAuthRequestDto request, string thumbprint)
+    private static bool VerifyChallengeSignature(DeviceAuthRequestDto request, string thumbprint, bool useRsaPss)
     {
         if (request.CertificateBase64 is not { Length: > 0 and <= 8192 } ||
             request.ChallengeSignature is not { Length: > 0 and <= 2048 } ||
@@ -261,7 +282,7 @@ public class AuthService : IAuthService
             using var key = cert.GetRSAPublicKey();
             return key is { KeySize: >= 2048 } &&
                 key.VerifyData(Encoding.UTF8.GetBytes(request.Challenge), Convert.FromHexString(request.ChallengeSignature),
-                    HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+                    HashAlgorithmName.SHA256, useRsaPss ? RSASignaturePadding.Pss : RSASignaturePadding.Pkcs1);
         }
         catch (Exception ex) when (ex is CryptographicException or FormatException)
         {
@@ -359,7 +380,7 @@ public class DeviceService : IDeviceService
 
             await _deviceRepo.UpdateAsync(existing, ct);
             if (transaction != null) await transaction.CommitAsync(ct);
-            if (resubmitted) await NotifyEnrollmentChangedAsync(existing.Id);
+            if (resubmitted) await NotifyEnrollmentChangedAsync(existing);
 
             return new DeviceRegistrationResponseDto
             {
@@ -431,7 +452,7 @@ public class DeviceService : IDeviceService
         }, ct);
 
         if (transaction != null) await transaction.CommitAsync(ct);
-        await NotifyEnrollmentChangedAsync(newDevice.Id);
+        await NotifyEnrollmentChangedAsync(newDevice);
         return new DeviceRegistrationResponseDto
         {
             BackendDeviceId = newDevice.Id,
@@ -497,7 +518,8 @@ public class DeviceService : IDeviceService
             Action = "DEVICE_APPROVED",
             TargetType = "Device",
             TargetId = device.Id,
-            Details = JsonSerializer.Serialize(new { device.DeviceCode, device.DisplayName }),
+            BranchIds = GetAuditedBranchId(device) is Guid branch ? [branch] : [],
+            Details = JsonSerializer.Serialize(new { device.DeviceCode, device.DisplayName, BranchId = GetAuditedBranchId(device) }),
             OccurredAt = DateTime.UtcNow
         }, new SecurityEvent
         {
@@ -508,7 +530,7 @@ public class DeviceService : IDeviceService
         }, ct);
 
         if (transaction != null) await transaction.CommitAsync(ct);
-        await NotifyEnrollmentChangedAsync(deviceId);
+        await NotifyEnrollmentChangedAsync(device);
         return true;
     }
 
@@ -534,13 +556,14 @@ public class DeviceService : IDeviceService
             Action = "DEVICE_REJECTED",
             TargetType = "Device",
             TargetId = device.Id,
-            Details = JsonSerializer.Serialize(new { device.DeviceCode }),
+            BranchIds = GetAuditedBranchId(device) is Guid branch ? [branch] : [],
+            Details = JsonSerializer.Serialize(new { device.DeviceCode, BranchId = GetAuditedBranchId(device) }),
             OccurredAt = DateTime.UtcNow
         }, securityEvent: null, ct);
 
         if (transaction != null) await transaction.CommitAsync(ct);
         _connections?.Disconnect(deviceId);
-        await NotifyEnrollmentChangedAsync(deviceId);
+        await NotifyEnrollmentChangedAsync(device);
         return true;
     }
 
@@ -551,6 +574,16 @@ public class DeviceService : IDeviceService
         if (device.RegistrationStatus != RegistrationStatuses.Pending ||
             device.EnrollmentRevision != (enrollmentRevision ?? 1))
             throw new DeviceReviewConflictException();
+    }
+
+    private Guid? GetAuditedBranchId(Device device)
+    {
+        var entry = _db?.Entry(device);
+        if (entry == null || entry.State == EntityState.Detached)
+            return null;
+
+        var branchId = entry.Property<Guid>("BranchId").OriginalValue;
+        return branchId == Guid.Empty ? null : branchId;
     }
 
     public async Task<bool> RevokeDeviceAsync(Guid deviceId, Guid adminUserId, CancellationToken ct = default)
@@ -579,7 +612,8 @@ public class DeviceService : IDeviceService
             Action = "DEVICE_REVOKED",
             TargetType = "Device",
             TargetId = device.Id,
-            Details = JsonSerializer.Serialize(new { device.DeviceCode }),
+            BranchIds = GetAuditedBranchId(device) is Guid branch ? [branch] : [],
+            Details = JsonSerializer.Serialize(new { device.DeviceCode, BranchId = GetAuditedBranchId(device) }),
             OccurredAt = DateTime.UtcNow
         }, ct);
 
@@ -592,21 +626,23 @@ public class DeviceService : IDeviceService
         }, ct);
 
         if (transaction != null) await transaction.CommitAsync(ct);
-        await NotifyEnrollmentChangedAsync(deviceId);
+        await NotifyEnrollmentChangedAsync(device);
         return true;
     }
 
-    private async Task NotifyEnrollmentChangedAsync(Guid deviceId)
+    private async Task NotifyEnrollmentChangedAsync(Device device)
     {
         if (_hub is null) return;
 
         try
         {
-            await _hub.Clients.Group("AdminDashboard").SendAsync("DeviceEnrollmentChanged", new { deviceId });
+            var scope = GetAuditedBranchId(device) is Guid branch ? new[] { branch } : null;
+            await _hub.Clients.Group(DashboardEvents.Target(scope))
+                .SendAsync("DeviceEnrollmentChanged", new { deviceId = device.Id });
         }
         catch (Exception ex)
         {
-            _logger?.LogWarning(ex, "Enrollment notification failed for device {DeviceId}", deviceId);
+            _logger?.LogWarning(ex, "Enrollment notification failed for device {DeviceId}", device.Id);
         }
     }
 
@@ -656,7 +692,8 @@ public class DeviceService : IDeviceService
             Action = isMaintenance ? "DEVICE_MAINTENANCE_ENABLED" : "DEVICE_MAINTENANCE_DISABLED",
             TargetType = "Device",
             TargetId = device.Id,
-            Details = JsonSerializer.Serialize(new { device.DeviceCode, isMaintenance, device.MaintenanceReason }),
+            BranchIds = GetAuditedBranchId(device) is Guid branch ? [branch] : [],
+            Details = JsonSerializer.Serialize(new { device.DeviceCode, isMaintenance, device.MaintenanceReason, BranchId = GetAuditedBranchId(device) }),
             OccurredAt = now
         }, ct);
 
@@ -906,6 +943,7 @@ public class DeviceCommandService : IDeviceCommandService
         command.ErrorMessage = ack.ErrorMessage is { Length: > 1000 } ? ack.ErrorMessage[..1000] : ack.ErrorMessage;
         command.ResultPayload = ack.ResultPayload;
 
+        var dashboardTarget = await DashboardEvents.ForResourceAsync(_db, "DeviceCommand", command.Id, ct);
         var applied = await _commandRepo.CompleteCommandAsync(command, new DeviceCommandLog
         {
             CommandId = command.Id,
@@ -917,7 +955,7 @@ public class DeviceCommandService : IDeviceCommandService
             return command.CommandStatus == status && command.DispatchedAt.HasValue;
 
         if (_hubContext is not null)
-            await _hubContext.Clients.Group("AdminDashboard")
+            await _hubContext.Clients.Group(dashboardTarget)
                 .SendAsync("CommandAcknowledged", new { ack.CommandId, ack.DeviceId }, ct);
         return true;
     }
@@ -957,10 +995,12 @@ public class DeviceCommandService : IDeviceCommandService
                 CommandId = command.Id, EventType = status,
                 Details = status == "ACKNOWLEDGED" ? DeviceCommandLog.AgentReceipt : command.ErrorMessage ?? "Command acknowledged by agent", EventTime = now
             });
+            DeviceNotifications.RecordCommandOutcome(_db, command, deadline: false, actorDeviceId: ack.DeviceId);
+            var ordinaryTarget = await DashboardEvents.ForResourceAsync(_db, "DeviceCommand", command.Id, ct);
             await _db.SaveChangesAsync(ct);
             if (transaction != null) await transaction.CommitAsync(ct);
             if (_hubContext is not null)
-                await _hubContext.Clients.Group("AdminDashboard")
+                await _hubContext.Clients.Group(ordinaryTarget)
                     .SendAsync("CommandAcknowledged", new { ack.CommandId, ack.DeviceId }, ct);
             return true;
         }
@@ -1070,6 +1110,7 @@ public class DeviceCommandService : IDeviceCommandService
                 CommandId = command.Id, EventType = status,
                 Details = command.ErrorMessage ?? $"Completion lock {status} by agent", EventTime = now
             });
+            DeviceNotifications.RecordCommandOutcome(_db, command, deadline: false, actorDeviceId: ack.DeviceId);
 
             if (observationAccepted && changed)
             {
@@ -1090,10 +1131,13 @@ public class DeviceCommandService : IDeviceCommandService
         if (shouldNotifyCommand && transaction is null)
             DeviceNotifications.Enqueue(_db, "SESSION_COMPLETION_LOCK_OUTCOME", "AdminDashboard", "CommandAcknowledged",
                 new { commandId = ack.CommandId, deviceId = ack.DeviceId });
+        var completionTarget = shouldNotifyCommand && transaction is not null && _hubContext is not null
+            ? await DashboardEvents.ForResourceAsync(_db, "DeviceCommand", command.Id, ct)
+            : null;
         await _db.SaveChangesAsync(ct);
         if (transaction != null) await transaction.CommitAsync(ct);
-        if (shouldNotifyCommand && transaction is not null && _hubContext is not null)
-            await _hubContext.Clients.Group("AdminDashboard")
+        if (completionTarget != null && _hubContext is not null)
+            await _hubContext.Clients.Group(completionTarget)
                 .SendAsync("CommandAcknowledged", new { ack.CommandId, ack.DeviceId }, ct);
         return result;
     }
@@ -1574,6 +1618,8 @@ public interface IGamingSessionService
 
     // Extension Requests
     Task<SessionExtensionRequestDto> RequestExtensionAsync(Guid sessionId, int additionalMinutes, CancellationToken ct = default);
+    Task<SessionExtensionRequestDto> RequestAttributedExtensionAsync(Guid sessionId, int additionalMinutes,
+        Guid? userId, Guid? deviceId, CancellationToken ct = default) => RequestExtensionAsync(sessionId, additionalMinutes, ct);
     Task<List<SessionExtensionRequestDto>> GetPendingExtensionRequestsAsync(CancellationToken ct = default);
     Task<SessionExtensionRequestDto> ReviewExtensionRequestAsync(Guid requestId, ReviewExtensionRequestDto review, Guid adminUserId, CancellationToken ct = default);
 
@@ -1582,6 +1628,7 @@ public interface IGamingSessionService
 
 public class GamingSessionService : IGamingSessionService
 {
+    private readonly Microsoft.Extensions.DependencyInjection.IServiceScopeFactory? _failureScopes;
     private readonly ISessionRepository _sessionRepo;
     private readonly IDeviceRepository _deviceRepo;
     private readonly IPricingEngine _pricingEngine;
@@ -1606,8 +1653,10 @@ public class GamingSessionService : IGamingSessionService
         ILogger<GamingSessionService>? logger = null,
          ITaxConfigurationProvider? taxConfig = null,
         SessionPostCommitActions? postCommit = null,
-        Microsoft.Extensions.Configuration.IConfiguration? configuration = null)
+        Microsoft.Extensions.Configuration.IConfiguration? configuration = null,
+        Microsoft.Extensions.DependencyInjection.IServiceScopeFactory? failureScopes = null)
     {
+        _failureScopes = failureScopes;
         var signingSecret = configuration?["Jwt:SecretKey"];
         if (!string.IsNullOrWhiteSpace(signingSecret))
             _quoteSigningKey = HMACSHA256.HashData(Encoding.UTF8.GetBytes(signingSecret), "GCMS/persisted-session-quote/v2"u8);
@@ -2084,7 +2133,7 @@ public class GamingSessionService : IGamingSessionService
             Action = "SESSION_EXTENDED",
             TargetType = "GamingSession",
             TargetId = session.Id,
-            Details = JsonSerializer.Serialize(new { additionalMinutes = request.AdditionalMinutes, price, requestId = extensionRequest?.Id }),
+            Details = JsonSerializer.Serialize(new { actorType = "HUMAN", outcome = "SUCCESS", additionalMinutes = request.AdditionalMinutes, price, requestId = extensionRequest?.Id }),
             OccurredAt = now
         };
 
@@ -2307,12 +2356,18 @@ public class GamingSessionService : IGamingSessionService
     public async Task<PriceCalculationResultDto> CalculatePriceAsync(string pricingType, int durationMinutes, Guid? packageId = null, decimal discount = 0, CancellationToken ct = default, Guid? rateId = null)
         => await _pricingEngine.CalculateSessionPriceAsync(pricingType, durationMinutes, packageId, discount, DateTime.UtcNow, ct, rateId);
 
-    public async Task<SessionExtensionRequestDto> RequestExtensionAsync(Guid sessionId, int additionalMinutes, CancellationToken ct = default)
+    public Task<SessionExtensionRequestDto> RequestExtensionAsync(Guid sessionId, int additionalMinutes, CancellationToken ct = default) =>
+        RequestAttributedExtensionAsync(sessionId, additionalMinutes, null, null, ct);
+
+    public async Task<SessionExtensionRequestDto> RequestAttributedExtensionAsync(Guid sessionId, int additionalMinutes,
+        Guid? userId, Guid? deviceId, CancellationToken ct = default)
     {
         if (additionalMinutes < 1 || additionalMinutes > 480)
             throw new ArgumentException("Extension duration must be between 1 and 480 minutes.");
         var session = await _sessionRepo.GetByIdAsync(sessionId, ct);
         if (session == null) throw new KeyNotFoundException("Session not found.");
+        if (deviceId.HasValue && session.DeviceId != deviceId)
+            throw new KeyNotFoundException("Session not found.");
         EnsurePlayable(session, DateTime.UtcNow, "request an extension for");
 
         var pricing = await _pricingEngine.CalculateExtensionPriceAsync(session, additionalMinutes, DateTime.UtcNow, ct);
@@ -2322,6 +2377,8 @@ public class GamingSessionService : IGamingSessionService
         session.UpdatedAt = now;
         var extReq = new SessionExtensionRequest
         {
+            RequestingUserId = userId,
+            RequestingDeviceId = deviceId,
             Id = Guid.NewGuid(),
             SessionId = session.Id,
             DeviceId = session.DeviceId,
@@ -2377,12 +2434,20 @@ public class GamingSessionService : IGamingSessionService
 
         if (review.Approved)
         {
-            await ExtendSessionCoreAsync(req.SessionId, new ExtendSessionRequestDto
+            try
             {
-                AdditionalMinutes = req.RequestedDurationMinutes,
-                PaymentMethod = review.PaymentMethod,
-                Notes = review.AdminNotes
-            }, adminUserId, req, ct);
+                await ExtendSessionCoreAsync(req.SessionId, new ExtendSessionRequestDto
+                {
+                    AdditionalMinutes = req.RequestedDurationMinutes,
+                    PaymentMethod = review.PaymentMethod,
+                    Notes = review.AdminNotes
+                }, adminUserId, req, ct);
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or ArgumentException or KeyNotFoundException or DbUpdateException)
+            {
+                await RecordExtensionFailureAsync(req, adminUserId, ct);
+                throw;
+            }
         }
         else
         {
@@ -2393,7 +2458,7 @@ public class GamingSessionService : IGamingSessionService
             await _sessionRepo.RejectExtensionRequestAsync(req, new AuditLog
             {
                 UserId = adminUserId, Action = "EXTENSION_REJECTED", TargetType = "SessionExtensionRequest",
-                TargetId = req.Id, Details = JsonSerializer.Serialize(new { req.SessionId, req.DeviceId }), OccurredAt = now
+                TargetId = req.Id, Details = JsonSerializer.Serialize(new { actorType = "HUMAN", outcome = "REJECTED", req.SessionId, req.DeviceId }), OccurredAt = now
             }, ct);
         }
 
@@ -2404,7 +2469,6 @@ public class GamingSessionService : IGamingSessionService
             try
             {
                 await _hubContext.Clients.Group($"device_{req.DeviceId}").SendAsync("ExtensionReviewed", notification, ct);
-                await _hubContext.Clients.Group("AdminDashboard").SendAsync("ExtensionReviewed", notification, ct);
             }
             catch (Exception ex) { _logger?.LogWarning(ex, "Extension review {RequestId} was committed but notification delivery failed.", req.Id); }
         }
@@ -2423,6 +2487,32 @@ public class GamingSessionService : IGamingSessionService
             RequestedAt = req.RequestedAt,
             ReviewedAt = req.ReviewedAt
         };
+    }
+
+    private async Task RecordExtensionFailureAsync(SessionExtensionRequest request, Guid reviewer, CancellationToken ct)
+    {
+        if (_failureScopes == null) return;
+        try
+        {
+            await using var scope = _failureScopes.CreateAsyncScope();
+            var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+            // A concurrent review may have succeeded. Record a failure only for a still-pending request.
+            if (!await db.SessionExtensionRequests.AnyAsync(r => r.Id == request.Id &&
+                    r.RequestStatus == ExtensionRequestStatuses.Pending, ct)) return;
+
+            db.AuditLogs.Add(new AuditLog
+            {
+                UserId = reviewer, Action = "EXTENSION_APPLICATION_FAILED",
+                TargetType = "SessionExtensionRequest", TargetId = request.Id,
+                Details = JsonSerializer.Serialize(new { actorType = "HUMAN", outcome = "FAILURE", category = "Extension not applied" })
+            });
+            DeviceNotifications.EnqueueExtension(db, request, "EXTENSION_APPLICATION_FAILED");
+            await db.SaveChangesAsync(ct);
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            _logger?.LogWarning(ex, "Extension failure evidence could not be persisted for request {RequestId}.", request.Id);
+        }
     }
 
     public async Task SyncSessionTimersAsync(CancellationToken ct = default)

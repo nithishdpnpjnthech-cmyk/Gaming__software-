@@ -2,6 +2,9 @@ using System;
 using System.Linq;
 using System.Net;
 using System.Net.NetworkInformation;
+using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
 using GamingCafe.Api.Models;
@@ -9,11 +12,22 @@ using GamingCafe.Api.Services;
 
 namespace GamingCafe.Api.Data;
 
-public class GamingCafeDbContext : DbContext
+public partial class GamingCafeDbContext : DbContext
 {
-    public GamingCafeDbContext(DbContextOptions<GamingCafeDbContext> options) : base(options)
+    private readonly OperationalPolicy? _operationalPolicy;
+
+    public GamingCafeDbContext(DbContextOptions<GamingCafeDbContext> options, OperationalPolicy? operationalPolicy = null) : base(options)
     {
+        _operationalPolicy = operationalPolicy;
     }
+
+    internal Guid[]? AuthorizedBranchIds { get; set; }
+    internal bool CanReadAdminNotifications { get; set; } = true;
+    private Guid[] BranchFilterIds => AuthorizedBranchIds ?? [];
+    private bool IsBranchRestricted => AuthorizedBranchIds != null;
+    private static bool CanReadBranchSet(Guid[]? branches, Guid[] allowed) =>
+        branches is { Length: > 0 } && branches.All(allowed.Contains);
+    public DbSet<UserBranchAssignment> UserBranchAssignments => Set<UserBranchAssignment>();
 
     public DbSet<SessionFinalInvoice> SessionFinalInvoices => Set<SessionFinalInvoice>();
     public DbSet<SessionFinalInvoiceLine> SessionFinalInvoiceLines => Set<SessionFinalInvoiceLine>();
@@ -23,13 +37,21 @@ public class GamingCafeDbContext : DbContext
     public override int SaveChanges(bool acceptAllChangesOnSuccess)
     {
         RejectFinalInvoiceChanges();
+        EnforceBranchWrites();
+        VerifyBranchReferencesAsync(useAsync: false, CancellationToken.None).GetAwaiter().GetResult();
+        CaptureAuditBranchesAsync(useAsync: false, CancellationToken.None).GetAwaiter().GetResult();
+        CaptureOutboxBranchesAsync(useAsync: false, CancellationToken.None).GetAwaiter().GetResult();
         return base.SaveChanges(acceptAllChangesOnSuccess);
     }
 
-    public override Task<int> SaveChangesAsync(bool acceptAllChangesOnSuccess, CancellationToken cancellationToken = default)
+    public override async Task<int> SaveChangesAsync(bool acceptAllChangesOnSuccess, CancellationToken cancellationToken = default)
     {
         RejectFinalInvoiceChanges();
-        return base.SaveChangesAsync(acceptAllChangesOnSuccess, cancellationToken);
+        EnforceBranchWrites();
+        await VerifyBranchReferencesAsync(useAsync: true, cancellationToken);
+        await CaptureAuditBranchesAsync(useAsync: true, cancellationToken);
+        await CaptureOutboxBranchesAsync(useAsync: true, cancellationToken);
+        return await base.SaveChangesAsync(acceptAllChangesOnSuccess, cancellationToken);
     }
 
     /// <summary>
@@ -45,6 +67,62 @@ public class GamingCafeDbContext : DbContext
         if (changed is not null)
             throw new InvalidOperationException(
                 $"A finalized invoice is immutable; {changed.Entity.GetType().Name} cannot be {changed.State.ToString().ToLowerInvariant()}.");
+    }
+
+    private void EnforceBranchWrites()
+    {
+        var allowed = AuthorizedBranchIds;
+
+        foreach (var entry in ChangeTracker.Entries().Where(entry => entry.State is
+                     EntityState.Added or EntityState.Modified or EntityState.Deleted))
+        {
+            if (allowed != null && entry.Entity is PosOrder { CustomerId: null, SessionId: null } &&
+                !allowed.Contains(Branch.DefaultBranchId))
+                throw new GamingCafe.Api.Authentication.BranchAccessDeniedException();
+
+            if (entry.Metadata.FindProperty("BranchId")?.ClrType != typeof(Guid))
+                continue;
+
+            var branch = entry.Property("BranchId");
+            var current = (Guid)branch.CurrentValue!;
+            if (entry.State == EntityState.Added && current == Guid.Empty &&
+                entry.Entity is Device or Customer or GamingSession or SessionRate or SessionPackage)
+                branch.CurrentValue = current = Branch.DefaultBranchId;
+
+            if (allowed != null && (!allowed.Contains(current) ||
+                (entry.State != EntityState.Added && !allowed.Contains((Guid)branch.OriginalValue!))))
+                throw new GamingCafe.Api.Authentication.BranchAccessDeniedException();
+        }
+    }
+
+    private async Task VerifyBranchReferencesAsync(bool useAsync, CancellationToken ct)
+    {
+        if (!IsBranchRestricted)
+            return;
+
+        var changes = ChangeTracker.Entries().Where(e => e.State is EntityState.Added or EntityState.Modified).ToArray();
+        await VerifyAsync(["DeviceId", "FromDeviceId", "ToDeviceId"], Devices.Select(d => d.Id));
+        await VerifyAsync(["CustomerId"], Customers.Select(c => c.Id));
+        await VerifyAsync(["SessionId", "CompletionSessionId", "ConvertedSessionId", "ConsumedBySessionId"],
+            GamingSessions.Select(s => s.Id), changes.Where(e => e.State == EntityState.Added)
+                .Select(e => e.Entity).OfType<GamingSession>().Select(s => s.Id).ToHashSet());
+        await VerifyAsync(["RateId"], SessionRates.Select(r => r.Id));
+        await VerifyAsync(["PackageId"], SessionPackages.Select(p => p.Id));
+        await VerifyAsync(["StationId"], Stations.Select(s => s.Id));
+
+        async Task VerifyAsync(string[] propertyNames, IQueryable<Guid> readable, HashSet<Guid>? newIds = null)
+        {
+            var ids = changes.SelectMany(e => e.Properties.Where(p => propertyNames.Contains(p.Metadata.Name) &&
+                    (e.State == EntityState.Added || p.IsModified)))
+                .Select(p => p.CurrentValue).OfType<Guid>().Where(id => newIds?.Contains(id) != true)
+                .Distinct().ToArray();
+            if (ids.Length == 0) return;
+
+            var matches = readable.Where(id => ids.Contains(id)).Distinct();
+            var count = useAsync ? await matches.CountAsync(ct) : matches.Count();
+            if (count != ids.Length)
+                throw new GamingCafe.Api.Authentication.BranchAccessDeniedException();
+        }
     }
 
     public DbSet<User> Users => Set<User>();
@@ -105,8 +183,12 @@ public class GamingCafeDbContext : DbContext
     {
         base.OnModelCreating(modelBuilder);
         modelBuilder.ConfigureK01();
+        modelBuilder.Entity<DeviceTelemetry>().HasQueryFilter(e => !IsBranchRestricted || Devices.Any(d => d.Id == e.DeviceId));
+        modelBuilder.Entity<PcLayout>().HasQueryFilter(e => !IsBranchRestricted ||
+            !Set<PcStation>().Any(s => s.LayoutId == e.Id && s.DeviceId.HasValue && !Devices.Any(d => d.Id == s.DeviceId)));
         modelBuilder.Entity<SessionInvoiceFinalization>(entity =>
         {
+            entity.HasQueryFilter(e => !IsBranchRestricted || (GamingSessions.Any(s => s.Id == e.SessionId)));
             entity.ToTable("session_invoice_finalizations");
             entity.HasKey(row => row.Id);
             entity.HasIndex(row => row.SessionId).IsUnique().HasDatabaseName("uq_session_invoice_finalizations_session");
@@ -126,6 +208,7 @@ public class GamingCafeDbContext : DbContext
         });
         modelBuilder.Entity<SessionFinalInvoice>(entity =>
         {
+            entity.HasQueryFilter(e => !IsBranchRestricted || (GamingSessions.Any(s => s.Id == e.SessionId)));
             entity.ToTable("session_final_invoices");
             entity.HasKey(row => row.Id);
             entity.HasIndex(row => row.SessionId).IsUnique().HasDatabaseName("uq_session_final_invoices_session");
@@ -153,6 +236,7 @@ public class GamingCafeDbContext : DbContext
         });
         modelBuilder.Entity<SessionFinalInvoiceLine>(entity =>
         {
+            entity.HasQueryFilter(e => !IsBranchRestricted || SessionFinalInvoices.Any(i => i.Id == e.FinalInvoiceId));
             entity.ToTable("session_final_invoice_lines");
             entity.HasKey(row => row.Id);
             entity.HasIndex(row => new { row.FinalInvoiceId, row.LineNumber }).IsUnique().HasDatabaseName("uq_session_final_invoice_lines_number");
@@ -189,6 +273,22 @@ public class GamingCafeDbContext : DbContext
 
         bool isNpgsql = Database.ProviderName?.Contains("Npgsql", StringComparison.OrdinalIgnoreCase) == true;
         modelBuilder.ConfigureBusinessModules(isNpgsql);
+        modelBuilder.Entity<StationBooking>().HasQueryFilter(e => !IsBranchRestricted ||
+            (Devices.Any(d => d.Id == e.DeviceId) && Customers.Any(c => c.Id == e.CustomerId)));
+        modelBuilder.Entity<GameDevice>().HasQueryFilter(e => !IsBranchRestricted || Devices.Any(d => d.Id == e.DeviceId));
+        modelBuilder.Entity<PlayerMessage>().HasQueryFilter(e => !IsBranchRestricted ||
+            (Devices.Any(d => d.Id == e.DeviceId) && (!e.SessionId.HasValue || GamingSessions.Any(s => s.Id == e.SessionId))));
+        modelBuilder.Entity<SessionTransfer>().HasQueryFilter(e => !IsBranchRestricted ||
+            (Devices.Any(d => d.Id == e.FromDeviceId) && Devices.Any(d => d.Id == e.ToDeviceId) &&
+             GamingSessions.Any(s => s.Id == e.SessionId)));
+        modelBuilder.Entity<PosOrder>().HasQueryFilter(e => !IsBranchRestricted ||
+            ((e.CustomerId.HasValue || e.SessionId.HasValue || BranchFilterIds.Contains(Branch.DefaultBranchId)) &&
+             (!e.CustomerId.HasValue || Customers.Any(c => c.Id == e.CustomerId)) &&
+             (!e.SessionId.HasValue || GamingSessions.Any(s => s.Id == e.SessionId))));
+        modelBuilder.Entity<PosOrderItem>().HasQueryFilter(e => !IsBranchRestricted || PosOrders.Any(o => o.Id == e.OrderId));
+        modelBuilder.Entity<OfferApplication>().HasQueryFilter(e => !IsBranchRestricted || SessionInvoices.Any(i => i.Id == e.InvoiceId));
+        modelBuilder.Entity<TournamentParticipant>().HasQueryFilter(e => !IsBranchRestricted ||
+            !e.CustomerId.HasValue || Customers.Any(c => c.Id == e.CustomerId));
 
         var inetConverter = new ValueConverter<string?, IPAddress?>(
             v => string.IsNullOrWhiteSpace(v) ? null : IPAddress.Parse(v),
@@ -299,6 +399,12 @@ public class GamingCafeDbContext : DbContext
         // 6. Audit Logs
         modelBuilder.Entity<AuditLog>(entity =>
         {
+            entity.Property(e => e.BranchIds).HasColumnName("branch_ids");
+            if (isNpgsql)
+                entity.HasQueryFilter(e => !IsBranchRestricted ||
+                    (e.BranchIds.Length > 0 && e.BranchIds.All(id => BranchFilterIds.Contains(id))));
+            else
+                entity.HasQueryFilter(e => !IsBranchRestricted || CanReadBranchSet(e.BranchIds, BranchFilterIds));
             entity.ToTable("audit_logs");
             entity.HasKey(e => e.Id);
             entity.Property(e => e.Id).HasColumnName("id").ValueGeneratedOnAdd();
@@ -322,6 +428,16 @@ public class GamingCafeDbContext : DbContext
         });
 
         // 7. System Settings
+        modelBuilder.Entity<UserBranchAssignment>(entity =>
+        {
+            entity.ToTable("user_branch_assignments");
+            entity.HasKey(e => new { e.UserId, e.BranchId });
+            entity.Property(e => e.UserId).HasColumnName("user_id");
+            entity.Property(e => e.BranchId).HasColumnName("branch_id");
+            entity.HasOne<User>().WithMany().HasForeignKey(e => e.UserId).OnDelete(DeleteBehavior.Cascade);
+            entity.HasOne<Branch>().WithMany().HasForeignKey(e => e.BranchId).OnDelete(DeleteBehavior.Cascade);
+        });
+
         modelBuilder.Entity<SystemSetting>(entity =>
         {
             entity.ToTable("system_settings");
@@ -342,6 +458,7 @@ public class GamingCafeDbContext : DbContext
         // 8. Devices
         modelBuilder.Entity<Device>(entity =>
         {
+            entity.HasQueryFilter(e => !IsBranchRestricted || (BranchFilterIds.Contains(EF.Property<Guid>(e, "BranchId"))));
             entity.ToTable("devices");
             entity.HasKey(e => e.Id);
             entity.Property(e => e.Id).HasColumnName("id");
@@ -381,6 +498,7 @@ public class GamingCafeDbContext : DbContext
         // 9. Device Credentials
         modelBuilder.Entity<DeviceCredential>(entity =>
         {
+            entity.HasQueryFilter(e => !IsBranchRestricted || (Devices.Any(d => d.Id == e.DeviceId)));
             entity.ToTable("device_credentials");
             entity.HasKey(e => e.Id);
             entity.Property(e => e.Id).HasColumnName("id");
@@ -413,6 +531,7 @@ public class GamingCafeDbContext : DbContext
         // 10. Device Status
         modelBuilder.Entity<DeviceStatus>(entity =>
         {
+            entity.HasQueryFilter(e => !IsBranchRestricted || (Devices.Any(d => d.Id == e.DeviceId)));
             entity.ToTable("device_status");
             entity.Property(e => e.MaintenanceExpiresAtUtc).HasColumnName("maintenance_expires_at_utc");
             entity.HasKey(e => e.DeviceId);
@@ -439,6 +558,7 @@ public class GamingCafeDbContext : DbContext
         // 11. Device Network Interfaces
         modelBuilder.Entity<DeviceNetworkInterface>(entity =>
         {
+            entity.HasQueryFilter(e => !IsBranchRestricted || (Devices.Any(d => d.Id == e.DeviceId)));
             entity.ToTable("device_network_interfaces");
             entity.HasKey(e => e.Id);
             entity.Property(e => e.Id).HasColumnName("id");
@@ -470,6 +590,7 @@ public class GamingCafeDbContext : DbContext
         // 12. Device Heartbeats
         modelBuilder.Entity<DeviceHeartbeat>(entity =>
         {
+            entity.HasQueryFilter(e => !IsBranchRestricted || (Devices.Any(d => d.Id == e.DeviceId)));
             entity.ToTable("device_heartbeats");
             entity.HasKey(e => e.Id);
             entity.Property(e => e.Id).HasColumnName("id").ValueGeneratedOnAdd();
@@ -496,6 +617,7 @@ public class GamingCafeDbContext : DbContext
         // 13. Device Connection Logs
         modelBuilder.Entity<DeviceConnectionLog>(entity =>
         {
+            entity.HasQueryFilter(e => !IsBranchRestricted || (Devices.Any(d => d.Id == e.DeviceId)));
             entity.ToTable("device_connection_logs");
             entity.HasKey(e => e.Id);
             entity.Property(e => e.Id).HasColumnName("id").ValueGeneratedOnAdd();
@@ -518,6 +640,7 @@ public class GamingCafeDbContext : DbContext
         // 14. Agent Logs
         modelBuilder.Entity<AgentLog>(entity =>
         {
+            entity.HasQueryFilter(e => !IsBranchRestricted || (Devices.Any(d => d.Id == e.DeviceId)));
             entity.ToTable("agent_logs");
             entity.HasKey(e => e.Id);
             entity.Property(e => e.Id).HasColumnName("id").ValueGeneratedOnAdd();
@@ -550,6 +673,7 @@ public class GamingCafeDbContext : DbContext
         // 15. Device Commands
         modelBuilder.Entity<DeviceCommand>(entity =>
         {
+            entity.HasQueryFilter(e => !IsBranchRestricted || (Devices.Any(d => d.Id == e.DeviceId)));
             entity.ToTable("device_commands");
             entity.HasKey(e => e.Id);
             entity.Property(e => e.Id).HasColumnName("id");
@@ -594,6 +718,7 @@ public class GamingCafeDbContext : DbContext
         // 16. Device Command Logs
         modelBuilder.Entity<DeviceCommandLog>(entity =>
         {
+            entity.HasQueryFilter(e => !IsBranchRestricted || (DeviceCommands.Any(c => c.Id == e.CommandId)));
             entity.ToTable("device_command_logs");
             entity.HasKey(e => e.Id);
             entity.Property(e => e.Id).HasColumnName("id").ValueGeneratedOnAdd();
@@ -616,6 +741,12 @@ public class GamingCafeDbContext : DbContext
         // 17. Security Events
         modelBuilder.Entity<SecurityEvent>(entity =>
         {
+            entity.Property(e => e.BranchIds).HasColumnName("branch_ids");
+            if (isNpgsql)
+                entity.HasQueryFilter(e => !IsBranchRestricted ||
+                    (e.BranchIds.Length > 0 && e.BranchIds.All(id => BranchFilterIds.Contains(id))));
+            else
+                entity.HasQueryFilter(e => !IsBranchRestricted || CanReadBranchSet(e.BranchIds, BranchFilterIds));
             entity.ToTable("security_events");
             entity.HasKey(e => e.Id);
             entity.Property(e => e.Id).HasColumnName("id").ValueGeneratedOnAdd();
@@ -639,6 +770,7 @@ public class GamingCafeDbContext : DbContext
         // 18. Session Rates
         modelBuilder.Entity<SessionRate>(entity =>
         {
+            entity.HasQueryFilter(e => !IsBranchRestricted || (BranchFilterIds.Contains(EF.Property<Guid>(e, "BranchId"))));
             entity.ToTable("session_rates");
             entity.HasKey(e => e.Id);
             entity.Property(e => e.Id).HasColumnName("id");
@@ -665,6 +797,7 @@ public class GamingCafeDbContext : DbContext
         // 19. Session Packages
         modelBuilder.Entity<SessionPackage>(entity =>
         {
+            entity.HasQueryFilter(e => !IsBranchRestricted || (BranchFilterIds.Contains(EF.Property<Guid>(e, "BranchId"))));
             entity.ToTable("session_packages");
             entity.HasKey(e => e.Id);
             entity.Property(e => e.Id).HasColumnName("id");
@@ -686,6 +819,7 @@ public class GamingCafeDbContext : DbContext
 
         modelBuilder.Entity<Station>(entity =>
         {
+            entity.HasQueryFilter(e => !IsBranchRestricted || (BranchFilterIds.Contains(e.BranchId)));
             entity.ToTable("stations");
             entity.HasKey(e => e.Id);
             entity.Property(e => e.Id).HasColumnName("id");
@@ -703,6 +837,13 @@ public class GamingCafeDbContext : DbContext
         // 20. Gaming Sessions
         modelBuilder.Entity<GamingSession>(entity =>
         {
+            entity.HasQueryFilter(e => !IsBranchRestricted ||
+                (BranchFilterIds.Contains(EF.Property<Guid>(e, "BranchId")) &&
+                 Devices.Any(d => d.Id == e.DeviceId) &&
+                 (!e.CustomerId.HasValue || Customers.Any(c => c.Id == e.CustomerId)) &&
+                 (!e.RateId.HasValue || SessionRates.Any(r => r.Id == e.RateId)) &&
+                 (!e.PackageId.HasValue || SessionPackages.Any(p => p.Id == e.PackageId)) &&
+                 (!e.StationId.HasValue || Stations.Any(s => s.Id == e.StationId))));
             entity.ToTable("gaming_sessions");
             entity.HasKey(e => e.Id);
             entity.Property(e => e.Id).HasColumnName("id");
@@ -794,6 +935,7 @@ public class GamingCafeDbContext : DbContext
         // 21. Session Extension Requests
         modelBuilder.Entity<SessionExtensionRequest>(entity =>
         {
+            entity.HasQueryFilter(e => !IsBranchRestricted || (GamingSessions.Any(s => s.Id == e.SessionId) && Devices.Any(d => d.Id == e.DeviceId)));
             entity.ToTable("session_extension_requests");
             entity.HasKey(e => e.Id);
             entity.Property(e => e.Id).HasColumnName("id");
@@ -832,6 +974,7 @@ public class GamingCafeDbContext : DbContext
         // 22. Session Transactions (PostgreSQL View over session_payments)
         modelBuilder.Entity<SessionTransaction>(entity =>
         {
+            entity.HasQueryFilter(e => !IsBranchRestricted || (GamingSessions.Any(s => s.Id == e.SessionId)));
             if (isNpgsql)
                 entity.ToView("session_transactions");
             else
@@ -870,6 +1013,8 @@ public class GamingCafeDbContext : DbContext
         // 23. Session Events
         modelBuilder.Entity<SessionEvent>(entity =>
         {
+            entity.HasQueryFilter(e => !IsBranchRestricted ||
+                (GamingSessions.Any(s => s.Id == e.SessionId) && Devices.Any(d => d.Id == e.DeviceId)));
             entity.ToTable("session_events");
             entity.HasKey(e => e.Id);
             entity.Property(e => e.Id).HasColumnName("id");
@@ -911,6 +1056,7 @@ public class GamingCafeDbContext : DbContext
         // 24. Customers
         modelBuilder.Entity<Customer>(entity =>
         {
+            entity.HasQueryFilter(e => !IsBranchRestricted || (BranchFilterIds.Contains(EF.Property<Guid>(e, "BranchId"))));
             entity.ToTable("customers");
             entity.HasKey(e => e.Id);
             entity.Property(e => e.Id).HasColumnName("id");
@@ -936,6 +1082,7 @@ public class GamingCafeDbContext : DbContext
         // 25. Session Invoices
         modelBuilder.Entity<SessionInvoice>(entity =>
         {
+            entity.HasQueryFilter(e => !IsBranchRestricted || (GamingSessions.Any(s => s.Id == e.SessionId)));
             entity.ToTable("session_invoices");
             entity.HasKey(e => e.Id);
             entity.Property(e => e.Id).HasColumnName("id");
@@ -970,6 +1117,7 @@ public class GamingCafeDbContext : DbContext
         // 26. Session Payments
         modelBuilder.Entity<SessionPayment>(entity =>
         {
+            entity.HasQueryFilter(e => !IsBranchRestricted || (GamingSessions.Any(s => s.Id == e.SessionId)));
             entity.ToTable("session_payments");
             entity.HasKey(e => e.Id);
             entity.Property(e => e.Id).HasColumnName("id");
@@ -1103,6 +1251,7 @@ public class GamingCafeDbContext : DbContext
 
         modelBuilder.Entity<PricingQuote>(entity =>
         {
+            entity.HasQueryFilter(e => !IsBranchRestricted || ((!e.CustomerId.HasValue || Customers.Any(c => c.Id == e.CustomerId)) && (!e.PackageId.HasValue || SessionPackages.Any(p => p.Id == e.PackageId)) && (!e.RateId.HasValue || SessionRates.Any(r => r.Id == e.RateId))));
             entity.ToTable("pricing_quotes");
             entity.HasKey(e => e.Id);
             entity.Property(e => e.Id).HasColumnName("id");
@@ -1143,6 +1292,16 @@ public class GamingCafeDbContext : DbContext
 
         modelBuilder.Entity<NotificationOutbox>(entity =>
         {
+            entity.Property(e => e.FirstFailureAtUtc).HasColumnName("first_failure_at_utc");
+            entity.Property(e => e.LastAttemptAtUtc).HasColumnName("last_attempt_at_utc");
+            entity.Property(e => e.BranchIds).HasColumnName("branch_ids");
+            if (isNpgsql)
+                entity.HasQueryFilter(e => !IsBranchRestricted ||
+                    (e.TargetGroup == "AdminDashboard" && e.BranchIds != null && e.BranchIds.Length > 0 &&
+                     e.BranchIds.All(id => BranchFilterIds.Contains(id))));
+            else
+                entity.HasQueryFilter(e => !IsBranchRestricted ||
+                    (e.TargetGroup == "AdminDashboard" && CanReadBranchSet(e.BranchIds, BranchFilterIds)));
             entity.ToTable("notification_outbox");
             entity.HasKey(e => e.Id);
             entity.Property(e => e.Id).HasColumnName("id");
@@ -1168,6 +1327,7 @@ public class GamingCafeDbContext : DbContext
 
         modelBuilder.Entity<Branch>(entity =>
         {
+            entity.HasQueryFilter(e => !IsBranchRestricted || (BranchFilterIds.Contains(e.Id)));
             entity.ToTable("branches");
             entity.HasKey(e => e.Id);
             entity.Property(e => e.Id).HasColumnName("id");
@@ -1189,6 +1349,15 @@ public class GamingCafeDbContext : DbContext
 
         modelBuilder.Entity<UserNotification>(entity =>
         {
+            entity.Property(e => e.BranchIds).HasColumnName("branch_ids");
+            entity.Property(e => e.AdminOnly).HasColumnName("admin_only");
+            if (isNpgsql)
+                entity.HasQueryFilter(e => (CanReadAdminNotifications || !e.AdminOnly) &&
+                    (!IsBranchRestricted ||
+                     (e.BranchIds != null && e.BranchIds.Length > 0 && e.BranchIds.All(id => BranchFilterIds.Contains(id)))));
+            else
+                entity.HasQueryFilter(e => (CanReadAdminNotifications || !e.AdminOnly) &&
+                    (!IsBranchRestricted || CanReadBranchSet(e.BranchIds, BranchFilterIds)));
             entity.ToTable("user_notifications");
             entity.HasKey(e => e.Id);
             entity.Property(e => e.Id).HasColumnName("id");
@@ -1224,6 +1393,7 @@ public class GamingCafeDbContext : DbContext
 
         modelBuilder.Entity<CustomerWallet>(entity =>
         {
+            entity.HasQueryFilter(e => !IsBranchRestricted || (Customers.Any(c => c.Id == e.CustomerId)));
             entity.ToTable("customer_wallets");
             entity.HasKey(e => e.Id);
             entity.Property(e => e.Id).HasColumnName("id");
@@ -1249,6 +1419,7 @@ public class GamingCafeDbContext : DbContext
 
         modelBuilder.Entity<WalletTransaction>(entity =>
         {
+            entity.HasQueryFilter(e => !IsBranchRestricted || (Customers.Any(c => c.Id == e.CustomerId) && (!e.SessionId.HasValue || GamingSessions.Any(s => s.Id == e.SessionId))));
             entity.ToTable("wallet_transactions");
             entity.HasKey(e => e.Id);
             entity.Property(e => e.Id).HasColumnName("id");

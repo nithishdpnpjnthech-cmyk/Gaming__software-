@@ -17,21 +17,26 @@ public class DeviceTimeoutBackgroundService : BackgroundService
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly IHostApplicationLifetime _lifetime;
     private readonly ILogger<DeviceTimeoutBackgroundService> _logger;
+    private readonly OperationalHealth? _health;
+    private readonly OperationalPolicy? _policy;
 
     public DeviceTimeoutBackgroundService(
         IServiceScopeFactory scopeFactory,
         IHostApplicationLifetime lifetime,
-        ILogger<DeviceTimeoutBackgroundService> logger)
+        ILogger<DeviceTimeoutBackgroundService> logger, OperationalHealth? health = null, OperationalPolicy? policy = null)
     {
         _scopeFactory = scopeFactory;
         _lifetime = lifetime;
         _logger = logger;
+        _health = health;
+        _policy = policy;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         if (!await ServerStartup.WaitAsync(_lifetime, stoppingToken)) return;
         _logger.LogInformation("DeviceTimeoutBackgroundService started.");
+        var nextProbeAt = DateTime.MinValue;
 
         while (!stoppingToken.IsCancellationRequested)
         {
@@ -41,6 +46,13 @@ public class DeviceTimeoutBackgroundService : BackgroundService
 
                 await using var scope = _scopeFactory.CreateAsyncScope();
                 var db = scope.ServiceProvider.GetRequiredService<GamingCafeDbContext>();
+                var now = DateTime.UtcNow;
+                var probeDue = now >= nextProbeAt;
+                if (probeDue)
+                {
+                    nextProbeAt = now.AddSeconds(_policy?.ProbeIntervalSeconds ?? 5);
+                    if (_health != null) await _health.ProbeAndReconcileAsync(db, stoppingToken);
+                }
                 await ExpireMaintenanceAsync(db, DateTime.UtcNow, stoppingToken);
                 var timeoutSetting = await db.SystemSettings.FindAsync([DeviceConnectivity.SettingKey], stoppingToken);
                 var cutoff = DeviceConnectivity.Cutoff(DateTime.UtcNow, timeoutSetting?.SettingValue);
@@ -84,6 +96,10 @@ public class DeviceTimeoutBackgroundService : BackgroundService
                     if (transaction != null) await transaction.CommitAsync(stoppingToken);
                     _logger.LogInformation("Device {DeviceCode} heartbeat timed out.", device.DeviceCode);
                 }
+                if (probeDue)
+                    await DeviceOperationalAlerts.ReconcileAsync(db, now, cutoff,
+                        TimeSpan.FromSeconds(_policy?.KioskGraceSeconds ?? 30), stoppingToken);
+                _health?.Observe("DeviceTimeout", true);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
@@ -91,6 +107,7 @@ public class DeviceTimeoutBackgroundService : BackgroundService
             }
             catch (Exception ex)
             {
+                _health?.Observe("DeviceTimeout", false);
                 _logger.LogError(ex, "Error in DeviceTimeoutBackgroundService");
             }
         }
