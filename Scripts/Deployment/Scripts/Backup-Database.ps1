@@ -54,9 +54,10 @@ foreach ($tool in @($pgDump, $pgRestore)) {
 }
 $psql = Join-Path $PgBinDir "psql.exe"
 if (Test-Path $psql) {
-    $actualDb = [string](& $psql -X -w -At -v ON_ERROR_STOP=1 -U $PgUser -d $safeDb -c "SELECT current_database();")
-    if ($LASTEXITCODE -ne 0 -or $actualDb.Trim() -cne $safeDb) {
-        throw "PostgreSQL current_database() verification failed for backup target '$safeDb'."
+    # Same host, port and login as pg_dump below, so the check describes the database that is about to be dumped.
+    $actualDb = [string](& $psql -X -w -At -v ON_ERROR_STOP=1 -h $DbHost -p $DbPort -U $PgUser -d $DatabaseName -c "SELECT current_database();")
+    if ($LASTEXITCODE -ne 0 -or $actualDb.Trim() -cne $DatabaseName) {
+        throw "PostgreSQL current_database() verification failed for backup target '$DatabaseName' on ${DbHost}:$DbPort."
     }
 }
 

@@ -129,6 +129,106 @@ function Assert-ClientEndpoint {
     }
 }
 
+function ConvertFrom-ClientProtectionReport {
+    # The Agent's own evaluation, `GamingCafe.ClientAgent.exe --protection-state`: one JSON line, schema 1. Anything else,
+    # including a self-contradictory report, is "unverified" ($null) and never "active".
+    param([AllowNull()][string]$Output)
+    if ([string]::IsNullOrWhiteSpace($Output)) { return $null }
+    $lines = @($Output -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if ($lines.Count -eq 0) { return $null }
+    try { $report = $lines[-1] | ConvertFrom-Json -ErrorAction Stop } catch { return $null }
+    if ($null -eq $report -or $report.GetType() -ne [System.Management.Automation.PSCustomObject]) { return $null }
+    foreach ($name in @('schema', 'enforced', 'healthy', 'reason', 'credentialReadable', 'recoveryVerified')) {
+        if ($null -eq $report.PSObject.Properties[$name]) { return $null }
+    }
+    if (($report.schema -isnot [int] -and $report.schema -isnot [long]) -or $report.schema -ne 1) { return $null }
+    foreach ($name in @('enforced', 'healthy', 'credentialReadable', 'recoveryVerified')) {
+        if ($report.$name -isnot [bool]) { return $null }
+    }
+    # The reason is shown to the operator: accept only the Agent's identifier-style names (\z, not $, so a trailing
+    # newline cannot slip through).
+    if ($report.reason -isnot [string] -or $report.reason -cnotmatch '^[A-Za-z]{1,40}\z') { return $null }
+    if ($report.healthy -and -not $report.enforced) { return $null }
+    return [pscustomobject]@{
+        Enforced           = [bool]$report.enforced
+        Healthy            = [bool]$report.healthy
+        Reason             = [string]$report.reason
+        CredentialReadable = [bool]$report.credentialReadable
+        RecoveryVerified   = [bool]$report.recoveryVerified
+    }
+}
+
+function Test-ClientFailureActions {
+    # The crash-recovery policy this installer configures, read from the service's FailureActions registry value so the
+    # answer does not depend on the language of `sc.exe qfailure`: reset the count after 86400 s and restart the service
+    # after 5 s, 10 s and 30 s. Layout: reset period, reboot message, command, action count, offset (all DWORD), then
+    # one { type, delay in ms } pair per action; type 1 is "restart".
+    param([AllowNull()][byte[]]$FailureActions)
+    if ($null -eq $FailureActions -or $FailureActions.Length -lt 20 + 3 * 8) { return $false }
+    $reset = [BitConverter]::ToUInt32($FailureActions, 0)
+    $count = [BitConverter]::ToUInt32($FailureActions, 12)
+    $offset = [BitConverter]::ToUInt32($FailureActions, 16)
+    if ($reset -ne 86400 -or $count -lt 3 -or $offset -lt 20 -or $FailureActions.Length -lt ($offset + 8 * $count)) { return $false }
+    $expectedDelays = @(5000, 10000, 30000)
+    for ($i = 0; $i -lt 3; $i++) {
+        $type = [BitConverter]::ToUInt32($FailureActions, [int]($offset + 8 * $i))
+        $delay = [BitConverter]::ToUInt32($FailureActions, [int]($offset + 8 * $i + 4))
+        if ($type -ne 1 -or $delay -ne $expectedDelays[$i]) { return $false }
+    }
+    return $true
+}
+
+function Get-ClientInstallVerification {
+    # "The service is running" is not "the installation is complete". This judges what a Windows restart and a crash
+    # depend on (automatic, non-delayed start; crash recovery), that the binaries and the device identity are in place,
+    # and states the kiosk protection exactly as the Agent reported it. Only a healthy report is ever called ACTIVE.
+    param(
+        [Parameter(Mandatory = $true)][bool]$ServiceRunning,
+        [Parameter(Mandatory = $true)][string]$ServiceStartType,
+        [Parameter(Mandatory = $true)][bool]$DelayedAutoStart,
+        [Parameter(Mandatory = $true)][bool]$FailureActionsConfigured,
+        [Parameter(Mandatory = $true)][bool]$NonCrashFailureRecovery,
+        [Parameter(Mandatory = $true)][bool]$AgentBinaryPresent,
+        [Parameter(Mandatory = $true)][bool]$LockScreenBinaryPresent,
+        [Parameter(Mandatory = $true)][bool]$IdentityExpected,
+        [Parameter(Mandatory = $true)][bool]$IdentityPresent,
+        [AllowNull()]$Protection
+    )
+    $problems = [System.Collections.Generic.List[string]]::new()
+    if (-not $AgentBinaryPresent) { $problems.Add('the Agent executable is missing') }
+    if (-not $LockScreenBinaryPresent) { $problems.Add('the Lock Screen executable is missing') }
+    if (-not $ServiceRunning) { $problems.Add('the service is not running') }
+    if ($ServiceStartType -ne 'Automatic') {
+        $problems.Add("the service start type is '$ServiceStartType', not Automatic, so this PC would be unprotected after a Windows restart")
+    } elseif ($DelayedAutoStart) {
+        $problems.Add('the service uses delayed automatic start, so the desktop would stay open for the first minutes after a Windows restart')
+    }
+    if (-not $FailureActionsConfigured) { $problems.Add('crash recovery (restart after 5, 10 and 30 seconds) is not configured, so one crash would leave the desktop open until the next restart') }
+    if (-not $NonCrashFailureRecovery) { $problems.Add('crash recovery does not apply when the service stops with an error exit code') }
+    if ($IdentityExpected -and -not $IdentityPresent) { $problems.Add('the device identity that existed before the installation is gone') }
+
+    if ($null -eq $Protection) {
+        $state = 'Unverified'
+        $text = 'UNVERIFIED (the Agent did not report its state). Do not treat this PC as protected.'
+    } elseif ($Protection.Healthy) {
+        $state = 'Active'
+        $text = 'ACTIVE.'
+    } elseif ($Protection.Enforced) {
+        $state = 'RecoveryRequired'
+        $text = "ENFORCED, RECOVERY REQUIRED ($($Protection.Reason)). The PC stays locked down, but an administrator must repair or re-provision the maintenance credential before it is treated as protected."
+    } else {
+        $state = 'StagedOff'
+        $text = 'NOT ACTIVE (staged off). This PC is not protected yet.'
+    }
+    [pscustomobject]@{
+        Deployed        = ($problems.Count -eq 0)
+        Problems        = $problems.ToArray()
+        ProtectionState = $state
+        ProtectionText  = $text
+        Complete        = ($problems.Count -eq 0 -and $state -eq 'Active')
+    }
+}
+
 function Recover-ClientAfterDeploymentFailure {
     param([scriptblock]$StopNewService, [scriptblock]$RestoreConfig,
           [scriptblock]$RestoreServiceConfiguration, [scriptblock]$RestoreFilesAndStartup,
@@ -366,12 +466,12 @@ if (-not $svc) {
     & sc.exe config $serviceName binPath= "`"$targetAgentExe`"" start= demand | Out-Null
 }
 if ($LASTEXITCODE -ne 0) { throw "Could not configure Windows service '$serviceName'." }
-if (-not $svc) {
-    & sc.exe failure $serviceName reset= 86400 actions= restart/5000/restart/10000/restart/30000 | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "Could not configure service recovery for '$serviceName'." }
-    & sc.exe failureflag $serviceName 1 | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "Could not enable service recovery for '$serviceName'." }
-}
+# Applied on every install, not only the first one: an upgrade of a service created by an older installer (or edited by
+# hand) must end with the same crash recovery, or one crash would leave the desktop open until the next restart.
+& sc.exe failure $serviceName reset= 86400 actions= restart/5000/restart/10000/restart/30000 | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "Could not configure service recovery for '$serviceName'." }
+& sc.exe failureflag $serviceName 1 | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "Could not enable service recovery for '$serviceName'." }
 
 # 6. Outbound-only firewall rule (0 inbound ports on gaming PC)
 $fwName = "Gaming Cafe Client Agent (Outbound)"
@@ -391,6 +491,9 @@ if (-not $hasTargetRule) {
 # on-demand service start and a later StartType change previously left an
 # installed station without automatic companion supervision.
 Set-Service -Name $serviceName -StartupType Automatic
+# Set-Service leaves a delayed-start flag from an earlier configuration in place; protection must begin at boot.
+& sc.exe config $serviceName start= auto | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "Could not set automatic (non-delayed) startup for '$serviceName'." }
 Start-Service -Name $serviceName
 $service = Get-Service -Name $serviceName
 $service.WaitForStatus('Running', [TimeSpan]::FromSeconds(15))
@@ -403,13 +506,55 @@ if ($service.Status -ne 'Running') {
 if ($identityCheck -eq 2) {
     Write-Warning "Service is running in RE_ENROLLMENT_REQUIRED. Preserve the stored identity and complete supervised administrator recovery."
 } else {
-    Write-Host "[OK] Service '$serviceName' installed and remained running during the startup check." -ForegroundColor Green
+    Write-Host "[OK] Service '$serviceName' started and remained running during the startup check." -ForegroundColor Green
 }
 if ($preserveEnforcement) {
     Write-Host 'Existing Lock Screen enforcement and recovery markers were preserved.'
-} else {
-    Write-Host 'Lock Screen enforcement is staged off. Complete the recovery verification before running --enable-lockscreen.'
 }
+
+# 8. A running service is not a finished installation. Check what a Windows restart and a crash depend on, that the device
+# identity survived, and report the kiosk protection exactly as the Agent evaluates it. A failed check is treated like any
+# other deployment failure above: it rolls the deployment back.
+$serviceKey = "HKLM:\SYSTEM\CurrentControlSet\Services\$serviceName"
+$failureActionsValue = Get-ItemProperty -LiteralPath $serviceKey -Name FailureActions -ErrorAction SilentlyContinue
+$nonCrashValue = Get-ItemProperty -LiteralPath $serviceKey -Name FailureActionsOnNonCrashFailures -ErrorAction SilentlyContinue
+$delayedValue = Get-ItemProperty -LiteralPath $serviceKey -Name DelayedAutoStart -ErrorAction SilentlyContinue
+$failureActionBytes = $null
+if ($failureActionsValue) { $failureActionBytes = [byte[]]$failureActionsValue.FailureActions }
+$identityAfter = & {
+    $PSNativeCommandUseErrorActionPreference = $false
+    & $targetAgentExe --check-identity | Out-Null
+    $LASTEXITCODE
+}
+$protectionReport = & {
+    $ErrorActionPreference = 'Continue'
+    $reportText = & $targetAgentExe --protection-state 2>$null
+    if ($LASTEXITCODE -eq 0) { ConvertFrom-ClientProtectionReport -Output ($reportText -join "`n") } else { $null }
+}
+$service.Refresh()
+$verification = Get-ClientInstallVerification `
+    -ServiceRunning ($service.Status -eq 'Running') `
+    -ServiceStartType $service.StartType.ToString() `
+    -DelayedAutoStart ($null -ne $delayedValue -and $delayedValue.DelayedAutoStart -eq 1) `
+    -FailureActionsConfigured (Test-ClientFailureActions -FailureActions $failureActionBytes) `
+    -NonCrashFailureRecovery ($null -ne $nonCrashValue -and $nonCrashValue.FailureActionsOnNonCrashFailures -eq 1) `
+    -AgentBinaryPresent (Test-Path -LiteralPath $targetAgentExe -PathType Leaf) `
+    -LockScreenBinaryPresent (Test-Path -LiteralPath (Join-Path $lockInstallDir 'GamingCafe.LockScreen.exe') -PathType Leaf) `
+    -IdentityExpected ($identityCheck -ne 3) `
+    -IdentityPresent ($identityAfter -ne 3) `
+    -Protection $protectionReport
+if (-not $verification.Deployed) {
+    throw "The deployment did not pass verification: $($verification.Problems -join '; ')."
+}
+Write-Host "[OK] Deployment verified: automatic start at boot, crash recovery (restart after 5, 10 and 30 seconds), Agent and Lock Screen installed." -ForegroundColor Green
+switch ($verification.ProtectionState) {
+    'Active' { Write-Host "[OK] Kiosk protection: $($verification.ProtectionText)" -ForegroundColor Green }
+    'StagedOff' {
+        Write-Warning "Kiosk protection: $($verification.ProtectionText) Provision the maintenance credential, pass the recovery test, then enable enforcement with GamingCafe.ClientAgent.exe --enable-lockscreen."
+    }
+    default { Write-Warning "Kiosk protection: $($verification.ProtectionText)" }
+}
+Write-Host 'Not verified by this installer: the Lock Screen overlay on the interactive desktop and its recovery after a crash or a Windows restart. Confirm both on the PC itself (two-PC acceptance checklist).'
 }
 catch {
     $installationError = $_

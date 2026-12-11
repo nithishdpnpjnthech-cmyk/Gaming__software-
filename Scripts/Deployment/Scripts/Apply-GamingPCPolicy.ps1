@@ -19,8 +19,37 @@ try {
         return
     }
 
-    # 1. Protect Agent Configuration Folder Permissions (Only SYSTEM & Administrators)
     $dataDir = Join-Path $env:ProgramData "GamingCafe"
+    $systemPolicies = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System"
+    $backupPath = Join-Path $dataDir 'gaming-pc-policy-backup.json'
+
+    # 0. Record the pre-GamingCafe state ONCE, before anything is changed, so that
+    #    Restore-GamingPCPolicy.ps1 can genuinely revert the service DACL and UAC values.
+    #    A later run keeps the first record (it describes the machine before GamingCafe).
+    if (-not (Test-Path -LiteralPath $backupPath -PathType Leaf)) {
+        New-Item -ItemType Directory -Path $dataDir -Force | Out-Null
+        $uacState = foreach ($name in 'ConsentPromptBehaviorAdmin', 'EnableLUA') {
+            $existing = Get-ItemProperty -Path $systemPolicies -Name $name -ErrorAction SilentlyContinue
+            [pscustomobject]@{ Name = $name; Exists = ($null -ne $existing); Value = $(if ($null -ne $existing) { [int]$existing.$name } else { $null }) }
+        }
+        $currentSddl = @(& sc.exe sdshow "GamingCafeClientAgent" 2>$null) | Where-Object { $_ -match '^D:' } | Select-Object -First 1
+        $record = [pscustomobject]@{
+            SchemaVersion = 1
+            CreatedAtUtc  = [DateTime]::UtcNow
+            ServiceSddl   = $(if ($currentSddl) { "$currentSddl".Trim() } else { $null })
+            Uac           = @($uacState)
+        }
+        $temporary = "$backupPath.$([Guid]::NewGuid().ToString('N')).tmp"
+        try {
+            $record | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $temporary -Encoding UTF8 -NoNewline
+            Move-Item -LiteralPath $temporary -Destination $backupPath -Force
+        } finally {
+            Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue
+        }
+        Write-Host " [PASS] Recorded the pre-GamingCafe service DACL and UAC values." -ForegroundColor Gray
+    }
+
+    # 1. Protect Agent Configuration Folder Permissions (Only SYSTEM & Administrators)
     if (Test-Path $dataDir) {
         Write-Host "Hardening ACLs on $dataDir..." -ForegroundColor Green
         $acl = Get-Acl $dataDir
@@ -45,7 +74,6 @@ try {
     Write-Host "Enforcing Administrative Shell restrictions for standard accounts..." -ForegroundColor Green
     
     # Restrict registry tools (Regedit) for standard user hive template
-    $systemPolicies = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System"
     if (-not (Test-Path $systemPolicies)) { New-Item -Path $systemPolicies -Force | Out-Null }
     
     # Ensure UAC is always at highest level to prevent silent elevation
@@ -61,7 +89,7 @@ try {
     }
 
     Write-Host "`n[SUCCESS] Anti-Tamper & Security Hardening Policy successfully applied!" -ForegroundColor Green
-    Write-Host "[INFO] Use 'Restore-GamingPCPolicy.ps1' to enter authorized maintenance mode." -ForegroundColor Cyan
+    Write-Host "[INFO] Use 'Restore-GamingPCPolicy.ps1' to restore the recorded service DACL and UAC values." -ForegroundColor Cyan
 }
 catch {
     Write-Error "Failed to apply security policy: $_"

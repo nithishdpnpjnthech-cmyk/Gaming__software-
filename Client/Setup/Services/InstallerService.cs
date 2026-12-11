@@ -2,10 +2,13 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
+using System.Linq;
 using System.Reflection;
 using System.Security.AccessControl;
 using System.Security.Cryptography.X509Certificates;
 using System.Security.Principal;
+using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 
 namespace GamingCafe.AgentSetup.Services;
@@ -19,7 +22,16 @@ public sealed record ClientHealthState(
     bool RecoveryVerified,
     bool EnforcementEnabled,
     bool IdentityPreserved,
-    string? DeployedAgentVersion);
+    string? DeployedAgentVersion,
+    ProtectionState? Protection = null);
+
+/// <summary>
+/// The protection state as reported by the installed Agent (`--protection-state`), i.e. the same evaluation the
+/// service enforces. <c>Healthy</c> is narrower than <c>Enforced</c>: an enforced workstation whose credential or
+/// storage is unusable is locked down but needs recovery and must not be described as protected.
+/// </summary>
+public sealed record ProtectionState(
+    bool Enforced, bool Healthy, string Reason, bool CredentialReadable, bool RecoveryVerified);
 
 public sealed record InstallExecutionResult(
     bool Succeeded,
@@ -208,17 +220,9 @@ public class InstallerService
             }
 
             var health = ReadClientHealthState(hadIdentityBefore);
-            onProgress?.Invoke(health.EnforcementEnabled
-                ? "Client Suite installed and persistent LockScreen enforcement is active."
-                : "Client Suite installed cleanly; complete recovery verification to activate kiosk protection.");
-            return new InstallExecutionResult(
-                true,
-                health.EnforcementEnabled
-                    ? "Installation complete. GamingCafeClientAgent is running and Kiosk protection is active."
-                    : "Agent service is running; LockScreen is staged pending recovery verification.",
-                true,
-                identityPreserved,
-                health);
+            var outcome = DescribeInstallOutcome(health);
+            onProgress?.Invoke(outcome);
+            return new InstallExecutionResult(true, outcome, true, identityPreserved, health);
         }
         catch (Exception ex)
         {
@@ -289,7 +293,6 @@ public class InstallerService
     {
         string agentExe = Path.Combine(InstallDir, "GamingCafe.ClientAgent.exe");
         string lockExe = Path.Combine(LockInstallDir, "GamingCafe.LockScreen.exe");
-        string maintDir = Path.Combine(DataDir, "maintenance");
         bool serviceRunning = QueryServiceRunning();
         bool agentOk = File.Exists(agentExe);
         bool lockOk = File.Exists(lockExe);
@@ -326,15 +329,121 @@ public class InstallerService
             lockRunning = false;
         }
 
-        bool hasCredential = File.Exists(Path.Combine(maintDir, "credential.bin"));
-        bool recoveryVerified = File.Exists(Path.Combine(maintDir, "recovery-test.json"));
-        bool enforcementEnabled = File.Exists(Path.Combine(maintDir, "enforcement.json"));
+        // File existence is not evidence of protection: a marker can sit next to an unreadable credential or in
+        // storage whose owner/ACL is untrusted. Ask the installed Agent, which runs the evaluation the service
+        // enforces. No answer means "unverified", never "active".
+        var protection = agentOk ? QueryProtectionState(agentExe) : null;
+        var (hasCredential, recoveryVerified, enforcementEnabled) = InterpretProtection(protection);
         bool identityPreserved = !hadIdentityBefore || File.Exists(Path.Combine(DataDir, "identity.bin"));
 
         return new ClientHealthState(
             serviceRunning, agentOk, lockOk, lockRunning,
-            hasCredential, recoveryVerified, enforcementEnabled, identityPreserved, version);
+            hasCredential, recoveryVerified, enforcementEnabled, identityPreserved, version, protection);
     }
+
+    /// <summary>
+    /// Runs the installed Agent's read-only <c>--protection-state</c> report. Returns null when the Agent is missing,
+    /// not elevated, slow, exits non-zero, or prints anything other than the expected report.
+    /// </summary>
+    internal static ProtectionState? QueryProtectionState(string agentExe, TimeSpan? timeout = null)
+    {
+        if (!File.Exists(agentExe)) return null;
+        try
+        {
+            using var proc = Process.Start(new ProcessStartInfo
+            {
+                FileName = agentExe,
+                Arguments = "--protection-state",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            });
+            if (proc == null) return null;
+            var stdout = proc.StandardOutput.ReadToEndAsync();
+            _ = proc.StandardError.ReadToEndAsync();
+            if (!proc.WaitForExit((int)(timeout ?? TimeSpan.FromSeconds(10)).TotalMilliseconds))
+            {
+                try { proc.Kill(entireProcessTree: true); } catch { }
+                return null;
+            }
+            proc.WaitForExit(); // drain the redirected streams
+            return proc.ExitCode == 0 ? ParseProtectionState(stdout.GetAwaiter().GetResult()) : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    internal static ProtectionState? ParseProtectionState(string? output)
+    {
+        var line = (output ?? string.Empty).Split('\n').Select(l => l.Trim()).LastOrDefault(l => l.Length > 0);
+        if (line is null) return null;
+        try
+        {
+            using var doc = JsonDocument.Parse(line);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object ||
+                !root.TryGetProperty("schema", out var schema) || schema.ValueKind != JsonValueKind.Number ||
+                !schema.TryGetInt32(out var version) || version != 1 ||
+                !TryReadBool(root, "enforced", out var enforced) ||
+                !TryReadBool(root, "healthy", out var healthy) ||
+                !TryReadBool(root, "credentialReadable", out var credentialReadable) ||
+                !TryReadBool(root, "recoveryVerified", out var recoveryVerified) ||
+                !root.TryGetProperty("reason", out var reasonElement) || reasonElement.ValueKind != JsonValueKind.String)
+                return null;
+            var reason = reasonElement.GetString();
+            // The reason is shown to the operator: accept only the Agent's identifier-style names.
+            // \z, not $: "$" would also accept a trailing newline.
+            if (reason is null || !Regex.IsMatch(reason, "^[A-Za-z]{1,40}\\z")) return null;
+            if (healthy && !enforced) return null; // contradictory: do not trust any of it
+            return new ProtectionState(enforced, healthy, reason, credentialReadable, recoveryVerified);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    private static bool TryReadBool(JsonElement root, string name, out bool value)
+    {
+        value = false;
+        if (!root.TryGetProperty(name, out var element) ||
+            element.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) return false;
+        value = element.GetBoolean();
+        return true;
+    }
+
+    /// <summary>
+    /// "Kiosk protection is active" is true only for a healthy report; an unknown or damaged state is never active.
+    /// </summary>
+    internal static (bool HasCredential, bool RecoveryVerified, bool EnforcementEnabled) InterpretProtection(ProtectionState? protection) =>
+        protection is null
+            ? (false, false, false)
+            : (protection.CredentialReadable, protection.RecoveryVerified, protection.Healthy);
+
+    /// <summary>Operator-facing protection wording that never says "active" for anything but a healthy state.</summary>
+    public static string DescribeProtection(ClientHealthState health) => health.Protection switch
+    {
+        null => "UNVERIFIED (the installed Agent did not report its state)",
+        { Healthy: true } => "ACTIVE",
+        { Enforced: true } enforced => $"ENFORCED, RECOVERY REQUIRED ({enforced.Reason})",
+        _ => "STAGED OFF",
+    };
+
+    internal static string DescribeInstallOutcome(ClientHealthState health) => health.Protection switch
+    {
+        { Healthy: true } =>
+            "Installation complete. GamingCafeClientAgent is running and Kiosk protection is active.",
+        { Enforced: true } enforced =>
+            $"Agent service is running and the workstation stays locked down, but kiosk protection needs recovery ({enforced.Reason}). " +
+            "An administrator must repair or re-provision the maintenance credential before this PC is treated as protected.",
+        { } =>
+            "Agent service is running; LockScreen is staged pending recovery verification. Kiosk protection is NOT active yet.",
+        _ =>
+            "Agent service is running, but its kiosk protection state could not be verified. Do not treat this PC as protected until it is.",
+    };
 
     public static async Task<(bool Succeeded, string Message)> ProvisionMaintenancePasswordAsync(string password)
     {

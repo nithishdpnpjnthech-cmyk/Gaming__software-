@@ -916,8 +916,8 @@ public class MainViewModel : INotifyPropertyChanged
         return
             $"Agent Version: {health.DeployedAgentVersion ?? "Unknown"}  |  Service Running: {(health.ServiceRunning ? "YES" : "NO")}  |  " +
             $"LockScreen Running: {(health.LockScreenRunning ? "YES" : "NO")}\n" +
-            $"Server Enrollment: {enrollmentNote}  |  Maintenance Credential: {(health.HasMaintenanceCredential ? "PROVISIONED" : "MISSING")}  |  " +
-            $"Recovery Verified: {(health.RecoveryVerified ? "YES" : "PENDING")}  |  Kiosk Protection: {(health.EnforcementEnabled ? "ACTIVE" : "STAGED OFF")}";
+            $"Server Enrollment: {enrollmentNote}  |  Maintenance Credential: {(health.Protection is null ? "UNVERIFIED" : health.HasMaintenanceCredential ? "PROVISIONED" : "MISSING")}  |  " +
+            $"Recovery Verified: {(health.Protection is null ? "UNVERIFIED" : health.RecoveryVerified ? "YES" : "PENDING")}  |  Kiosk Protection: {InstallerService.DescribeProtection(health)}";
     }
 
     private bool SaveConfig()
