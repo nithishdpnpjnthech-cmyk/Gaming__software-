@@ -474,7 +474,7 @@ public class SessionPricingAndLifecycleTests
         transactions.Should().HaveCount(2);
 
         var initialTx = transactions[0];
-        initialTx.TransactionType.Should().Be("ADJUSTMENT");
+        initialTx.TransactionType.Should().Be("INITIAL_PAYMENT"); // M02: settlements are typed as payments; ADJUSTMENT now means a correction of one
         initialTx.Amount.Should().BePositive();
         initialTx.IdempotencyKey.Should().NotBeNullOrWhiteSpace();
 
@@ -570,7 +570,7 @@ public class SessionPricingAndLifecycleTests
         payments.Should().BeEmpty();
         var p1 = await new BillingService(db).ConfirmCashAsync(inv1.Id, inv1.TotalAmount, "initial-cash", adminId, default);
         p1.InvoiceId.Should().Be(inv1.Id);
-        p1.PaymentType.Should().Be("ADJUSTMENT");
+        p1.PaymentType.Should().Be("INITIAL_PAYMENT");
         p1.Amount.Should().Be(session.TotalAmount);
         p1.PaymentStatus.Should().Be("PAID");
         p1.IdempotencyKey.Should().NotBeNullOrWhiteSpace();
@@ -863,7 +863,7 @@ public class SessionPricingAndLifecycleTests
             QuoteReference = quote.QuoteReference
         }, admin.Id)).Should().ThrowAsync<GamingCafe.Api.Interfaces.SessionConflictException>().WithMessage("*Refresh the quote*");
 
-        var quote = await sessionService.CreateQuoteAsync(new Shared.DTOs.CreateQuoteRequestDto
+        quote = await sessionService.CreateQuoteAsync(new Shared.DTOs.CreateQuoteRequestDto
         {
             PricingType = "HOURLY",
             DurationMinutes = 60,
@@ -905,7 +905,7 @@ public class SessionPricingAndLifecycleTests
             PricingType = "HOURLY",
             RateId = vipRate.Id,
             DurationMinutes = 60,
-            QuoteId = expired.QuoteId
+            QuoteId = expiredQuote.QuoteId
         }, admin.Id)).Should().ThrowAsync<InvalidOperationException>().WithMessage("*expired*");
 
         // Valid quote succeeds with backend rate and persists invoice

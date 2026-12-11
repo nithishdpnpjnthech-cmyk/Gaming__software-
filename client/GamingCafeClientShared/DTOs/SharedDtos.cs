@@ -184,7 +184,6 @@ public class CreateQuoteRequestDto
     public int DurationMinutes { get; set; }
     public Guid? RateId { get; set; }
     public Guid? PackageId { get; set; }
-    public Guid? RateId { get; set; }
     public Guid? DeviceId { get; set; }
     public decimal DiscountAmount { get; set; }
     public Guid? CustomerId { get; set; }
@@ -273,6 +272,7 @@ public class SessionRateDto
 {
     public Guid Id { get; set; }
     public string Name { get; set; } = string.Empty;
+    public string? Description { get; set; }
     public decimal HourlyRate { get; set; }
     public decimal? WeekendRate { get; set; }
     public decimal? PeakRate { get; set; }
