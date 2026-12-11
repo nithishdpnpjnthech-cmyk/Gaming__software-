@@ -832,7 +832,6 @@ public class SessionPricingAndLifecycleTests
         db.SessionRates.Add(vipRate);
         db.Devices.Add(device);
         db.Users.Add(admin);
-        db.SystemSettings.Add(new SystemSetting { SettingKey = "billing.quote_validity_minutes", SettingValue = "15" });
         await db.SaveChangesAsync();
 
         var sessionService = CreateSigningService(db, pricingEngine, sessionRepo, deviceRepo, cmdRepo, logRepo);
