@@ -130,9 +130,10 @@ public sealed class BillingController(BillingService billing) : ControllerBase
 
     private static object ToResponse(GamingCafe.Api.Models.SessionInvoice invoice)
     {
-        var paidAmount = decimal.Round(
-            invoice.Payments.Where(p => p.PaymentStatus is "PAID" or "REFUNDED").Sum(p => p.Amount), 2);
-        var remainingBalance = Math.Max(0m, decimal.Round(invoice.TotalAmount - paidAmount, 2));
+        // Derived from the payment ledger (M02): refunds do not reopen what is owed, legacy discount rows reduce it.
+        var balance = PaymentLedger.Balance(invoice);
+        var paidAmount = balance.NetReceived;
+        var remainingBalance = balance.Outstanding;
         return new
         {
             invoice.Id,
@@ -145,6 +146,9 @@ public sealed class BillingController(BillingService billing) : ControllerBase
             invoice.TotalAmount,
             PaidAmount = paidAmount,
             RemainingBalance = remainingBalance,
+            SettledAmount = balance.Settled,
+            RefundedAmount = balance.Refunded,
+            AmountDue = balance.AmountDue,
             invoice.Currency,
             invoice.InvoiceStatus,
             invoice.CreatedAtUtc,
@@ -169,6 +173,9 @@ public sealed class BillingController(BillingService billing) : ControllerBase
                     p.PaymentMethod,
                     p.PaymentStatus,
                     p.PaymentReference,
+                    p.RelatedPaymentId,
+                    p.Reason,
+                    ReceiptNumber = p.Receipt?.ReceiptNumber,
                     p.RecordedByUserId,
                     RecordedByUsername = p.RecordedByUser?.Username,
                     p.PaidAt,

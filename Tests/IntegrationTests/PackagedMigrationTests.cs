@@ -51,6 +51,8 @@ public sealed class PackagedMigrationTests
     private const string PricingSnapshotAndQuotes = "20261203120000_PricingSnapshotAndQuotes";
     private const string SessionEventTypesUnion = "20261208100000_SessionEventTypesUnion";
     private const string SessionFinalInvoices = "20261208120000_SessionFinalInvoices";
+    private const string PaymentRecordingAndReconciliation = "20261209100000_PaymentRecordingAndReconciliation";
+    private const string UserNotificationsAndCustomerWallets = "20261209140000_UserNotificationsAndCustomerWallets";
     private const string HumanSecurityRevision = "20261209180000_HumanSecurityRevision";
 
     [BranchFoundationFact]
@@ -383,7 +385,7 @@ public sealed class PackagedMigrationTests
     public Task FreshInstall_UsesPackagedSchemaAndApprovalTrigger() => InScratchSchemaAsync(async db =>
     {
         await db.Database.MigrateAsync();
-        Assert.Equal(new[] { Initial, Branch, PricingSnapshotAndQuotes, Station, Revision, K01, BusinessModules, CommandLifecycle, CommandObservation, SessionRevision, DeviceSessionRevision, SessionTransferEvent, SessionOperationIdempotency, DurableSessionCompletionLock, SessionInvoiceFinalization, SessionEventTypesUnion, SessionFinalInvoices, HumanSecurityRevision }, await db.Database.GetAppliedMigrationsAsync());
+        Assert.Equal(new[] { Initial, Branch, PricingSnapshotAndQuotes, Station, Revision, K01, BusinessModules, CommandLifecycle, CommandObservation, SessionRevision, DeviceSessionRevision, SessionTransferEvent, SessionOperationIdempotency, DurableSessionCompletionLock, SessionInvoiceFinalization, SessionEventTypesUnion, SessionFinalInvoices, PaymentRecordingAndReconciliation, UserNotificationsAndCustomerWallets, HumanSecurityRevision }, await db.Database.GetAppliedMigrationsAsync());
         await using (var command = db.Database.GetDbConnection().CreateCommand())
         {
             command.CommandText = "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'device_commands'::regclass AND conname = 'device_commands_command_status_check'";
@@ -527,7 +529,7 @@ public sealed class PackagedMigrationTests
         await db.Database.MigrateAsync();
         await db.Database.MigrateAsync();
 
-        Assert.Equal(new[] { Initial, Branch, PricingSnapshotAndQuotes, Station, Revision, K01, BusinessModules, CommandLifecycle, CommandObservation, SessionRevision, DeviceSessionRevision, SessionTransferEvent, SessionOperationIdempotency, DurableSessionCompletionLock, SessionInvoiceFinalization, SessionEventTypesUnion, SessionFinalInvoices, HumanSecurityRevision }, await db.Database.GetAppliedMigrationsAsync());
+        Assert.Equal(new[] { Initial, Branch, PricingSnapshotAndQuotes, Station, Revision, K01, BusinessModules, CommandLifecycle, CommandObservation, SessionRevision, DeviceSessionRevision, SessionTransferEvent, SessionOperationIdempotency, DurableSessionCompletionLock, SessionInvoiceFinalization, SessionEventTypesUnion, SessionFinalInvoices, PaymentRecordingAndReconciliation, UserNotificationsAndCustomerWallets, HumanSecurityRevision }, await db.Database.GetAppliedMigrationsAsync());
         var session = await db.GamingSessions.SingleAsync(row => row.DeviceId == historical);
         Assert.Equal(42.50m, session.TotalAmount);
         Assert.Equal(historical, session.StationId);

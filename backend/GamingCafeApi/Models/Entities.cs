@@ -417,6 +417,13 @@ public class SessionPayment
     public User? RecordedByUser { get; set; }
     public DateTime PaidAt { get; set; } = DateTime.UtcNow;
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
+    /// <summary>SHA-256 of the request that created this row; a retry with the same key must match it. Null on rows recorded before M02.</summary>
+    public string? RequestFingerprint { get; set; }
+    /// <summary>The payment a REFUND, VOID or correcting ADJUSTMENT acts on. Null for payments and legacy rows.</summary>
+    public Guid? RelatedPaymentId { get; set; }
+    public SessionPayment? RelatedPayment { get; set; }
+    public string? Reason { get; set; }
+    public PaymentReceipt? Receipt { get; set; }
 }
 
 public class SessionExtensionRequest

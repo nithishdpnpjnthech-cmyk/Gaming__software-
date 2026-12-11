@@ -1,0 +1,140 @@
+﻿Logged in as seed admin (token not shown).
+Invoice 1: INV-20261209-1F7C7564 total 60.00 ISSUED
+Invoice 2: INV-20261209-39BD8517 total 60.00 ISSUED
+Cash drawer shift opened with 1000.00
+
+### 1. Record cash payment -> HTTP 200
+{
+    "replayed":  false,
+    "payment":  {
+                    "id":  "48159cf2-9921-43f7-8b8f-6a0df579b2c7",
+                    "invoiceId":  "fa75339c-4ab7-40d5-a745-74a194463aa0",
+                    "sessionId":  "1f7c7564-32bb-4da7-bc98-e6b546f51730",
+                    "paymentType":  "INITIAL_PAYMENT",
+                    "paymentMethod":  "CASH",
+                    "amount":  60.00,
+                    "currency":  "INR",
+                    "paymentStatus":  "PAID",
+                    "paymentReference":  null,
+                    "relatedPaymentId":  null,
+                    "reason":  null,
+                    "idempotencyKey":  "accept-097a5b7742274a8a8316d2bca94a76c4",
+                    "recordedByUserId":  "00000000-0000-0000-0000-000000000100",
+                    "paidAt":  "2026-12-09T07:34:16.348386Z",
+                    "createdAt":  "2026-12-09T07:34:16.348386Z"
+                },
+    "receipt":  {
+                    "id":  "ba6de988-9a55-4cfe-a9d1-0179bb3362b8",
+                    "receiptNumber":  "RCPT-20261209-000001",
+                    "receiptType":  "PAYMENT",
+                    "paymentId":  "48159cf2-9921-43f7-8b8f-6a0df579b2c7",
+                    "invoiceId":  "fa75339c-4ab7-40d5-a745-74a194463aa0",
+                    "amount":  60.00,
+                    "currency":  "INR",
+                    "paymentMethod":  "CASH",
+                    "paymentReference":  null,
+                    "paidAtUtc":  "2026-12-09T07:34:16.348386Z",
+                    "issuedByUserId":  "00000000-0000-0000-0000-000000000100",
+                    "issuedByUsername":  "admin",
+                    "invoiceTotal":  60.00,
+                    "amountSettledAfter":  60.00,
+                    "amountRefundedAfter":  0.00,
+                    "outstandingAfter":  0.00,
+                    "issuedAtUtc":  "2026-12-09T07:34:16.348386Z"
+                },
+    "invoice":  {
+                    "id":  "fa75339c-4ab7-40d5-a745-74a194463aa0",
+                    "invoiceNumber":  "INV-20261209-1F7C7564",
+                    "invoiceStatus":  "PAID",
+                    "currency":  "INR",
+                    "invoiceTotal":  60.00,
+                    "legacyDiscount":  0,
+                    "amountDue":  60.00,
+                    "settled":  60.00,
+                    "refunded":  0,
+                    "netReceived":  60.00,
+                    "outstanding":  0
+                }
+}
+
+### 2. Retry with the same key -> HTTP 200, Idempotent-Replayed: true
+{
+    "replayed":  true,
+    "receiptNumber":  "RCPT-20261209-000001",
+    "paymentId":  "48159cf2-9921-43f7-8b8f-6a0df579b2c7"
+}
+Same payment id: True; same receipt: True
+
+### 3. Same key, different payload -> HTTP 409
+{
+    "code":  "IDEMPOTENCY_KEY_REUSED",
+    "message":  "The idempotency key is already used for a different payment."
+}
+4. UPI partial 30 -> HTTP 200, outstanding 30.00, receipt RCPT-20261209-000002
+5. Card remainder 30.00 -> HTTP 200, invoice PAID, outstanding 0
+6. Drawer expected closing cash: 1060.00 (opening 1000.00 + cash 60.00)
+7. Shift closed: counted 1060.00, discrepancy 0.00
+
+### 8. Day-end reconciliation for 2026-12-09 -> HTTP 200
+{
+    "id":  "b997dbec-278f-47f5-a282-6b14afd2db35",
+    "businessDate":  "2026-12-09",
+    "timeZone":  "Asia/Kolkata",
+    "windowStartUtc":  "2026-12-08T18:30:00Z",
+    "windowEndUtc":  "2026-12-09T18:30:00Z",
+    "invoiceCount":  2,
+    "invoiceTotal":  120.00,
+    "invoiceSettledTotal":  120.00,
+    "invoiceOutstandingTotal":  0,
+    "paymentCount":  3,
+    "paymentsTotal":  120.00,
+    "refundsTotal":  0,
+    "voidsTotal":  0,
+    "adjustmentsTotal":  0,
+    "netCollected":  120.00,
+    "receiptCount":  3,
+    "receiptsTotal":  120.00,
+    "paymentsWithoutReceipt":  0,
+    "cashNet":  60.00,
+    "upiNet":  30.00,
+    "cardNet":  30.00,
+    "otherNet":  0.00,
+    "shiftCount":  1,
+    "openingCash":  1000.00,
+    "cashAdditions":  0,
+    "cashWithdrawals":  0,
+    "expectedClosingCash":  1060.00,
+    "countedCash":  1060.00,
+    "cashDifference":  0.00,
+    "status":  "BALANCED",
+    "notes":  "M02 acceptance run",
+    "reconciledByUserId":  "00000000-0000-0000-0000-000000000100",
+    "reconciledByUser":  null,
+    "reconciledAtUtc":  "2026-12-09T07:34:16.9072897Z"
+}
+9. Recording the same day again -> HTTP 409: The reconciliation for 2026-12-09 is already recorded.
+
+### 10. Database: payments for the two invoices
+  payment_type   | payment_method | amount | payment_status | payment_reference |         key          |    receipt_number    | outstanding_after 
+-----------------+----------------+--------+----------------+-------------------+----------------------+----------------------+-------------------
+ INITIAL_PAYMENT | CASH           |  60.00 | PAID           |                   | accept-097a5b7742274 | RCPT-20261209-000001 |              0.00
+ INITIAL_PAYMENT | UPI            |  30.00 | PAID           | UPI-ACCEPT-001    | d85c152d-9446-4e64-b | RCPT-20261209-000002 |             30.00
+ INITIAL_PAYMENT | CARD           |  30.00 | PAID           | CARD-ACCEPT-001   | 8c6cf443-0d20-4367-9 | RCPT-20261209-000003 |              0.00
+(3 rows)
+
+ rows_for_retried_key 
+----------------------
+                    1
+(1 row)
+
+    invoice_number     | total_amount | invoice_status | ledger_sum | receipts_sum 
+-----------------------+--------------+----------------+------------+--------------
+ INV-20261209-1F7C7564 |        60.00 | PAID           |      60.00 |        60.00
+ INV-20261209-39BD8517 |        60.00 | PAID           |      60.00 |        60.00
+(2 rows)
+
+ business_date |  status  | net_collected | receipts_total | cash_net | upi_net | card_net | expected_closing_cash | counted_cash | cash_difference | payments_without_receipt 
+---------------+----------+---------------+----------------+----------+---------+----------+-----------------------+--------------+-----------------+--------------------------
+ 2026-12-09    | BALANCED |        120.00 |         120.00 |    60.00 |   30.00 |    30.00 |               1060.00 |      1060.00 |            0.00 |                        0
+(1 row)
+
