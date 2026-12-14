@@ -151,6 +151,66 @@
   gap: 6px;
   align-items: start;
 }
+/* Fill the existing map column without resizing the inspector or saved plans. */
+.arena-primary[data-pc-plan] {
+  align-self: stretch;
+  align-content: stretch;
+  grid-template-columns: minmax(0, 1fr);
+}
+[data-pc-plan] .arena-blueprint {
+  display: grid;
+  grid-template: 1fr auto / minmax(0, 1fr);
+}
+[data-pc-plan] .arena-plan-viewport {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+[data-pc-plan] .arena-rooms {
+  grid-template-rows: 1fr auto auto;
+}
+[data-pc-plan] .arena-room {
+  container-type: inline-size;
+  display: grid;
+  grid-template: auto 1fr / minmax(0, 1fr);
+}
+[data-pc-plan] .arena-furniture-grid {
+  --pc-gap: clamp(10px, 2cqi, 24px);
+  --pc-min: 110px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--pc-min)), 1fr));
+  grid-auto-rows: 1fr;
+  gap: var(--pc-gap);
+  align-items: stretch;
+}
+/* Balance rows when the browser supports dividing lengths. Otherwise use auto-fit. */
+@supports (width: calc(1px * (1px / 1px))) {
+  [data-pc-plan] .arena-furniture-grid {
+    --capacity: max(1, round(down, (100cqi + var(--pc-gap)) / (var(--pc-min) + var(--pc-gap)), 1));
+    --rows: round(up, var(--pc-count) / var(--capacity), 1);
+    grid-template-columns: repeat(round(up, var(--pc-count) / var(--rows), 1), minmax(0, 1fr));
+  }
+}
+[data-pc-plan] .arena-blank-slot {
+  display: none;
+}
+[data-pc-plan] .arena-desk-button {
+  height: 100%;
+  align-content: center;
+  grid-template-columns: minmax(0, 1fr);
+}
+[data-pc-plan] .arena-furniture {
+  width: min(100%, 290px);
+  justify-self: center;
+}
+[data-pc-plan] .arena-furniture svg:not(.arena-furniture-state) {
+  max-height: none;
+}
+[data-pc-plan] .arena-desk-caption {
+  gap: 4px;
+  font-size: clamp(0.875rem, 1.8cqi, 1.1rem);
+  line-height: 1.2;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 .arena-desk-button,
 .arena-blank-slot {
   min-width: 0;

@@ -3,7 +3,7 @@ import { verifySessionAction } from "../../../../../src/services/session-actions
 import { apiClient } from "../../../../../src/services/api";
 import { arenaApi } from "../../../services/modulesApi";
 import { useSessionAction } from "../../../services/live";
-import { useState } from "react";
+import { useState, type CSSProperties } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import {
   FormField,
@@ -114,6 +114,9 @@ export function Floor({ data }: { data: Cafe }) {
   }
 
   const zones = serverLayout.data ? layoutRows(serverLayout.data, data.stations.map(s => s.id)) : data.floorLayout ?? floorLayout(data.stations);
+  // Only the generated PC room can reflow. Saved layouts keep their coordinates.
+  const autoPcPlan = !editing && view === "Floor Plan" && !serverLayout.data && zones.length === 1 &&
+    (zones[0].id === "pcs" || zones[0].id === "live-pcs");
   const zoneByStation = new Map(
     zones.flatMap((zone) =>
       zone.rows.flatMap((row) => row.seats.map((id) => [id, zone] as const)),
@@ -336,7 +339,11 @@ export function Floor({ data }: { data: Cafe }) {
             </div>
           </section>
           <div className="arena-main">
-            <div className="arena-primary stack">
+            <div
+              className="arena-primary stack"
+              data-pc-plan={autoPcPlan && visible.length > 0 || undefined}
+              style={autoPcPlan ? { "--pc-count": visible.length } as CSSProperties : undefined}
+            >
               {!data.stations.length ? (
                 <section className="panel">
                   <EmptyState
@@ -347,7 +354,7 @@ export function Floor({ data }: { data: Cafe }) {
               ) : view === "Floor Plan" ? (
                 visible.length ? (
                   serverLayout.data ? <ServerArenaPlan layout={serverLayout.data} stations={visible} selected={selectedIds} onPick={pick} onStop={stop} /> : <ArenaPlan
-                    zones={zones}
+                    zones={autoPcPlan ? [{ ...zones[0], arenaWidth: 12 }] : zones}
                     stations={visible}
                     selected={selectedIds}
                     onPick={pick}
