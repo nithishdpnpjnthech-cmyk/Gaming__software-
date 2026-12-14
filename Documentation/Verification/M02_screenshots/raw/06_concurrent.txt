@@ -1,0 +1,32 @@
+Completion was deferred (audit row):
+         action         |              target_id               |                                                                            details                                                                            
+------------------------+--------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------
+ FINAL_INVOICE_DEFERRED | 5d1c1118-522d-46e8-a972-1a00f537792d | {"reasons": ["Invoice INV-20261208-5D1C1118 has no tax rate snapshot; its tax cannot be determined."], "actorUserId": "00000000-0000-0000-0000-000000000100"}
+(1 row)
+
+
+12 concurrent POST /api/billing/sessions/5d1c1118-522d-46e8-a972-1a00f537792d/final-invoice
+request  1: HTTP 201 id=3b365d60-3dff-4479-8780-9c6cb8e533f9 alreadyFinalized=False
+request  2: HTTP 200 id=3b365d60-3dff-4479-8780-9c6cb8e533f9 alreadyFinalized=True
+request  3: HTTP 200 id=3b365d60-3dff-4479-8780-9c6cb8e533f9 alreadyFinalized=True
+request  4: HTTP 200 id=3b365d60-3dff-4479-8780-9c6cb8e533f9 alreadyFinalized=True
+request  5: HTTP 200 id=3b365d60-3dff-4479-8780-9c6cb8e533f9 alreadyFinalized=True
+request  6: HTTP 200 id=3b365d60-3dff-4479-8780-9c6cb8e533f9 alreadyFinalized=True
+request  7: HTTP 200 id=3b365d60-3dff-4479-8780-9c6cb8e533f9 alreadyFinalized=True
+request  8: HTTP 200 id=3b365d60-3dff-4479-8780-9c6cb8e533f9 alreadyFinalized=True
+request  9: HTTP 200 id=3b365d60-3dff-4479-8780-9c6cb8e533f9 alreadyFinalized=True
+request 10: HTTP 200 id=3b365d60-3dff-4479-8780-9c6cb8e533f9 alreadyFinalized=True
+request 11: HTTP 200 id=3b365d60-3dff-4479-8780-9c6cb8e533f9 alreadyFinalized=True
+request 12: HTTP 200 id=3b365d60-3dff-4479-8780-9c6cb8e533f9 alreadyFinalized=True
+
+Database:
+ final_invoices_for_session 
+----------------------------
+                          1
+(1 row)
+
+ created_audit_rows 
+--------------------
+                  1
+(1 row)
+

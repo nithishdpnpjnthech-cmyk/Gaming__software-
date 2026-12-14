@@ -1,0 +1,51 @@
+GET /api/billing/sessions/57ae5b82-a6c9-4d24-98c7-472b4da14a0a/final-invoice
+HTTP 200
+{
+    "id":  "4a9864ba-bca9-4298-9017-3e1196435f09",
+    "sessionId":  "57ae5b82-a6c9-4d24-98c7-472b4da14a0a",
+    "finalInvoiceNumber":  "FIN-20261208-57AE5B82A6C9",
+    "status":  "FINALIZED",
+    "alreadyFinalized":  true,
+    "currency":  "INR",
+    "billingPolicy":  "purchased-duration-v1",
+    "taxMethod":  "GST_INCLUSIVE",
+    "subtotal":  90.00,
+    "discountAmount":  0.00,
+    "taxAmount":  13.73,
+    "totalAmount":  90.00,
+    "lineCount":  2,
+    "sessionCompletedAtUtc":  "2026-12-08T08:14:42.950976Z",
+    "finalizedAtUtc":  "2026-12-08T08:14:42.99172Z",
+    "finalizedByUserId":  "00000000-0000-0000-0000-000000000100",
+    "finalizationSource":  "SESSION_COMPLETION",
+    "lines":  [
+                  {
+                      "lineNumber":  1,
+                      "lineType":  "SESSION",
+                      "description":  "Gaming session - Standard Gaming, 60 min at 60.00/h",
+                      "quantity":  1.00,
+                      "unitPrice":  60.00,
+                      "lineSubtotal":  60.00,
+                      "discountAmount":  0.00,
+                      "lineTotal":  60.00,
+                      "taxPercentage":  18.00,
+                      "taxAmount":  9.15,
+                      "sourceInvoiceId":  "0b5d16f6-946b-4e57-a403-b11fed32a6d6",
+                      "sourceInvoiceNumber":  "INV-20261208-57AE5B82"
+                  },
+                  {
+                      "lineNumber":  2,
+                      "lineType":  "EXTENSION",
+                      "description":  "Session extension 1",
+                      "quantity":  1.00,
+                      "unitPrice":  30.00,
+                      "lineSubtotal":  30.00,
+                      "discountAmount":  0.00,
+                      "lineTotal":  30.00,
+                      "taxPercentage":  18.00,
+                      "taxAmount":  4.58,
+                      "sourceInvoiceId":  "6230b6da-fde7-4333-929f-a38818bf6398",
+                      "sourceInvoiceNumber":  "INV-20261208-9BA1FD81"
+                  }
+              ]
+}

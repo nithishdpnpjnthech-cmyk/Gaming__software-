@@ -1,0 +1,26 @@
+<Window x:Class="GamingCafe.LockScreen.SecondaryOverlayWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="GamingCafe Lock Overlay"
+        WindowStyle="None"
+        AllowsTransparency="False"
+        ResizeMode="NoResize"
+        Topmost="True"
+        ShowInTaskbar="False"
+        ShowActivated="False"
+        Background="#0B0D12"
+        Closing="Window_Closing">
+    <Grid Background="#0B0D12">
+        <Border MaxWidth="460" VerticalAlignment="Center" HorizontalAlignment="Center"
+                Background="#151922" BorderBrush="#262F42" BorderThickness="1.5" CornerRadius="16" Padding="36,30">
+            <StackPanel HorizontalAlignment="Center">
+                <Border Background="#26E11D48" BorderBrush="#E11D48" BorderThickness="1" CornerRadius="12" Padding="14,5" HorizontalAlignment="Center" Margin="0,0,0,14">
+                    <TextBlock Text="STATION LOCKED" FontSize="12" FontWeight="Bold" Foreground="#F1F5F9" />
+                </Border>
+                <TextBlock x:Name="TxtStation" Text="PC-01" FontSize="22" FontWeight="Bold" Foreground="#F1F5F9" HorizontalAlignment="Center" Margin="0,0,0,8" />
+                <TextBlock x:Name="TxtHeading" Text="Station Locked" FontSize="15" FontWeight="SemiBold" Foreground="#F59E0B" HorizontalAlignment="Center" Margin="0,0,0,8" />
+                <TextBlock x:Name="TxtGuidance" Text="Use the primary display for check-in or counter instructions." FontSize="13" Foreground="#94A3B8" TextWrapping="Wrap" TextAlignment="Center" />
+            </StackPanel>
+        </Border>
+    </Grid>
+</Window>

@@ -1,0 +1,22 @@
+POST /api/billing/sessions/b63f2146-523a-46de-aa1d-4dafa147530b/final-invoice
+HTTP 404
+{
+    "message":  "Session not found."
+}
+
+----- active session -----
+POST /api/billing/sessions/5d1c1118-522d-46e8-a972-1a00f537792d/final-invoice
+HTTP 409
+{
+    "message":  "The session is not eligible for a final invoice.",
+    "reasons":  [
+                    "Session is ACTIVE; only a completed session can be finalized.",
+                    "Session has no recorded end time.",
+                    "Session has no completion record (session_invoice_finalizations); it was not completed through the session lifecycle."
+                ]
+}
+
+----- no login token -----
+POST /api/billing/sessions/57ae5b82-a6c9-4d24-98c7-472b4da14a0a/final-invoice
+HTTP 401
+

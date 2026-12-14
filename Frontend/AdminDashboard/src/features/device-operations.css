@@ -1,0 +1,29 @@
+.device-nav-icon { position: relative; display: inline-flex; }
+.device-nav-icon b { position: absolute; inset: -9px auto auto 10px; background: #e11d2e; color: white; border-radius: 99px; padding: 0 .3rem; font-size: .65rem; }
+.device-filters { flex-wrap: wrap; gap: .55rem; }
+.device-operations :focus-visible { outline: 2px solid #e11d2e; outline-offset: 2px; }
+.device-card-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); gap: .75rem; }
+.device-pending-card { border-left: 3px solid #e11d2e; animation: device-arrive 220ms ease-out; }
+@keyframes device-arrive { from { opacity: .25; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
+@media (prefers-reduced-motion: reduce) { .device-pending-card { animation: none; } }
+.device-details { display: grid; gap: .55rem; overflow-wrap: anywhere; }
+.device-details div { display: grid; grid-template-columns: minmax(100px, 1fr) 2fr; gap: .55rem; }
+.device-details dd { margin: 0; }
+.device-details pre { white-space: pre-wrap; margin: 0; }
+.device-details dt, .device-muted, .device-target small, .device-command small, .device-result > span { color: #a9a4ad; }
+.device-unavailable { display: inline-block; color: #a9a4ad; cursor: help; }
+.device-row-actions { min-width: 130px; }
+.device-row-actions summary { cursor: pointer; padding: .35rem; }
+.device-row-actions[open] { display: grid; gap: .3rem; }
+.device-row-actions .secondary { display: block; margin: .25rem 0; }
+.device-dot { display: inline-block; width: .5rem; height: .5rem; border-radius: 50%; background: #89858e; margin-right: .35rem; }
+.device-dot.online { background: #48cf88; }
+.device-error { border-color: #e11d2e; display: flex; flex-wrap: wrap; align-items: center; gap: .6rem; margin-block: .4rem; }
+.device-command-layout { display: grid; grid-template-columns: minmax(240px, 1fr) minmax(0, 2fr); gap: 1rem; align-items: start; }
+.device-targets { max-height: 24rem; overflow: auto; }
+.device-target, .device-command { display: flex; align-items: flex-start; gap: .6rem; text-align: left; }
+.device-target { padding: .45rem; }
+.device-target input, .device-operations input[type=checkbox] { accent-color: #e11d2e; }
+.device-target small, .device-command small { display: block; }
+.device-result { display: flex; flex-wrap: wrap; align-items: center; gap: .65rem; padding: .55rem 0; }
+@media (max-width: 850px) { .device-command-layout { grid-template-columns: 1fr; } }

@@ -1,0 +1,33 @@
+<Window x:Class="GamingCafe.LockScreen.MaintenanceWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Emergency Maintenance Access" Width="450" SizeToContent="Height"
+        ResizeMode="NoResize" WindowStartupLocation="CenterOwner"
+        ShowInTaskbar="False" Topmost="True" Background="#0F172A">
+    <StackPanel Margin="28" TextBlock.Foreground="#E2E8F0">
+        <StackPanel Orientation="Horizontal" Margin="0,0,0,18">
+            <Border Width="42" Height="42" CornerRadius="10" Background="#12382F" BorderBrush="#10B981" BorderThickness="1">
+                <TextBlock Text="GC" FontWeight="Black" Foreground="#6EE7B7" VerticalAlignment="Center" HorizontalAlignment="Center" />
+            </Border>
+            <TextBlock Text="GAMING CAFE LOUNGE" FontWeight="Bold" VerticalAlignment="Center" Margin="12,0,0,0" />
+        </StackPanel>
+        <TextBlock Text="Emergency Maintenance Access" FontSize="22" FontWeight="SemiBold" />
+        <TextBlock x:Name="AdminLink" Foreground="#94A3B8" Margin="0,6,0,18" />
+        <Label Content="_Maintenance password" Target="{Binding ElementName=Masked}" Foreground="#E2E8F0" Padding="0,0,0,6" />
+        <Grid>
+            <PasswordBox x:Name="Masked" MaxLength="128" Padding="8" />
+            <TextBox x:Name="VisiblePassword" MaxLength="128" Padding="8" Visibility="Collapsed" IsUndoEnabled="False"
+                     AutomationProperties.Name="Maintenance password" />
+        </Grid>
+        <CheckBox Content="Show password" Foreground="#E2E8F0" Margin="0,10,0,0"
+                  Checked="TogglePassword" Unchecked="TogglePassword" />
+        <TextBlock x:Name="Validation" Foreground="#FCA5A5" TextWrapping="Wrap" Margin="0,12,0,0"
+                   AutomationProperties.LiveSetting="Polite" />
+        <TextBlock Text="Authorized personnel only." Foreground="#FCD34D" Margin="0,8,0,16" />
+        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+            <Button x:Name="Cancel" Content="Cancel" IsCancel="True" Padding="14,7" Margin="0,0,8,0" />
+            <Button x:Name="Unlock" Content="Unlock" IsDefault="True" Click="Unlock_Click"
+                    Padding="14,7" Background="#6EE7B7" Foreground="#052E24" />
+        </StackPanel>
+    </StackPanel>
+</Window>

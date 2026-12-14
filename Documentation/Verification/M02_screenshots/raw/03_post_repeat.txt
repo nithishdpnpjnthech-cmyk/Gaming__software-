@@ -1,0 +1,13 @@
+Session 57ae5b82-a6c9-4d24-98c7-472b4da14a0a was already finalized automatically when it was ended.
+Three more finalize requests:
+
+POST #1  ->  HTTP 200   id=4a9864ba-bca9-4298-9017-3e1196435f09   number=FIN-20261208-57AE5B82A6C9   alreadyFinalized=True   total=90.00
+POST #2  ->  HTTP 200   id=4a9864ba-bca9-4298-9017-3e1196435f09   number=FIN-20261208-57AE5B82A6C9   alreadyFinalized=True   total=90.00
+POST #3  ->  HTTP 200   id=4a9864ba-bca9-4298-9017-3e1196435f09   number=FIN-20261208-57AE5B82A6C9   alreadyFinalized=True   total=90.00
+
+Database after the repeated requests:
+ final_invoices_for_this_session 
+---------------------------------
+                               1
+(1 row)
+

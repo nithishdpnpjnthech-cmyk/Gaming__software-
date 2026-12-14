@@ -1,0 +1,50 @@
+{
+  "pending": [
+    {
+      "id": "11111111-1111-1111-1111-111111111111",
+      "deviceCode": "PC-01",
+      "displayName": "Station 01",
+      "hostname": "PC-01",
+      "hardwareFingerprintHash": null,
+      "agentVersion": "1.0.0",
+      "createdAt": "2026-12-01T12:00:00Z",
+      "thumbprint": "TEST",
+      "networkInterfaces": []
+    }
+  ],
+  "approve": {
+    "message": "Device approved and credential activated.",
+    "deviceId": "11111111-1111-1111-1111-111111111111"
+  },
+  "reject": {
+    "message": "Device rejected.",
+    "deviceId": "33333333-3333-3333-3333-333333333333"
+  },
+  "single": {
+    "commandId": "7967cd98-395a-4195-9179-1a5b7cdc7dc7",
+    "deviceId": "11111111-1111-1111-1111-111111111111",
+    "commandType": "GET_STATUS",
+    "commandStatus": "DISPATCHED",
+    "requestedAt": "2026-12-01T13:35:19.0210379Z",
+    "expiresAt": "2026-12-01T13:40:19.02105Z"
+  },
+  "bulk": [
+    {
+      "deviceId": "11111111-1111-1111-1111-111111111111",
+      "commandId": "ac713451-d080-469d-a7ae-ae0a960b526f",
+      "commandStatus": "DISPATCHED",
+      "message": null
+    },
+    {
+      "deviceId": "33333333-3333-3333-3333-333333333333",
+      "commandId": null,
+      "commandStatus": null,
+      "message": "Commands can only be dispatched to approved devices."
+    }
+  ],
+  "error": {
+    "status": 500,
+    "message": "An unexpected internal server error occurred.",
+    "correlationId": "e55cb456-09a8-411d-a598-2f90f773e35c"
+  }
+}

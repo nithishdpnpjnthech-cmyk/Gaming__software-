@@ -1,0 +1,21 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "GCMS: Start Backend (approved LAN HTTPS)",
+      "type": "shell",
+      "command": "powershell",
+      "args": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "${workspaceFolder}/Scripts/Deployment/Scripts/Start-DevelopmentLanServer.ps1"],
+      "problemMatcher": [],
+      "detail": "Checks the approved certificate (host, LAN IP, expiry, key access) and starts the Backend with it. Never generates a certificate."
+    },
+    {
+      "label": "GCMS: Open Server Certificate Manager (administrator)",
+      "type": "shell",
+      "command": "powershell",
+      "args": ["-NoProfile", "-Command", "Start-Process -Verb RunAs -FilePath dotnet -ArgumentList 'run','--project','${workspaceFolder}/Server/CertificateManager/GamingCafe.ServerCertificateManager.csproj','-c','Release'"],
+      "problemMatcher": [],
+      "detail": "Generate and Configure, view status, verify connection, or build the site Client installer."
+    }
+  ]
+}

@@ -7,13 +7,14 @@ Before rollout, complete the [multi-PC acceptance tests](MultiPCAcceptanceTests.
 From the repository, build a clean release using an approved PowerShell execution policy and the installed .NET 10 SDK. Use npm ci only when a matching lockfile is available. Otherwise use npm install, review the resolved dependencies, then run the publish script.
 
 ~~~powershell
-.\Deployment\Scripts\Publish-GamingCafe.ps1 -OutputDirectory C:\Deployment\GamingCafe
+.\Scripts\Deployment\Scripts\Publish-GamingCafe.ps1 -OutputDirectory C:\Deployment\GamingCafe
 Set-Location C:\Deployment\GamingCafe
 $ServerName = Read-Host 'DNS name from the server certificate'
 $LanAddress = Read-Host 'Static IPv4 address on the admin PC'
 $LanSubnet = Read-Host 'Gaming LAN subnet in CIDR notation'
+$LanInterface = Read-Host 'Authorized Windows LAN interface alias'
 $ServerExe = (Resolve-Path .\Server\GamingCafe.Api.exe).Path
-.\Firewall\Configure-Firewall.ps1 -Port 5022 -ServerBinaryPath $ServerExe -RemoteAddress $LanSubnet
+.\Firewall\Configure-Firewall.ps1 -Port 5022 -ServerBinaryPath $ServerExe -InterfaceAlias $LanInterface -RemoteAddress $LanSubnet -ApproveFirewallChange
 ~~~
 
 The scoped rule requires Private or Domain Windows network profiles. Review existing inbound rules so an older unscoped rule cannot also admit traffic. PostgreSQL should listen on loopback only. Do not add a PostgreSQL or UDP firewall exception for the gaming LAN.
@@ -31,7 +32,7 @@ $env:Kestrel__Endpoints__Https__Certificate__AllowInvalid = 'false'
 .\Scripts\Start-Server.ps1 -Foreground
 ~~~
 
-The published dashboard starts with Kestrel at `https://<server>:5022/`. The operations console is at `https://<server>:5022/operations.html`. The default frontend API and hub origin is the same HTTPS origin. Leave `VITE_API_BASE_URL` unset when building this package. Separate hosting requires an HTTPS API origin at build time and the exact HTTPS dashboard origin under `AllowedCorsOrigins__0`.
+The published dashboard starts with Kestrel at `https://<server>:5022/`. Operational pages (approvals, devices, commands, users) are in the same dashboard; old `/operations.html` links redirect there. The default frontend API and hub origin is the same HTTPS origin. Leave `VITE_API_BASE_URL` unset when building this package. Separate hosting requires an HTTPS API origin at build time and the exact HTTPS dashboard origin under `AllowedCorsOrigins__0`.
 
 From each client, verify DNS, port, TLS and health:
 
@@ -47,12 +48,12 @@ The diagnostic script checks unauthenticated WSS rejection. Verify a full authen
 
 ## Local development
 
-Leave `VITE_API_BASE_URL` unset in `frontend/GamingCafeAdmin/.env.local` and in the frontend shell. Remove any old `http://localhost:5022` override and restart Vite. The development API launch profile listens on loopback port 5268, and Vite proxies both `/api` and `/hubs` to it. Start the API with the isolated development database and a development JWT key, then start the frontend.
+Leave `VITE_API_BASE_URL` unset in `Frontend/.env.local` and in the frontend shell. Remove any old `http://localhost:5022` override and restart Vite. The development API launch profile listens on loopback port 5268, and Vite proxies both `/api` and `/hubs` to it. Start the API with the isolated development database and a development JWT key, then start the frontend.
 
 ~~~powershell
-dotnet run --project backend/GamingCafeApi --launch-profile http
+dotnet run --project Backend --launch-profile http
 # In a separate shell from the repository root
-npm.cmd --prefix frontend/GamingCafeAdmin run dev
+npm.cmd --prefix Frontend run dev
 ~~~
 
 Open Vite's printed URL. The browser's login request should use the Vite origin, such as `http://localhost:5173/api/auth/login`. The LAN release uses the HTTPS listener on TCP 5022.

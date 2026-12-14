@@ -1,0 +1,11 @@
+   final_invoice_number    | finalization_source | subtotal | discount_amount | tax_amount | total_amount | line_count | currency |  tax_method   
+---------------------------+---------------------+----------+-----------------+------------+--------------+------------+----------+---------------
+ FIN-20261208-57AE5B82A6C9 | SESSION_COMPLETION  |    90.00 |            0.00 |      13.73 |        90.00 |          2 | INR      | GST_INCLUSIVE
+(1 row)
+
+ line_number | line_type | source_invoice_number |                     description                     | quantity | unit_price | line_total | tax_percentage | tax_amount 
+-------------+-----------+-----------------------+-----------------------------------------------------+----------+------------+------------+----------------+------------
+           1 | SESSION   | INV-20261208-57AE5B82 | Gaming session - Standard Gaming, 60 min at 60.00/h |     1.00 |      60.00 |      60.00 |          18.00 |       9.15
+           2 | EXTENSION | INV-20261208-9BA1FD81 | Session extension 1                                 |     1.00 |      30.00 |      30.00 |          18.00 |       4.58
+(2 rows)
+

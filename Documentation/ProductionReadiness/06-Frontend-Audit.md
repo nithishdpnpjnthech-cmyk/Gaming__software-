@@ -1,4 +1,4 @@
-# 06 — Admin Frontend Audit (`frontend/GamingCafeAdmin`)
+# 06 — Admin Frontend Audit (`Frontend`)
 
 **Audit Date**: 2026-11-30  
 **Stack**: React 18.3.1, TypeScript 5.7.2, Vite 6.0.1, Tailwind CSS 3.4.16, Axios 1.7.9, `@microsoft/signalr` 8.0.7.
