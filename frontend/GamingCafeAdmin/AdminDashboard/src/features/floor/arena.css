@@ -22,20 +22,22 @@
 .arena-primary {
   min-width: 0;
 }
-.arena-live-stats span,
 .arena-chips button {
   min-height: 32px;
   padding: 5px 10px;
   border-radius: 99px;
   font-size: 0.78rem;
 }
-.arena-live-stats span {
-  border: 1px solid var(--border);
+.arena-toolbar > .arena-chips:last-child {
+  margin-inline-start: auto;
+}
+.arena-status-filters button {
+  white-space: nowrap;
   display: inline-flex;
   align-items: center;
   gap: 6px;
 }
-.arena-live-stats i,
+.arena-status-filters i,
 .arena-desk-caption i {
   display: inline-block;
   width: 0.45rem;
@@ -43,6 +45,9 @@
   border-radius: 50%;
   background: var(--station-color, var(--muted));
   flex: none;
+}
+.arena-status-filters i[data-state="Offline"] {
+  --station-color: #a1a1aa;
 }
 .arena-chips {
   gap: 7px;

@@ -286,41 +286,10 @@ export function Floor({ data }: { data: Cafe }) {
           </div>}
           <PendingPcReviewPanel />
           <section
-            className="panel arena-toolbar stack"
+            className="panel arena-toolbar row spread"
             aria-label="Floor controls"
           >
-            <div className="row spread">
-              <div
-                className="row arena-live-stats"
-                aria-label="Live station counts"
-              >
-                {statuses.map((state) => (
-                  <span key={state} data-state={state}>
-                    <i /> {state}{" "}
-                    <strong>
-                      {
-                        data.stations.filter(
-                          (s) => floorStatus(data, s.id, "", 1) === state,
-                        ).length
-                      }
-                    </strong>
-                  </span>
-                ))}
-              </div>
-              <div className="row arena-chips" aria-label="View mode">
-                {viewNames.map((value) => (
-                  <button
-                    key={value}
-                    className="secondary"
-                    aria-pressed={view === value}
-                    onClick={() => setView(value)}
-                  >
-                    {value}
-                  </button>
-                ))}
-              </div>
-            </div>
-            <div className="row arena-chips" aria-label="Station status filter">
+            <div className="row arena-chips arena-status-filters" role="group" aria-label="Station status filter">
               {(["All", ...statuses] as const).map((value) => (
                 <button
                   key={value}
@@ -328,12 +297,25 @@ export function Floor({ data }: { data: Cafe }) {
                   aria-pressed={status === value}
                   onClick={() => setStatus(value)}
                 >
+                  {value !== "All" && <i data-state={value} aria-hidden="true" />}
                   {value === "All" ? "All statuses" : value}{" "}
                   <span>
                     {value === "All"
                       ? typed.length
                       : typed.filter((s) => s.status === value).length}
                   </span>
+                </button>
+              ))}
+            </div>
+            <div className="row arena-chips" aria-label="View mode">
+              {viewNames.map((value) => (
+                <button
+                  key={value}
+                  className="secondary"
+                  aria-pressed={view === value}
+                  onClick={() => setView(value)}
+                >
+                  {value}
                 </button>
               ))}
             </div>
