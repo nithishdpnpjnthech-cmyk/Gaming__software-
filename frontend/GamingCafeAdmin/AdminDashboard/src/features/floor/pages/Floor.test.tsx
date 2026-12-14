@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, getNodeText, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { AxiosError } from "axios";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
@@ -7,7 +7,7 @@ import { devices } from "../../../../../src/services/devices";
 import { commands } from "../../../../../src/services/commands";
 import { useAuth, useToasts } from "../../../../../shared-ui/src/store";
 import type { Device } from "../../../../../src/types";
-import { DeviceApproval, PendingPcReviewPanel } from "../../device-operations";
+import { DeviceApproval } from "../../device-operations";
 import { seed } from "../../../test-fixtures/cafe";
 import { deviceOperationsKeys } from "../../../services/device-operations";
 import { Floor } from "./Floor";
@@ -28,7 +28,7 @@ const pending = [
   { id: "pending-2", deviceCode: "PC-02", displayName: "New PC", hostname: null, createdAt: registered },
 ].map(device => ({ ...device, enrollmentRevision: 1, hardwareFingerprintHash: null, agentVersion: null, thumbprint: null, networkInterfaces: [] }));
 
-function show(content = <PendingPcReviewPanel />, cache = new QueryClient({ defaultOptions: { queries: { retry: false } } })) {
+function show(content = <DeviceApproval />, cache = new QueryClient({ defaultOptions: { queries: { retry: false } } })) {
   const invalidations = vi.spyOn(cache, "invalidateQueries");
   render(<QueryClientProvider client={cache}><MemoryRouter>{content}</MemoryRouter></QueryClientProvider>);
   return invalidations;
@@ -69,6 +69,17 @@ describe("Floor operational entry points", () => {
     useAuth.getState().signOut();
     useToasts.setState({ messages: [] });
     vi.unstubAllGlobals();
+  });
+
+  it("shows the map and floor summary without a pending device queue", () => {
+    vi.mocked(devices.pending).mockResolvedValue(pending);
+    show(<Floor data={seed()} />);
+    fireEvent.click(screen.getByRole("button", { name: "Floor Plan" }));
+    expect(screen.getByRole("region", { name: "Arena floor plan" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Floor summary" })).toBeInTheDocument();
+    expect(screen.queryByText("Pending PC approvals")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^(Approve|Reject)$/ })).not.toBeInTheDocument();
+    expect(devices.pending).not.toHaveBeenCalled();
   });
 
   it("shows Start session on an available station only for a permitted role", () => {
@@ -124,7 +135,7 @@ describe("Floor operational entry points", () => {
   });
 });
 
-describe("Live floor pending PC reviews", () => {
+describe("Device approval pending PC reviews", () => {
   beforeEach(() => {
     vi.resetAllMocks();
     auth.roles = ["ADMIN"];
@@ -135,91 +146,11 @@ describe("Live floor pending PC reviews", () => {
     ] as Device[]);
   });
 
-  it("renders identity and timestamps in the floor review panel without adding a station tile", async () => {
-    vi.stubGlobal("matchMedia", () => ({
-      matches: false, addListener: vi.fn(), removeListener: vi.fn(), addEventListener: vi.fn(), removeEventListener: vi.fn(),
-    }));
-    try {
-      const cafe = seed();
-      cafe.stations = [];
-      cafe.floorLayout = [];
-      show(<Floor data={cafe} />);
-      const panel = within(await screen.findByRole("region", { name: "Pending PC approvals" }));
-      const row = within(await panel.findByRole("row", { name: /Waiting PC/ }));
-      expect(row.getByText("PC-01")).toBeInTheDocument();
-      expect(row.getByText("waiting-host")).toBeInTheDocument();
-      expect(await row.findByText(new Date(lastSeen).toLocaleString())).toBeInTheDocument();
-      expect(row.getByText(new Date(registered).toLocaleString())).toBeInTheDocument();
-      expect(panel.getByText("No heartbeat recorded")).toBeInTheDocument();
-      expect(screen.getAllByText("Waiting PC")).toHaveLength(1);
-    } finally {
-      vi.unstubAllGlobals();
-    }
-  });
-
-  it.each([
-    { hostname: null, expected: "Unavailable" },
-    { hostname: "", expected: "Unavailable" },
-    { hostname: "  ", expected: "Unavailable" },
-    { hostname: "  waiting-host  ", expected: "waiting-host" },
-  ])("renders Hostname for $hostname", async ({ hostname, expected }) => {
-    vi.mocked(devices.pending).mockResolvedValue([{ ...pending[0], hostname }]);
+  it("lists pending devices and their hostnames on Device approval", async () => {
     show();
-
-    const table = within(await screen.findByRole("table"));
-    const hostnameColumn = table.getAllByRole("columnheader").indexOf(table.getByRole("columnheader", { name: "Hostname" }));
-    const row = within(await table.findByRole("row", { name: /Waiting PC/ }));
-    expect(getNodeText(row.getAllByRole("cell")[hostnameColumn])).toBe(expected);
-  });
-
-  it("shows Loading... until inventory arrives", async () => {
-    let resolveInventory!: (inventory: Device[]) => void;
-    vi.mocked(devices.list).mockReturnValue(new Promise(resolve => { resolveInventory = resolve; }));
-    show();
-
-    const row = within(await screen.findByRole("row", { name: /Waiting PC/ }));
-    expect(row.getByRole("cell", { name: "Loading..." })).toBeInTheDocument();
-
-    await act(async () => resolveInventory([]));
-    expect(await row.findByRole("cell", { name: "Unavailable" })).toBeInTheDocument();
-  });
-
-  it("shows Unavailable when inventory completes without a matching device", async () => {
-    vi.mocked(devices.list).mockResolvedValue([
-      { id: "pending-2", status: { lastSeenAt: lastSeen } },
-    ] as Device[]);
-    show();
-
-    const row = within(await screen.findByRole("row", { name: /Waiting PC/ }));
-    expect(await row.findByRole("cell", { name: "Unavailable" })).toBeInTheDocument();
-  });
-
-  it.each([
-    { timestamp: null, expected: "No heartbeat recorded" },
-    { timestamp: undefined, expected: "No heartbeat recorded" },
-    { timestamp: lastSeen, expected: new Date(lastSeen).toLocaleString() },
-    { timestamp: "", expected: "No heartbeat recorded" },
-    { timestamp: "  ", expected: "No heartbeat recorded" },
-    { timestamp: "invalid timestamp", expected: "Unavailable" },
-  ])("renders Last seen for timestamp $timestamp", async ({ timestamp, expected }) => {
-    vi.mocked(devices.list).mockResolvedValue([
-      { id: "pending-1", status: { lastSeenAt: timestamp } },
-    ] as Device[]);
-    show();
-
-    const row = within(await screen.findByRole("row", { name: /Waiting PC/ }));
-    expect(await row.findByRole("cell", { name: expected })).toBeInTheDocument();
-  });
-
-  it("shows an inventory failure and lets the operator retry", async () => {
-    vi.mocked(devices.list).mockRejectedValueOnce(new Error("Inventory request failed"));
-    show();
-
-    const row = within(await screen.findByRole("row", { name: /Waiting PC/ }));
-    expect(await row.findByRole("cell", { name: "Could not load" })).toBeInTheDocument();
-    const alert = within(await screen.findByRole("alert"));
-    fireEvent.click(alert.getByRole("button", { name: "Retry" }));
-    expect(await row.findByRole("cell", { name: new Date(lastSeen).toLocaleString() })).toBeInTheDocument();
+    expect(await screen.findByText("Waiting PC")).toBeInTheDocument();
+    expect(screen.getByText("waiting-host")).toBeInTheDocument();
+    expect(screen.getByText("New PC")).toBeInTheDocument();
   });
 
   it.each(["approve", "reject"] as const)("confirms or cancels %s and refreshes all data once", async decision => {
@@ -248,7 +179,7 @@ describe("Live floor pending PC reviews", () => {
 
   it("does not submit a confirmation opened for a previous enrollment revision", async () => {
     const cache = new QueryClient();
-    show(<PendingPcReviewPanel />, cache);
+    show(<DeviceApproval />, cache);
     fireEvent.click((await screen.findAllByRole("button", { name: "Approve" }))[0]);
     const dialog = within(await screen.findByRole("dialog"));
     const resubmitted = [{ ...pending[0], enrollmentRevision: 2 }, pending[1]];
@@ -276,7 +207,7 @@ describe("Live floor pending PC reviews", () => {
 
   it("shows STAFF the queue without actions and keeps the Device approval flow available to SUPER_ADMIN", async () => {
     auth.roles = ["STAFF"];
-    const view = render(<QueryClientProvider client={new QueryClient()}><PendingPcReviewPanel /></QueryClientProvider>);
+    const view = render(<QueryClientProvider client={new QueryClient()}><MemoryRouter><DeviceApproval /></MemoryRouter></QueryClientProvider>);
     expect(await screen.findByText("Waiting PC")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Approve" })).not.toBeInTheDocument();
     view.unmount();

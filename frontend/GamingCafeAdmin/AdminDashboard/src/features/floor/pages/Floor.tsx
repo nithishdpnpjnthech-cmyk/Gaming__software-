@@ -42,7 +42,6 @@ import { ArenaPlan } from "../components/ArenaPlan";
 import { ArenaDetails } from "../components/ArenaDetails";
 import { ArenaViews } from "../components/ArenaViews";
 import { StartForm } from "../../sessions/components/StartForm";
-import { PendingPcReviewPanel } from "../../device-operations";
 import {
   bookingTime,
   heartbeatLate,
@@ -284,7 +283,6 @@ export function Floor({ data }: { data: Cafe }) {
             {serverLayout.isError && <p role="alert">The selected layout could not be loaded, so PCs are shown in default order. <button onClick={() => void serverLayout.refetch()}>Retry</button></p>}
             {serverLayouts.isSuccess && !serverLayouts.data.length && <span>No floor layout has been saved yet, so PCs are shown in default order.{canEditLayout ? " Open the floor layout editor to create one." : ""}</span>}
           </div>}
-          <PendingPcReviewPanel />
           <section
             className="panel arena-toolbar row spread"
             aria-label="Floor controls"
