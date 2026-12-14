@@ -182,7 +182,7 @@ export function Overview({ data }: { data: Cafe }) {
               }
             />
           </Link>
-          <Link className="overview-card-link" to="/sessions" title="Open details">
+          <Link className="overview-card-link" to="/sessions/manage" title="Open details">
             <StatCard
               label="Active sessions"
               value={active}

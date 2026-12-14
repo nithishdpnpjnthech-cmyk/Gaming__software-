@@ -514,7 +514,7 @@ const catalog = [
     ["RESUME_SESSION", "Resume session"],
     ["END_SESSION", "End session"],
     ["UPDATE_SESSION_TIMER", "Update session timer"],
-  ].map(([type, label]) => ({ type, label, description: "Use Sessions to update the server's session state.", icon: Timer, unavailable: true })),
+  ].map(([type, label]) => ({ type, label, description: "Use Session Manager to update the server's session state.", icon: Timer, unavailable: true })),
 ];
 type CatalogCommand = (typeof catalog)[number];
 type DispatchRow = Awaited<ReturnType<typeof commands.dispatchBulk>>[number] &

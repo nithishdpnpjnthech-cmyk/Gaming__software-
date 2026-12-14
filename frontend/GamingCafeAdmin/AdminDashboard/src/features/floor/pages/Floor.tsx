@@ -12,7 +12,7 @@ import {
 } from "../../../../../shared-ui/src/ui";
 import { RecordForm } from "../../../components/ui/RecordForm";
 import { useSessionCheckout } from "../../sessions/components/EndSession";
-import { ExtendForm } from "../../sessions/pages/Sessions";
+import { ExtendForm } from "../../sessions/components/ExtendForm";
 import { useCafeUpdate } from "../../../services/cafe";
 import {
   activeFor,

@@ -7,7 +7,7 @@ import {
   useClock,
 } from "../../../../../shared-ui/src/ui";
 import { useState } from "react";
-import { ExtendForm } from "../../sessions/pages/Sessions";
+import { ExtendForm } from "../../sessions/components/ExtendForm";
 import type { Cafe } from "../../../types";
 import { useAuth } from "../../../../../shared-ui/src/store";
 import type { Role } from "../../../../../shared-ui/src/types";

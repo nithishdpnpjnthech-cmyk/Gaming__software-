@@ -487,7 +487,7 @@ describe('Session Manager', () => {
     vi.restoreAllMocks();
   });
 
-  it('loads a direct visit despite a failed cafe snapshot and shows both Operations links', async () => {
+  it('loads a direct visit despite a failed cafe snapshot and shows only Session Manager for sessions in Operations', async () => {
     localStorage.setItem('gcms_token', 'test-token');
     useShellAuth.getState().signIn('admin', 'Manager');
     responses['/dashboard'] = new Error('Dashboard offline');
@@ -499,7 +499,7 @@ describe('Session Manager', () => {
     const navigation = within(screen.getByRole('navigation', { name: 'Main navigation' }));
     const operations = within(navigation.getByText('Operations', { exact: true }).parentElement!);
     expect(operations.getByRole('link', { name: 'Session manager' })).toHaveAttribute('href', '/sessions/manage');
-    expect(operations.getByRole('link', { name: 'Sessions' })).toHaveAttribute('href', '/sessions');
+    expect(operations.queryByRole('link', { name: 'Sessions' })).not.toBeInTheDocument();
     await waitFor(() => expect(client.getQueryCache().find({ queryKey: ['cafe'], exact: false })?.state.status).toBe('error'));
     expect(screen.getByRole('heading', { name: 'Session Manager' })).toBeInTheDocument();
     expect(apiClient.get).toHaveBeenCalledWith('/sessions/active');
@@ -943,18 +943,31 @@ describe('Session Manager', () => {
     expect(screen.queryByText('Aarav')).not.toBeInTheDocument();
   });
 
-  it('hides legacy and shell Start Session from Staff even through the legacy new-session link', async () => {
+  it('opens Session Manager from the overview active sessions card', async ({ onTestFinished }) => {
+    // jsdom lacks the observer used by the overview charts.
+    vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+    onTestFinished(() => { vi.unstubAllGlobals(); });
+    localStorage.setItem('gcms_token', 'test-token');
+    useShellAuth.getState().signIn('admin', 'Manager');
+    renderSessions({ app: true, path: '/' });
+    const card = await screen.findByRole('link', { name: /Active sessions/i });
+    expect(card).toHaveAttribute('href', '/sessions/manage');
+    fireEvent.click(card);
+    expect(await screen.findByRole('heading', { name: 'Session Manager' })).toBeInTheDocument();
+  });
+
+  it.each(['/sessions', '/sessions?new=1'])('shows the missing page for %s without exposing staff start controls', async path => {
     roles = ['STAFF'];
     localStorage.setItem('gcms_token', 'test-token');
     useShellAuth.getState().signIn('admin', 'Cashier');
-    renderSessions({ app: true, path: '/sessions?new=1' });
-    expect(await screen.findByRole('tab', { name: 'Active' })).toBeInTheDocument();
+    renderSessions({ app: true, path });
+    expect(await screen.findByText('Page not found')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Start session' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Quick start session' })).not.toBeInTheDocument();
     expect(screen.queryByRole('dialog', { name: 'Start session' })).not.toBeInTheDocument();
   });
 
-  it('shows real history status, actual end time, and payment details from the legacy Sessions route', async () => {
+  it('shows real history status, actual end time, and payment details in Session Manager', async () => {
     localStorage.setItem('gcms_token', 'test-token');
     useShellAuth.getState().signIn('admin', 'Manager');
     const actualEndTimeUtc = '2026-12-05T10:13:00Z';
@@ -962,7 +975,7 @@ describe('Session Manager', () => {
     const format = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'medium' });
     responses['/sessions'] = [{ ...activeSession, id: 'cancelled-history', sessionStatus: 'CANCELLED', actualEndTimeUtc, endTimeUtc,
       elapsedSeconds: 780, paymentStatus: 'PARTIALLY_PAID', paymentMethod: 'UPI' }];
-    renderSessions({ app: true, path: '/sessions' });
+    renderSessions({ app: true });
     expect(await screen.findByRole('button', { name: 'Quick start session' })).toBeInTheDocument();
     await screen.findByRole('tab', { name: 'History' });
     openHistory();
@@ -973,12 +986,13 @@ describe('Session Manager', () => {
     expect(row.queryByText(format.format(new Date(endTimeUtc)))).not.toBeInTheDocument();
   });
 
-  it('explains the unpaid extension invoice and submits only the additional duration from legacy Sessions', async () => {
+  it('explains the unpaid extension invoice and submits only the additional duration from the expiration warning', async () => {
     localStorage.setItem('gcms_token', 'test-token');
     useShellAuth.getState().signIn('admin', 'Manager');
     vi.mocked(apiClient.post).mockResolvedValue({ data: {} });
-    renderSessions({ app: true, path: '/sessions' });
-    fireEvent.click(await screen.findByRole('button', { name: 'Extend' }));
+    responses['/sessions/active'] = [{ ...activeSession, remainingSeconds: 120, endTimeUtc: new Date(Date.now() + 120_000).toISOString() }];
+    renderSessions({ app: true });
+    fireEvent.click(within(await screen.findByRole('region', { name: 'Sessions ending soon' })).getByRole('button', { name: 'Extend' }));
     const dialog = within(await screen.findByRole('dialog', { name: 'Extend session' }));
     expect(dialog.getByText(/issues an unpaid invoice/)).toBeInTheDocument();
     expect(dialog.queryByText('Payment received')).not.toBeInTheDocument();
@@ -987,23 +1001,24 @@ describe('Session Manager', () => {
     expect(apiClient.get).toHaveBeenCalledWith('/sessions/sess-1');
   });
 
-  it('disables expired time changes in legacy Sessions while leaving End available', async () => {
+  it('disables expired time changes in the expiration warning while leaving End available', async () => {
     localStorage.setItem('gcms_token', 'test-token');
     useShellAuth.getState().signIn('admin', 'Manager');
     // An expired session from the server has no time left; the admin counts down from remainingSeconds.
     responses['/sessions/active'] = [{ ...activeSession, remainingSeconds: 0, endTimeUtc: new Date(Date.now() - 1000).toISOString() }];
-    renderSessions({ app: true, path: '/sessions' });
-    expect(await screen.findByRole('button', { name: 'Pause' })).toBeDisabled();
-    for (const button of screen.getAllByRole('button', { name: 'Extend' })) expect(button).toBeDisabled();
-    expect(screen.getAllByRole('button', { name: 'End session' }).every(button => !(button as HTMLButtonElement).disabled)).toBe(true);
+    renderSessions({ app: true });
+    const warning = within(await screen.findByRole('region', { name: 'Sessions ending soon' }));
+    expect(warning.getByRole('button', { name: 'Extend' })).toBeDisabled();
+    expect(warning.getByRole('button', { name: 'End session' })).toBeEnabled();
   });
 
-  it('rechecks legacy checkout after confirmation and keeps the server error visible', async () => {
+  it('rechecks expiration warning checkout after confirmation and keeps the server error visible', async () => {
     localStorage.setItem('gcms_token', 'test-token');
     useShellAuth.getState().signIn('admin', 'Manager');
     responses['/sessions/sess-1'] = new Error('Session refresh failed');
-    renderSessions({ app: true, path: '/sessions' });
-    fireEvent.click(await screen.findByRole('button', { name: 'End session' }));
+    responses['/sessions/active'] = [{ ...activeSession, remainingSeconds: 120, endTimeUtc: new Date(Date.now() + 120_000).toISOString() }];
+    renderSessions({ app: true });
+    fireEvent.click(within(await screen.findByRole('region', { name: 'Sessions ending soon' })).getByRole('button', { name: 'End session' }));
     const dialog = within(await screen.findByRole('dialog', { name: 'End session' }));
     fireEvent.click(dialog.getByRole('button', { name: 'Confirm and end' }));
     expect(await dialog.findByRole('alert')).toHaveTextContent('Session refresh failed');

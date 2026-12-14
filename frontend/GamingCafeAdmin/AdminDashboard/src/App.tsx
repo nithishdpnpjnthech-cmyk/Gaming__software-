@@ -40,7 +40,6 @@ import { useAuth } from "../../shared-ui/src/store";
 import { type Role } from "../../shared-ui/src/types";
 import { Overview } from "./features/overview/pages/Overview";
 import { Floor } from "./features/floor/pages/Floor";
-import { Sessions } from "./features/sessions/pages/Sessions";
 import { useCafe } from "./services/cafe";
 import { QueryState } from "../../shared-ui/src/ui";
 import { readApiError, readLoginError } from "../../src/services/api-error";
@@ -56,7 +55,7 @@ import {
   SessionCheckout,
   useSessionCheckout,
 } from "./features/sessions/components/EndSession";
-import { ExtendForm } from "./features/sessions/pages/Sessions";
+import { ExtendForm } from "./features/sessions/components/ExtendForm";
 import { useToasts } from "../../shared-ui/src/store";
 import { hasLiveSessionTime, mayStartSession, minute } from "./services/sessions";
 import { EmptyState, useClock } from "../../shared-ui/src/ui";
@@ -201,12 +200,6 @@ const modules: Module[] = [
     Screen: Floor,
   },
   {
-    label: "Sessions",
-    path: "/sessions",
-    icon: <Timer size={17} />,
-    Screen: Sessions,
-  },
-  {
     label: "Billing & POS",
     path: "/billing",
     icon: <Receipt size={17} />,
@@ -304,7 +297,7 @@ const deviceReadRoles: Role[] = ["Owner", "Manager", "Cashier"];
 const navigation = [
   {
     label: "Operations",
-    paths: ["/", "/floor", "/sessions", sessionManagerPath, "/bookings", "/cash-drawer", ...deviceModules.map(module => module.path)],
+    paths: ["/", "/floor", sessionManagerPath, "/bookings", "/cash-drawer", ...deviceModules.map(module => module.path)],
   },
   { label: "Sales", paths: ["/billing", "/food"] },
   // /members and /staff open the same screens as /customers and /users, so only one of each is listed.

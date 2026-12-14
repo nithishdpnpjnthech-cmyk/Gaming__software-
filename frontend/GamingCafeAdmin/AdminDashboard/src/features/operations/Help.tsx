@@ -11,7 +11,7 @@ export function Help() {
       />
       <ChartCard title="Getting started">
         <p>
-          Use the live floor map to check station availability, Sessions to
+          Use the live floor map to check station availability, Session Manager to
           extend or end play, and Billing &amp; POS to reprint sales receipts.
         </p>
         <button className="secondary" onClick={() => setShortcuts(true)}>
