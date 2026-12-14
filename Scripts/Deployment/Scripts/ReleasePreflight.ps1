@@ -104,7 +104,7 @@ function Assert-ReleaseContent {
             "$relativePath (prohibited backup, dump, or operational log artifact)"
             continue
         }
-        if ($file.Name -match '^(?:02_seeds\.sql|03_session_schema\.sql|identity\.bin|credential\.bin|administrative_lock\.bin|session_ordering\.bin|throttle\.json|maintenance_outbox\.json|secrets\.json|appsettings\.(?:development|local|[^.]+\.local)\.json)$|^\.env(?:\.|$)|\.(?:key|pfx|p12|snk|ppk|jks|keystore|bak|dump|dmp|bkf)$' -or
+        if ($file.Name -match '^(?:02_seeds\.sql|03_session_schema\.sql|identity\.bin|credential\.bin|administrative_lock\.bin|session_ordering\.bin|throttle\.json|maintenance_outbox\.json|secrets\.json|appsettings\.(?:development|local|lantls|[^.]+\.local)\.json)$|^\.env(?:\.|$)|\.(?:key|pfx|p12|snk|ppk|jks|keystore|bak|dump|dmp|bkf)$' -or
             $file.Name -match '(?i)\.sql\.(?:gz|zip)$') {
             "$relativePath (forbidden configuration, seed, backup, credential, or key file)"
             continue
@@ -165,7 +165,8 @@ function Get-ReleaseChecksums {
     param([string]$Root)
 
     Get-ChildItem -LiteralPath $Root -Recurse -Force -File |
-        Where-Object { $_.FullName -ne (Join-Path $Root "SHA256SUMS.txt") } |
+        Where-Object { $_.FullName -ne (Join-Path $Root "SHA256SUMS.txt") -and
+            -not $_.FullName.StartsWith((Join-Path $Root "Checksums") + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase) } |
         Sort-Object FullName |
         ForEach-Object {
             $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash
@@ -204,6 +205,11 @@ function Get-RequiredReleaseMigrationIds {
         '20261209140000_UserNotificationsAndCustomerWallets'
         '20261209180000_HumanSecurityRevision'
         '20261210120000_ReferentialIntegrityFollowUp'
+        '20261213120000_BookingOccupancyProtection'
+        '20261213140010_CustomerPortalAndDeviceEnrollment'
+        '20261213181133_SessionActivationRecovery'
+        '20261213190238_CustomerSelfServiceExtensions'
+        '20261214051748_FoodOrderingAndPhotos'
     )
 }
 
@@ -432,8 +438,7 @@ function New-ReleaseManifest {
         (Get-FileRecord 'Client/Agent/GamingCafe.ClientAgent.exe' 'Client Agent' 'Windows service: client protocol, kiosk enforcement, IPC server, companion supervision'),
         (Get-FileRecord 'Client/LockScreen/GamingCafe.LockScreen.exe' 'Lock Screen companion' 'Kiosk overlay, game launcher and Recovery Center'),
         (Get-FileRecord 'Client/LockScreen/GamingCafe.LockScreen.dll' 'Lock Screen assembly' 'Lock Screen, kiosk components and Recovery Center code'),
-        (Get-FileRecord 'Client/Setup/GamingCafeAgentSetup-x64.exe' 'Client setup wizard' 'Installer with the client payload embedded'),
-        (Get-FileRecord 'Client/Setup/GCMS-Client-Setup.exe' 'GCMS-Client-Setup.exe' 'Installer entry point (copy of the setup wizard)')
+        (Get-FileRecord 'Client/GamingCafe.ClientSetup.exe' 'GamingCafe.ClientSetup.exe' 'The single Client installation entry point: setup wizard with the complete client payload embedded')
     )
     $scripts = @()
     $scripts += Get-ScriptRecords 'Client/Scripts' 'Client installation, hardening or recovery script'

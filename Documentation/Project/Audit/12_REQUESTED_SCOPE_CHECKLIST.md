@@ -1,0 +1,496 @@
+# GCMS source audit and development work allocation
+
+Audit date: 14 December 2026. The supplied baseline is inventoried and traced to available source; some detailed behaviors remain unverified. “Needs verification” is not a failure or a claim of completion. Automated and physical acceptance are separate. No application changes were made.
+
+These are explicit requested checks from sections 6–23, not a substitute for the unavailable original 78-section specification. Each item is an acceptance checklist; the baseline matrix and module audit state what evidence was actually obtained. Absence of a pass is not a finding of failure.
+
+## Complete infrastructure audit
+
+- [ ] Repository structure.
+- [ ] Backend architecture.
+- [ ] Frontend architecture.
+- [ ] Client Agent architecture.
+- [ ] WPF architecture.
+- [ ] Service organization.
+- [ ] Controllers.
+- [ ] DTOs.
+- [ ] Database services.
+- [ ] Dependency injection.
+- [ ] PostgreSQL integration.
+- [ ] Entity Framework migrations.
+- [ ] SignalR.
+- [ ] Error handling.
+- [ ] Logging.
+- [ ] Configuration loading.
+- [ ] Configuration precedence.
+- [ ] Local development.
+- [ ] LAN development.
+- [ ] Local production.
+- [ ] Cloud staging.
+- [ ] Cloud production.
+- [ ] Environment variable consumption.
+- [ ] Secret protection.
+- [ ] Automatic IP configuration.
+- [ ] Network adapter selection.
+- [ ] Startup and shutdown scripts.
+- [ ] VS Code launch configurations.
+- [ ] Isolated development Agent.
+## Certificate and TLS audit
+
+- [ ] Certificate Manager.
+- [ ] Certificate generation.
+- [ ] Certificate retrieval.
+- [ ] Verification code generation.
+- [ ] Verification code validation.
+- [ ] Wrong-code rejection.
+- [ ] DNS SAN validation.
+- [ ] IP SAN validation.
+- [ ] Certificate validity.
+- [ ] Server Authentication EKU.
+- [ ] Certificate substitution protection.
+- [ ] Private-key accessibility.
+- [ ] Certificate renewal.
+- [ ] Endpoint migration.
+- [ ] Trust rollback.
+- [ ] Existing device identity preservation.
+- [ ] Frontend development certificate trust.
+- [ ] Firewall requirements.
+- [ ] Physical network adapter detection.
+- [ ] ROOPESH hostname resolving to WSL.
+- [ ] Cloud HTTPS certificate validation.
+## Client Setup and installation audit
+
+- [ ] Single graphical installer.
+- [ ] Fresh installation.
+- [ ] Existing Agent detection.
+- [ ] Automatic upgrade.
+- [ ] Same-version repair.
+- [ ] Missing component repair.
+- [ ] Failed installation rollback.
+- [ ] Interrupted installation recovery.
+- [ ] Authorized uninstall.
+- [ ] Windows version checks.
+- [ ] Windows edition checks.
+- [ ] Administrator checks.
+- [ ] CPU architecture checks.
+- [ ] Disk-space checks.
+- [ ] Pending restart detection.
+- [ ] Runtime prerequisites.
+- [ ] LAN certificate verification.
+- [ ] Device enrollment.
+- [ ] Cloud connection configuration.
+- [ ] Automatic Windows service installation.
+- [ ] Automatic WPF installation.
+- [ ] Maintenance credentials.
+- [ ] Recovery verification.
+- [ ] Kiosk activation.
+- [ ] Final installation health checks.
+## Client Agent and remote command audit
+
+- [ ] Lock.
+- [ ] Unlock.
+- [ ] Restart.
+- [ ] Shutdown.
+- [ ] Sleep.
+- [ ] Hibernate.
+- [ ] Wake-on-LAN.
+- [ ] Get Status.
+- [ ] Player Message.
+- [ ] Start Session.
+- [ ] Extend Session.
+- [ ] End Session.
+- [ ] Enter Maintenance.
+- [ ] Exit Maintenance.
+- [ ] Refresh Configuration.
+- [ ] Launch Game.
+- [ ] Close Approved Application.
+- [ ] Update Client.
+- [ ] Bulk remote commands.
+- [ ] Missing handlers.
+- [ ] Incorrect arguments.
+- [ ] Unsupported commands.
+- [ ] Commands that report false success.
+- [ ] Missing acknowledgements.
+- [ ] Duplicate execution risks.
+- [ ] Authorization defects.
+- [ ] Expiry and retry problems.
+## Customer registration, OTP and CRM audit
+
+- [ ] Self-registration from gaming PC.
+- [ ] Customer name and mobile number.
+- [ ] Username.
+- [ ] Password.
+- [ ] Password confirmation.
+- [ ] Email.
+- [ ] Terms acceptance.
+- [ ] Mobile OTP.
+- [ ] Login.
+- [ ] OTP resend.
+- [ ] Forgot password.
+- [ ] Password reset.
+- [ ] Logout.
+- [ ] Automatic logout at session completion.
+- [ ] Customer appearance in Admin.
+- [ ] Password hashing.
+- [ ] OTP protection.
+- [ ] Rate limiting.
+- [ ] Account lockout.
+- [ ] Account enumeration protection.
+## Gaming pricing, wallet and payment audit
+
+- [ ] Admin-controlled hourly prices.
+- [ ] Gaming package prices.
+- [ ] Custom durations.
+- [ ] VIP pricing.
+- [ ] Zone-specific pricing.
+- [ ] Peak and off-peak rates.
+- [ ] Discounts.
+- [ ] Complimentary minutes.
+- [ ] Historical price snapshots.
+- [ ] Customer wallet balance.
+- [ ] Wallet ledger.
+- [ ] Counter recharge.
+- [ ] Gaming package purchases.
+- [ ] Customer session extension payments.
+- [ ] Refunds.
+- [ ] Wallet adjustments.
+- [ ] Concurrent spending protection.
+- [ ] Duplicate payment prevention.
+- [ ] Cash payments.
+- [ ] UPI.
+- [ ] Card.
+- [ ] Split payments.
+- [ ] Payment gateway.
+- [ ] Online wallet recharge.
+- [ ] Hosted checkout.
+- [ ] Payment webhook verification.
+- [ ] Payment reconciliation.
+## RC7 and RC8 gaming session audit
+
+- [ ] Failed workstation activation recovery.
+- [ ] Automatic wallet compensation.
+- [ ] Duplicate refund prevention.
+- [ ] Payment reservation before unlock.
+- [ ] Delayed acknowledgement handling.
+- [ ] Lost acknowledgement recovery.
+- [ ] Late unlock after cancellation.
+- [ ] Backend restart during activation.
+- [ ] Agent restart during activation.
+- [ ] Customer self-service extensions.
+- [ ] Reservation-aware extension interface.
+- [ ] Extension payment.
+- [ ] Timer synchronization.
+- [ ] Session start.
+- [ ] Pause.
+- [ ] Resume.
+- [ ] Extend.
+- [ ] Transfer.
+- [ ] End.
+- [ ] Automatic expiry.
+- [ ] Admin time adjustments.
+- [ ] Complimentary time.
+- [ ] Re-lock.
+- [ ] Offline session enforcement.
+- [ ] Windows clock-change protection.
+## Reservation and booking audit
+
+- [ ] Reservation creation.
+- [ ] Booking calendar.
+- [ ] Confirmed booking overlap prevention.
+- [ ] PostgreSQL conflict enforcement.
+- [ ] Concurrent booking protection.
+- [ ] Booking versus active session validation.
+- [ ] Reservation-aware session start.
+- [ ] Reservation-aware extension.
+- [ ] Admin extension.
+- [ ] Resume.
+- [ ] Station transfer.
+- [ ] Maintenance scheduling.
+- [ ] Complimentary time.
+- [ ] Booking confirmation.
+- [ ] Expiring pending holds.
+- [ ] Booking cancellation.
+- [ ] Rescheduling.
+- [ ] No-show policy.
+- [ ] Group bookings.
+- [ ] Booking deposits.
+- [ ] Booking reminders.
+- [ ] Check-in.
+## Professional Gamer PC WPF audit
+
+- [ ] Cinematic fullscreen Lock Screen.
+- [ ] Login panel.
+- [ ] Customer registration.
+- [ ] OTP verification.
+- [ ] Password recovery.
+- [ ] Gaming package cards.
+- [ ] Wallet.
+- [ ] Game library.
+- [ ] Player Hub.
+- [ ] Floating timer.
+- [ ] Warning popups.
+- [ ] Reservation conflict popup.
+- [ ] Food ordering.
+- [ ] Shopping cart.
+- [ ] Order tracking.
+- [ ] Current bill.
+- [ ] Invoice history.
+- [ ] Customer profile.
+- [ ] Station transfer.
+- [ ] Assistance request.
+- [ ] Maintenance interface.
+- [ ] WPF ResourceDictionaries.
+- [ ] Reusable controls.
+- [ ] MVVM architecture.
+- [ ] Professional typography.
+- [ ] Licensed artwork.
+- [ ] Responsive desktop layout.
+- [ ] Multiple resolutions.
+- [ ] DPI scaling.
+- [ ] Multi-monitor behavior.
+- [ ] CPU, memory and GPU usage.
+- [ ] Gameplay compatibility.
+## Floating timer and notifications audit
+
+- [ ] Automatic popup after gaming starts.
+- [ ] HH:MM:SS countdown.
+- [ ] Draggable timer.
+- [ ] Minimize.
+- [ ] Restore.
+- [ ] Compact mode.
+- [ ] Expanded Player Hub.
+- [ ] Always-on-top.
+- [ ] Configurable opacity.
+- [ ] Configurable position.
+- [ ] Keyboard shortcut.
+- [ ] Automatic restart recovery.
+- [ ] Session extension synchronization.
+- [ ] Repeated reminders.
+- [ ] Optional sound.
+- [ ] Popup duration.
+- [ ] Warning dismissal.
+- [ ] Duplicate prevention.
+- [ ] Warning rescheduling after extension.
+- [ ] Reservation-aware Extend action.
+- [ ] Admin-controlled notification settings.
+- [ ] Automatic expiry independent of WPF visibility.
+## Food, Kitchen Display and inventory audit
+
+- [ ] Food categories.
+- [ ] Food product creation.
+- [ ] Product descriptions.
+- [ ] Selling prices.
+- [ ] Cost prices.
+- [ ] Stock.
+- [ ] Discounts.
+- [ ] Variants.
+- [ ] Add-ons.
+- [ ] Preparation time.
+- [ ] Availability.
+- [ ] Food photograph upload.
+- [ ] JPEG, PNG and WebP support.
+- [ ] Image preview.
+- [ ] Crop and resize.
+- [ ] Image replacement.
+- [ ] Thumbnails.
+- [ ] Secure upload validation.
+- [ ] Persistent storage.
+- [ ] Visual menu.
+- [ ] Actual food photographs.
+- [ ] Product search.
+- [ ] Category filters.
+- [ ] Quantity selection.
+- [ ] Shopping cart.
+- [ ] Order notes.
+- [ ] Checkout.
+- [ ] Wallet payment.
+- [ ] Session-linked billing.
+- [ ] Live order tracking.
+- [ ] Pending.
+- [ ] Accepted.
+- [ ] Preparing.
+- [ ] Ready.
+- [ ] Served.
+- [ ] Cancelled.
+## Billing and mobile invoice audit
+
+- [ ] Existing invoice APIs.
+- [ ] PDF receipts.
+- [ ] Gaming charges.
+- [ ] Extension charges.
+- [ ] Food charges.
+- [ ] Membership charges.
+- [ ] Discounts.
+- [ ] Applicable taxes.
+- [ ] Combined billing.
+- [ ] Amount already paid.
+- [ ] Outstanding balance.
+- [ ] Wallet reconciliation.
+- [ ] Refunds.
+- [ ] Credit notes.
+- [ ] Receipt printing.
+- [ ] Invoice history.
+- [ ] Current bill on Gamer PC.
+- [ ] Automatic invoice finalization.
+- [ ] SMS invoice notification.
+- [ ] WhatsApp invoice notification.
+- [ ] Secure invoice links.
+- [ ] Delivery status.
+- [ ] Retry.
+- [ ] Authorized resend.
+## Memberships and business operations audit
+
+- [ ] Regular memberships.
+- [ ] VIP memberships.
+- [ ] Monthly gaming packages.
+- [ ] Prepaid gaming hours.
+- [ ] Loyalty benefits.
+- [ ] Promotional credits.
+- [ ] Membership expiry.
+- [ ] Duplicate entitlement redemption.
+- [ ] Membership pricing.
+- [ ] Food discounts.
+- [ ] Staff roles.
+- [ ] Employee management.
+- [ ] Cash drawer.
+- [ ] Cash shifts.
+- [ ] Expenses.
+- [ ] Offers.
+- [ ] Reports.
+- [ ] Revenue.
+- [ ] Station utilization.
+- [ ] Customer visits.
+- [ ] Reservation reports.
+- [ ] Inventory reports.
+- [ ] Payment breakdown.
+- [ ] CSV and PDF exports.
+- [ ] Cash reconciliation.
+## Complete Admin button and page audit
+
+- [ ] Page name.
+- [ ] Route.
+- [ ] Button or action.
+- [ ] Expected functionality.
+- [ ] Actual implementation.
+- [ ] API endpoint.
+- [ ] Authorization.
+- [ ] Database operation.
+- [ ] Test evidence.
+- [ ] Functional status.
+- [ ] Confirmed defect.
+- [ ] Remaining work.
+- [ ] Dead buttons.
+- [ ] Placeholder pages.
+- [ ] Mock data.
+- [ ] Hard-coded statistics.
+- [ ] Missing APIs.
+- [ ] Incorrect navigation.
+- [ ] Broken forms.
+- [ ] Missing validation.
+- [ ] Unhandled API errors.
+- [ ] Permission bypasses.
+- [ ] Disabled but implemented features.
+## Windows kiosk and recovery audit
+
+- [ ] Standard-user gaming account.
+- [ ] Lock Screen enforcement.
+- [ ] CMD restrictions.
+- [ ] PowerShell restrictions.
+- [ ] Windows Terminal restrictions.
+- [ ] Task Manager restrictions.
+- [ ] Registry Editor restrictions.
+- [ ] Run dialog restrictions.
+- [ ] Unauthorized application restrictions.
+- [ ] Approved game launching.
+- [ ] Windows edition compatibility.
+- [ ] Supported kiosk mechanisms.
+- [ ] Independent administrator recovery.
+- [ ] Maintenance credentials.
+- [ ] Maintenance entry and exit.
+- [ ] Recovery after reboot.
+- [ ] Policy backup.
+- [ ] Safe rollback.
+- [ ] Automatic re-lock.
+- [ ] Multi-monitor protection.
+- [ ] Customer privacy.
+## Cloud deployment audit
+
+- [ ] Cloud-ready Backend.
+- [ ] Dockerfile or deployment package.
+- [ ] Frontend production build.
+- [ ] Reverse proxy.
+- [ ] Public HTTPS.
+- [ ] SignalR WebSocket forwarding.
+- [ ] Trusted proxy configuration.
+- [ ] PostgreSQL hosting.
+- [ ] Persistent food image storage.
+- [ ] Secure invoice storage.
+- [ ] Environment configuration.
+- [ ] Secret management.
+- [ ] Health checks.
+- [ ] Monitoring.
+- [ ] CI/CD.
+- [ ] Backup automation.
+- [ ] Backup restoration.
+- [ ] Deployment rollback.
+- [ ] Cloud Agent enrollment.
+- [ ] Outbound connection on port 443.
+- [ ] Internet reconnect.
+- [ ] Offline session expiry.
+## Production security audit
+
+- [ ] Authentication.
+- [ ] Admin MFA.
+- [ ] Role-based authorization.
+- [ ] Customer authorization.
+- [ ] Device authorization.
+- [ ] Password storage.
+- [ ] OTP security.
+- [ ] Rate limiting.
+- [ ] Session expiration.
+- [ ] Token revocation.
+- [ ] Secure IPC.
+- [ ] Certificate validation.
+- [ ] TLS bypasses.
+- [ ] CORS.
+- [ ] CSRF where applicable.
+- [ ] Input validation.
+- [ ] SQL injection protection.
+- [ ] Secure file uploads.
+- [ ] Payment webhook verification.
+- [ ] Command replay prevention.
+- [ ] Financial concurrency.
+- [ ] Reservation concurrency.
+- [ ] Stock concurrency.
+- [ ] Customer privacy.
+- [ ] Secret leakage.
+- [ ] Database backups.
+- [ ] Software signing.
+- [ ] Secure Agent updates.
+- [ ] Dependency vulnerabilities.
+## Automated testing and release verification
+
+- [ ] Backend.
+- [ ] Security.
+- [ ] Client Agent.
+- [ ] PostgreSQL integration.
+- [ ] WPF tests.
+- [ ] Frontend.
+- [ ] PowerShell.
+- [ ] Configuration.
+- [ ] Installer tests.
+- [ ] Certificate tests.
+- [ ] TLS tests.
+- [ ] ESLint.
+- [ ] TypeScript.
+- [ ] Dependency audits.
+- [ ] Application builds.
+- [ ] Component versions.
+- [ ] Installer version.
+- [ ] SHA-256 checksums.
+- [ ] Source fingerprint.
+- [ ] Package contents.
+- [ ] Secret exclusions.
+- [ ] Required migrations.
+- [ ] Signing status.
+- [ ] Backup and upgrade instructions.

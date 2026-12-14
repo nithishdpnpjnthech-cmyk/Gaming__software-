@@ -23,6 +23,25 @@ public class DeviceConnectionTrackerTests
     }
 
     [Fact]
+    public void AbortOthers_ClosesOnlyTheOlderConnectionsOfTheSameDevice()
+    {
+        // A second Agent (or a stale half-open connection) for the same device must be closed when a new connection
+        // takes over; connections of other devices and the new connection itself are untouched.
+        var tracker = new DeviceConnectionTracker();
+        var device = Guid.NewGuid(); var other = Guid.NewGuid();
+        var aborted = new List<string>();
+        Assert.True(tracker.Add("old-1", device, () => aborted.Add("old-1")));
+        Assert.True(tracker.Add("old-2", device, () => aborted.Add("old-2")));
+        Assert.True(tracker.Add("other", other, () => aborted.Add("other")));
+        Assert.True(tracker.Add("new", device, () => aborted.Add("new")));
+
+        Assert.Equal(2, tracker.AbortOthers(device, "new"));
+        Assert.Equal(new[] { "old-1", "old-2" }, aborted.OrderBy(x => x).ToArray());
+        Assert.Equal(0, tracker.AbortOthers(Guid.NewGuid(), "new"));
+        Assert.Equal(0, tracker.AbortOthers(other, "other"));
+    }
+
+    [Fact]
     public void ConcurrentConnectionsAreCleanedUp()
     {
         var tracker = new DeviceConnectionTracker(); var device = Guid.NewGuid();

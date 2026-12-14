@@ -54,6 +54,15 @@ public sealed class ArenaActionsService(
                 ? Math.Max(0, (int)(session.EndTimeUtc.Value - now).TotalSeconds)
                 : Math.Max(0, session.AllocatedDurationMinutes * 60 - session.ElapsedSeconds));
 
+        // The remaining paid time must fit on the destination before another customer's reservation there (plus the
+        // preparation buffer). Serialized with bookings of the destination station; paid time is never discarded silently.
+        await StationOccupancyGuard.LockAsync(db, targetDeviceId, ct);
+        try { await StationOccupancyGuard.EnsureSessionFitsAsync(db, targetDeviceId, session.CustomerId, now, now.AddSeconds(remainingSeconds), ct); }
+        catch (SessionConflictException ex)
+        {
+            throw new SessionConflictException("The remaining session time does not fit on the destination PC: " + ex.Message, ex);
+        }
+
         var destinationStationId = await db.Stations.AsNoTracking()
             .Where(s => s.DeviceId == targetDeviceId && s.BranchId == session.BranchId && s.IsActive)
             .Select(s => (Guid?)s.Id)

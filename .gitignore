@@ -50,6 +50,8 @@ pnpm-debug.log*
 !.env.template
 appsettings.Local.json
 appsettings.*.local.json
+# One PC's LAN certificate approval (host, address, thumbprint); each server writes its own.
+appsettings.LanTls.json
 agent_config.json
 identity.bin
 *.pem

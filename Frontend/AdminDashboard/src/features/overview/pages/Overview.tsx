@@ -335,7 +335,7 @@ export function Overview({ data }: { data: Cafe }) {
           </div>
         </ChartCard>
         <ChartCard title="Top games">
-          <ol className="activity">
+          {data.games.length ? <ol className="activity">
             {data.games.slice(0, 5).map((game) => (
               <li key={game.id}>
                 <span>
@@ -345,16 +345,14 @@ export function Overview({ data }: { data: Cafe }) {
                 </span>
               </li>
             ))}
-          </ol>
-          {!data.games.length && <EmptyState title={data.liveSummary ? "Games library unavailable" : "No games in the library"} detail={data.liveSummary ? "The server does not provide game library data." : undefined} />}
+          </ol> : <EmptyState
+            title={data.gamesUnavailable ? "Games library unavailable" : "No games in the library"}
+            detail={data.gamesUnavailable ? "The games library could not be loaded from the server." : "Approved games appear here."}
+          />}
         </ChartCard>
       </div>
       <div className="dashboard-grid">
-        {data.liveSummary ? (
-          <ChartCard title="Bookings">
-            <EmptyState title="Live booking data unavailable" />
-          </ChartCard>
-        ) : <BookingsToday data={data} now={now} />}
+        <BookingsToday data={data} now={now} />
         <ChartCard title="Recent activity">
           <ul className="activity">
             {(data.liveSummary ? [] : data.activity).slice(0, 6).map((message, index) => (

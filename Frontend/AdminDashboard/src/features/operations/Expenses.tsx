@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { DataTable, PageHeading, StatCard, money } from "../../../../shared-ui/src/ui";
 import { expensesApi } from "../../services/modulesApi";
 import { readApiError } from "../../../../src/services/api-error";
+import { endOfDayUtc } from "../../../../src/services/date-range";
 
 export function Expenses() {
   const cache = useQueryClient();
@@ -11,7 +12,7 @@ export function Expenses() {
   const categories = useQuery({ queryKey: ["expense-categories"], queryFn: expensesApi.categories });
   const expenses = useQuery({
     queryKey: ["expenses", fromDate, toDate],
-    queryFn: () => expensesApi.list(fromDate ? new Date(fromDate).toISOString() : undefined, toDate ? new Date(toDate + "T23:59:59Z").toISOString() : undefined),
+    queryFn: () => expensesApi.list(fromDate ? new Date(fromDate).toISOString() : undefined, toDate ? new Date(endOfDayUtc(toDate)).toISOString() : undefined),
   });
 
   const [catName, setCatName] = useState("");

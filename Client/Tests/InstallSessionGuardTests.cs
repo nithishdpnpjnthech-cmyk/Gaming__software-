@@ -34,16 +34,26 @@ public class InstallSessionGuardTests : IDisposable
     }
 
     [Fact]
-    public void NoRecord_IsUnknown()
+    public void NoRecord_IsClear_BecauseNoSessionWasEverUnlockedOnThisPc()
     {
-        Run().Should().Be((InstallSessionGuard.Unknown, "UNKNOWN"));
+        // Regression: the setup wizard creates identity.bin before the service has ever run, so the installer treated a
+        // clean PC as an existing installation and this guard refused it ("a paid session cannot be ruled out").
+        Run().Should().Be((InstallSessionGuard.Clear, "CLEAR NO_SESSION_RECORD"));
     }
 
     [Fact]
-    public void MissingDirectory_IsUnknown()
+    public void MissingDirectory_IsClear()
     {
         using var writer = new StringWriter();
-        InstallSessionGuard.Check(Path.Combine(_directory, "does-not-exist"), writer).Should().Be(InstallSessionGuard.Unknown);
+        InstallSessionGuard.Check(Path.Combine(_directory, "does-not-exist"), writer).Should().Be(InstallSessionGuard.Clear);
+    }
+
+    [Fact]
+    public void RecoverySnapshotWithoutOrderingRecord_IsStillUnknown()
+    {
+        // An older Agent may have kept only the session recovery snapshot: stay conservative.
+        File.WriteAllBytes(Path.Combine(_directory, "session-recovery.bin"), [1, 2, 3]);
+        Run().Should().Be((InstallSessionGuard.Unknown, "UNKNOWN"));
     }
 
     [Fact]

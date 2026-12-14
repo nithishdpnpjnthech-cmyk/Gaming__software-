@@ -6,6 +6,7 @@ import { isAxiosError } from "axios";
 import { DataTable, Drawer, EmptyState, FormField, Modal, PageHeading, QueryState, StatusBadge } from "../../../shared-ui/src/ui";
 import { useAuth, useToasts } from "../../../shared-ui/src/store";
 import { apiClient } from "../../../src/services/api";
+import { EnrollmentCodes } from "./EnrollmentCodes";
 import { devices, type PendingDevice } from "../../../src/services/devices";
 import { commandDispatchNotice, deviceOperations, deviceOperationsKeys as keys, devicePresenceNotice, deviceReviewError, formatCompletionCommandProgress, formatDeviceLockState, refreshDeviceReview } from "../services/device-operations";
 import { useAuth as useBackendAuth } from "../../../src/contexts/AuthContext";
@@ -497,6 +498,7 @@ export function DeviceApproval() {
   const tabs = ["Pending", "Approved", "Rejected and Revoked", "All"];
   return <section className="stack device-operations">
     <PageHeading title="Device approval" />
+    {canManage && <EnrollmentCodes />}
     <div className="row device-filters" aria-label="Device views">{tabs.map((item, index) =>
       <button className={tab === item ? "primary" : "secondary"} key={item} aria-pressed={tab === item} onClick={() => setTab(item)}>
         {item} <span>{counts[index]}</span>

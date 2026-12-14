@@ -176,12 +176,11 @@ public class MaintenanceAccessTests
         acl.SetAccessRuleProtection(true, false);
         foreach (var sid in new[] { system, admins })
             acl.AddAccessRule(new FileSystemAccessRule(sid, FileSystemRights.FullControl, AccessControlType.Allow));
-        var validate = typeof(MaintenanceAccess).GetMethod("ValidateDirectorySecurity", BindingFlags.Static | BindingFlags.NonPublic)!;
-        Action check = () => validate.Invoke(null, [acl]);
+        Action check = () => MaintenanceAccess.ValidateDirectorySecurity(@"C:\ProgramData\GamingCafe", acl);
         check.Should().NotThrow();
         acl.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.WorldSid, null),
             FileSystemRights.Read, AccessControlType.Allow));
-        check.Should().Throw<TargetInvocationException>().WithInnerException<IOException>();
+        check.Should().Throw<IOException>();
     }
 
     [Fact]
@@ -276,9 +275,8 @@ public class MaintenanceAccessTests
             badAcl.SetAccessRuleProtection(true, false);
             badAcl.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null),
                 FileSystemRights.Read, AccessControlType.Allow));
-            var validate = typeof(MaintenanceAccess).GetMethod("ValidateDirectorySecurity", BindingFlags.Static | BindingFlags.NonPublic)!;
-            Action check = () => validate.Invoke(null, [badAcl]);
-            check.Should().Throw<TargetInvocationException>().WithInnerException<IOException>();
+            Action check = () => MaintenanceAccess.ValidateDirectorySecurity(directory.FullName, badAcl);
+            check.Should().Throw<IOException>().Which.Message.Should().Contain("trusted owner").And.Contain(directory.FullName);
         }
         finally { directory.Delete(true); }
     }

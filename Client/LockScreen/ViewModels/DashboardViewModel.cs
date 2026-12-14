@@ -33,7 +33,9 @@ public enum DashboardTab
     Session,
     Notifications,
     Support,
-    Account
+    Account,
+    Wallet,
+    Food
 }
 
 public sealed record ScreenPresentation(

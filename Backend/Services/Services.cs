@@ -1289,6 +1289,9 @@ public class DeviceCommandService : IDeviceCommandService
         if (expirySeconds is < 1 or > 3600)
             throw new ArgumentException("Command expiry must be between 1 and 3600 seconds.");
         var normalizedCommand = CommandTypes.Normalize(commandType);
+        if (CommandTypes.SessionLifecycleNames.Contains(normalizedCommand))
+            throw new ArgumentException($"'{normalizedCommand}' is not a device command. Start, pause, resume, extend and end sessions " +
+                "with the Sessions API, which authorizes and bills the session and synchronizes the PC.");
         if (string.IsNullOrWhiteSpace(normalizedCommand) || !CommandTypes.AllowedCommands.Contains(normalizedCommand))
             throw new ArgumentException($"Command '{commandType}' is not in the allowed command allowlist.");
         if (payloadJson is { Length: > 4_000 }) throw new ArgumentException("Command payload is too large.");
@@ -2372,7 +2375,10 @@ public class GamingSessionService : IGamingSessionService
             throw new InvalidOperationException("Customer and gaming station must belong to the same branch.");
 
         var paymentMethod = request.PaymentMethod.ToUpperInvariant();
-        if (paymentMethod is not ("CASH" or "UPI" or "CARD" or "SPLIT"))
+        // WALLET only for the customer self-service path, which settles the invoice from the wallet ledger at once or cancels
+        // the session (CustomerSessionService). A staff start cannot be labelled WALLET without a real ledger debit.
+        var walletSelfService = paymentMethod == "WALLET" && adminUserId == CustomerSessionService.SelfServiceActorId;
+        if (paymentMethod is not ("CASH" or "UPI" or "CARD" or "SPLIT") && !walletSelfService)
             throw new ArgumentException("Select a supported payment method.");
 
         var nowUtc = DateTime.UtcNow;

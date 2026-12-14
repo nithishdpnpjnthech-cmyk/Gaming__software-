@@ -33,14 +33,19 @@ function Remove-GcmsOwnedFileIfUnchanged {
 
 function Get-GcmsBindingProblems {
     <# Pure comparison of the approved binding with this machine; returns a list of plain-language problems. #>
-    param($Binding, [string]$CurrentHostname, [string[]]$LocalIpAddresses)
+    param($Binding, [string]$CurrentHostname, [string[]]$LocalIpAddresses, [string[]]$ResolvedHostAddresses = @())
     $problems = New-Object System.Collections.Generic.List[string]
     $approvedLabel = ([string]$Binding.Host).Split('.')[0]
     $currentLabel = ([string]$CurrentHostname).Split('.')[0]
-    if ($approvedLabel -ine $currentLabel) {
+    $resolvesLocally = @($ResolvedHostAddresses | Where-Object {
+        $candidate = $null
+        [Net.IPAddress]::TryParse($_, [ref]$candidate) -and $candidate.AddressFamily -eq [Net.Sockets.AddressFamily]::InterNetwork -and
+            -not [Net.IPAddress]::IsLoopback($candidate) -and $LocalIpAddresses -contains $candidate.ToString()
+    }).Count -gt 0
+    if ($approvedLabel -ine $currentLabel -and -not $resolvesLocally) {
         $problems.Add("The Windows hostname is now '$CurrentHostname' but the approved certificate was issued for '$($Binding.Host)'. Rotate the certificate in the GCMS Server Certificate Manager.")
     }
-    if ($LocalIpAddresses -notcontains [string]$Binding.IpAddress) {
+    if ($LocalIpAddresses -notcontains [string]$Binding.IpAddress -and -not $resolvesLocally) {
         $problems.Add("The approved LAN address $($Binding.IpAddress) is not on any active network adapter. Reconnect the adapter or rotate the certificate for the new address in the GCMS Server Certificate Manager.")
     }
     return ,$problems.ToArray()
@@ -111,6 +116,7 @@ function Test-GcmsServerStartupReadiness {
         [Parameter(Mandatory=$true)]$Binding,
         [string]$CurrentHostname = $env:COMPUTERNAME,
         [string[]]$LocalIpAddresses,
+        [string[]]$ResolvedHostAddresses,
         $Certificate
     )
     if (-not $LocalIpAddresses) {
@@ -120,7 +126,16 @@ function Test-GcmsServerStartupReadiness {
     }
     $problems = New-Object System.Collections.Generic.List[string]
     $warnings = New-Object System.Collections.Generic.List[string]
-    foreach ($p in (Get-GcmsBindingProblems -Binding $Binding -CurrentHostname $CurrentHostname -LocalIpAddresses $LocalIpAddresses)) { $problems.Add($p) }
+    if (-not $PSBoundParameters.ContainsKey('ResolvedHostAddresses')) {
+        $ResolvedHostAddresses = @()
+        if ($LocalIpAddresses -notcontains [string]$Binding.IpAddress -or ([string]$Binding.Host).Split('.')[0] -ine ([string]$CurrentHostname).Split('.')[0]) {
+            try { $ResolvedHostAddresses = @([Net.Dns]::GetHostAddresses([string]$Binding.Host) | ForEach-Object { $_.ToString() }) } catch { }
+        }
+    }
+    foreach ($p in (Get-GcmsBindingProblems -Binding $Binding -CurrentHostname $CurrentHostname -LocalIpAddresses $LocalIpAddresses -ResolvedHostAddresses $ResolvedHostAddresses)) { $problems.Add($p) }
+    if ($LocalIpAddresses -notcontains [string]$Binding.IpAddress -and $problems.Count -eq 0) {
+        $warnings.Add('The approved hostname resolves to this server at a different IP. Clients using the previous IP require authorized endpoint migration.')
+    }
     if (-not $Certificate) {
         $path = 'Cert:\LocalMachine\My\' + ([string]$Binding.Thumbprint).ToUpperInvariant()
         if (Test-Path -LiteralPath $path) { $Certificate = Get-Item -LiteralPath $path }

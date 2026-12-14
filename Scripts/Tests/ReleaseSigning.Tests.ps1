@@ -44,7 +44,7 @@ try {
     $text = [IO.File]::ReadAllText($builderPath)
     $signClient = $text.IndexOf('Sign-GcmsPhase -Paths $clientSigningTargets')
     $zip = $text.IndexOf('CreateFromDirectory($payloadStaging')
-    $signSetup = $text.IndexOf("Sign-GcmsPhase -Paths @((Join-Path `$clientOut 'Setup")
+    $signSetup = $text.IndexOf("Sign-GcmsPhase -Paths @((Join-Path `$clientOut 'GamingCafe.ClientSetup.exe'")
     $checksums = $text.IndexOf('Get-ReleaseChecksums -Root $releaseRoot')
     Assert-True ($signClient -ge 0 -and $signClient -lt $zip -and $zip -lt $signSetup -and $signSetup -lt $checksums) 'signing happens before payload and final checksums'
     Write-Host 'PASS: release signing policy and phase ordering (mocked signatures; no certificate-store changes).'

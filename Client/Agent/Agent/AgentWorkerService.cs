@@ -42,6 +42,8 @@ public class AgentWorkerService : BackgroundService
     private Func<HubConnection>? _connectionFactory = null;
     private Func<OrderedSessionSnapshotDto, CancellationToken, Task>? _snapshotReceived = null;
     private string? _currentJwtToken;
+    private readonly GamingCafe.ClientAgent.Communication.CustomerPortalRelay _customerRelay;
+    private readonly TimerSettingsSync _timerSettings;
     private DateTime _nextGameCatalogRefreshUtc = DateTime.MinValue;
     private DateTimeOffset? _lastMaintenanceNotificationAt;
     private DateTime _tokenExpiresAtUtc = DateTime.MinValue;
@@ -69,7 +71,12 @@ public class AgentWorkerService : BackgroundService
             CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
     }
 
-    public const string AgentVersion = "1.0.1";
+    /// <summary>The Client release version (Client\Directory.Build.props), reported in heartbeats and registration.</summary>
+    public static readonly string AgentVersion =
+        (typeof(AgentWorkerService).Assembly
+            .GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
+            .OfType<System.Reflection.AssemblyInformationalVersionAttribute>().FirstOrDefault()?.InformationalVersion ?? "0.0.0")
+        .Split('+')[0];
 
     public AgentWorkerService(
         IAgentConfigurationStore configStore,
@@ -111,10 +118,14 @@ public class AgentWorkerService : BackgroundService
         _gameCatalogStore = gameCatalogStore;
         _commandRouterService = commandRouterService;
         if (sessionSyncService != null) _sessionSyncService = sessionSyncService;
-        _orderingStore = new LockScreen.SessionOrderingStore(orderingStoreDirectory ?? Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "GamingCafe"));
+        var stateDirectory = orderingStoreDirectory ?? Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "GamingCafe");
+        _orderingStore = new LockScreen.SessionOrderingStore(stateDirectory);
+        _timerSettings = new TimerSettingsSync(apiClient, (type, payload) => _ipcServer.BroadcastMessageAsync(type, payload), stateDirectory, logger);
 
         _ipcServer.OnExtensionRequested += HandleExtensionRequestAsync;
+        _customerRelay = new GamingCafe.ClientAgent.Communication.CustomerPortalRelay(_apiClient, () => _currentJwtToken);
+        _ipcServer.OnCustomerRequest += HandleCustomerRequestAsync;
         _ipcServer.OnReconnectRequested += HandleRecoveryReconnectAsync;
     }
 
@@ -133,31 +144,67 @@ public class AgentWorkerService : BackgroundService
         }
     }
 
+    /// <summary>Customer sign-in from the Lock Screen, relayed with this station's device token (allowlisted operations only).</summary>
+    private async Task HandleCustomerRequestAsync(Guid requestId, string? operation, string? body)
+    {
+        var result = await _customerRelay.HandleAsync(operation, body);
+        await _ipcServer.BroadcastMessageAsync("CUSTOMER_RESULT", new { requestId, status = result.Status, body = result.BodyJson });
+    }
+
     private async Task HandleExtensionRequestAsync(int additionalMinutes)
     {
+        // The customer always gets an answer. Previously a request without an active session or server connection was
+        // dropped silently while the Lock Screen said it had been sent to the counter.
+        var sessionId = _activeSessionId;
+        string status = ExtensionNotSent;
+        string reason;
         try
         {
             var connection = _hubConnection;
-            if (connection?.State == HubConnectionState.Connected && _activeSessionId != Guid.Empty)
+            if (sessionId == Guid.Empty)
+                reason = "there is no active session to extend (an expired session must be renewed at the counter)";
+            else if (connection?.State != HubConnectionState.Connected)
+                reason = "the station is not connected to the server";
+            else
             {
-                _logger.LogInformation("Forwarding customer extension request (+{Mins}m) to backend...", additionalMinutes);
+                _logger.LogInformation("Forwarding customer extension request (+{Mins}m) for session {SessionId} to the server.", additionalMinutes, sessionId);
                 await connection.InvokeAsync("RequestSessionExtension", new ClientExtensionRequestDto
                 {
-                    SessionId = _activeSessionId,
+                    SessionId = sessionId,
                     AdditionalMinutes = additionalMinutes
                 });
+                status = ExtensionRequested;
+                reason = "sent";
             }
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Error forwarding extension request (+{Mins}m) to backend.", additionalMinutes);
+            reason = "the server did not accept the request";
         }
+        if (status != ExtensionRequested)
+            _logger.LogWarning("Customer extension request (+{Mins}m) was not sent: {Reason}.", additionalMinutes, reason);
+        try
+        {
+            await _ipcServer.BroadcastMessageAsync("EXTENSION_RESULT", new ExtensionReviewNotificationDto
+            {
+                SessionId = sessionId,
+                DeviceId = _configStore.Config.BackendDeviceId ?? Guid.Empty,
+                Status = status,
+                AdditionalMinutes = additionalMinutes
+            });
+        }
+        catch (Exception ex) { _logger.LogDebug(ex, "Could not report the extension request outcome to the Lock Screen."); }
     }
+
+    internal const string ExtensionRequested = "REQUESTED";
+    internal const string ExtensionNotSent = "NOT_SENT";
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         try
         {
+            await _timerSettings.PublishCachedAsync();
             await RunAgentAsync(stoppingToken);
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
@@ -425,6 +472,8 @@ public class AgentWorkerService : BackgroundService
             .WithUrl(_configStore.Config.HubUrl, options =>
             {
                 options.AccessTokenProvider = () => Task.FromResult(_currentJwtToken);
+                // IPv4-first connection (see LanConnector); certificate validation is unchanged.
+                options.HttpMessageHandlerFactory = _ => LanConnector.CreateHandler();
             })
             .Build();
 
@@ -588,6 +637,8 @@ public class AgentWorkerService : BackgroundService
 
         connection.On<ClientSessionEndedNotificationDto>("SessionExpired", session => ReconcileEndedNotificationAsync(connection, session, ct));
         connection.On<ClientSessionEndedNotificationDto>("SessionEnded", session => ReconcileEndedNotificationAsync(connection, session, ct));
+
+        _hubConnection.On<TimerSettingsDto>("TimerSettingsChanged", settings => HandleSessionEventAsync(() => _timerSettings.ApplyAsync(settings)));
 
         _hubConnection.On<ExtensionReviewNotificationDto>("ExtensionReviewed", async result =>
         {
@@ -1071,6 +1122,12 @@ public class AgentWorkerService : BackgroundService
             var action = GetRecoveryAction(session);
             if (action == "LOCK")
             {
+                if (_activeSessionId != Guid.Empty || _activeSessionStatus is not ("NONE" or "IDLE"))
+                {
+                    _logger.LogInformation("No active session (device revision {Revision}); the station is locked.", snapshot.DeviceRevision);
+                    // The gaming session ended: sign the customer out so the next customer starts clean.
+                    if (_customerRelay.SignedIn && _activeSessionStatus is "ACTIVE" or "PAUSED") await _customerRelay.SignOutAsync(ct);
+                }
                 _activeSessionId = session?.SessionStatus == SessionStatuses.Created ? session.SessionId : Guid.Empty;
                 _activeSessionStatus = session?.SessionStatus ?? "NONE";
                 _activeSessionEndUtc = null;
@@ -1084,6 +1141,9 @@ public class AgentWorkerService : BackgroundService
                 _activeSessionStatus == SessionStatuses.Active && action == "UNLOCK" &&
                 await _ipcServer.HasTrustedSessionAsync(session.SessionId, ct);
             if (repeatedActive) action = "TIMESYNC";
+            if (!repeatedActive || session.EndTimeUtc != _activeSessionEndUtc)
+                _logger.LogInformation("Session {SessionId}: {Action} ({Status}, {Remaining}s remaining, ends {EndUtc:o}, device revision {Revision}).",
+                    session.SessionId, action, session.SessionStatus, session.RemainingSeconds, session.EndTimeUtc, snapshot.DeviceRevision);
             _activeSessionId = session.SessionId;
             UpdateSessionObservation(session);
             await _ipcServer.BroadcastMessageAsync(action, new LockScreenTimeSyncPayload
@@ -1246,7 +1306,9 @@ public class AgentWorkerService : BackgroundService
             {
                 if (!await SendHeartbeatAsync(_hubConnection, backendDeviceId, ct))
                 {
-                    _logger.LogWarning("Server rejected heartbeat; reconnecting.");
+                    var status = _heartbeatService.LastRejectionStatus;
+                    _logger.LogWarning("Server rejected heartbeat for device {DeviceId} (status {Status}: {Reason}); reconnecting.",
+                        backendDeviceId, status ?? "UNKNOWN", HeartbeatService.DescribeRejection(status));
                     break;
                 }
                 // Notifications are hints and may be lost. Poll the current
@@ -1284,6 +1346,7 @@ public class AgentWorkerService : BackgroundService
             // Catalog data is authenticated device-to-server data. The
             // interactive client independently validates every path and ID
             // before showing or launching anything.
+            await _timerSettings.RefreshAsync(_currentJwtToken, ct);
             var games = await _apiClient.GetApprovedGamesAsync(_currentJwtToken, ct);
             if (games is not null)
             {

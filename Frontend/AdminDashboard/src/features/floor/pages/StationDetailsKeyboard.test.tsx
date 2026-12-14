@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useAuth, useToasts } from "../../../../../shared-ui/src/store";
 import { seed } from "../../../test-fixtures/cafe";
 import type { Cafe } from "../../../types";
+import { devices } from "../../../../../src/services/devices";
 import { Floor } from "./Floor";
 
 vi.mock("../../../../../src/contexts/AuthContext", () => ({ useAuth: () => ({ user: { roles: ["ADMIN"] } }) }));
@@ -37,6 +38,10 @@ const panel = () => within(screen.getByRole("complementary", { name: "Station de
 describe("Station details: keyboard and labels", () => {
   beforeEach(() => {
     vi.stubGlobal("matchMedia", () => ({ matches: true, addListener: vi.fn(), removeListener: vi.fn(), addEventListener: vi.fn(), removeEventListener: vi.fn() }));
+    // The Floor includes the pending-device panel. Return its real empty-state
+    // contract so React Query never receives an invalid undefined test value.
+    vi.mocked(devices.pending).mockResolvedValue([]);
+    vi.mocked(devices.list).mockResolvedValue([]);
     useAuth.getState().signIn("operator", "Manager");
     useToasts.setState({ messages: [] });
   });

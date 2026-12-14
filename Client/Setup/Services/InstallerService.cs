@@ -10,6 +10,7 @@ using System.Security.Cryptography.X509Certificates;
 using System.Security.Principal;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace GamingCafe.AgentSetup.Services;
@@ -135,6 +136,65 @@ public class InstallerService
         return (true, result.Succeeded, result.Message);
     }
 
+    /// <summary>
+    /// Reads the certificate the server presents, WITHOUT trusting it: the validation callback records the certificate and
+    /// rejects the connection, so no request is sent and nothing is trusted. The operator then confirms it with the pairing
+    /// code shown on the Admin PC (InstallFetchedServerCertificate). This replaces copying a .cer file to each gaming PC.
+    /// </summary>
+    public static async Task<(X509Certificate2? Certificate, string Message)> FetchServerCertificateAsync(string host, int port, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(host) || Uri.CheckHostName(host.Trim()) == UriHostNameType.Unknown || port is < 1 or > 65535)
+            return (null, "Enter a valid server hostname or IP address and port first.");
+        host = host.Trim();
+        System.Net.IPAddress[] addresses;
+        try
+        {
+            using var dnsTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            dnsTimeout.CancelAfter(TimeSpan.FromSeconds(5));
+            addresses = await System.Net.Dns.GetHostAddressesAsync(host, dnsTimeout.Token);
+        }
+        catch (Exception ex) when (ex is System.Net.Sockets.SocketException or OperationCanceledException)
+        {
+            return (null, $"'{host}' could not be resolved. Check the name, or use the server's LAN IP address.");
+        }
+        // IPv4 first: a name that also resolves to an unreachable IPv6 or virtual address must not stall the check.
+        foreach (var address in addresses.OrderBy(a => a.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork ? 0 : 1))
+        {
+            X509Certificate2? presented = null;
+            try
+            {
+                using var tcp = new System.Net.Sockets.TcpClient(address.AddressFamily);
+                using var connectTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                connectTimeout.CancelAfter(TimeSpan.FromSeconds(4));
+                await tcp.ConnectAsync(address, port, connectTimeout.Token);
+                using var ssl = new System.Net.Security.SslStream(tcp.GetStream(), false, (_, certificate, _, _) =>
+                {
+                    if (certificate is not null) presented = new X509Certificate2(certificate);
+                    return false; // capture only: this connection is never trusted or used
+                });
+                using var handshakeTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                handshakeTimeout.CancelAfter(TimeSpan.FromSeconds(6));
+                try
+                {
+                    await ssl.AuthenticateAsClientAsync(new System.Net.Security.SslClientAuthenticationOptions { TargetHost = host }, handshakeTimeout.Token);
+                }
+                catch (System.Security.Authentication.AuthenticationException) { /* expected: the callback rejects every certificate */ }
+            }
+            catch (Exception ex) when (ex is System.Net.Sockets.SocketException or OperationCanceledException or IOException) { }
+            if (presented is not null) return (presented, $"Certificate received from {host} ({address}).");
+        }
+        return (null, $"No HTTPS certificate could be read from {host}:{port}. Check that the server is running and the firewall allows the port.");
+    }
+
+    /// <summary>Installs a certificate read by FetchServerCertificateAsync once the operator entered the matching pairing code.</summary>
+    public static (bool Succeeded, string Message, string? Thumbprint) InstallFetchedServerCertificate(X509Certificate2 cert, string? pairingCodeOrSha256, string? serverHost)
+    {
+        if (string.IsNullOrWhiteSpace(pairingCodeOrSha256))
+            return (false, "Enter the pairing code shown on the Admin PC (Start-LanGCMS, Certificate Manager or Test-GCMSConfiguration).", null);
+        // Entering the code from the Admin PC and choosing Trust is the administrator's authorization.
+        return InstallPublicTrustCertificate(cert, pairingCodeOrSha256, administratorAuthorized: true, serverHost);
+    }
+
     public static (bool Succeeded, string Message, string? Thumbprint) InstallEmbeddedPublicTrustCertificate(string? expectedSha256, bool administratorAuthorized, string? serverHost = null)
     {
         using var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream(EmbeddedServerTrustResourceName);
@@ -255,12 +315,16 @@ public class InstallerService
         try
         {
             onProgress?.Invoke("Preparing GamingCafe Client Suite installer payload...");
+            if (!IsElevatedAdministrator())
+                return new InstallExecutionResult(false, "Run GamingCafe.ClientSetup.exe as an administrator (right-click > Run as administrator).", false, true);
             string scriptPath;
 
             using var embeddedStream = Assembly.GetExecutingAssembly().GetManifestResourceStream(EmbeddedPayloadResourceName);
             if (embeddedStream != null)
             {
-                tempStagingRoot = Path.Combine(DataDir, "setup-staging-" + Guid.NewGuid().ToString("N"));
+                // Staged under %ProgramFiles%\GamingCafe, which only administrators can write. The shared ProgramData
+                // folder used before can be created (and therefore owned) by a standard user before setup runs.
+                tempStagingRoot = Path.Combine(StagingParentDir, Guid.NewGuid().ToString("N"));
                 CreateProtectedStagingDirectory(tempStagingRoot);
                 ExtractZipSafely(embeddedStream, tempStagingRoot);
                 scriptPath = Path.Combine(tempStagingRoot, "Scripts", "Install-ClientSuite.ps1");
@@ -274,42 +338,20 @@ public class InstallerService
                 return new InstallExecutionResult(false, "Client Suite installation script was not found.", false, true);
 
             onProgress?.Invoke("Deploying binaries, hardening directory ACLs, and configuring service...");
-            var start = new ProcessStartInfo
+            var run = await RunInstallerScriptAsync(scriptPath,
+                ["-ServerHost", serverHost, "-ServerPort", serverPort.ToString(System.Globalization.CultureInfo.InvariantCulture), "-MigrateEndpoint"],
+                onProgress, InstallerTimeout);
+            if (!run.Succeeded)
             {
-                FileName = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe"),
-                UseShellExecute = !IsElevatedAdministrator(),
-                Verb = IsElevatedAdministrator() ? string.Empty : "runas",
-                CreateNoWindow = IsElevatedAdministrator(),
-                RedirectStandardOutput = IsElevatedAdministrator(),
-                RedirectStandardError = IsElevatedAdministrator()
-            };
-            foreach (string argument in new[]
-                     {
-                         "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", scriptPath,
-                         "-ServerHost", serverHost,
-                         "-ServerPort", serverPort.ToString(System.Globalization.CultureInfo.InvariantCulture)
-                     })
-            {
-                start.ArgumentList.Add(argument);
-            }
-
-            using var installer = Process.Start(start);
-            if (installer == null)
-                return new InstallExecutionResult(false, "Could not launch Windows PowerShell installer process.", false, true);
-
-            await installer.WaitForExitAsync();
-            if (installer.ExitCode != 0)
-            {
-                string detail = IsElevatedAdministrator() ? (await installer.StandardError.ReadToEndAsync()).Trim() : string.Empty;
                 return new InstallExecutionResult(
                     false,
-                    string.IsNullOrWhiteSpace(detail)
-                        ? $"Installer exited with code {installer.ExitCode}; any partial changes were rolled back cleanly."
-                        : $"Installer failed and rolled back: {detail}",
+                    $"{run.Summary} Setup log: {run.LogPath ?? "(not written)"}",
                     false,
                     !hadIdentityBefore || File.Exists(Path.Combine(DataDir, "identity.bin")));
             }
 
+            var endpointNote = DescribeEndpointMigration(run.Output);
+            if (endpointNote is not null) onProgress?.Invoke(endpointNote);
             onProgress?.Invoke("Running post-install Windows Service, LockScreen, and enforcement health checks...");
             bool serviceRunning = await WaitForServiceRunningAsync(TimeSpan.FromSeconds(15));
             bool agentBinaryOk = File.Exists(Path.Combine(InstallDir, "GamingCafe.ClientAgent.exe"));
@@ -328,7 +370,7 @@ public class InstallerService
             }
 
             var health = ReadClientHealthState(hadIdentityBefore);
-            var outcome = DescribeInstallOutcome(health);
+            var outcome = DescribeInstallOutcome(health) + (endpointNote is null ? string.Empty : " " + endpointNote);
             onProgress?.Invoke(outcome);
             return new InstallExecutionResult(true, outcome, true, identityPreserved, health);
         }
@@ -346,6 +388,212 @@ public class InstallerService
             {
                 try { Directory.Delete(tempStagingRoot, recursive: true); } catch { }
             }
+        }
+    }
+
+    public sealed record ExistingInstallation(bool ServicePresent, Version? InstalledVersion, bool AgentPresent, bool LockScreenPresent,
+        bool IdentityPresent);
+
+    /// <summary>Read-only look at this PC before anything is changed.</summary>
+    public static ExistingInstallation DetectExistingInstallation()
+    {
+        var agentExe = Path.Combine(InstallDir, "GamingCafe.ClientAgent.exe");
+        Version? installed = null;
+        if (File.Exists(agentExe))
+        {
+            try
+            {
+                var raw = FileVersionInfo.GetVersionInfo(agentExe).FileVersion;
+                if (!string.IsNullOrWhiteSpace(raw)) Version.TryParse(raw.Split(' ', '+')[0], out installed);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }
+        bool servicePresent;
+        try
+        {
+            using var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey($@"SYSTEM\CurrentControlSet\Services\{ServiceName}");
+            servicePresent = key?.GetValue("ImagePath") != null;
+        }
+        catch (Exception ex) when (ex is System.Security.SecurityException or UnauthorizedAccessException or IOException) { servicePresent = false; }
+        return new ExistingInstallation(servicePresent, installed, File.Exists(agentExe),
+            File.Exists(Path.Combine(LockInstallDir, "GamingCafe.LockScreen.exe")), File.Exists(Path.Combine(DataDir, "identity.bin")));
+    }
+
+    /// <summary>
+    /// What this setup will do, in the same terms as Install-ClientSuite.ps1 (Get-ClientInstallMode), so the operator knows
+    /// before clicking Install whether an existing Agent will be upgraded in place, repaired, or refused as a downgrade.
+    /// </summary>
+    public static string DescribeInstallPlan(ExistingInstallation existing, Version setupVersion)
+    {
+        var anything = existing.ServicePresent || existing.AgentPresent || existing.LockScreenPresent;
+        var identity = existing.IdentityPresent
+            ? " The existing device identity and registration are preserved; no duplicate device is created."
+            : string.Empty;
+        if (!anything)
+            return existing.IdentityPresent
+                ? $"Repair: no installed Client was found, but device data exists. Client {setupVersion} will be installed.{identity}"
+                : $"Fresh installation of Client {setupVersion}. A new device identity is created and enrolled.";
+        if (!existing.ServicePresent || !existing.AgentPresent || !existing.LockScreenPresent || existing.InstalledVersion is null)
+            return $"Repair of an incomplete installation (service: {(existing.ServicePresent ? "present" : "missing")}, " +
+                $"Agent: {(existing.AgentPresent ? "present" : "missing")}, Lock Screen: {(existing.LockScreenPresent ? "present" : "missing")}). " +
+                $"Client {setupVersion} will be installed.{identity}";
+        var installed = Normalize(existing.InstalledVersion);
+        var target = Normalize(setupVersion);
+        if (installed < target)
+            return $"Upgrade: Client {installed} is installed and will be upgraded in place to {target}. You do not need to uninstall it first.{identity}";
+        if (installed > target)
+            return $"A newer Client ({installed}) is already installed than this setup ({target}). Setup will refuse to downgrade it; use the newer setup.";
+        return $"Repair: Client {installed} is already installed. Setup will repair it and keep its configuration.{identity}";
+    }
+
+    private static Version Normalize(Version version) =>
+        new(version.Major, version.Minor, Math.Max(version.Build, 0), Math.Max(version.Revision, 0));
+
+    /// <summary>Generous upper bound for Install-ClientSuite.ps1 (it waits for service stop/start several times).</summary>
+    internal static readonly TimeSpan InstallerTimeout = TimeSpan.FromMinutes(15);
+
+    /// <summary>The installer's endpoint-migration outcome line, if a registered PC was moved to a new server endpoint.</summary>
+    internal static string? DescribeEndpointMigration(string output)
+    {
+        foreach (var raw in output.Split('\n'))
+        {
+            var index = raw.IndexOf("ENDPOINT-MIGRATION:", StringComparison.Ordinal);
+            if (index < 0) continue;
+            var line = raw[index..].Trim();
+            return line.StartsWith("ENDPOINT-MIGRATION: OK", StringComparison.Ordinal)
+                ? "This PC was moved to the new server endpoint with its existing device identity and approval."
+                : "The server endpoint was NOT changed: " + line["ENDPOINT-MIGRATION: FAILED".Length..].Trim(' ', '(', ')', '.') +
+                  ". Install the server's verified public certificate (Test HTTPS on step 2) and run setup again.";
+        }
+        return null;
+    }
+
+    internal static readonly string StagingParentDir = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "GamingCafe", "SetupStaging");
+
+    internal static readonly string SetupLogDir = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "GamingCafe", "SetupLogs");
+
+    internal sealed record ScriptRunResult(bool Succeeded, int ExitCode, string Summary, string? LogPath, string Output);
+
+    /// <summary>
+    /// Runs the shared Install-ClientSuite.ps1 exactly as an administrator would from PowerShell, so the wizard and the
+    /// script produce the same installation. Both output streams are read concurrently while the script runs. The previous
+    /// implementation redirected both but read only standard error, and only after the process exited: once the script's
+    /// output filled the pipe buffer, PowerShell blocked on its next write and the wizard waited for an exit that never came.
+    /// </summary>
+    internal static async Task<ScriptRunResult> RunInstallerScriptAsync(
+        string scriptPath, IReadOnlyList<string> scriptArguments, Action<string>? onProgress, TimeSpan timeout,
+        string? powershellPath = null, string? logDirectory = null)
+    {
+        var start = new ProcessStartInfo
+        {
+            FileName = powershellPath ?? Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe"),
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        };
+        foreach (var argument in new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", scriptPath })
+            start.ArgumentList.Add(argument);
+        foreach (var argument in scriptArguments)
+            start.ArgumentList.Add(argument);
+
+        var output = new System.Text.StringBuilder();
+        var errors = new List<string>();
+        var gate = new object();
+        void Append(string stream, string? line)
+        {
+            if (line is null) return;
+            lock (gate)
+            {
+                output.Append('[').Append(stream).Append("] ").AppendLine(line);
+                if (stream == "err" && line.Trim().Length > 0) errors.Add(line.Trim());
+            }
+            if (stream == "out" && IsProgressLine(line)) onProgress?.Invoke(line.Trim());
+        }
+
+        using var process = new Process { StartInfo = start, EnableRaisingEvents = true };
+        process.OutputDataReceived += (_, e) => Append("out", e.Data);
+        process.ErrorDataReceived += (_, e) => Append("err", e.Data);
+        if (!process.Start())
+            return new ScriptRunResult(false, -1, "Could not launch the Windows PowerShell installer process.", null, string.Empty);
+        process.StandardInput.Close(); // the script is non-interactive; never wait for console input
+        process.BeginOutputReadLine();
+        process.BeginErrorReadLine();
+
+        using var cancel = new CancellationTokenSource(timeout);
+        bool timedOut = false;
+        try { await process.WaitForExitAsync(cancel.Token); }
+        catch (OperationCanceledException)
+        {
+            timedOut = true;
+            try { process.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
+            try { await process.WaitForExitAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(30)); } catch (TimeoutException) { }
+        }
+        // WaitForExitAsync returns after the redirected streams reached end-of-file, so the captured output is complete.
+
+        string text;
+        lock (gate) text = output.ToString();
+        var exitCode = timedOut ? -1 : process.ExitCode;
+        var logPath = WriteSetupLog(logDirectory ?? SetupLogDir, scriptPath, exitCode, timedOut, text);
+        if (timedOut)
+            return new ScriptRunResult(false, exitCode,
+                $"The installer did not finish within {(int)timeout.TotalMinutes} minutes and was stopped. Check the service state before retrying.", logPath, text);
+        if (exitCode != 0)
+        {
+            string reason;
+            lock (gate) reason = SummarizeFailure(errors);
+            return new ScriptRunResult(false, exitCode,
+                string.IsNullOrWhiteSpace(reason)
+                    ? $"The installer failed (exit code {exitCode}); the previous installation was restored where possible."
+                    : $"Installer failed: {reason}", logPath, text);
+        }
+        return new ScriptRunResult(true, 0, "Installer completed.", logPath, text);
+    }
+
+    private static bool IsProgressLine(string line)
+    {
+        var trimmed = line.TrimStart();
+        return trimmed.StartsWith("[OK]", StringComparison.Ordinal) || trimmed.StartsWith("[SKIP]", StringComparison.Ordinal) ||
+            trimmed.StartsWith("Installation mode:", StringComparison.Ordinal) ||
+            trimmed.StartsWith("Client package version:", StringComparison.Ordinal) ||
+            trimmed.StartsWith("Stopping ", StringComparison.Ordinal) || trimmed.StartsWith("WARNING:", StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// The operator-facing reason from Windows PowerShell's error output: the first message line, without the
+    /// "At line:..." position, "+ CategoryInfo" decoration or the script path prefix.
+    /// </summary>
+    internal static string SummarizeFailure(IEnumerable<string> errorLines)
+    {
+        foreach (var raw in errorLines)
+        {
+            var line = raw.Trim();
+            if (line.Length == 0 || line.StartsWith('+') || line.StartsWith("At ", StringComparison.Ordinal) ||
+                line.StartsWith("~", StringComparison.Ordinal)) continue;
+            var separator = line.IndexOf(".ps1 : ", StringComparison.OrdinalIgnoreCase);
+            if (separator >= 0) line = line[(separator + ".ps1 : ".Length)..];
+            return line.Length > 600 ? line[..600] + "..." : line;
+        }
+        return string.Empty;
+    }
+
+    private static string? WriteSetupLog(string directory, string scriptPath, int exitCode, bool timedOut, string text)
+    {
+        try
+        {
+            Directory.CreateDirectory(directory);
+            var path = Path.Combine(directory, $"setup-{DateTime.Now:yyyyMMdd-HHmmss}.log");
+            File.WriteAllText(path,
+                $"GamingCafe Client setup {typeof(InstallerService).Assembly.GetName().Version}\r\n" +
+                $"Started script: {scriptPath}\r\nExit code: {exitCode}{(timedOut ? " (timed out)" : string.Empty)}\r\n\r\n{text}");
+            return path;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
         }
     }
 
@@ -375,7 +623,8 @@ public class InstallerService
 
     internal static void CreateProtectedStagingDirectory(string path)
     {
-        Directory.CreateDirectory(DataDir);
+        var parent = Path.GetDirectoryName(path);
+        if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
         if (!IsElevatedAdministrator())
         {
             Directory.CreateDirectory(path);
@@ -663,39 +912,7 @@ public class InstallerService
         }
     }
 
-    public static void UninstallService(bool retainData = true)
-    {
-        try
-        {
-            RunProcess("sc.exe", $"stop \"{ServiceName}\"");
-            RunProcess("sc.exe", $"delete \"{ServiceName}\"");
-            RunProcess("netsh.exe", "advfirewall firewall delete rule name=\"Gaming Cafe Client Agent\"");
-
-            if (Directory.Exists(InstallDir))
-                Directory.Delete(InstallDir, true);
-
-            if (!retainData && Directory.Exists(DataDir))
-                Directory.Delete(DataDir, true);
-        }
-        catch { }
-    }
-
-    private static void RunProcess(string fileName, string args)
-    {
-        try
-        {
-            var psi = new ProcessStartInfo
-            {
-                FileName = fileName,
-                Arguments = args,
-                CreateNoWindow = true,
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true
-            };
-            using var proc = Process.Start(psi);
-            proc?.WaitForExit(5000);
-        }
-        catch { }
-    }
+    // Uninstall is performed only by Scripts\Uninstall-ClientSuite.ps1 (session guard, data preserved by default, ledger
+    // handled consistently). The former unused UninstallService helper here could delete the shared data folder and
+    // swallowed every error, so it was removed.
 }

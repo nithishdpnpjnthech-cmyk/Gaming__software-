@@ -240,6 +240,7 @@ public static class BusinessModulesModelBuilderExtensions
             entity.Property(e => e.EndTimeUtc).HasColumnName("end_time_utc");
             entity.Property(e => e.Status).HasColumnName("status").HasMaxLength(20).IsRequired();
             entity.Property(e => e.ConvertedSessionId).HasColumnName("converted_session_id");
+            entity.Property(e => e.HoldExpiresAtUtc).HasColumnName("hold_expires_at_utc");
             entity.Property(e => e.Notes).HasColumnName("notes").HasMaxLength(400);
             entity.Property(e => e.CreatedByUserId).HasColumnName("created_by_user_id");
             entity.Property(e => e.CreatedAtUtc).HasColumnName("created_at_utc");
@@ -248,6 +249,7 @@ public static class BusinessModulesModelBuilderExtensions
             {
                 entity.Property(e => e.StartTimeUtc).HasColumnType("timestamptz");
                 entity.Property(e => e.EndTimeUtc).HasColumnType("timestamptz");
+                entity.Property(e => e.HoldExpiresAtUtc).HasColumnType("timestamptz");
                 entity.Property(e => e.CreatedAtUtc).HasColumnType("timestamptz");
                 entity.Property(e => e.UpdatedAtUtc).HasColumnType("timestamptz");
             }

@@ -57,6 +57,11 @@ describe("Floor operational entry points", () => {
 
   beforeEach(() => {
     vi.resetAllMocks();
+    // The station-detail tests render the same pending-device queries as the
+    // live floor. An empty API response is valid; an undefined mock result is
+    // not and causes React Query to emit a misleading runtime warning.
+    vi.mocked(devices.pending).mockResolvedValue([]);
+    vi.mocked(devices.list).mockResolvedValue([]);
     vi.stubGlobal("matchMedia", () => ({
       matches: true, addListener: vi.fn(), removeListener: vi.fn(), addEventListener: vi.fn(), removeEventListener: vi.fn(),
     }));

@@ -7,7 +7,7 @@ $tokens = $null
 $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path -LiteralPath $installer), [ref]$tokens, [ref]$errors)
 if ($errors.Count -ne 0) { throw ($errors -join '; ') }
-foreach ($name in @('ConvertFrom-ClientProtectionReport', 'Test-ClientFailureActions', 'Get-ClientInstallVerification')) {
+foreach ($name in @('ConvertFrom-ClientProtectionReport', 'Test-ClientFailureActions', 'Get-ClientInstallVerification', 'Get-ClientInstallMode', 'Get-ClientEndpointChange', 'Get-ClientPayloadMismatches')) {
     $function = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true)
     if ($null -eq $function) { throw "Installer function '$name' was not found." }
     . ([scriptblock]::Create($function.Extent.Text))
@@ -160,5 +160,63 @@ Assert-That ($block -match '\$sessionGuard -eq 4\)\s*\{\s*if \(-not \$AllowSessi
 Assert-That ($block -match '\$sessionGuard -ne 0\)\s*\{\s*throw') 'any other exit code from the guard stops the install with the old version left in place'
 Assert-That ($installerText -match 'if \(\$preserveEnforcement\)\s*\{\s*\$sessionGuard') 'existing installations are checked even when the service is stopped or missing'
 Assert-That ($installerText.Contains('The installer did not stop the service or the Lock Screen and changed nothing')) 'the refusal says that nothing was changed'
+
+# ---------------------------------------------------------------- fresh install, upgrade, repair, downgrade
+$v101 = [Version]'1.0.1.0'; $v102 = [Version]'1.0.2.0'; $v103 = [Version]'1.0.3.0'
+function Get-Mode([AllowNull()][Version]$Installed, [bool]$Service = $true, [bool]$Agent = $true, [bool]$Lock = $true, [bool]$Data = $true) {
+    Get-ClientInstallMode -InstalledVersion $Installed -SourceVersion $v102 -ServicePresent $Service -AgentBinaryPresent $Agent `
+        -LockScreenBinaryPresent $Lock -ExistingData $Data
+}
+Assert-That ((Get-Mode $null -Service $false -Agent $false -Lock $false -Data $false) -eq 'Fresh') 'nothing installed and no data is a fresh installation'
+Assert-That ((Get-Mode $null -Service $false -Agent $false -Lock $false -Data $true) -eq 'RepairDamaged') 'data without an installation (removed binaries) is repaired, keeping the identity'
+Assert-That ((Get-Mode $v101) -eq 'Upgrade') 'an older installed Agent is upgraded in place'
+Assert-That ((Get-Mode $v102) -eq 'Repair') 'the same version is repaired, not re-enrolled'
+Assert-That ((Get-Mode $v103) -eq 'Downgrade') 'a newer installed Agent is detected as a downgrade'
+Assert-That ((Get-Mode $v101 -Service $false) -eq 'RepairDamaged') 'a missing service is a damaged installation'
+Assert-That ((Get-Mode $v102 -Lock $false) -eq 'RepairDamaged') 'a missing Lock Screen is a damaged installation'
+Assert-That ((Get-Mode $null) -eq 'RepairDamaged') 'an unversioned Agent is a damaged installation'
+Assert-That ($installerText -match "if \(\`$installMode -eq 'Downgrade' -and -not \`$AllowDowngrade\)\s*\{\s*throw") 'a downgrade is refused unless explicitly authorized'
+$modeIndex = $installerText.IndexOf('$installMode = Get-ClientInstallMode')
+Assert-That ($modeIndex -gt 0 -and $modeIndex -lt $installerText.IndexOf('Stop-Service -Name $serviceName')) 'the installation mode is decided before anything is stopped'
+
+$verdict = New-Verdict -Override @{ VersionMismatches = @('Agent (1.0.1.0)') } -Protection $healthyState
+Assert-That (-not $verdict.Deployed -and $verdict.Problems.Count -eq 1 -and $verdict.Problems[0] -match 'Agent') 'an installed component from another release fails verification'
+
+# ---------------------------------------------------------------- endpoint change of a registered PC
+$registered = '{"ServerHost":"192.168.29.98","ServerPort":5022,"UseHttps":true,"BackendDeviceId":"6f1c2b9e-0a43-4c7e-9a43-4d25b0a1c111"}'
+$change = Get-ClientEndpointChange -ExistingJson $registered -HostName '172.20.10.3' -Port 5022
+Assert-That ($change.Registered -and $change.Changed -and $change.OldHost -eq '192.168.29.98') 'a registered PC with a new server IP is an endpoint migration'
+$change = Get-ClientEndpointChange -ExistingJson $registered -HostName '192.168.29.98' -Port 5022
+Assert-That ($change.Registered -and -not $change.Changed) 'the same endpoint is not a migration'
+$change = Get-ClientEndpointChange -ExistingJson $registered -HostName '192.168.29.98' -Port 6022
+Assert-That ($change.Changed) 'a port change is an endpoint change'
+$change = Get-ClientEndpointChange -ExistingJson '{"ServerHost":"old","ServerPort":5022,"BackendDeviceId":null}' -HostName 'new' -Port 5022
+Assert-That (-not $change.Registered -and $change.Changed) 'an unregistered PC may simply be reconfigured'
+Assert-That (-not (Get-ClientEndpointChange -ExistingJson $null -HostName 'x' -Port 1).Registered) 'a fresh PC has no endpoint to migrate'
+Assert-That ($installerText -match 'if \(\$endpointChange\.Registered -and \$endpointChange\.Changed\) \{\s*Write-Host "\[SKIP\]') 'a registered PC never gets the new host written straight into its configuration'
+Assert-That ($installerText.Contains('--set-endpoint "https://${ServerHost}:${ServerPort}"')) 'the migration goes through the Agent, which verifies the new certificate and keeps the identity'
+
+# ---------------------------------------------------------------- same-version repair: installed bytes, not version numbers
+$payloadRoot = Join-Path ([IO.Path]::GetTempPath()) ('gcms-payload-' + [Guid]::NewGuid().ToString('N'))
+$src = Join-Path $payloadRoot 'src'; $dst = Join-Path $payloadRoot 'dst'
+New-Item -ItemType Directory -Path $src, $dst | Out-Null
+try {
+    [IO.File]::WriteAllText((Join-Path $src 'GamingCafe.ClientAgent.exe'), 'rc2 build')
+    [IO.File]::WriteAllText((Join-Path $src 'appsettings.json'), '{}')
+    [IO.File]::WriteAllText((Join-Path $dst 'GamingCafe.ClientAgent.exe'), 'rc1 build')   # same version number, older bytes
+    $m = @(Get-ClientPayloadMismatches -SourceDirectory $src -TargetDirectory $dst -Component 'Agent')
+    Assert-That ($m.Count -eq 2 -and ($m -match 'ClientAgent.exe \(different content\)').Count -eq 1 -and ($m -match 'appsettings.json \(missing\)').Count -eq 1) 'outdated and missing installed files are both reported'
+    Copy-Item -Path (Join-Path $src '*') -Destination $dst -Force
+    Assert-That (@(Get-ClientPayloadMismatches -SourceDirectory $src -TargetDirectory $dst -Component 'Agent').Count -eq 0) 'after the repair copy every file matches the package'
+    [IO.File]::WriteAllText((Join-Path $dst 'local-extra.log'), 'x')
+    Assert-That (@(Get-ClientPayloadMismatches -SourceDirectory $src -TargetDirectory $dst -Component 'Agent').Count -eq 0) 'files that are not part of the package are not judged'
+} finally { Remove-Item -LiteralPath $payloadRoot -Recurse -Force }
+$v = Get-ClientInstallVerification -ServiceRunning $true -ServiceStartType 'Automatic' -DelayedAutoStart $false -FailureActionsConfigured $true `
+    -NonCrashFailureRecovery $true -AgentBinaryPresent $true -LockScreenBinaryPresent $true -IdentityExpected $true -IdentityPresent $true -Protection $null `
+    -PayloadMismatches @('Agent\GamingCafe.ClientAgent.exe (different content)')
+Assert-That (-not $v.Deployed -and ($v.Problems -join ' ') -match 'do not match the package checksums') 'a checksum mismatch fails the deployment (and so triggers the rollback)'
+Assert-That ($installerText -match '-PayloadMismatches \$payloadMismatches') 'the installer passes the measured checksums to the verification'
+Assert-That ((Get-ClientInstallMode -InstalledVersion ([Version]'1.0.2.0') -SourceVersion ([Version]'1.0.2.3') -ServicePresent $true -AgentBinaryPresent $true -LockScreenBinaryPresent $true -ExistingData $true) -eq 'Upgrade') 'a later build revision of the same release is an upgrade'
+Assert-That ((Get-ClientInstallMode -InstalledVersion ([Version]'1.0.2.3') -SourceVersion ([Version]'1.0.2.0') -ServicePresent $true -AgentBinaryPresent $true -LockScreenBinaryPresent $true -ExistingData $true) -eq 'Downgrade') 'an older build revision is refused as a downgrade'
 
 "PASS: $script:checks checks"

@@ -25,6 +25,11 @@ public interface IApiClient
     Task<DeviceAuthResponseDto?> AuthenticateDeviceAsync(DeviceAuthRequestDto req, CancellationToken ct = default);
     Task<DeviceCredentialRenewalResponseDto?> RenewCredentialAsync(DeviceCredentialRenewalRequestDto req, string token, CancellationToken ct = default) =>
         Task.FromResult<DeviceCredentialRenewalResponseDto?>(null);
+    /// <summary>The Admin's timer and warning settings for Gamer PCs (null when unavailable: the last known copy stays).</summary>
+    Task<TimerSettingsDto?> GetTimerSettingsAsync(string token, CancellationToken ct = default) => Task.FromResult<TimerSettingsDto?>(null);
+    /// <summary>Customer portal call on behalf of the signed-in customer: device bearer token plus the customer session header.</summary>
+    Task<(int Status, string Body)> CustomerPortalAsync(HttpMethod method, string path, string? jsonBody, string deviceToken, string? customerSession, CancellationToken ct = default) =>
+        Task.FromResult((503, "{\"code\":\"unavailable\",\"message\":\"The customer service is not available.\"}"));
 }
 
 public class ApiClient : IApiClient
@@ -165,6 +170,42 @@ public class ApiClient : IApiClient
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex) { _logger.LogWarning("Approved game catalog request failed ({ErrorType}).", ex.GetType().Name); }
         return null;
+    }
+
+    public async Task<TimerSettingsDto?> GetTimerSettingsAsync(string token, CancellationToken ct = default)
+    {
+        try
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, $"{BaseUrl}/api/device/settings/timer");
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+            using var response = await _http.SendAsync(request, ct);
+            if (response.IsSuccessStatusCode)
+                return await response.Content.ReadFromJsonAsync<TimerSettingsDto>(cancellationToken: ct);
+            _logger.LogWarning("Timer settings request failed with HTTP {StatusCode}.", (int)response.StatusCode);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex) { _logger.LogWarning("Timer settings request failed ({ErrorType}).", ex.GetType().Name); }
+        return null;
+    }
+
+    public async Task<(int Status, string Body)> CustomerPortalAsync(HttpMethod method, string path, string? jsonBody, string deviceToken, string? customerSession, CancellationToken ct = default)
+    {
+        try
+        {
+            using var request = new HttpRequestMessage(method, $"{BaseUrl}/api/customer-portal/{path}");
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", deviceToken);
+            if (!string.IsNullOrEmpty(customerSession)) request.Headers.Add("X-GCMS-Customer-Session", customerSession);
+            if (jsonBody != null) request.Content = new StringContent(jsonBody, System.Text.Encoding.UTF8, "application/json");
+            using var response = await _http.SendAsync(request, ct);
+            var body = await response.Content.ReadAsStringAsync(ct);
+            return ((int)response.StatusCode, string.IsNullOrWhiteSpace(body) ? "{}" : body);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex)
+        {
+            _logger.LogWarning("Customer portal request failed ({ErrorType}).", ex.GetType().Name);
+            return (503, "{\"code\":\"unreachable\",\"message\":\"The server could not be reached. Please ask at the counter.\"}");
+        }
     }
 
     public async Task<DeviceAuthResponseDto?> AuthenticateDeviceAsync(DeviceAuthRequestDto req, CancellationToken ct = default)

@@ -290,6 +290,8 @@ kbd {
 }
 .shell main {
   padding: 24px;
+  /* Room to scroll the last item clear of the floating + button (48px high, 20px from the edge). */
+  padding-bottom: 92px;
   max-width: 1660px;
   margin: auto;
 }
@@ -553,6 +555,9 @@ tbody tr:hover {
   .shell main,
   .standalone {
     padding: 16px;
+  }
+  .shell main {
+    padding-bottom: 92px;
   }
   .two {
     grid-template-columns: 1fr;

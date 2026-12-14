@@ -8,6 +8,7 @@ using Microsoft.EntityFrameworkCore;
 using GamingCafe.Api.Data;
 using GamingCafe.Api.Interfaces;
 using GamingCafe.Api.Services;
+using GamingCafe.Shared.Constants;
 using GamingCafe.Shared.DTOs;
 
 namespace GamingCafe.Api.Controllers;
@@ -212,6 +213,23 @@ public class SessionsController : ControllerBase
         {
             return BadRequest(new { message = ex.Message });
         }
+    }
+
+    /// <summary>
+    /// How far the session may be extended before the next blocking reservation (minus the preparation buffer). Never
+    /// includes who booked the station. Used by the extend dialogs so unavailable durations are not offered.
+    /// </summary>
+    [HttpGet("{id:guid}/extension-limits")]
+    public async Task<ActionResult<ExtensionLimit>> GetExtensionLimits(Guid id)
+    {
+        var ct = HttpContext?.RequestAborted ?? default;
+        await EnsureSessionBranchAsync(id, ct);
+        if (_db is null) return StatusCode(503, new { message = "Extension limits need the database." });
+        var session = await _db.GamingSessions.AsNoTracking().FirstOrDefaultAsync(s => s.Id == id, ct);
+        if (session is null) return NotFound(new { message = "Session not found." });
+        if (session.SessionStatus is not (SessionStatuses.Active or SessionStatuses.Paused))
+            return Conflict(new { message = "Only an active or paused session can be extended." });
+        return Ok(await StationOccupancyGuard.GetExtensionLimitAsync(_db, session, DateTime.UtcNow, ct));
     }
 
     [HttpPost("{id:guid}/extend")]

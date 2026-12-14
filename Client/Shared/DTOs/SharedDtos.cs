@@ -14,6 +14,8 @@ public class DeviceRegistrationRequestDto
     public string? CertificateSerialNumber { get; set; }
     public string? CertificateSubject { get; set; }
     public string? PublicKeyPem { get; set; }
+    /// <summary>Optional Admin-issued enrollment code (XXXX-XXXX-XXXX). Valid: the PC is approved at registration. Not the certificate code.</summary>
+    public string? EnrollmentCode { get; set; }
     public List<NetworkInterfaceDto> NetworkInterfaces { get; set; } = new();
 }
 
@@ -156,6 +158,8 @@ public sealed class ServerTlsStatusDto
     public List<string> DnsSanNames { get; set; } = new();
     public List<string> IpSanAddresses { get; set; } = new();
     public bool ChainValid { get; set; }
+    // ChainValid may be established against the exported CA alone; this flag reports OS trust.
+    public bool SystemTrustValid { get; set; }
     public string? ValidationError { get; set; }
     public bool CanExportPublicCertificate { get; set; }
 }

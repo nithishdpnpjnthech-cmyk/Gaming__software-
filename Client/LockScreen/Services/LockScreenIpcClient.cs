@@ -138,9 +138,11 @@ public class LockScreenIpcClient : IDisposable
                 }
 
                 backoffMs = 1000;
+                CompanionDiagnostics.Record("IPC", $"connected to the Agent pipe '{_pipeName}'");
                 NotifyConnectionChanged(true);
 
                 using var reader = new StreamReader(pipe, Encoding.UTF8, false, 4096, leaveOpen: true);
+                var chunks = new IpcChunkAssembler(); // per connection: a partial message never survives a reconnect
                 while (!ct.IsCancellationRequested && pipe.IsConnected)
                 {
                     string? line = await ReadBoundedLineAsync(reader, MaxMessageBytes, ct);
@@ -150,6 +152,7 @@ public class LockScreenIpcClient : IDisposable
                     try
                     {
                         var msg = JsonSerializer.Deserialize<LockScreenIpcMessage>(line);
+                        if (msg?.MessageType == IpcChunking.MessageType) msg = chunks.Add(msg);
                         if (msg != null && !string.IsNullOrWhiteSpace(msg.MessageType))
                         {
                             if (msg.CorrelationId.HasValue)
@@ -167,9 +170,15 @@ public class LockScreenIpcClient : IDisposable
             {
                 break;
             }
-            catch
+            catch (Exception ex)
             {
-                // Pipe unavailable; retry with bounded backoff
+                // Pipe unavailable; retry with bounded backoff. Recorded once per distinct cause.
+                CompanionDiagnostics.Record("IPC", ex switch
+                {
+                    TimeoutException => $"the Agent pipe '{_pipeName}' is not available (is the GamingCafeClientAgent service running?)",
+                    UnauthorizedAccessException => $"the pipe '{_pipeName}' is not owned by the Agent service (LocalSystem); connection refused",
+                    _ => $"connection to '{_pipeName}' failed ({ex.GetType().Name})"
+                });
             }
             finally
             {

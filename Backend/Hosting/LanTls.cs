@@ -50,8 +50,9 @@ internal static class LanTls
                 var localAddresses = NetworkInterface.GetAllNetworkInterfaces()
                     .Where(n => n.OperationalStatus == OperationalStatus.Up)
                     .SelectMany(n => n.GetIPProperties().UnicastAddresses)
-                    .Select(a => a.Address);
-                ValidateExpectedIp(certificate, expectedIp, localAddresses);
+                    .Select(a => a.Address).ToArray();
+                if (ValidateExpectedIpOrStableHostname(certificate, expectedIp, host, localAddresses, Dns.GetHostAddresses))
+                    Console.Error.WriteLine("The approved IP has changed, but the certificate-matched hostname resolves to this server. Clients configured with the old IP require an authorized endpoint migration.");
             }
             var remaining = certificate.NotAfter.ToUniversalTime() - DateTime.UtcNow;
             if (remaining <= TimeSpan.FromDays(7))
@@ -69,11 +70,15 @@ internal static class LanTls
         builder.WebHost.ConfigureKestrel(options =>
         {
             var selected = options.ApplicationServices.GetRequiredService<ServerCertificate>();
-            options.Listen(address, port, endpoint => endpoint.UseHttps(new HttpsConnectionAdapterOptions
+            void Https(Microsoft.AspNetCore.Server.Kestrel.Core.ListenOptions endpoint) => endpoint.UseHttps(new HttpsConnectionAdapterOptions
             {
                 ServerCertificate = selected.Certificate,
                 SslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13
-            }));
+            });
+            // 0.0.0.0 listens on IPv4 and IPv6: the approved hostname usually resolves to IPv6 first, and an IPv4-only
+            // listener made such clients wait for each IPv6 attempt to fail before trying IPv4.
+            if (address.Equals(IPAddress.Any)) options.ListenAnyIP(port, Https);
+            else options.Listen(address, port, Https);
         });
     }
 
@@ -85,6 +90,31 @@ internal static class LanTls
             throw new InvalidOperationException("The approved LAN IP is no longer present on an active adapter. Use the certificate manager to review the endpoint.");
         if (!certificate.MatchesHostname(address.ToString(), allowCommonName: false))
             throw new InvalidOperationException("The certificate SAN does not match the approved LAN IP. A verified certificate migration is required.");
+    }
+
+    // Returns true only when a previously approved IP is absent but the already-approved DNS identity
+    // still names this server. A DNS change never approves a new certificate or updates enrolled clients.
+    internal static bool ValidateExpectedIpOrStableHostname(X509Certificate2 certificate, string expectedIp, string host,
+        IEnumerable<IPAddress> localAddresses, Func<string, IPAddress[]> resolve)
+    {
+        var local = localAddresses.ToArray();
+        if (!IPAddress.TryParse(expectedIp, out var address) || address.AddressFamily != AddressFamily.InterNetwork || IPAddress.IsLoopback(address))
+            throw new InvalidOperationException("LanTls:ExpectedIp must be the selected LAN IPv4 address.");
+        if (local.Any(address.Equals))
+        {
+            ValidateExpectedIp(certificate, expectedIp, local);
+            return false;
+        }
+        if (!certificate.MatchesHostname(address.ToString(), allowCommonName: false))
+            throw new InvalidOperationException("The certificate SAN does not match the approved LAN IP. A verified certificate migration is required.");
+        if (Uri.CheckHostName(host) != UriHostNameType.Dns || !certificate.MatchesHostname(host, allowCommonName: false))
+            throw new InvalidOperationException("The approved LAN IP is no longer present on an active adapter. Use the certificate manager to review the endpoint.");
+        IPAddress[] resolved;
+        try { resolved = resolve(host); }
+        catch (SocketException) { throw new InvalidOperationException("The approved LAN IP is no longer present and the approved hostname cannot be resolved. Review DNS and the endpoint."); }
+        if (!resolved.Any(candidate => candidate.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(candidate) && local.Any(candidate.Equals)))
+            throw new InvalidOperationException("The approved LAN IP is no longer present and the approved hostname does not resolve to an active local IPv4 address. Review DNS and the endpoint.");
+        return true;
     }
 
     internal static void Validate(X509Certificate2 certificate, string host, string? subject, bool production)

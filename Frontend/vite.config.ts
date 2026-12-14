@@ -1,9 +1,24 @@
 import { defineConfig, loadEnv } from 'vite';
 import react from '@vitejs/plugin-react';
+import { resolve } from 'node:path';
+import { existsSync, readFileSync } from 'node:fs';
 import { brandLogoPlugin } from './shared-ui/brandLogoPlugin';
+import { developmentPort, endpointOverrideConflicts, proxyTarget } from './devServerSettings';
 
-export default defineConfig(({ mode }) => {
-  const target = loadEnv(mode, '.', '').VITE_DEV_PROXY_TARGET || 'http://localhost:5268';
+const readIfPresent = (path: string) => (existsSync(path) ? readFileSync(path, 'utf8') : undefined);
+
+export default defineConfig(({ mode, command }) => {
+  if (command === 'serve') {
+    const conflicts = endpointOverrideConflicts(readIfPresent('.env'), readIfPresent('.env.local'));
+    if (conflicts.length > 0)
+      throw new Error(`Conflicting Frontend endpoint settings: ${conflicts.join('; ')}. ` +
+        'Frontend/.env is written by Configure-GCMS.ps1; remove the line from .env.local or rerun Configure-GCMS.ps1.');
+  }
+  const env = loadEnv(mode, '.', '');
+  // Import only public GCMS_ settings; Vite exposes only VITE_ settings to browser code.
+  const root = process.env.GCMS_CONFIG_DIR || resolve(process.cwd(), '..');
+  const shared = loadEnv(mode, root, 'GCMS_');
+  const target = proxyTarget(env.VITE_DEV_PROXY_TARGET, shared.GCMS_API_URL);
   return {
   plugins: [brandLogoPlugin(), react()],
 
@@ -26,7 +41,9 @@ export default defineConfig(({ mode }) => {
   },
 
   server: {
-    port: 5173,
+    port: developmentPort(env.VITE_DEV_PORT || shared.GCMS_FRONTEND_PORT),
+    // Fail clearly instead of silently choosing a different origin than the configured one.
+    strictPort: true,
 
     proxy: {
       '/api': {

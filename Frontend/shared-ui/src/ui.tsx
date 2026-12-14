@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode, type FormEvent } from "react";
+import { Component, useEffect, useState, type ReactNode, type FormEvent } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import * as RadixTabs from "@radix-ui/react-tabs";
 import { MotionConfig, animate, motion, useReducedMotion } from "framer-motion";
@@ -592,6 +592,44 @@ export function SessionTimer({
         .join(":")}
     </time>
   );
+}
+/**
+ * Keeps one page that fails while rendering from blanking the whole console.
+ * The message replaces only the page; the menu stays usable. `resetKey` clears the
+ * message when the person goes to another page. No error details are shown or logged here.
+ */
+export class PageErrorBoundary extends Component<
+  { children: ReactNode; resetKey?: string },
+  { failed: boolean }
+> {
+  state = { failed: false };
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  componentDidUpdate(previous: { resetKey?: string }) {
+    if (this.state.failed && previous.resetKey !== this.props.resetKey) {
+      this.setState({ failed: false });
+    }
+  }
+  render() {
+    if (!this.state.failed) return this.props.children;
+    return (
+      <div role="alert" className="panel stack">
+        <EmptyState
+          title="This page could not be displayed"
+          detail="Something went wrong while showing this page. Your data is not affected. Try again, or choose another page from the menu."
+        />
+        <div className="row">
+          <button className="secondary" onClick={() => this.setState({ failed: false })}>
+            Try again
+          </button>
+          <button className="secondary" onClick={() => window.location.reload()}>
+            Reload
+          </button>
+        </div>
+      </div>
+    );
+  }
 }
 export function EmptyState({
   title,

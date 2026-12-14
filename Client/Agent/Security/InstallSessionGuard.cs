@@ -9,8 +9,14 @@ namespace GamingCafe.ClientAgent.Security;
 ///
 /// The Agent keeps an encrypted record of its last session state (<see cref="SessionOrderingStore"/>). It is an
 /// anti-staleness hint, not an entitlement, which is exactly right here: it can only make the installer wait, never unlock
-/// anything. An IDLE record is clear. A missing or unreadable record is unknown, because it does not prove that a paid
-/// session has ended. An administrator can explicitly authorize an interruption when repair is necessary.
+/// anything. An IDLE record is clear. An unreadable record is unknown, because it does not prove that a paid session has
+/// ended. An administrator can explicitly authorize an interruption when repair is necessary.
+///
+/// No record at all is clear: the Agent persists the ordering record before it broadcasts any UNLOCK, so a PC without one
+/// never had a paid session unlocked by GCMS (a fresh PC, a PC set up by the wizard before the service ran, or an Agent that
+/// never completed its first session sync, for example one still awaiting approval). Treating that as UNKNOWN blocked every
+/// such installation and upgrade. A leftover session recovery snapshot without an ordering record (older Agent versions) is
+/// still treated as unknown.
 /// </summary>
 internal static class InstallSessionGuard
 {
@@ -28,8 +34,13 @@ internal static class InstallSessionGuard
             var snapshot = new SessionOrderingStore(directory).PeekForInstaller();
             if (snapshot is null)
             {
-                output.WriteLine("UNKNOWN");
-                return Unknown;
+                if (EnforcementEvaluator.ExistsOrCannotBeProvenAbsent(Path.Combine(directory, "session-recovery.bin")))
+                {
+                    output.WriteLine("UNKNOWN");
+                    return Unknown;
+                }
+                output.WriteLine("CLEAR NO_SESSION_RECORD");
+                return Clear;
             }
             if (snapshot.State == "IDLE")
             {

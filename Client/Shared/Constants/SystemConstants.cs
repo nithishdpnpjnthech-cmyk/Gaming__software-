@@ -31,11 +31,19 @@ public static class CommandTypes
         return normalized == WakeOnLan ? Wake : normalized;
     }
 
+    /// <summary>
+    /// Commands an administrator may dispatch to a PC, each with an Agent execution handler. Session lifecycle is not a
+    /// device command: sessions are started, paused, resumed, extended and ended through the Sessions API, which bills
+    /// them and from which the Agent reconciles the authoritative session snapshot. The session names below were once
+    /// accepted here, created as commands and always failed on the Agent ("not supported").
+    /// </summary>
     public static readonly string[] AllowedCommands = [
-        Wake, Shutdown, Restart, Sleep, Hibernate, Lock, Unlock, GetStatus,
-        StartSession, PauseSession, ResumeSession, EndSession, UpdateSessionTimer, LaunchGame,
+        Wake, Shutdown, Restart, Sleep, Hibernate, Lock, Unlock, GetStatus, LaunchGame,
         PlayerMessage, EnterMaintenance, ExitMaintenance, RefreshConfiguration, CloseApprovedApplication, UpdateClient
     ];
+
+    /// <summary>Session lifecycle names that are rejected as device commands (use the Sessions API).</summary>
+    public static readonly string[] SessionLifecycleNames = [StartSession, PauseSession, ResumeSession, EndSession, UpdateSessionTimer];
 }
 
 public static class SessionStatuses

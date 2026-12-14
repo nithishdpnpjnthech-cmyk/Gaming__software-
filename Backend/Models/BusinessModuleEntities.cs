@@ -171,6 +171,12 @@ public class StationBooking
     public int DurationMinutes { get; set; }
     public DateTime EndTimeUtc { get; set; }
     public string Status { get; set; } = "PENDING"; // PENDING, CONFIRMED, CANCELLED, CONVERTED
+    /// <summary>
+    /// A PENDING booking holds the station only until this time (booking.pending_hold_minutes after creation). After it, the
+    /// hold no longer blocks other bookings or sessions; confirming it re-checks availability. Null on bookings created before
+    /// holds were bounded: those keep blocking until confirmed or cancelled (conservative).
+    /// </summary>
+    public DateTime? HoldExpiresAtUtc { get; set; }
     public Guid? ConvertedSessionId { get; set; }
     public GamingSession? ConvertedSession { get; set; }
     public string? Notes { get; set; }

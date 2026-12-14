@@ -33,4 +33,8 @@ foreach ($file in @('GcmsServerCertificateHelpers.ps1', 'Invoke-GcmsServerCertif
     [void][Management.Automation.Language.Parser]::ParseFile((Resolve-Path (Join-Path $scripts $file)), [ref]$tokens, [ref]$errors)
     if ($errors.Count) { throw "Parser errors in $file`: $($errors -join '; ')" }
 }
+$managerSource = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\..\Server\CertificateManager\Program.cs') -Raw
+if (-not $managerSource.Contains('Client\\GamingCafe.ClientSetup.exe') -or $managerSource.Contains('GCMS-Client-Setup.exe')) {
+    throw 'Certificate Manager must direct the operator to the actual release installer path.'
+}
 Write-Host 'PASS: selection, approved binding and script syntax (no certificate-store changes).'

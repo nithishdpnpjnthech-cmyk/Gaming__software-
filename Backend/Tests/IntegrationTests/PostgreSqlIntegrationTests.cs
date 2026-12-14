@@ -365,6 +365,8 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
                 await retiredRelease.Task.WaitAsync(token);
             }));
             var beforeRetiredResponse = messages.Count;
+            var supersededClosed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            connection.Closed += _ => { supersededClosed.TrySetResult(); return Task.CompletedTask; };
             var pendingRetiredResponse = InvokeWorker("RecoverSessionAsync", connection, ct);
             await using (var newerConnection = new HubConnectionBuilder().WithUrl("https://localhost/hubs/agent", options => {
                 options.Transports = HttpTransportType.LongPolling;
@@ -392,6 +394,11 @@ public class PostgreSqlIntegrationTests : IClassFixture<WebApplicationFactory<Pr
                     typeof(AgentWorkerService).GetField("_hubConnection", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(worker, connection);
                 }
             }
+            // The newer connection with the same device credential superseded this one, and the server closed it (a
+            // duplicate connection is not left half-open). Reconnect, as the Agent does after any closed connection.
+            await supersededClosed.Task.WaitAsync(TimeSpan.FromSeconds(30), ct);
+            await connection.StopAsync(ct);
+            await connection.StartAsync(ct);
             await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE gaming_sessions SET start_time_utc = now() - interval '1 hour', end_time_utc = now() - interval '1 second' WHERE id = {thirdId}", ct);
             await InvokeWorker("ReconcileNotificationAsync", connection,
                 new ClientSessionNotificationDto { DeviceId = deviceId, SessionId = thirdId, SessionStatus = "ACTIVE", RemainingSeconds = 3600 }, ct);

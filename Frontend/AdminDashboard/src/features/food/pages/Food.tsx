@@ -5,6 +5,7 @@ import { ReceiptDialog, type Receipt } from "../../../../../shared-ui/src/Receip
 import { posApi } from "../../../services/modulesApi";
 import { apiClient } from "../../../../../src/services/api";
 import { readApiError } from "../../../../../src/services/api-error";
+import { ProductPhotos } from "../ProductPhotos";
 
 export function Food() {
   const cache = useQueryClient();
@@ -242,6 +243,7 @@ export function Food() {
           ]}
         />
       </section>
+      <ProductPhotos products={(products.data ?? []).map((p) => ({ id: p.id, name: p.name }))} />
     </div>
   );
 }

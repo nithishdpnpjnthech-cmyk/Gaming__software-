@@ -48,7 +48,12 @@ public class MigrationIdentityTests
         "20261209110000_GameCatalogArtwork",
         "20261209140000_UserNotificationsAndCustomerWallets",
         "20261209180000_HumanSecurityRevision",
-        "20261210120000_ReferentialIntegrityFollowUp"
+        "20261210120000_ReferentialIntegrityFollowUp",
+        "20261213120000_BookingOccupancyProtection",
+        "20261213140010_CustomerPortalAndDeviceEnrollment",
+        "20261213181133_SessionActivationRecovery",
+        "20261213190238_CustomerSelfServiceExtensions",
+        "20261214051748_FoodOrderingAndPhotos"
     ];
 
     /// <summary>
@@ -131,7 +136,7 @@ public class MigrationIdentityTests
     {
         static List<string> Sorted(IEnumerable<string> ids) => ids.OrderBy(id => id, StringComparer.Ordinal).ToList();
 
-        IsAppendOnly(Sorted(ShippedHistory.Append("20261211090000_NextMigration"))).Should().BeTrue("a later migration is the normal case");
+        IsAppendOnly(Sorted(ShippedHistory.Append("20261231090000_NextMigration"))).Should().BeTrue("a later migration is the normal case");
         IsAppendOnly(Sorted(ShippedHistory.Append("20261203130000_InsertedInTheMiddle"))).Should().BeFalse("backdated");
         IsAppendOnly(ShippedHistory.Skip(1).ToList()).Should().BeFalse("removed");
         IsAppendOnly(Sorted(ShippedHistory.Select(id => id == ShippedHistory[3] ? "20261203121000_StationFoundationRenamed" : id))).Should().BeFalse("renamed");

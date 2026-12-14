@@ -99,6 +99,14 @@ public class GamingCafeDbContext : DbContext
     public DbSet<PosOrderItem> PosOrderItems => Set<PosOrderItem>();
     public DbSet<PosStockMovement> PosStockMovements => Set<PosStockMovement>();
     public DbSet<StationBooking> StationBookings => Set<StationBooking>();
+    public DbSet<CustomerAccount> CustomerAccounts => Set<CustomerAccount>();
+    public DbSet<CustomerOtpChallenge> CustomerOtpChallenges => Set<CustomerOtpChallenge>();
+    public DbSet<CustomerPortalSession> CustomerPortalSessions => Set<CustomerPortalSession>();
+    public DbSet<DeviceEnrollmentCode> DeviceEnrollmentCodes => Set<DeviceEnrollmentCode>();
+    public DbSet<SessionActivation> SessionActivations => Set<SessionActivation>();
+    public DbSet<CustomerExtensionOrder> CustomerExtensionOrders => Set<CustomerExtensionOrder>();
+    public DbSet<FoodProductImage> FoodProductImages => Set<FoodProductImage>();
+    public DbSet<FoodOrder> FoodOrders => Set<FoodOrder>();
     public DbSet<Game> Games => Set<Game>();
     public DbSet<GameDevice> GameDevices => Set<GameDevice>();
     public DbSet<Tournament> Tournaments => Set<Tournament>();
@@ -196,6 +204,8 @@ public class GamingCafeDbContext : DbContext
 
         bool isNpgsql = Database.ProviderName?.Contains("Npgsql", StringComparison.OrdinalIgnoreCase) == true;
         modelBuilder.ConfigureBusinessModules(isNpgsql);
+        modelBuilder.ConfigureCustomerPortal(isNpgsql);
+        modelBuilder.ConfigureFood(isNpgsql);
 #if EXPERIMENTAL_MEMBERSHIP
         modelBuilder.ConfigureMembershipsAndWallets(isNpgsql);
 #endif

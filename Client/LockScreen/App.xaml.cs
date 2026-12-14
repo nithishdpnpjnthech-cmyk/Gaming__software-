@@ -12,6 +12,17 @@ public partial class App : Application
 
     protected override void OnStartup(StartupEventArgs e)
     {
+        if (e.Args.Length > 0)
+        {
+            // Never accidentally start a real lock screen for an unknown development option.
+            StartupUri = null;
+            if (e.Args.Length != 1 || e.Args[0] != "--preview") { Shutdown(2); return; }
+            base.OnStartup(e);
+            var preview = new MainWindow(preview: true);
+            MainWindow = preview;
+            preview.Show();
+            return;
+        }
         DispatcherUnhandledException += OnDispatcherUnhandledException;
         AppDomain.CurrentDomain.UnhandledException += OnDomainUnhandledException;
 
@@ -19,9 +30,12 @@ public partial class App : Application
         _singleInstanceMutex = new Mutex(true, "Local\\GamingCafe_LockScreen_SingleInstance", out bool createdNew);
         if (!createdNew)
         {
+            Services.CompanionDiagnostics.Record("Startup", "another Lock Screen already runs in this session; this instance exited");
             Shutdown(0);
             return;
         }
+        Services.CompanionDiagnostics.Record("Startup",
+            $"Lock Screen {typeof(App).Assembly.GetName().Version} started in Windows session {System.Diagnostics.Process.GetCurrentProcess().SessionId}");
 
         base.OnStartup(e);
     }

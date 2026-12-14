@@ -266,6 +266,14 @@ interface ApiBookingDto {
   status: string;
 }
 
+interface ApiGameDto {
+  id: string;
+  title: string;
+  category: string;
+  publisher?: string | null;
+  isAvailable: boolean;
+}
+
 interface ApiCustomerBenefitDto {
   customerId: string;
   walletBalance: number;
@@ -284,7 +292,13 @@ function toLocalBookingDateTime(startTimeUtc: string): { date: string; time: str
 }
 
 export async function loadLiveCafe(data: Cafe): Promise<Cafe> {
-  const [devices, sessions, active, customers, summary, payments, settings, stationList, serverBookings, benefits] = await Promise.all([
+  // Games and bookings are independently useful dashboard modules. They do not
+  // make the operational floor unavailable if an older server lacks a route,
+  // but a failed read remains distinguishable from a genuinely empty list.
+  const optionalList = <T,>(path: string) => apiClient.get<T[]>(path)
+    .then(response => ({ items: Array.isArray(response.data) ? response.data : [] as T[], unavailable: false }))
+    .catch(() => ({ items: [] as T[], unavailable: true }));
+  const [devices, sessions, active, customers, summary, payments, settings, stationList, serverBookings, serverGames, benefits] = await Promise.all([
     apiClient.get<Device[]>("/devices"),
     apiClient.get<GamingSession[]>("/sessions", { params: { limit: 100 } }),
     apiClient.get<GamingSession[]>("/sessions/active"),
@@ -295,10 +309,11 @@ export async function loadLiveCafe(data: Cafe): Promise<Cafe> {
     apiClient.get<Record<string, string>>("/settings").catch(() => ({ data: undefined })),
     // Older servers have no stations API; the floor then falls back to device names.
     apiClient.get<StationRecord[]>("/stations").catch(() => ({ data: [] as StationRecord[] })),
-    apiClient.get<ApiBookingDto[]>("/bookings").catch(() => ({ data: [] as ApiBookingDto[] })),
+    optionalList<ApiBookingDto>("/bookings"),
+    optionalList<ApiGameDto>("/games"),
     apiClient.get<ApiCustomerBenefitDto[]>("/customers/benefits/summary").catch(() => ({ data: [] as ApiCustomerBenefitDto[] })),
   ]);
-  const liveBookings: Cafe["bookings"] = (Array.isArray(serverBookings.data) ? serverBookings.data : []).map((b) => {
+  const liveBookings: Cafe["bookings"] = serverBookings.items.map((b) => {
     const { date, time } = toLocalBookingDateTime(b.startTimeUtc);
     return {
       id: b.id,
@@ -310,6 +325,14 @@ export async function loadLiveCafe(data: Cafe): Promise<Cafe> {
       state: b.status === "CANCELLED" ? "Cancelled" : b.status === "CONVERTED" ? "Checked in" : "Confirmed",
     };
   });
+  const liveGames: Cafe["games"] = serverGames.items.map((game) => ({
+    id: game.id,
+    name: game.title,
+    category: game.category,
+    platform: game.publisher?.trim() || "PC",
+    status: game.isAvailable ? "Available" : "Unavailable",
+    color: game.isAvailable ? "#f43f5e" : "#64748b",
+  }));
   const benefitByCustomer = new Map(
     (Array.isArray(benefits.data) ? benefits.data : []).map((b) => [b.customerId, b]),
   );
@@ -383,11 +406,12 @@ export async function loadLiveCafe(data: Cafe): Promise<Cafe> {
       ? !!settings.data["billing.tax_percent"]?.trim()
       : undefined,
     sessionPayments: payments.data.map(payment => ({ time: Date.parse(payment.time), amount: payment.amount })),
-    // The server currently supplies neither a games library nor cafe notices.
     // Never mix browser-local demo records into a live snapshot.
-    games: [],
+    games: liveGames,
+    gamesUnavailable: serverGames.unavailable,
     notices: [],
     bookings: liveBookings,
+    bookingsUnavailable: serverBookings.unavailable,
     menu: [],
     orders: [],
     staff: [],

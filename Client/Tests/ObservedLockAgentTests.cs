@@ -57,6 +57,12 @@ public class ObservedLockAgentTests
         (await server.HasTrustedSessionAsync(nextSession.SessionId)).Should().BeTrue();
     }
 
+    private static async Task WaitUntilAsync(Func<bool> condition, int milliseconds = 10_000)
+    {
+        var deadline = Environment.TickCount64 + milliseconds;
+        while (!condition() && Environment.TickCount64 < deadline) await Task.Delay(20);
+    }
+
     [Fact]
     public async Task CompanionDisconnect_ResetsObservationToUnknown_AndRecoversOnReconnect()
     {
@@ -80,7 +86,9 @@ public class ObservedLockAgentTests
 
         // Companion process stops/restarts -> observation must become UNKNOWN immediately
         client1.Stop();
-        await Task.Delay(250);
+        // The server learns of the disconnect asynchronously (its pipe read fails). A fixed 250 ms sleep raced that under
+        // full-suite CPU load; wait for the condition instead (the assertions below are unchanged).
+        await WaitUntilAsync(() => !server.GetObservation().CompanionConnected);
         var disconnectedObs = server.GetObservation();
         disconnectedObs.CompanionConnected.Should().BeFalse();
         disconnectedObs.State.Should().Be("UNKNOWN");
@@ -102,7 +110,8 @@ public class ObservedLockAgentTests
         };
         client2.Start();
         await up2.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        await Task.Delay(150);
+        // The server replays state to the new companion before it reads the observation: wait for it, not 150 ms.
+        await WaitUntilAsync(() => server.GetObservation().State == "LOCKED");
         server.GetObservation().State.Should().Be("LOCKED");
         server.GetObservation().CompanionConnected.Should().BeTrue();
     }

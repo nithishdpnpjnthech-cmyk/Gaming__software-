@@ -79,7 +79,7 @@ try {
     Assert-True ($short.Error -and $short.Error -like "*exactly $($required.Count) migration history entries. Found $($required.Count - 1)*") 'a script that is one migration short is rejected with both counts'
 
     $long = Invoke-SqlCheck (New-StandInSql ($required + @('29990101000000_Unexpected')))
-    Assert-True ($long.Error -and $long.Error -like '*Found 25*') 'a script with an extra migration is rejected'
+    Assert-True ($long.Error -and $long.Error -like "*Found $($required.Count + 1)*") 'a script with an extra migration is rejected'
 
     $swapped = @($required); $a = $swapped[15]; $swapped[15] = $swapped[16]; $swapped[16] = $a
     $order = Invoke-SqlCheck (New-StandInSql $swapped)

@@ -26,6 +26,8 @@ internal sealed class CertificateWindow : Window
     private readonly CheckBox _authorize = new() { Content = "I authorize certificate generation and local machine trust", Margin = new Thickness(0, 12, 0, 12) };
     private readonly TextBox _output = new() { IsReadOnly = true, AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Height = 190 };
     private readonly StackPanel _buttons = new() { Orientation = Orientation.Horizontal };
+    private readonly WrapPanel _lifecycleButtons = new() { Orientation = Orientation.Horizontal };
+    private readonly TextBox _importThumbprint = new() { MinWidth = 280 };
 
     public CertificateWindow()
     {
@@ -49,6 +51,19 @@ internal sealed class CertificateWindow : Window
         AddButton("Verify connection", "Verify");
         AddButton("Build site Client installer", "BuildInstaller");
         body.Children.Add(_buttons);
+        // Lifecycle of an existing approval (Invoke-GcmsCertificateLifecycle.ps1): a changed Wi-Fi/IP, renewal, an existing
+        // enterprise certificate, public trust export and rollback, without running scripts by hand.
+        body.Children.Add(new TextBlock { Text = "Existing certificate: change address, renew, import, export, roll back", Margin = new Thickness(0, 12, 0, 4), FontWeight = FontWeights.SemiBold });
+        AddLifecycleButton("Certificate details", "Details", needsAuthorization: false);
+        AddLifecycleButton("Change endpoint (new IP/host/port)", "ChangeEndpoint", needsAuthorization: true);
+        AddLifecycleButton("Renew certificate", "Renew", needsAuthorization: true);
+        AddLifecycleButton("Export public trust (.cer/.pem)", "ExportPublic", needsAuthorization: false);
+        AddLifecycleButton("Roll back last change", "Rollback", needsAuthorization: true);
+        body.Children.Add(_lifecycleButtons);
+        AddField(body, "Import: thumbprint of an existing certificate in LocalMachine\\My (optional)", _importThumbprint);
+        var import = new Button { Content = "Import existing certificate", Margin = new Thickness(0, 6, 0, 0), HorizontalAlignment = HorizontalAlignment.Left, Padding = new Thickness(12, 5, 12, 5) };
+        import.Click += async (_, _) => await RunLifecycleAsync("Import", needsAuthorization: true);
+        body.Children.Add(import);
         body.Children.Add(new TextBlock { Text = "Certificate and connection status", Margin = new Thickness(0, 14, 0, 5), FontWeight = FontWeights.SemiBold });
         body.Children.Add(_output);
         body.Children.Add(new TextBlock { Text = "The Backend must be running to verify HTTPS. Key access is checked for the current administrator; a different Backend account may require separate permissions.", Margin = new Thickness(0, 8, 0, 0), TextWrapping = TextWrapping.Wrap });
@@ -69,13 +84,59 @@ internal sealed class CertificateWindow : Window
         _buttons.Children.Add(button);
     }
 
+    private void AddLifecycleButton(string label, string action, bool needsAuthorization)
+    {
+        var button = new Button { Content = label, Padding = new Thickness(10, 6, 10, 6), Margin = new Thickness(0, 0, 8, 6) };
+        button.Click += async (_, _) => await RunLifecycleAsync(action, needsAuthorization);
+        _lifecycleButtons.Children.Add(button);
+    }
+
+    private async Task RunLifecycleAsync(string action, bool needsAuthorization)
+    {
+        if (needsAuthorization && _authorize.IsChecked != true)
+        { _output.Text = "Tick the administrator authorization box before changing the server certificate or endpoint."; return; }
+        var script = Path.Combine(AppContext.BaseDirectory, "Scripts", "Invoke-GcmsCertificateLifecycle.ps1");
+        if (!File.Exists(script)) { _output.Text = "The certificate lifecycle script is missing from the installation."; return; }
+        var arguments = new List<string> { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script, "-Action", action };
+        if (action is "ChangeEndpoint" or "Renew" or "Import" or "Rollback")
+        {
+            if (_addresses.SelectedItem is not LanAddress address || !int.TryParse(_port.Text, out var port) || port is < 1 or > 65535)
+            { _output.Text = "Select a LAN address and enter a valid HTTPS port."; return; }
+            arguments.AddRange(["-BackendDirectory", _backend.Text.Trim(), "-ServerHostname", _hostname.Text.Trim(), "-ServerIp", address.Address,
+                "-Port", port.ToString(System.Globalization.CultureInfo.InvariantCulture), "-BackendAccount", _backendAccount.Text.Trim(), "-AdministratorAuthorized"]);
+            if (action == "Import")
+            {
+                if (_importThumbprint.Text.Trim().Length != 40) { _output.Text = "Enter the 40-character Windows thumbprint of the certificate to import."; return; }
+                arguments.AddRange(["-CertificateThumbprint", _importThumbprint.Text.Trim()]);
+            }
+        }
+        _buttons.IsEnabled = false; _lifecycleButtons.IsEnabled = false; _output.Text = "Working...";
+        try
+        {
+            var start = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe"))
+            { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
+            foreach (var argument in arguments) start.ArgumentList.Add(argument);
+            using var process = Process.Start(start) ?? throw new InvalidOperationException("Could not start certificate management.");
+            var stdout = process.StandardOutput.ReadToEndAsync(); var stderr = process.StandardError.ReadToEndAsync();
+            await process.WaitForExitAsync();
+            _output.Text = (await stdout) + (await stderr) + (process.ExitCode == 0 ? "" : $"\nOperation failed (exit code {process.ExitCode}). Nothing was left half-changed: the previous binding is restored on failure.");
+            CertificateManagerLog.Write(action, process.ExitCode, _output.Text);
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or System.ComponentModel.Win32Exception)
+        { _output.Text = $"Certificate management failed: {ex.Message}"; }
+        finally { _buttons.IsEnabled = true; _lifecycleButtons.IsEnabled = true; }
+    }
+
     private void LoadAddresses()
     {
         try
         {
-            foreach (var nic in NetworkInterface.GetAllNetworkInterfaces().Where(n => n.OperationalStatus == OperationalStatus.Up && n.NetworkInterfaceType != NetworkInterfaceType.Loopback && n.NetworkInterfaceType != NetworkInterfaceType.Tunnel))
+            // Virtual switches (Hyper-V/WSL vEthernet, VMware, VirtualBox, VPN TAP) are excluded: gaming PCs cannot reach them.
+            foreach (var nic in NetworkInterface.GetAllNetworkInterfaces().Where(n => n.OperationalStatus == OperationalStatus.Up &&
+                         n.NetworkInterfaceType is not (NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel) && !IsVirtualAdapter(n))
+                         .OrderBy(n => n.GetIPProperties().GatewayAddresses.Count > 0 ? 0 : 1))
                 foreach (var unicast in nic.GetIPProperties().UnicastAddresses.Where(a => a.Address.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(a.Address) && !a.Address.ToString().StartsWith("169.254.", StringComparison.Ordinal)))
-                    _addresses.Items.Add(new LanAddress($"{nic.Name} — {unicast.Address}", unicast.Address.ToString()));
+                    _addresses.Items.Add(new LanAddress($"{(nic.NetworkInterfaceType == NetworkInterfaceType.Wireless80211 ? "Wi-Fi" : "Ethernet")}: {nic.Name} — {unicast.Address}", unicast.Address.ToString()));
             if (_addresses.Items.Count > 0) _addresses.SelectedIndex = 0;
             else _output.Text = "No active LAN IPv4 address was detected.";
         }
@@ -134,7 +195,7 @@ internal sealed class CertificateWindow : Window
             var stdout = process.StandardOutput.ReadToEndAsync(); var stderr = process.StandardError.ReadToEndAsync();
             await process.WaitForExitAsync();
             var text = (await stdout) + (await stderr);
-            _output.Text = (text.Length > 3000 ? text[^3000..] : text) + (process.ExitCode == 0 ? "\nSite installer built. Find GCMS-Client-Setup.exe under the new Release folder (Client\\Setup)." : $"\nBuild failed (exit code {process.ExitCode}).");
+            _output.Text = (text.Length > 3000 ? text[^3000..] : text) + (process.ExitCode == 0 ? "\nSite installer built. Find Client\\GamingCafe.ClientSetup.exe in the new Release folder." : $"\nBuild failed (exit code {process.ExitCode}).");
         }
         catch (Exception ex) when (ex is IOException or InvalidOperationException or System.ComponentModel.Win32Exception)
         { _output.Text = $"Site installer build failed: {ex.Message}"; }
@@ -162,5 +223,25 @@ internal sealed class CertificateWindow : Window
         return string.Empty;
     }
 
+    internal static bool IsVirtualAdapter(NetworkInterface nic) =>
+        new[] { "Hyper-V", "vEthernet", "VMware", "VirtualBox", "WSL", "TAP-", "Npcap", "Bluetooth", "Virtual" }
+            .Any(marker => nic.Description.Contains(marker, StringComparison.OrdinalIgnoreCase) || nic.Name.Contains(marker, StringComparison.OrdinalIgnoreCase));
+
     private sealed record LanAddress(string Description, string Address);
+}
+
+/// <summary>Persistent Certificate Manager log (no private keys or passwords are ever printed by the scripts).</summary>
+internal static class CertificateManagerLog
+{
+    public static void Write(string action, int exitCode, string text)
+    {
+        try
+        {
+            var directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "GamingCafe", "Certs", "logs");
+            Directory.CreateDirectory(directory);
+            File.AppendAllText(Path.Combine(directory, $"certificate-manager-{DateTime.Now:yyyyMM}.log"),
+                $"[{DateTime.UtcNow:o}] {action} exit {exitCode}{Environment.NewLine}{text}{Environment.NewLine}");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+    }
 }

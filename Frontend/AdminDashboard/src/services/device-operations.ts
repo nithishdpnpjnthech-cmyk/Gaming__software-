@@ -51,8 +51,12 @@ export function commandDispatchNotice(type: string, status?: string | null, mess
   if (status === "EXPIRED") return message || "Command expired.";
   if (status === "REJECTED") return message || "Command was rejected.";
   if (status === "UNSUPPORTED") return message || "Command is unsupported on this device.";
+  if (status === "CANCELLED") return message || "Command was cancelled before it ran.";
   if (status === "PENDING") return "Device offline; command queued until the agent reconnects.";
   if (type === "WAKE" && status === "DISPATCHED") return "Wake packet sent; waiting for the device to reconnect.";
+  // Delivered to the PC's connection, but not yet confirmed by the agent: never presented as success.
+  if (status === "DISPATCHED") return "Command delivered. Waiting for the agent to confirm it.";
+  if (status === "ACKNOWLEDGED") return "The agent received the command and is executing it.";
   if (status === "SUCCEEDED") return "Command completed.";
   return "Command dispatched. Waiting for the agent.";
 }

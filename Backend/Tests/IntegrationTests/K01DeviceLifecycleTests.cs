@@ -131,10 +131,15 @@ public class K01DeviceLifecycleTests(WebApplicationFactory<Program> factory)
         Assert.Equal("UNKNOWN", timedOut.GetProperty("observedKioskState").GetString());
         Assert.Equal(lastSeen, timedOut.GetProperty("status").GetProperty("lastSeenAt").GetDateTime());
 
+        // A new connection with the same device credential takes over ownership, and the server closes the older
+        // connection instead of leaving a duplicate whose heartbeats could only be rejected.
+        var supersededClosed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        agent.Closed += _ => { supersededClosed.TrySetResult(); return Task.CompletedTask; };
         await using var reconnected = Connect(token);
         await reconnected.StartAsync(ct);
+        await supersededClosed.Task.WaitAsync(TimeSpan.FromSeconds(10), ct);
+        Assert.Equal(HubConnectionState.Disconnected, agent.State);
         heartbeat.SequenceNumber++;
-        Assert.Equal("STALE_SEQUENCE", (await agent.InvokeAsync<HeartbeatAckDto>("SendHeartbeat", heartbeat, ct)).Status);
         heartbeat.ConnectionId = reconnected.ConnectionId!;
         heartbeat.SequenceNumber = 1;
         Assert.True((await reconnected.InvokeAsync<HeartbeatAckDto>("SendHeartbeat", heartbeat, ct)).Accepted);

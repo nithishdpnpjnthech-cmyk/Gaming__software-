@@ -31,6 +31,9 @@ if ($renamed.Count -ne 1 -or $renamed[0] -notmatch 'hostname') { throw 'A hostna
 $moved = Get-GcmsBindingProblems $binding 'CAFE-PC' @('10.0.0.8')
 if ($moved.Count -ne 1 -or $moved[0] -notmatch '192\.168\.1\.5') { throw 'A LAN address change was not reported.' }
 if ((Get-GcmsBindingProblems $binding 'OTHER' @()).Count -ne 2) { throw 'Both changes must be reported.' }
+if ((Get-GcmsBindingProblems $binding 'OTHER' @('10.0.0.8') @('10.0.0.8')).Count -ne 0) { throw 'An approved DNS name resolving to the local server should survive an IP or machine-name change.' }
+if ((Get-GcmsBindingProblems $binding 'OTHER' @('10.0.0.8') @('10.0.0.9')).Count -ne 2) { throw 'An approved hostname resolving elsewhere must not waive endpoint checks.' }
+if ((Get-GcmsBindingProblems $binding 'OTHER' @('::1', '10.0.0.8') @('::1')).Count -ne 2) { throw 'A loopback DNS answer must not waive endpoint checks.' }
 
 # 30 / 7 day warnings
 $now = [datetime]'2026-12-11T00:00:00Z'
@@ -58,8 +61,12 @@ if ($warned.Problems.Count -ne 0 -or $warned.Warnings.Count -ne 1) { throw 'A ce
 $wrongName = New-TestServerCertificate 'OTHER-PC' $ip 400
 $mismatch = Test-GcmsServerStartupReadiness -Binding $binding -CurrentHostname 'CAFE-PC' -LocalIpAddresses @($ip) -Certificate $wrongName
 if ($mismatch.Problems.Count -lt 1 -or ($mismatch.Problems -join ' ') -notmatch 'approved name') { throw 'A certificate for another name was accepted.' }
-$changed = Test-GcmsServerStartupReadiness -Binding $binding -CurrentHostname 'CAFE-PC' -LocalIpAddresses @('10.0.0.8') -Certificate $good
+$changed = Test-GcmsServerStartupReadiness -Binding $binding -CurrentHostname 'CAFE-PC' -LocalIpAddresses @('10.0.0.8') -ResolvedHostAddresses @() -Certificate $good
 if ($changed.Problems.Count -ne 1) { throw 'A changed LAN address must block startup with one clear message.' }
+$dnsMoved = Test-GcmsServerStartupReadiness -Binding $binding -CurrentHostname 'OTHER' -LocalIpAddresses @('10.0.0.8') -ResolvedHostAddresses @('10.0.0.8') -Certificate $good
+if ($dnsMoved.Problems.Count -ne 0 -or ($dnsMoved.Warnings -join ' ') -notmatch 'previous IP') { throw 'A stable certificate-matched hostname should warn about clients using the previous IP.' }
+$dnsWrongCert = Test-GcmsServerStartupReadiness -Binding $binding -CurrentHostname 'OTHER' -LocalIpAddresses @('10.0.0.8') -ResolvedHostAddresses @('10.0.0.8') -Certificate $wrongName
+if (($dnsWrongCert.Problems -join ' ') -notmatch 'approved name') { throw 'DNS pointing locally must not bypass certificate identity checks.' }
 $publicOnly = New-Object Security.Cryptography.X509Certificates.X509Certificate2(,$good.Export('Cert'))
 $noKey = Test-GcmsServerStartupReadiness -Binding $binding -CurrentHostname 'CAFE-PC' -LocalIpAddresses @($ip) -Certificate $publicOnly
 if (($noKey.Problems -join ' ') -notmatch 'private key') { throw 'A certificate whose key this account cannot use was accepted.' }

@@ -262,6 +262,22 @@ public class DeviceIdentityManager : IDeviceIdentityManager
         catch { _identity.BackendDeviceId = oldId; _identity.BackendServerUrl = oldServer; throw; }
     }
 
+    /// <summary>
+    /// Authorized endpoint migration: the same registered device (same device ID, key and certificate) is bound to a new
+    /// server URL. Used only by the elevated <c>--set-endpoint</c> command after the new endpoint's certificate was verified.
+    /// </summary>
+    public async Task MigrateServerAsync(Guid expectedDeviceId, string newServerUrl)
+    {
+        if (expectedDeviceId == Guid.Empty || !Uri.TryCreate(newServerUrl, UriKind.Absolute, out var server) || server.Scheme != Uri.UriSchemeHttps)
+            throw new ArgumentException("A registered device ID and an HTTPS server URL are required.");
+        if (_identity.BackendDeviceId != expectedDeviceId)
+            throw new InvalidOperationException("The protected identity is registered to a different device; endpoint migration cannot change the device.");
+        var previous = _identity.BackendServerUrl;
+        _identity.BackendServerUrl = server.GetLeftPart(UriPartial.Authority);
+        try { await PersistIdentityAsync(_identity, true); }
+        catch { _identity.BackendServerUrl = previous; throw; }
+    }
+
     private async Task PersistIdentityAsync(DeviceIdentityData identity, bool replace)
     {
         byte[] rawBytes = JsonSerializer.SerializeToUtf8Bytes(identity);

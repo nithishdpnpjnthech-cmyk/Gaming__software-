@@ -1,0 +1,33 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "GCMS: Debug Backend (Backend\\.env)",
+      "type": "coreclr",
+      "request": "launch",
+      "preLaunchTask": "GCMS: Build Backend",
+      "program": "${workspaceFolder}/Backend/bin/Debug/net10.0/GamingCafe.Api.exe",
+      "cwd": "${workspaceFolder}/Backend",
+      "console": "integratedTerminal",
+      "stopAtEntry": false,
+      "justMyCode": true
+    },
+    {
+      "name": "GCMS: Debug isolated development Agent",
+      "type": "coreclr",
+      "request": "launch",
+      "preLaunchTask": "GCMS: Build Client Agent",
+      "program": "${workspaceFolder}/Client/Agent/bin/Debug/net10.0-windows/GamingCafe.ClientAgent.exe",
+      "args": ["--dev-instance", "${workspaceFolder}/.local/dev-agent"],
+      "cwd": "${workspaceFolder}/.local/dev-agent",
+      "console": "integratedTerminal",
+      "justMyCode": true
+    },
+    {
+      "name": "GCMS: Attach to local .NET process",
+      "type": "coreclr",
+      "request": "attach",
+      "processId": "${command:pickProcess}"
+    }
+  ]
+}

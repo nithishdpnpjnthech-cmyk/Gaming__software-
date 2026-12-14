@@ -28,12 +28,15 @@ public class DevicesController : ControllerBase
     private readonly IDeviceService _deviceService;
     private readonly GamingCafeDbContext? _db;
     private readonly IBranchAccessService? _branchAccess;
+    private readonly DeviceEnrollmentService? _enrollment;
 
-    public DevicesController(IDeviceService deviceService, GamingCafeDbContext? db = null, IBranchAccessService? branchAccess = null)
+    public DevicesController(IDeviceService deviceService, GamingCafeDbContext? db = null, IBranchAccessService? branchAccess = null,
+        DeviceEnrollmentService? enrollment = null)
     {
         _deviceService = deviceService;
         _db = db;
         _branchAccess = branchAccess;
+        _enrollment = enrollment;
     }
 
     [EnableRateLimiting("AuthPolicy")]
@@ -52,7 +55,10 @@ public class DevicesController : ControllerBase
 
         try
         {
-            return Ok(await _deviceService.RegisterDeviceAsync(req, HttpContext.RequestAborted));
+            var result = await _deviceService.RegisterDeviceAsync(req, HttpContext.RequestAborted);
+            if (!string.IsNullOrWhiteSpace(req.EnrollmentCode) && result.RegistrationStatus == RegistrationStatuses.Pending)
+                result = await ApplyEnrollmentCodeAsync(result, req.EnrollmentCode, HttpContext.RequestAborted);
+            return Ok(result);
         }
         catch (InvalidOperationException ex)
         {
@@ -62,6 +68,39 @@ public class DevicesController : ControllerBase
         {
             return Conflict(new { message = "The device identity is already registered." });
         }
+    }
+
+    /// <summary>
+    /// A valid Admin-issued enrollment code approves the newly registered PC through the normal approval path, attributed to
+    /// the administrator who issued the code. Without a valid code the PC simply stays pending for manual approval.
+    /// </summary>
+    private async Task<DeviceRegistrationResponseDto> ApplyEnrollmentCodeAsync(DeviceRegistrationResponseDto result, string code, CancellationToken ct)
+    {
+        if (_enrollment is null || _db is null) return result;
+        var redeemed = await _enrollment.RedeemAsync(code, result.BackendDeviceId, ct);
+        if (redeemed is null)
+        {
+            result.Message = "The enrollment code was not accepted (unknown, expired, already used or revoked). This PC waits for administrator approval.";
+            return result;
+        }
+        if (redeemed.StationName is { Length: > 0 } stationName)
+        {
+            var device = await _db.Devices.FirstOrDefaultAsync(d => d.Id == result.BackendDeviceId, ct);
+            if (device != null) { device.DisplayName = stationName; device.UpdatedAt = DateTime.UtcNow; await _db.SaveChangesAsync(ct); }
+        }
+        try
+        {
+            if (await _deviceService.ApproveDeviceAsync(result.BackendDeviceId, redeemed.CreatedByUserId, ct))
+            {
+                result.RegistrationStatus = RegistrationStatuses.Approved;
+                result.Message = "Approved with the administrator's enrollment code.";
+            }
+        }
+        catch (InvalidOperationException ex)
+        {
+            result.Message = "The enrollment code was accepted but approval could not complete (" + ex.Message + "). An administrator can approve the PC manually.";
+        }
+        return result;
     }
 
     [Authorize(Roles = "SUPER_ADMIN,ADMIN,STAFF")]
@@ -499,6 +538,28 @@ public class DeviceStatusController : ControllerBase
     }
 }
 
+/// <summary>Gamer PC timer and warning settings: staff read them, administrators change them, stations fetch them.</summary>
+[ApiController]
+public sealed class TimerSettingsController(TimerSettingsService timerSettings) : ControllerBase
+{
+    [Authorize(Roles = "SUPER_ADMIN,ADMIN,STAFF")]
+    [HttpGet("api/settings/timer")]
+    public async Task<IActionResult> Get(CancellationToken ct) => Ok(await timerSettings.GetAsync(ct));
+
+    [Authorize(Roles = "SUPER_ADMIN,ADMIN")]
+    [HttpPut("api/settings/timer")]
+    public async Task<IActionResult> Put([FromBody] TimerSettingsDto request, CancellationToken ct)
+    {
+        Guid.TryParse(User.FindFirstValue(ClaimTypes.NameIdentifier) ?? User.FindFirstValue("sub"), out var actor);
+        var (saved, error) = await timerSettings.SaveAsync(request, actor, ct);
+        return error is null ? Ok(saved) : BadRequest(new { message = error });
+    }
+
+    [Authorize(Roles = "Device")]
+    [HttpGet("api/device/settings/timer")]
+    public async Task<IActionResult> ForDevice(CancellationToken ct) => Ok(await timerSettings.GetAsync(ct));
+}
+
 /// <summary>Returns only the approved game launch records assigned to the authenticated station.</summary>
 [ApiController]
 [Route("api/device/games")]
@@ -898,6 +959,13 @@ public class SystemSettingsController : ControllerBase
         {
             if (!int.TryParse(jsonValue.Trim('"', ' '), out var expiry) || expiry is < 5 or > 1440)
                 return BadRequest(new { message = "token_expiry_minutes must be an integer between 5 and 1440 minutes." });
+        }
+        if (key == TimerSettingsRules.SettingKey)
+        {
+            TimerSettingsDto? timer = null;
+            try { timer = JsonSerializer.Deserialize<TimerSettingsDto>(jsonValue, new JsonSerializerOptions(JsonSerializerDefaults.Web)); } catch (JsonException) { }
+            var timerError = TimerSettingsRules.Validate(timer);
+            if (timerError != null) return BadRequest(new { message = timerError, settingKey = key });
         }
         if (key == "cafe_name")
         {

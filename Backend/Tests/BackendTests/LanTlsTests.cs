@@ -8,6 +8,27 @@ namespace GamingCafe.Api.Tests;
 public class LanTlsTests
 {
     [Fact]
+    public void ChangedIpRequiresAnApprovedHostnameThatResolvesToThisServer()
+    {
+        using var key = RSA.Create(2048);
+        var request = new CertificateRequest("CN=host", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        var san = new SubjectAlternativeNameBuilder();
+        san.AddDnsName("server.example");
+        san.AddIpAddress(IPAddress.Parse("192.168.29.98"));
+        request.CertificateExtensions.Add(san.Build());
+        using var cert = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(30));
+        var current = IPAddress.Parse("172.20.10.3");
+        var old = IPAddress.Parse("192.168.29.98");
+        Assert.False(LanTls.ValidateExpectedIpOrStableHostname(cert, old.ToString(), "server.example", [old], _ => throw new Exception("DNS must not be used")));
+        Assert.True(LanTls.ValidateExpectedIpOrStableHostname(cert, old.ToString(), "server.example", [current], _ => [current]));
+        Assert.Throws<InvalidOperationException>(() => LanTls.ValidateExpectedIpOrStableHostname(cert, old.ToString(), "server.example", [current], _ => [IPAddress.Parse("172.20.10.4")]));
+        Assert.Throws<InvalidOperationException>(() => LanTls.ValidateExpectedIpOrStableHostname(cert, old.ToString(), old.ToString(), [current], _ => [current]));
+        Assert.Throws<InvalidOperationException>(() => LanTls.ValidateExpectedIpOrStableHostname(cert, old.ToString(), "other.example", [current], _ => [current]));
+        Assert.Throws<InvalidOperationException>(() => LanTls.ValidateExpectedIpOrStableHostname(cert, "192.168.29.99", "server.example", [current], _ => [current]));
+        Assert.Throws<InvalidOperationException>(() => LanTls.ValidateExpectedIpOrStableHostname(cert, old.ToString(), "server.example", [current], _ => throw new System.Net.Sockets.SocketException()));
+    }
+
+    [Fact]
     public void ExpectedLanIpMustBePresentAndCoveredByTheCertificate()
     {
         using var key = RSA.Create(2048);

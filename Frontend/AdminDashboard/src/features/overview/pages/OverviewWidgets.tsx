@@ -111,6 +111,11 @@ export function NeedsAttention({ data, now }: { data: Cafe; now: Date }) {
 }
 
 export function BookingsToday({ data, now }: { data: Cafe; now: Date }) {
+  if (data.bookingsUnavailable) {
+    return <ChartCard title="Bookings">
+      <EmptyState title="Bookings unavailable" detail="The bookings list could not be loaded from the server." />
+    </ChartCard>;
+  }
   const today = data.bookings
     .filter(
       (booking) =>

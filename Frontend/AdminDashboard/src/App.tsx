@@ -10,6 +10,8 @@ import {
   CircleHelp,
   ClipboardList,
   Megaphone,
+  AlarmClock,
+  ChefHat,
   Wallet,
   LayoutDashboard,
   Monitor,
@@ -35,7 +37,7 @@ import { BrandLogo } from "../../shared-ui/src/BrandLogo";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
-import { AppShell, FormField, PageHeading } from "../../shared-ui/src/ui";
+import { AppShell, FormField, PageErrorBoundary, PageHeading } from "../../shared-ui/src/ui";
 import { useAuth } from "../../shared-ui/src/store";
 import type { Role } from "../../shared-ui/src/types";
 import { useCafe } from "./services/cafe";
@@ -65,10 +67,12 @@ import "./operations-utilities.css";
 const Overview = lazy(() => import("./features/overview/pages/Overview").then((m) => ({ default: m.Overview })));
 const Floor = lazy(() => import("./features/floor/pages/Floor").then((m) => ({ default: m.Floor })));
 const Food = lazy(() => import("./features/food/pages/Food").then((m) => ({ default: m.Food })));
+const Kitchen = lazy(() => import("./features/food/pages/Kitchen").then((m) => ({ default: m.Kitchen })));
 const Bookings = lazy(() => import("./features/bookings/pages/Bookings").then((m) => ({ default: m.Bookings })));
 const Games = lazy(() => import("./features/games/pages/Games").then((m) => ({ default: m.Games })));
 const Tournaments = lazy(() => import("./features/tournaments/pages/Tournaments").then((m) => ({ default: m.Tournaments })));
 const OffersPage = lazy(() => import("./features/settings/pages/OffersPage").then((m) => ({ default: m.OffersPage })));
+const TimerSettingsPage = lazy(() => import("./features/settings/pages/TimerSettingsPage").then((m) => ({ default: m.TimerSettingsPage })));
 const DesignSystem = lazy(() => import("./features/design-system/pages/DesignSystem").then((m) => ({ default: m.DesignSystem })));
 const Expenses = lazy(() => import("./features/operations/Expenses").then((m) => ({ default: m.Expenses })));
 const CashDrawer = lazy(() => import("./features/operations/CashDrawer").then((m) => ({ default: m.CashDrawer })));
@@ -91,10 +95,13 @@ const schema = z.object({
   password: z.string().min(1, "Enter your password."),
 });
 // Backend roles (JWT) → shell roles. The server stays the source of truth.
-function toRole(serverRoles: string[] = []): Role {
+// An account with none of the staff roles gets no role: it can neither sign in nor
+// keep a stored token on this dashboard (the same rule applies at sign-in and on every reload).
+function toRole(serverRoles: string[] = []): Role | undefined {
   if (serverRoles.includes("SUPER_ADMIN")) return "Owner";
   if (serverRoles.includes("ADMIN")) return "Manager";
-  return "Cashier";
+  if (serverRoles.includes("STAFF")) return "Cashier";
+  return undefined;
 }
 function Login() {
   const navigate = useNavigate();
@@ -119,9 +126,7 @@ function Login() {
                 refreshToken?: string;
                 user: { username: string; branchId?: string; roles: string[] };
               }>("/auth/login", values);
-              const role: Role | undefined = data.user.roles.includes("SUPER_ADMIN") ? "Owner"
-                : data.user.roles.includes("ADMIN") ? "Manager"
-                : data.user.roles.includes("STAFF") ? "Cashier" : undefined;
+              const role = toRole(data.user.roles);
               if (!role) {
                 setFeedback("You don't have permission to sign in to this dashboard.");
                 return;
@@ -183,6 +188,19 @@ const modules: Module[] = [
     path: "/help",
     icon: <CircleHelp size={17} />,
     Screen: Help,
+  },
+  {
+    label: "Gamer PC timer",
+    path: "/settings/timer",
+    icon: <AlarmClock size={17} />,
+    Screen: TimerSettingsPage,
+    allowed: ["Owner", "Manager"],
+  },
+  {
+    label: "Kitchen display",
+    path: "/kitchen",
+    icon: <ChefHat size={17} />,
+    Screen: Kitchen,
   },
   {
     label: "Offers",
@@ -309,7 +327,7 @@ const navigation = [
     label: "Operations",
     paths: ["/", "/floor", "/sessions", sessionManagerPath, "/bookings", "/cash-drawer", ...deviceModules.map(module => module.path)],
   },
-  { label: "Sales", paths: ["/billing", "/food"] },
+  { label: "Sales", paths: ["/billing", "/food", "/kitchen"] },
   // /members and /staff open the same screens as /customers and /users, so only one of each is listed.
   { label: "People", paths: ["/customers", "/users", "/roles"] },
   { label: "Content", paths: ["/games", "/tournaments", "/settings/offers"] },
@@ -422,6 +440,9 @@ function Dashboard() {
     queryFn: ({ signal }) => getUnreadNotificationCount(signal).catch(() => 0),
     enabled: !!user,
     staleTime: 15_000,
+    // Operational alerts (stuck commands, lock-screen faults) arrive as notifications; the badge has to
+    // notice them without the user having to switch pages. Only while this tab is in the foreground.
+    refetchInterval: 30_000,
     retry: false,
   });
   useEffect(() => {
@@ -524,6 +545,7 @@ function Dashboard() {
       )}
       {data && <Expiration data={data} showWarning={pathname !== "/"} />}
       {data && <SessionCheckout data={data} />}
+      <PageErrorBoundary resetKey={pathname}>
       <Suspense fallback={<QueryState />}>
       <Routes>
         <Route path={sessionManagerPath} element={<SessionsPage />} />
@@ -584,6 +606,7 @@ function Dashboard() {
         )}
       </Routes>
       </Suspense>
+      </PageErrorBoundary>
     </AppShell>
   );
 }
@@ -605,7 +628,7 @@ function AccountSync({ children }: { children: ReactNode }) {
   const current = useAuth((s) => s.user);
   const signIn = useAuth((s) => s.signIn);
   const signOut = useAuth((s) => s.signOut);
-  const role = account ? toRole(account.roles) : null;
+  const role = account ? toRole(account.roles) ?? null : null;
   const synced = !!account && current?.name === account.username && current.role === role;
   useEffect(() => {
     if (isLoading) return;
@@ -618,11 +641,13 @@ function AccountSync({ children }: { children: ReactNode }) {
 
 export function App() {
   return (
-    <Suspense fallback={<QueryState />}>
-      <Routes>
-        <Route path="/display" element={<Display />} />
-        <Route path="*" element={<StaffApp />} />
-      </Routes>
-    </Suspense>
+    <PageErrorBoundary>
+      <Suspense fallback={<QueryState />}>
+        <Routes>
+          <Route path="/display" element={<Display />} />
+          <Route path="*" element={<StaffApp />} />
+        </Routes>
+      </Suspense>
+    </PageErrorBoundary>
   );
 }

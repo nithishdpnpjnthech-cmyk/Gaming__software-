@@ -36,6 +36,7 @@ public sealed class NotificationService(GamingCafeDbContext db)
         "INVOICE_VOIDED",
         "WALLET_TOP_UP",
         "WALLET_REFUND_CONFIRMED",
+        "SESSION_ACTIVATION_REVIEW",
         "TAX_SETTINGS_UPDATED",
         "PRICING_UPDATED",
         "ROLE_CHANGED"
@@ -330,6 +331,11 @@ public sealed class NotificationService(GamingCafeDbContext db)
             "WALLET_TOP_UP" => ("Wallet top-up recorded", amount.HasValue ? $"Added INR {amount.Value:F2} to {(string.IsNullOrWhiteSpace(customerName) ? "customer" : customerName)}'s wallet." : "Customer wallet credited.", entityType, entityId),
             "WALLET_DEBIT_CONFIRMED" => ("Wallet debit settled", amount.HasValue ? $"Settled INR {amount.Value:F2} from {(string.IsNullOrWhiteSpace(customerName) ? "customer" : customerName)}'s wallet." : "Invoice settled using prepaid wallet.", entityType, entityId),
             "WALLET_REFUND_CONFIRMED" => ("Wallet refund credited", amount.HasValue ? $"Refunded INR {amount.Value:F2} back to {(string.IsNullOrWhiteSpace(customerName) ? "customer" : customerName)}'s wallet." : "Wallet refund credited.", entityType, entityId),
+            "FOOD_ORDER_PLACED" => ("New food order", $"A player ordered food to their seat ({reason}{(amount.HasValue ? $", INR {amount.Value:F2}" : string.Empty)}). Open the Kitchen screen.", entityType, entityId),
+            "SELF_SERVICE_EXTENSION_UNPAID" => ("Self-service extension unpaid", amount.HasValue ? $"A customer added time to their session but the wallet payment of INR {amount.Value:F2} failed. Please collect it at the counter." : "A self-service extension is unpaid; collect it at the counter.", entityType, entityId),
+            "SESSION_ACTIVATION_FAILED" => ("Self-service PC did not unlock", amount.HasValue ? $"A customer paid INR {amount.Value:F2} but the PC could not be unlocked ({reason}). The wallet was refunded and the session cancelled; please check the PC." : "A self-service PC did not unlock; the payment was refunded.", entityType, entityId),
+            "SESSION_ACTIVATION_UNPAID_CANCELLED" => ("Unpaid self-service session cancelled", "A session was started from a gaming PC but the wallet payment never completed. The session was cancelled and nothing was charged; please check the PC.", entityType, entityId),
+            "SESSION_ACTIVATION_REVIEW" => ("Self-service payment needs review", amount.HasValue ? $"A customer paid INR {amount.Value:F2}, the PC did not unlock and the automatic refund could not complete ({reason}). Please settle it manually." : "A failed self-service activation needs manual review.", entityType, entityId),
             _ => (item.EventType.Replace('_', ' '), $"Event {item.EventType} recorded ({item.MethodName}).", entityType, entityId)
         };
     }
@@ -613,6 +619,58 @@ public sealed class CustomerWalletService(GamingCafeDbContext db)
             var actorUsername = await db.Users.AsNoTracking().Where(u => u.Id == actorUserId).Select(u => u.Username).FirstOrDefaultAsync(token);
             return new WalletMutationResultDto(ToStatusDto(customer, wallet), ToTxDto(tx, actorUsername), false);
         }, ct);
+    }
+
+    /// <summary>
+    /// Debits the wallet for a purchase that has no session invoice (a food order). Only stages the changes: the caller owns the
+    /// transaction and saves them together with the order, so money and order commit or roll back as one.
+    /// </summary>
+    public async Task<WalletTransaction> StagePurchaseDebitAsync(Guid customerId, decimal amount, string idempotencyKey, Guid actorUserId,
+        Guid? sessionId, string reference, string reason, CancellationToken ct)
+    {
+        if (amount <= 0 || decimal.Round(amount, 2) != amount) throw new ArgumentException("A positive two-decimal amount is required.");
+        var wallet = await db.CustomerWallets.FirstOrDefaultAsync(w => w.CustomerId == customerId, ct)
+            ?? throw new InvalidOperationException("Your wallet balance is too low. Recharge at the counter.");
+        if (wallet.Status != "ACTIVE") throw new InvalidOperationException("Customer wallet is frozen.");
+        if (wallet.Balance < amount) throw new InvalidOperationException("Your wallet balance is too low. Recharge at the counter.");
+        return StageWalletEntry(wallet, "DEBIT", -amount, idempotencyKey, actorUserId, sessionId, null, reference, reason);
+    }
+
+    /// <summary>Returns a purchase debit to the wallet (the whole amount). Staged like <see cref="StagePurchaseDebitAsync"/>.</summary>
+    public async Task<WalletTransaction> StagePurchaseRefundAsync(Guid debitTransactionId, string idempotencyKey, Guid actorUserId, string reason, CancellationToken ct)
+    {
+        var debit = await db.WalletTransactions.AsNoTracking().FirstOrDefaultAsync(t => t.Id == debitTransactionId && t.TransactionType == "DEBIT", ct)
+            ?? throw new KeyNotFoundException("The wallet payment was not found.");
+        if (await db.WalletTransactions.AnyAsync(t => t.RelatedWalletTransactionId == debit.Id && t.TransactionType == "REFUND", ct))
+            throw new InvalidOperationException("This payment has already been refunded.");
+        var wallet = await db.CustomerWallets.FirstAsync(w => w.Id == debit.WalletId, ct);
+        // A frozen wallet may still receive its own money back.
+        return StageWalletEntry(wallet, "REFUND", debit.Amount, idempotencyKey, actorUserId, debit.SessionId, debit.Id, debit.ReferenceCode, reason);
+    }
+
+    private WalletTransaction StageWalletEntry(CustomerWallet wallet, string type, decimal signedAmount, string key, Guid actorUserId,
+        Guid? sessionId, Guid? relatedId, string? reference, string reason)
+    {
+        var now = DateTime.UtcNow;
+        if (now <= wallet.UpdatedAtUtc) now = wallet.UpdatedAtUtc.AddTicks(10);
+        var before = wallet.Balance;
+        wallet.Balance = decimal.Round(before + signedAmount, 2);
+        wallet.UpdatedAtUtc = now;
+        wallet.RowVersion++;
+        var entry = new WalletTransaction
+        {
+            Id = Guid.NewGuid(), WalletId = wallet.Id, CustomerId = wallet.CustomerId, TransactionType = type, Amount = Math.Abs(signedAmount),
+            BalanceBefore = before, BalanceAfter = wallet.Balance, Currency = wallet.Currency, PaymentMethod = "WALLET",
+            ReferenceCode = TrimToNull(reference, 100), Reason = TrimToNull(reason, 300), IdempotencyKey = key, SessionId = sessionId,
+            RelatedWalletTransactionId = relatedId, RecordedByUserId = actorUserId, CreatedAtUtc = now,
+        };
+        db.WalletTransactions.Add(entry);
+        db.AuditLogs.Add(new AuditLog
+        {
+            UserId = actorUserId, Action = type == "DEBIT" ? "WALLET_PURCHASE_DEBIT" : "WALLET_PURCHASE_REFUND", TargetType = "CustomerWallet", TargetId = wallet.Id,
+            Details = JsonSerializer.Serialize(new { wallet.CustomerId, transactionId = entry.Id, amount = entry.Amount, balanceAfter = entry.BalanceAfter, reference }), OccurredAt = now,
+        });
+        return entry;
     }
 
     public Task<WalletInvoiceSettlementResultDto> DebitForInvoiceAsync(
@@ -987,17 +1045,24 @@ public sealed class CustomerWalletService(GamingCafeDbContext db)
                 if (tx != null) await tx.CommitAsync(ct);
                 return result;
             }
-            catch (DbUpdateException ex) when (attempt < 2 && (IsRetryableSerializationFailure(ex) || IsUniqueViolation(ex)))
+            catch (DbUpdateException ex) when (attempt < 2 && (IsSerializationFailure(ex) || IsUniqueViolation(ex)))
             {
-                if (tx != null) await tx.RollbackAsync(ct);
+                await RollbackQuietlyAsync(tx);
             }
             catch (DbUpdateConcurrencyException) when (attempt < 2)
             {
-                if (tx != null) await tx.RollbackAsync(ct);
+                await RollbackQuietlyAsync(tx);
+            }
+            // PostgreSQL can also refuse a serializable transaction at COMMIT (or on a read), with no DbUpdateException.
+            catch (Exception ex) when (IsSerializationFailure(ex))
+            {
+                await RollbackQuietlyAsync(tx);
+                if (attempt >= 2)
+                    throw new InvalidOperationException("Concurrent wallet transaction could not be completed after retries. Please retry.", ex);
             }
             catch
             {
-                if (tx != null) await tx.RollbackAsync(ct);
+                await RollbackQuietlyAsync(tx);
                 throw;
             }
         }
@@ -1005,8 +1070,20 @@ public sealed class CustomerWalletService(GamingCafeDbContext db)
         throw new InvalidOperationException("Concurrent wallet transaction could not be completed after retries. Please retry.");
     }
 
-    private static bool IsRetryableSerializationFailure(DbUpdateException ex) =>
-        ex.InnerException is PostgresException pg && pg.SqlState is "40001" or "40P01";
+    /// <summary>After a failed COMMIT the transaction is already closed; rolling it back must not hide the real error.</summary>
+    private static async Task RollbackQuietlyAsync(Microsoft.EntityFrameworkCore.Storage.IDbContextTransaction? tx)
+    {
+        if (tx == null) return;
+        try { await tx.RollbackAsync(CancellationToken.None); }
+        catch (InvalidOperationException) { }
+    }
+
+    private static bool IsSerializationFailure(Exception ex)
+    {
+        for (Exception? e = ex; e != null; e = e.InnerException)
+            if (e is PostgresException { SqlState: "40001" or "40P01" }) return true;
+        return false;
+    }
 
     private static bool IsUniqueViolation(DbUpdateException ex) =>
         ex.InnerException is PostgresException pg && pg.SqlState == "23505";

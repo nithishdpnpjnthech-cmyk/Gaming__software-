@@ -54,7 +54,7 @@ The older **Ctrl + Shift + Alt + F12** shortcut and **Windows Admin Recovery** b
    Test-Path -LiteralPath "$env:ProgramData\GamingCafe\maintenance\credential.bin"
    ```
 
-5. Sign in to the active VMware console as the standard test user. Launch the installed companion manually using the full path below. This preview displays the real overlay without enabling watchdog relaunch. Verify **Agent IPC: Connected**. Agent logs under `%ProgramData%\GamingCafe\logs` should record `LockScreen Companion connected successfully via Named Pipe.`
+5. Sign in to the active VMware console as the standard test user. Once a maintenance credential is provisioned the service starts the Lock Screen in the signed-in console session by itself (the setup wizard and `Install-ClientSuite.ps1 -ProvisionMaintenanceCredential` also request it with `--launch-staged-lockscreen`). Only if it does not appear, launch the installed companion manually using the full path below; this preview displays the real overlay without enabling watchdog relaunch. Verify **Agent IPC: Connected**. Agent logs under `%ProgramData%\GamingCafe\logs` should record `LockScreen Companion connected successfully via Named Pipe.`
 
    ```powershell
    & "$env:ProgramFiles\GamingCafe\LockScreen\GamingCafe.LockScreen.exe"
@@ -107,7 +107,8 @@ Once the bundle and staging command are verified, re-enable Agent service startu
 | --- | --- |
 | `GamingCafe.ClientAgent.exe --protection-state` | Read-only. Prints one JSON line with `enforced`, `healthy`, `reason`, `credentialReadable`, `recoveryVerified`. Exit 0 = report printed, exit 2 = could not be determined (not elevated, or the evaluation failed). The installer shows "active" only for `healthy: true`; no answer is shown as unverified. |
 | `GamingCafe.ClientAgent.exe --check-recovery-verified` | Exit 0 only when persistent enforcement is healthy or a recovery test matching the current credential is recorded. `Apply-LockScreenHardening.ps1` runs it before it writes anything. |
-| `GamingCafe.ClientAgent.exe --repair-maintenance-storage` | Secures the `maintenance` directory (owner Administrators, protected ACL for SYSTEM and Administrators) and moves `credential.bin`, `recovery-test.json` and `throttle.json` into `maintenance\quarantine\<timestamp>`. It does not touch the enforcement marker, the ledger or the audit outbox, so protection stays on; provision and verify a new credential afterwards. |
+| `GamingCafe.ClientAgent.exe --repair-maintenance-storage` | Secures the `%ProgramData%\GamingCafe` data directory itself and the `maintenance` directory (owner Administrators, protected ACL for SYSTEM and Administrators) and moves `credential.bin`, `recovery-test.json` and `throttle.json` into `maintenance\quarantine\<timestamp>`. It does not touch the enforcement marker, the ledger or the audit outbox, so protection stays on; provision and verify a new credential afterwards. The validation covers the data directory **and** `maintenance\`; its error message names the directory and the owner or access rule that failed (before December 2026 it did not, and only `maintenance\` was repaired). |
+| `GamingCafe.ClientAgent.exe --help` | Prints the supported options and exits. It never starts an Agent host. Any unknown option is rejected (exit 2), and a second Agent host is refused while the service runs (exit 3), because a second Agent with the same device identity displaces the service's server connection. |
 
 `reason` is one of `Healthy`, `NeverEnabled`, `MarkerInvalid`, `CredentialUnavailable`, `StorageUntrusted`, `MarkerMissingLedgerPresent`, `LedgerUnreadable`.
 Anything other than `Healthy` and `NeverEnabled` is **enforced but needs recovery**.

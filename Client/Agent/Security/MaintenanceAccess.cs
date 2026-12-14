@@ -631,7 +631,7 @@ public sealed class MaintenanceAccess(
                 Console.Error.WriteLine("Repairing maintenance storage requires an elevated administrator.");
                 return 1;
             }
-            var quarantined = RepairStorageAt(DataDirectory, SecureTree, ValidateSetupStorageAt);
+            var quarantined = RepairStorageAt(DataDirectory, SecureTree, ValidateSetupStorageAt, SecureDataDirectoryRoot);
             foreach (var name in quarantined)
                 Console.WriteLine($"Quarantined untrusted file: {name}");
             Console.WriteLine("Maintenance storage permissions were reset. Enforcement markers were preserved.");
@@ -648,8 +648,13 @@ public sealed class MaintenanceAccess(
 
     private static readonly string[] UntrustedAfterAclBreach = ["credential.bin", "recovery-test.json", "throttle.json"];
 
-    internal static IReadOnlyList<string> RepairStorageAt(string dataDirectory, Action<string> secureTree, Action<string> validate)
+    internal static IReadOnlyList<string> RepairStorageAt(string dataDirectory, Action<string> secureTree, Action<string> validate,
+        Action<string>? secureRoot = null)
     {
+        // The data directory itself is validated too (owner and every allow rule). Previously only maintenance\ was
+        // secured here, so a parent created by another process (owner = an interactive user, inherited Users rules)
+        // failed validation again right after the repair and the documented recovery command could not succeed.
+        secureRoot?.Invoke(dataDirectory);
         var store = Path.Combine(dataDirectory, "maintenance");
         Directory.CreateDirectory(store);
         Directory.CreateDirectory(Path.Combine(store, "outbox"));
@@ -667,6 +672,30 @@ public sealed class MaintenanceAccess(
             moved.Add(name);
         }
         return moved;
+    }
+
+    /// <summary>
+    /// Owner Administrators and a protected DACL for SYSTEM and Administrators on the data directory only (inherited by its
+    /// children, which keep any protected ACL of their own). The same state the Client installer establishes.
+    /// </summary>
+    private static void SecureDataDirectoryRoot(string root)
+    {
+        var directory = new DirectoryInfo(root);
+        if (!directory.Exists)
+        {
+            directory.Create();
+            directory.Refresh();
+        }
+        if ((directory.Attributes & FileAttributes.ReparsePoint) != 0)
+            throw new IOException($"The GamingCafe data directory '{root}' must be a local directory, not a link or junction.");
+        var security = new DirectorySecurity();
+        security.SetOwner(AdminSid);
+        security.SetAccessRuleProtection(true, false);
+        foreach (var sid in new[] { SystemSid, AdminSid })
+            security.AddAccessRule(new FileSystemAccessRule(sid, FileSystemRights.FullControl,
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                PropagationFlags.None, AccessControlType.Allow));
+        directory.SetAccessControl(security);
     }
 
     private static void SecureTree(string root)
@@ -814,21 +843,45 @@ public sealed class MaintenanceAccess(
     private static void ValidateDirectory(DirectoryInfo directory)
     {
         if ((directory.Attributes & FileAttributes.ReparsePoint) != 0)
-            throw new IOException("Maintenance storage must be a local directory.");
-        ValidateDirectorySecurity(directory.GetAccessControl());
+            throw new IOException($"Maintenance storage must be a local directory: '{directory.FullName}' is a link or junction.");
+        ValidateDirectorySecurity(directory.FullName, directory.GetAccessControl());
     }
 
-    private static void ValidateDirectorySecurity(DirectorySecurity security)
+    // The checks are unchanged; the messages now name the directory and the offending owner or rule. The validation covers
+    // the GamingCafe data directory itself as well as maintenance\ and maintenance\outbox, and the previous text did not say
+    // which one failed, so an operator who checked only maintenance\ saw valid permissions while the parent was rejected.
+    internal static void ValidateDirectorySecurity(string path, DirectorySecurity security)
     {
         if (security.GetOwner(typeof(SecurityIdentifier)) is not SecurityIdentifier owner ||
             (!owner.Equals(SystemSid) && !owner.Equals(AdminSid)))
-            throw new IOException("Maintenance storage must have a trusted owner.");
+        {
+            var actual = security.GetOwner(typeof(SecurityIdentifier))?.Value ?? "unknown";
+            throw new IOException($"Maintenance storage must have a trusted owner: '{path}' is owned by {DescribeSid(actual)}, " +
+                "not SYSTEM or Administrators. " + RepairHint);
+        }
 
         foreach (FileSystemAccessRule rule in security.GetAccessRules(true, true, typeof(SecurityIdentifier)))
         {
             if (rule.AccessControlType == AccessControlType.Allow &&
                 !rule.IdentityReference.Equals(SystemSid) && !rule.IdentityReference.Equals(AdminSid))
-                throw new IOException("Maintenance storage has an unexpected access rule.");
+                throw new IOException($"Maintenance storage has an unexpected access rule: '{path}' grants {rule.FileSystemRights} to " +
+                    $"{DescribeSid(rule.IdentityReference.Value)} ({(rule.IsInherited ? "inherited" : "explicit")}). " + RepairHint);
+        }
+    }
+
+    internal const string RepairHint =
+        "Run 'GamingCafe.ClientAgent.exe --repair-maintenance-storage' from an elevated prompt, or rerun the Client installer.";
+
+    private static string DescribeSid(string sid)
+    {
+        try
+        {
+            var name = new SecurityIdentifier(sid).Translate(typeof(NTAccount)).Value;
+            return $"{name} ({sid})";
+        }
+        catch (Exception ex) when (ex is IdentityNotMappedException or SystemException)
+        {
+            return sid;
         }
     }
 

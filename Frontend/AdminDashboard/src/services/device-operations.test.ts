@@ -23,6 +23,11 @@ describe("command status display", () => {
     expect(commandDispatchNotice("SHUTDOWN", "SCHEDULED")).toMatch(/unconfirmed/i);
     expect(commandDispatchNotice("WAKE", "UNKNOWN", "Device reconnected; effect unverified.")).toMatch(/unverified/i);
     expect(commandDispatchNotice("LOCK", "EXPIRED")).toMatch(/expired/i);
+    // Each lifecycle state is distinct, and delivery alone is never worded as completion.
+    expect(commandDispatchNotice("RESTART", "DISPATCHED")).toMatch(/delivered.*waiting/i);
+    expect(commandDispatchNotice("RESTART", "DISPATCHED")).not.toMatch(/completed/i);
+    expect(commandDispatchNotice("RESTART", "ACKNOWLEDGED")).toMatch(/received.*executing/i);
+    expect(commandDispatchNotice("LOCK", "CANCELLED")).toMatch(/cancelled/i);
     expect(commandDispatchNotice("LOCK", "REJECTED")).toMatch(/rejected/i);
     expect(commandDispatchNotice("SLEEP", "UNSUPPORTED")).toMatch(/unsupported/i);
   });

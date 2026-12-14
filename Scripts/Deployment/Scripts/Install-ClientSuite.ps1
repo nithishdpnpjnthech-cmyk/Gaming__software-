@@ -16,8 +16,78 @@ param(
     [switch]$ForceOverwriteConfig,
     # An upgrade stops the Agent and the Lock Screen. By default it refuses to do that while a paid session is active or paused
     # on this PC; pass this only when the administrator accepts that the customer is cut off.
-    [switch]$AllowSessionInterruption
+    [switch]$AllowSessionInterruption,
+    # Installing an older Client over a newer one is refused unless an administrator explicitly authorizes the rollback.
+    [switch]$AllowDowngrade,
+    # After a verified deployment, prompt (masked, interactive console) for the offline maintenance password and start the
+    # Lock Screen for recovery verification: the same steps the setup wizard performs.
+    [switch]$ProvisionMaintenanceCredential,
+    # A registered PC whose server endpoint changed (new IP, hostname or port) is moved to it with the Agent's
+    # --set-endpoint command, keeping its device identity and approval. Without this switch the old endpoint is kept.
+    [switch]$MigrateEndpoint
 )
+
+function Get-ClientEndpointChange {
+    # Read-only comparison of the existing configuration with the requested endpoint. A registered device has its server
+    # bound in the protected identity, so its endpoint can only change through the Agent's --set-endpoint migration.
+    param([AllowNull()][string]$ExistingJson, [string]$HostName, [int]$Port)
+    $result = [pscustomobject]@{ Registered = $false; Changed = $false; OldHost = $null; OldPort = $null }
+    if ([string]::IsNullOrWhiteSpace($ExistingJson)) { return $result }
+    $existing = $ExistingJson | ConvertFrom-Json -ErrorAction Stop
+    $result.OldHost = [string]$existing.ServerHost
+    $result.OldPort = if ($existing.PSObject.Properties['ServerPort']) { [int]$existing.ServerPort } else { 5022 }
+    $id = if ($existing.PSObject.Properties['BackendDeviceId']) { [string]$existing.BackendDeviceId } else { '' }
+    $parsed = [Guid]::Empty
+    $result.Registered = [Guid]::TryParse($id, [ref]$parsed) -and $parsed -ne [Guid]::Empty
+    $result.Changed = ($result.OldHost -ine $HostName) -or ($result.OldPort -ne $Port)
+    return $result
+}
+
+function Get-ClientComponentVersion {
+    # The four-part file version of an installed or packaged component, or $null when it is missing or unversioned.
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
+    $raw = (Get-Item -LiteralPath $Path).VersionInfo.FileVersion
+    $parsed = $null
+    if ([string]::IsNullOrWhiteSpace($raw) -or -not [Version]::TryParse(($raw -split '[ +]')[0], [ref]$parsed)) { return $null }
+    return $parsed
+}
+
+function Get-ClientPayloadMismatches {
+    # Every packaged file of a component whose installed copy is missing or has a different SHA-256. A same-version repair
+    # copies every file, and this proves it: matching version numbers alone never stand in for the installed bytes.
+    param([Parameter(Mandatory = $true)][string]$SourceDirectory, [Parameter(Mandatory = $true)][string]$TargetDirectory,
+          [Parameter(Mandatory = $true)][string]$Component)
+    foreach ($file in @(Get-ChildItem -LiteralPath $SourceDirectory -File)) {
+        $target = Join-Path $TargetDirectory $file.Name
+        if (-not (Test-Path -LiteralPath $target -PathType Leaf)) { "$Component\$($file.Name) (missing)"; continue }
+        if ((Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash) {
+            "$Component\$($file.Name) (different content)"
+        }
+    }
+}
+
+function Get-ClientInstallMode {
+    # Fresh, Upgrade, Repair (same version), RepairDamaged (service or binaries missing/unversioned) or Downgrade.
+    param(
+        [AllowNull()][Version]$InstalledVersion,
+        [Parameter(Mandatory = $true)][Version]$SourceVersion,
+        [bool]$ServicePresent,
+        [bool]$AgentBinaryPresent,
+        [bool]$LockScreenBinaryPresent,
+        [bool]$ExistingData
+    )
+    if (-not $ServicePresent -and -not $AgentBinaryPresent -and -not $LockScreenBinaryPresent) {
+        if ($ExistingData) { return 'RepairDamaged' }
+        return 'Fresh'
+    }
+    if (-not $ServicePresent -or -not $AgentBinaryPresent -or -not $LockScreenBinaryPresent -or $null -eq $InstalledVersion) {
+        return 'RepairDamaged'
+    }
+    if ($InstalledVersion -lt $SourceVersion) { return 'Upgrade' }
+    if ($InstalledVersion -gt $SourceVersion) { return 'Downgrade' }
+    return 'Repair'
+}
 
 function Restore-ClientCopySnapshot {
     [CmdletBinding()]
@@ -195,9 +265,18 @@ function Get-ClientInstallVerification {
         [Parameter(Mandatory = $true)][bool]$LockScreenBinaryPresent,
         [Parameter(Mandatory = $true)][bool]$IdentityExpected,
         [Parameter(Mandatory = $true)][bool]$IdentityPresent,
-        [AllowNull()]$Protection
+        [AllowNull()]$Protection,
+        # Components whose installed version differs from the package that was just deployed.
+        [string[]]$VersionMismatches = @(),
+        # Installed files whose SHA-256 differs from the package (Get-ClientPayloadMismatches).
+        [string[]]$PayloadMismatches = @()
     )
     $problems = [System.Collections.Generic.List[string]]::new()
+    foreach ($mismatch in $VersionMismatches) { $problems.Add("the installed $mismatch does not match the package") }
+    if ($PayloadMismatches.Count -gt 0) {
+        $shown = @($PayloadMismatches | Select-Object -First 5) -join ', '
+        $problems.Add("$($PayloadMismatches.Count) installed file(s) do not match the package checksums ($shown)")
+    }
     if (-not $AgentBinaryPresent) { $problems.Add('the Agent executable is missing') }
     if (-not $LockScreenBinaryPresent) { $problems.Add('the Lock Screen executable is missing') }
     if (-not $ServiceRunning) { $problems.Add('the service is not running') }
@@ -230,6 +309,23 @@ function Get-ClientInstallVerification {
         ProtectionText  = $text
         Complete        = ($problems.Count -eq 0 -and $state -eq 'Active')
     }
+}
+
+function Complete-ClientInstallLog {
+    # Stops the transcript and keeps a copy in the protected logs directory (SYSTEM and Administrators only).
+    param([AllowNull()][string]$TranscriptPath, [string]$DataDirectory)
+    if (-not $TranscriptPath) { return }
+    try { Stop-Transcript | Out-Null } catch { }
+    try {
+        $logs = Join-Path $DataDirectory 'logs'
+        if (Test-Path -LiteralPath $DataDirectory -PathType Container) {
+            New-Item -ItemType Directory -Path $logs -Force | Out-Null
+            Copy-Item -LiteralPath $TranscriptPath -Destination (Join-Path $logs (Split-Path -Leaf $TranscriptPath)) -Force
+            Write-Host "Installation log: $(Join-Path $logs (Split-Path -Leaf $TranscriptPath))"
+            return
+        }
+    } catch { }
+    Write-Host "Installation log: $TranscriptPath"
 }
 
 function Recover-ClientAfterDeploymentFailure {
@@ -272,6 +368,23 @@ if (-not (Test-Path $lockSourceExe) -or -not (Test-Path (Join-Path $lockSourceDi
     exit 1
 }
 
+# Installation log. The elevated administrator's own temp directory is private to that account; the finished log is copied
+# into the protected %ProgramData%\GamingCafe\logs at the end. No secret is ever printed by this script.
+$installStamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$transcriptPath = Join-Path ([IO.Path]::GetTempPath()) "GamingCafe-ClientInstall-$installStamp.log"
+try { Start-Transcript -LiteralPath $transcriptPath -Force | Out-Null } catch { $transcriptPath = $null }
+
+# Version compatibility: the Agent and the Lock Screen in this package must be the same release.
+$sourceAgentVersion = Get-ClientComponentVersion -Path $agentSourceExe
+$sourceLockVersion = Get-ClientComponentVersion -Path (Join-Path $lockSourceDir 'GamingCafe.LockScreen.dll')
+if ($null -eq $sourceAgentVersion -or $null -eq $sourceLockVersion) {
+    throw 'The Client package components carry no version information; use a complete, unmodified release package.'
+}
+if ($sourceAgentVersion -ne $sourceLockVersion) {
+    throw "The Client package is inconsistent: Agent $sourceAgentVersion and Lock Screen $sourceLockVersion are from different releases. Nothing was changed."
+}
+Write-Host "Client package version: $sourceAgentVersion" -ForegroundColor Cyan
+
 $identityCheck = & {
     $PSNativeCommandUseErrorActionPreference = $false
     & $agentSourceExe --check-identity | Out-Host
@@ -293,8 +406,23 @@ $serviceName = "GamingCafeClientAgent"
 $svc = Get-Service -Name $serviceName -ErrorAction SilentlyContinue
 $existingEnforcement = Join-Path $dataDir 'maintenance\enforcement.json'
 $existingRecoveryTest = Join-Path $dataDir 'maintenance\recovery-test.json'
-$preserveEnforcement = [bool]$svc -or $identityCheck -ne 3 -or
+# The independent protection ledger (HKLM) records that enforcement was enabled even if the marker files are gone.
+$ledgerValue = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\GamingCafe\ClientAgent' -Name KioskProtectionEnabled -ErrorAction SilentlyContinue
+$preserveEnforcement = [bool]$svc -or $identityCheck -ne 3 -or $null -ne $ledgerValue -or
     (Test-Path -LiteralPath $existingEnforcement) -or (Test-Path -LiteralPath $existingRecoveryTest)
+
+# 1a. Fresh install, upgrade, repair or downgrade. Read-only.
+$lockInstallExe = Join-Path $lockInstallDir 'GamingCafe.LockScreen.exe'
+$installedAgentVersion = Get-ClientComponentVersion -Path $targetAgentExe
+$installMode = Get-ClientInstallMode -InstalledVersion $installedAgentVersion -SourceVersion $sourceAgentVersion `
+    -ServicePresent ([bool]$svc) -AgentBinaryPresent (Test-Path -LiteralPath $targetAgentExe -PathType Leaf) `
+    -LockScreenBinaryPresent (Test-Path -LiteralPath $lockInstallExe -PathType Leaf) `
+    -ExistingData ($identityCheck -ne 3 -or (Test-Path -LiteralPath $configPath -PathType Leaf))
+$installedText = if ($installedAgentVersion) { "$installedAgentVersion" } else { 'none' }
+Write-Host "Installation mode: $installMode (installed: $installedText, package: $sourceAgentVersion)" -ForegroundColor Cyan
+if ($installMode -eq 'Downgrade' -and -not $AllowDowngrade) {
+    throw "A newer Client ($installedAgentVersion) is installed than this package ($sourceAgentVersion). Nothing was changed. Use the newer package, or pass -AllowDowngrade only for an authorized rollback."
+}
 
 # 1b. Do not cut off a paying customer. This runs before anything is changed or stopped. The new Agent reads the record the
 # Agent keeps of its session (read-only). Exit 0 = idle, 3 = active or paused, 4 = missing or unreadable.
@@ -451,7 +579,20 @@ try {
     Write-Host "[OK] Deployed Agent to $agentInstallDir and LockScreen to $lockInstallDir" -ForegroundColor Green
 
 # 3. Write agent_config.json
-if ((Test-Path $configPath) -and -not $ForceOverwriteConfig) {
+$endpointChange = Get-ClientEndpointChange -ExistingJson $(if ($configOriginallyPresent) { Get-Content -LiteralPath $configPath -Raw } else { $null }) -HostName $ServerHost -Port $ServerPort
+$pendingEndpointMigration = $false
+if ($endpointChange.Registered -and $endpointChange.Changed) {
+    # Writing the new host into the configuration of a registered PC makes the Agent refuse it (the identity binds the server).
+    if ($MigrateEndpoint) {
+        $pendingEndpointMigration = $true
+        Write-Host "Endpoint change requested: $($endpointChange.OldHost):$($endpointChange.OldPort) -> ${ServerHost}:${ServerPort}. It is applied with --set-endpoint after the deployment is verified." -ForegroundColor Cyan
+    } else {
+        Write-Warning "This registered PC is configured for $($endpointChange.OldHost):$($endpointChange.OldPort), not ${ServerHost}:${ServerPort}. The existing endpoint was kept; rerun with -MigrateEndpoint to move it (device identity and approval are preserved)."
+    }
+}
+if ($endpointChange.Registered -and $endpointChange.Changed) {
+    Write-Host "[SKIP] Existing $configPath kept; a registered PC changes endpoint only through --set-endpoint." -ForegroundColor Yellow
+} elseif ((Test-Path $configPath) -and -not $ForceOverwriteConfig) {
     Write-Host "[SKIP] Existing $configPath preserved. Use -ForceOverwriteConfig to overwrite." -ForegroundColor Yellow
 } else {
     $scheme = if ($UseHttps) { "https" } else { "http" }
@@ -559,7 +700,17 @@ $protectionReport = & {
     if ($LASTEXITCODE -eq 0) { ConvertFrom-ClientProtectionReport -Output ($reportText -join "`n") } else { $null }
 }
 $service.Refresh()
+$versionMismatches = @()
+if ((Get-ClientComponentVersion -Path $targetAgentExe) -ne $sourceAgentVersion) { $versionMismatches += "Agent ($(Get-ClientComponentVersion -Path $targetAgentExe))" }
+if ((Get-ClientComponentVersion -Path (Join-Path $lockInstallDir 'GamingCafe.LockScreen.dll')) -ne $sourceLockVersion) {
+    $versionMismatches += "Lock Screen ($(Get-ClientComponentVersion -Path (Join-Path $lockInstallDir 'GamingCafe.LockScreen.dll')))"
+}
+$payloadMismatches = @(Get-ClientPayloadMismatches -SourceDirectory $agentSourceDir -TargetDirectory $agentInstallDir -Component 'Agent') +
+    @(Get-ClientPayloadMismatches -SourceDirectory $lockSourceDir -TargetDirectory $lockInstallDir -Component 'LockScreen')
+if ($payloadMismatches.Count -eq 0) { Write-Host "[OK] Installed Agent and Lock Screen files match the package (SHA-256)." -ForegroundColor Green }
 $verification = Get-ClientInstallVerification `
+    -VersionMismatches $versionMismatches `
+    -PayloadMismatches $payloadMismatches `
     -ServiceRunning ($service.Status -eq 'Running') `
     -ServiceStartType $service.StartType.ToString() `
     -DelayedAutoStart ($null -ne $delayedValue -and $delayedValue.DelayedAutoStart -eq 1) `
@@ -573,15 +724,55 @@ $verification = Get-ClientInstallVerification `
 if (-not $verification.Deployed) {
     throw "The deployment did not pass verification: $($verification.Problems -join '; ')."
 }
-Write-Host "[OK] Deployment verified: automatic start at boot, crash recovery (restart after 5, 10 and 30 seconds), Agent and Lock Screen installed." -ForegroundColor Green
+Write-Host "[OK] Deployment verified ($installMode to $sourceAgentVersion): automatic start at boot, crash recovery (restart after 5, 10 and 30 seconds), Agent and Lock Screen $sourceAgentVersion installed." -ForegroundColor Green
+
+if ($pendingEndpointMigration) {
+    # The Agent verifies the new endpoint over HTTPS with normal certificate validation before changing anything.
+    $migrationExit = & {
+        $ErrorActionPreference = 'Continue'
+        & $targetAgentExe --set-endpoint "https://${ServerHost}:${ServerPort}" | Out-Host
+        $LASTEXITCODE
+    }
+    if ($migrationExit -eq 0) {
+        Restart-Service -Name $serviceName
+        (Get-Service -Name $serviceName).WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
+        Write-Host "ENDPOINT-MIGRATION: OK https://${ServerHost}:${ServerPort}" -ForegroundColor Green
+    } else {
+        $reason = switch ($migrationExit) { 4 { 'the new server certificate is not trusted on this PC' } 5 { 'the new server could not be reached' } 3 { 'the PC is not registered' } default { "exit code $migrationExit" } }
+        Write-Warning "ENDPOINT-MIGRATION: FAILED ($reason). The PC still uses $($endpointChange.OldHost):$($endpointChange.OldPort); the installation itself is complete."
+    }
+}
+
+if ($ProvisionMaintenanceCredential -and $null -ne $protectionReport -and -not $protectionReport.CredentialReadable) {
+    # Same step as the wizard: a masked, interactive prompt in the installed Agent. Nothing is echoed or logged.
+    Write-Host 'Set the offline maintenance (recovery) password now (16-128 characters; keep it in the authorized vault).' -ForegroundColor Cyan
+    & $targetAgentExe --provision-maintenance
+    if ($LASTEXITCODE -ne 0) { Write-Warning 'The maintenance password was not saved. Run GamingCafe.ClientAgent.exe --provision-maintenance from an elevated console.' }
+    $protectionReport = & {
+        $ErrorActionPreference = 'Continue'
+        $reportText = & $targetAgentExe --protection-state 2>$null
+        if ($LASTEXITCODE -eq 0) { ConvertFrom-ClientProtectionReport -Output ($reportText -join "`n") } else { $null }
+    }
+}
+if ($null -ne $protectionReport -and -not $protectionReport.Enforced -and $protectionReport.CredentialReadable) {
+    # With a credential provisioned the service keeps the Lock Screen running for recovery verification; ask it to start now.
+    & $targetAgentExe --launch-staged-lockscreen | Out-Null
+    if ($LASTEXITCODE -eq 0) { Write-Host '[OK] The service was asked to start the Lock Screen in the signed-in console session for recovery verification.' -ForegroundColor Green }
+}
+
 switch ($verification.ProtectionState) {
     'Active' { Write-Host "[OK] Kiosk protection: $($verification.ProtectionText)" -ForegroundColor Green }
     'StagedOff' {
-        Write-Warning "Kiosk protection: $($verification.ProtectionText) Provision the maintenance credential, pass the recovery test, then enable enforcement with GamingCafe.ClientAgent.exe --enable-lockscreen."
+        if ($null -ne $protectionReport -and $protectionReport.CredentialReadable) {
+            Write-Warning "Kiosk protection: $($verification.ProtectionText) NEXT: on the Lock Screen use Admin Recovery, unlock with the maintenance password, click Close & Relock, then run GamingCafe.ClientAgent.exe --enable-lockscreen (or use the setup wizard's Activate button)."
+        } else {
+            Write-Warning "Kiosk protection: $($verification.ProtectionText) NEXT: provision the maintenance password (rerun with -ProvisionMaintenanceCredential, or GamingCafe.ClientAgent.exe --provision-maintenance). Until then the Lock Screen and session timer are not started on this PC."
+        }
     }
     default { Write-Warning "Kiosk protection: $($verification.ProtectionText)" }
 }
 Write-Host 'Not verified by this installer: the Lock Screen overlay on the interactive desktop and its recovery after a crash or a Windows restart. Confirm both on the PC itself (two-PC acceptance checklist).'
+Complete-ClientInstallLog -TranscriptPath $transcriptPath -DataDirectory $dataDir
 }
 catch {
     $installationError = $_
@@ -645,5 +836,6 @@ catch {
     catch {
         Write-Error "Automatic recovery did not complete: $($_.Exception.Message). Keep the PC supervised and use authorized recovery. Original error: $($installationError.Exception.Message)" -ErrorAction Continue
     }
+    Complete-ClientInstallLog -TranscriptPath $transcriptPath -DataDirectory $dataDir
     throw $installationError
 }

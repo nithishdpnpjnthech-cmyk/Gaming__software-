@@ -8,6 +8,9 @@ param(
     # A human-readable version for this candidate (for example 1.0.1-rc1). It names the default output directory and is
     # recorded in RELEASE-MANIFEST.json and RELEASE_STATUS.md. It is a package label, not an assembly version stamp.
     [string]$ReleaseLabel,
+    # Fourth Client version part (1.0.2.<BuildRevision>), so that candidates of the same release upgrade each other and an
+    # older candidate is refused. Default: N from a label ending in -rcN; 1000 for a final label without a pre-release part.
+    [ValidateRange(-1, 65534)][int]$BuildRevision = -1,
     [string]$ServerPublicCertificatePath,
     [string]$SiteServerHost,
     [ValidateRange(1, 65535)][int]$SiteServerPort = 5022,
@@ -49,6 +52,12 @@ $repoRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSScript
 if ($ReleaseLabel -and $ReleaseLabel -cnotmatch '^[0-9A-Za-z][0-9A-Za-z._-]{0,40}\z') {
     throw 'ReleaseLabel may contain only letters, digits, dot, underscore and hyphen (for example 1.0.1-rc1).'
 }
+if ($BuildRevision -lt 0) {
+    $BuildRevision = if ($ReleaseLabel -match '-rc(\d{1,4})$') { [int]$Matches[1] }
+        elseif ($ReleaseLabel -and $ReleaseLabel -match '^\d+\.\d+\.\d+$') { 1000 }
+        else { 0 }
+}
+$clientRevisionFlag = "-p:GcmsBuildRevision=$BuildRevision"
 $releaseRoot = if ($OutputDirectory) {
     [IO.Path]::GetFullPath($OutputDirectory)
 } elseif ($ReleaseLabel) {
@@ -215,6 +224,11 @@ Copy-Item (Join-Path $repoRoot "Scripts\Deployment\Firewall") (Join-Path $server
 Copy-Item (Join-Path $repoRoot "Scripts\Deployment\Templates") (Join-Path $serverOut "Templates") -Recurse -Force
 New-Item -ItemType Directory -Path (Join-Path $serverOut "Configuration"), (Join-Path $serverOut "Logs") -Force | Out-Null
 Copy-Item (Join-Path $repoRoot "Scripts\Deployment\Templates\appsettings.template.json") (Join-Path $serverOut "Configuration\appsettings.template.json") -Force
+# Documented .env template for the installed Backend (copied as .env beside GamingCafe.Api.exe by the operator; never shipped as .env).
+Copy-Item (Join-Path $repoRoot "Scripts\Deployment\Templates\gcms.server.env.example") (Join-Path $serverOut "Configuration\gcms.env.example") -Force
+# Certificate lifecycle acceptance for a DISPOSABLE test machine (refuses to run where an approval already exists).
+New-Item -ItemType Directory -Path (Join-Path $serverOut "AcceptanceTests") -Force | Out-Null
+Copy-Item (Join-Path $repoRoot "Scripts\Tests\Manual\Invoke-CertificateLifecycleAcceptance.ps1") (Join-Path $serverOut "AcceptanceTests") -Force
 
 # Explicit operator-run schema migration bundle. The application never applies migrations at startup.
 # EF tooling needs a syntactically valid provider connection but this build operation does not
@@ -266,22 +280,28 @@ foreach ($document in @(
     "RELEASE_BUILD_REPORT.md",
     "TWO_PC_ACCEPTANCE_CHECKLIST.md",
     "FINAL_TWO_PC_VERIFICATION_REPORT.md",
-    "Gaming_Cafe_System_Installation_and_Execution_Guide.docx")) {
+    "Gaming_Cafe_System_Installation_and_Execution_Guide.docx",
+    "GCMS_Core_Stabilization_Report.docx",
+    "GCMS_RC2_Release_Report.docx",
+    "GCMS_RC4_TWO_PC_ACCEPTANCE.md",
+    "GCMS_MASTER_IMPLEMENTATION_TRACKER.md")) {
     $documentSource = Join-Path $repoRoot "Documentation\Project\$document"
     if (-not (Test-Path -LiteralPath $documentSource)) { throw "Required release documentation is missing: $documentSource" }
     Copy-Item -LiteralPath $documentSource -Destination $documentationOut -Force
 }
 
+Copy-Item -LiteralPath (Join-Path $repoRoot "Documentation\Production\EnvironmentConfiguration.md") -Destination (Join-Path $documentationOut "ENVIRONMENT_CONFIGURATION.md") -Force
+
 # 3. Publish Client Suite (Agent, LockScreen, AgentSetup)
-New-Item -ItemType Directory -Path (Join-Path $clientOut "Agent"), (Join-Path $clientOut "LockScreen"), (Join-Path $clientOut "Setup"), (Join-Path $clientOut "Scripts"), (Join-Path $clientOut "Configuration") -Force | Out-Null
+New-Item -ItemType Directory -Path (Join-Path $clientOut "Agent"), (Join-Path $clientOut "LockScreen"), (Join-Path $clientOut "Scripts"), (Join-Path $clientOut "Configuration") -Force | Out-Null
 $agentPublishDir = Join-Path $clientOut "Agent"
-& $dotnet publish (Join-Path $repoRoot "Client\Agent\GamingCafe.ClientAgent.csproj") -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:DebugType=None -p:DebugSymbols=false -m:1 -o $agentPublishDir
+& $dotnet publish (Join-Path $repoRoot "Client\Agent\GamingCafe.ClientAgent.csproj") -c Release -r win-x64 --self-contained true $clientRevisionFlag -p:PublishSingleFile=true -p:DebugType=None -p:DebugSymbols=false -m:1 -o $agentPublishDir
 if ($LASTEXITCODE -ne 0) { throw "ClientAgent publish failed." }
 
-& $dotnet publish (Join-Path $repoRoot "Client\LockScreen\GamingCafe.LockScreen.csproj") -c Release -r win-x64 --self-contained true -p:PublishSingleFile=false -p:DebugType=None -p:DebugSymbols=false -m:1 -o (Join-Path $clientOut "LockScreen")
+& $dotnet publish (Join-Path $repoRoot "Client\LockScreen\GamingCafe.LockScreen.csproj") -c Release -r win-x64 --self-contained true $clientRevisionFlag -p:PublishSingleFile=false -p:DebugType=None -p:DebugSymbols=false -m:1 -o (Join-Path $clientOut "LockScreen")
 if ($LASTEXITCODE -ne 0) { throw "LockScreen publish failed." }
 
-foreach ($script in @("Install-ClientSuite.ps1", "Uninstall-ClientSuite.ps1", "Apply-LockScreenHardening.ps1", "Apply-GamingPCPolicy.ps1", "Restore-GamingPCPolicy.ps1", "Set-AgentEndpoint.ps1", "Repair-AgentEnrollment.ps1")) {
+foreach ($script in @("Install-ClientSuite.ps1", "Uninstall-ClientSuite.ps1", "Apply-LockScreenHardening.ps1", "Apply-GamingPCPolicy.ps1", "Restore-GamingPCPolicy.ps1", "Set-AgentEndpoint.ps1", "Repair-AgentEnrollment.ps1", "Set-GcmsCustomerShellRestrictions.ps1")) {
     Copy-Item (Join-Path $repoRoot "Scripts\Deployment\Scripts\$script") (Join-Path $clientOut "Scripts\") -Force
 }
 Copy-Item (Join-Path $repoRoot "Scripts\Deployment\Templates\agent_config.template.json") (Join-Path $clientOut "Configuration\agent_config.template.json") -Force
@@ -291,6 +311,9 @@ Copy-Item (Join-Path $repoRoot "Scripts\Deployment\Templates\agent_config.templa
 Get-ChildItem -LiteralPath $clientOut -Recurse -File -Filter 'appsettings.Development.json' |
     ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force }
 Assert-ReleaseContent -Root $clientOut
+# A stale local publish folder globbed into a project once shipped Agent\publish\appsettings.json; packages are flat.
+$nestedPublish = @(Get-ChildItem -LiteralPath $clientOut -Recurse -Directory -Filter 'publish')
+if ($nestedPublish.Count -gt 0) { throw "Stale nested publish folder in the Client package: $($nestedPublish[0].FullName)" }
 
 # The payload must contain the signed components and scripts, so sign before creating the ZIP.
 $clientSigningTargets = @((Join-Path $clientOut 'Agent\GamingCafe.ClientAgent.exe'), (Join-Path $clientOut 'LockScreen\GamingCafe.LockScreen.exe'))
@@ -315,14 +338,19 @@ try {
         if (Test-Path -LiteralPath $payloadStaging) { Remove-Item -LiteralPath $payloadStaging -Recurse -Force -ErrorAction SilentlyContinue }
     }
 
-    & $dotnet publish (Join-Path $repoRoot "Client\Setup\GamingCafe.AgentSetup.csproj") -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:DebugType=None -p:DebugSymbols=false -p:AgentPayloadPath="$agentPublishDir\GamingCafe.ClientAgent.exe" -p:ClientPayloadZip="$clientPayloadZip" -p:ServerPublicCertificatePath="$ServerPublicCertificatePath" -p:SiteConnectionConfigPath="$siteConnectionConfigPath" -m:1 -o (Join-Path $clientOut "Setup")
+    # The setup is published outside the Client folder; only the single entry point is copied in.
+    $setupBuild = Join-Path $releaseRoot '.setup-build'
+    & $dotnet publish (Join-Path $repoRoot "Client\Setup\GamingCafe.AgentSetup.csproj") -c Release -r win-x64 --self-contained true $clientRevisionFlag -p:PublishSingleFile=true -p:DebugType=None -p:DebugSymbols=false -p:AgentPayloadPath="$agentPublishDir\GamingCafe.ClientAgent.exe" -p:ClientPayloadZip="$clientPayloadZip" -p:ServerPublicCertificatePath="$ServerPublicCertificatePath" -p:SiteConnectionConfigPath="$siteConnectionConfigPath" -m:1 -o $setupBuild
     if ($LASTEXITCODE -ne 0) { throw "AgentSetup publish failed." }
+    Copy-Item -LiteralPath (Join-Path $setupBuild "GamingCafeAgentSetup-x64.exe") -Destination (Join-Path $clientOut "GamingCafe.ClientSetup.exe") -Force
+    $resolvedSetupBuild = (Resolve-Path -LiteralPath $setupBuild).Path
+    if ($resolvedSetupBuild -ne [IO.Path]::GetFullPath($setupBuild)) { throw 'Unexpected setup build path; refusing to remove it.' }
+    Remove-Item -LiteralPath $resolvedSetupBuild -Recurse -Force
 } finally {
     if (Test-Path -LiteralPath $clientPayloadZip) { Remove-Item -LiteralPath $clientPayloadZip -Force -ErrorAction SilentlyContinue }
     if ($siteStaging -and (Test-Path -LiteralPath $siteStaging)) { Remove-Item -LiteralPath $siteStaging -Recurse -Force }
 }
-Copy-Item -LiteralPath (Join-Path $clientOut "Setup\GamingCafeAgentSetup-x64.exe") -Destination (Join-Path $clientOut "Setup\GCMS-Client-Setup.exe") -Force
-Sign-GcmsPhase -Paths @((Join-Path $clientOut 'Setup\GamingCafeAgentSetup-x64.exe'), (Join-Path $clientOut 'Setup\GCMS-Client-Setup.exe'))
+Sign-GcmsPhase -Paths @((Join-Path $clientOut 'GamingCafe.ClientSetup.exe'))
 
 # The Agent must receive only its production configuration. Do not distribute a
 # development environment file even when it contains no credentials.
@@ -335,8 +363,7 @@ $requiredArtifacts = @(
     (Join-Path $serverOut "CertificateManager\GCMS-Server-Certificate-Manager.exe"),
     (Join-Path $clientOut "Agent\GamingCafe.ClientAgent.exe"),
     (Join-Path $clientOut "LockScreen\GamingCafe.LockScreen.exe"),
-    (Join-Path $clientOut "Setup\GamingCafeAgentSetup-x64.exe"),
-    (Join-Path $clientOut "Setup\GCMS-Client-Setup.exe")
+    (Join-Path $clientOut "GamingCafe.ClientSetup.exe")
 )
 $missingArtifacts = $requiredArtifacts | Where-Object { -not (Test-Path -LiteralPath $_) }
 if ($missingArtifacts) { throw "Release is incomplete. Missing: $($missingArtifacts -join ', ')" }
@@ -383,12 +410,18 @@ foreach ($artifact in $requiredArtifacts) {
 # Gaming Cafe Server
 
 Run `Scripts\\Install-Server.ps1` from an elevated PowerShell session, then apply migrations explicitly with `Scripts\\Apply-Migrations.ps1`. Read `..\\Documentation\\TWO_PC_INSTALLATION_GUIDE.md` before starting the server.
+
+Server certificate: run `CertificateManager\\GCMS-Server-Certificate-Manager.exe` as an administrator (generate, import, renew, change endpoint, export the public certificate for gaming PCs, roll back). Never copy the server private key to a gaming PC.
+
+Settings: `Configuration\\gcms.env.example` documents every GCMS_ setting; copy it as `.env` beside `GamingCafe.Api.exe` only for values you need. Database passwords and JWT keys never go in `.env` in Production. See `..\\Documentation\\ENVIRONMENT_CONFIGURATION.md`.
 "@ | Set-Content -LiteralPath (Join-Path $serverOut "README.md") -Encoding utf8
 
 @"
 # Gaming Cafe Client
 
-Run `Setup\\GCMS-Client-Setup.exe` as an authorized administrator on the gaming PC. Independently verify the server certificate SHA-256 fingerprint before authorizing trust in the wizard. The Setup executable contains the Client payload; the separate directories and scripts are provided for diagnostics and recovery. Physical acceptance remains pending.
+Run `GamingCafe.ClientSetup.exe` as an administrator on the gaming PC. It is the only file an operator needs: it contains the Agent service, the Lock Screen with the session timer, and the installation scripts, and it detects a fresh PC, an older Agent (upgraded in place), the same version (repair) and a newer version (refused). Independently verify the server certificate SHA-256 fingerprint before authorizing trust in the wizard.
+
+The Agent, LockScreen, Scripts and Configuration folders are the same payload for diagnostics and for the equivalent PowerShell installation (`Scripts\\Install-ClientSuite.ps1 -ServerHost <server> -ServerPort 5022 -ProvisionMaintenanceCredential`). Physical acceptance remains pending.
 "@ | Set-Content -LiteralPath (Join-Path $clientOut "README.md") -Encoding utf8
 
 @"
@@ -397,6 +430,14 @@ Run `Setup\\GCMS-Client-Setup.exe` as an authorized administrator on the gaming 
 This package is generated only after self-contained server, Agent, Lock Screen, Setup Wizard and migration bundle publishing succeeds. Consult the verification report for release-gate evidence; do not treat a package as production accepted until the physical two-PC acceptance checklist is complete.
 "@ | Set-Content -LiteralPath (Join-Path $releaseRoot "RELEASE_NOTES.md") -Encoding utf8
 Copy-Item -LiteralPath (Join-Path $documentationOut "TWO_PC_INSTALLATION_GUIDE.md") -Destination (Join-Path $releaseRoot "INSTALLATION_GUIDE.md") -Force
+# ReleaseNotes\: the generic notes plus the label-specific notes when Documentation\Project\ReleaseNotes\<label>.md exists.
+$releaseNotesOut = Join-Path $releaseRoot "ReleaseNotes"
+New-Item -ItemType Directory -Path $releaseNotesOut -Force | Out-Null
+Copy-Item -LiteralPath (Join-Path $releaseRoot "RELEASE_NOTES.md") -Destination $releaseNotesOut -Force
+if ($ReleaseLabel) {
+    $labelNotes = Join-Path $repoRoot "Documentation\Project\ReleaseNotes\$ReleaseLabel.md"
+    if (Test-Path -LiteralPath $labelNotes -PathType Leaf) { Copy-Item -LiteralPath $labelNotes -Destination (Join-Path $releaseNotesOut "RELEASE_NOTES_$ReleaseLabel.md") -Force }
+}
 
 # A checksum proves integrity, not publisher identity.  Never present an unsigned
 # build as commercially deployable: retain a machine-readable inspection report
@@ -469,5 +510,13 @@ if (Compare-Object -ReferenceObject @(Get-Content -LiteralPath $manifest -Encodi
     Remove-Item -LiteralPath $manifest
     throw "Release checksum verification failed. Rebuild in a new output directory."
 }
+
+# Checksums\ holds a copy of the verified manifest and the setup checksum for operators; the root SHA256SUMS.txt stays the
+# manifest the deployment tooling reads (Get-ReleaseChecksums skips the Checksums folder).
+$checksumDirectory = Join-Path $releaseRoot 'Checksums'
+New-Item -ItemType Directory -Path $checksumDirectory | Out-Null
+Copy-Item -LiteralPath $manifest -Destination (Join-Path $checksumDirectory 'SHA256SUMS.txt')
+$setupHash = (Get-FileHash -LiteralPath (Join-Path $clientOut 'GamingCafe.ClientSetup.exe') -Algorithm SHA256).Hash
+[IO.File]::WriteAllText((Join-Path $checksumDirectory 'GamingCafe.ClientSetup.exe.sha256'), "$setupHash *Client/GamingCafe.ClientSetup.exe`r`n", [Text.UTF8Encoding]::new($false))
 
 Write-Host "[OK] Release packages built under $releaseRoot" -ForegroundColor Green

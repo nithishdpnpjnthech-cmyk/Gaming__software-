@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { act, render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { useAuth } from "../../../../shared-ui/src/store";
@@ -50,7 +50,9 @@ describe("Server-backed business modules", () => {
   });
 
   afterEach(() => {
-    useAuth.getState().signOut();
+    // The mounted CashDrawer subscribes to this store. Keep the test-only
+    // logout inside React's update boundary so it cannot leak an act warning.
+    act(() => useAuth.getState().signOut());
   });
 
   it("CashDrawer opens a shift via API", async () => {
@@ -64,6 +66,7 @@ describe("Server-backed business modules", () => {
     wrap(<CashDrawer />);
     fireEvent.click(await screen.findByRole("button", { name: "Open shift" }));
     await waitFor(() => expect(cashDrawerApi.open).toHaveBeenCalledWith(500, undefined));
+    await screen.findByText("Cash drawer shift opened.");
   });
 
   it("Expenses renders server data and filters", async () => {
@@ -158,6 +161,7 @@ describe("Server-backed business modules", () => {
 
     wrap(<CashDrawer />);
     expect(await screen.findByText("Today cash received")).toBeInTheDocument();
+    await screen.findByPlaceholderText("Actual counted cash");
     expect(screen.getAllByText(/750/).length).toBeGreaterThan(0);
 
     fireEvent.change(screen.getByPlaceholderText("Actual counted cash"), { target: { value: "750" } });

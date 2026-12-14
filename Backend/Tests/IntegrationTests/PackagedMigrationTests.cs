@@ -61,6 +61,11 @@ public sealed class PackagedMigrationTests
     private const string ApprovedGameLaunchCatalog = "20261209100000_ApprovedGameLaunchCatalog";
     private const string GameCatalogArtwork = "20261209110000_GameCatalogArtwork";
     private const string ReferentialIntegrityFollowUp = "20261210120000_ReferentialIntegrityFollowUp";
+    private const string BookingOccupancyProtection = "20261213120000_BookingOccupancyProtection";
+    private const string CustomerPortalAndDeviceEnrollment = "20261213140010_CustomerPortalAndDeviceEnrollment";
+    private const string SessionActivationRecovery = "20261213181133_SessionActivationRecovery";
+    private const string CustomerSelfServiceExtensions = "20261213190238_CustomerSelfServiceExtensions";
+    private const string FoodOrderingAndPhotos = "20261214051748_FoodOrderingAndPhotos";
     private static readonly string[] ExpectedAllMigrations = [
         Initial, Branch, PricingSnapshotAndQuotes, Station, Revision, K01, BusinessModules,
         CommandLifecycle, CommandObservation, SessionRevision, DeviceSessionRevision,
@@ -71,7 +76,9 @@ public sealed class PackagedMigrationTests
         MembershipAndWalletsFoundation,
 #endif
         SessionFinalInvoices, ApprovedGameLaunchCatalog, GameCatalogArtwork,
-        UserNotificationsAndCustomerWallets, HumanSecurityRevision, ReferentialIntegrityFollowUp
+        UserNotificationsAndCustomerWallets, HumanSecurityRevision, ReferentialIntegrityFollowUp, BookingOccupancyProtection,
+        CustomerPortalAndDeviceEnrollment, SessionActivationRecovery, CustomerSelfServiceExtensions,
+        FoodOrderingAndPhotos
     ];
 
 #if EXPERIMENTAL_MEMBERSHIP

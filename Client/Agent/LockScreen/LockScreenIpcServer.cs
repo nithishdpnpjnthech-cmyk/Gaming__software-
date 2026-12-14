@@ -48,6 +48,8 @@ public interface ILockScreenIpcServer
     LockScreenObservationSnapshot GetObservation();
     event Func<int, Task>? OnExtensionRequested;
     event Func<Task>? OnReconnectRequested { add { } remove { } }
+    /// <summary>Customer sign-in request from the Lock Screen: request id, operation, JSON body.</summary>
+    event Func<Guid, string?, string?, Task>? OnCustomerRequest { add { } remove { } }
 }
 
 /// <summary>
@@ -99,6 +101,7 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
     private LockScreenIpcMessage? _lastEnrollmentMessage;
     private LockScreenIpcMessage? _lastBackendConnectionMessage;
     private LockScreenIpcMessage? _lastGameCatalogMessage;
+    private LockScreenIpcMessage? _lastTimerSettingsMessage;
     private LockScreenObservationSnapshot? _lastCompanionObservation;
     private bool _enrollmentDenied;
     private bool _remoteMaintenanceActive;
@@ -114,6 +117,7 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
 
     public event Func<int, Task>? OnExtensionRequested;
     public event Func<Task>? OnReconnectRequested;
+    public event Func<Guid, string?, string?, Task>? OnCustomerRequest;
 
     public LockScreenIpcServer(ILogger<LockScreenIpcServer> logger, string pipeName = "GamingCafe_IPC",
         MaintenanceAccess? maintenance = null)
@@ -230,10 +234,27 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
                 await SendAsync(_lastBackendConnectionMessage);
                 return true;
             }
+            if (messageType == "TIMER_SETTINGS")
+            {
+                _lastTimerSettingsMessage = CreateMessage(messageType, payload);
+                await SendAsync(_lastTimerSettingsMessage);
+                return true;
+            }
             if (messageType == "GAME_CATALOG")
             {
-                _lastGameCatalogMessage = CreateMessage(messageType, payload);
+                var catalog = CreateMessage(messageType, payload);
+                // Refreshed every few minutes: send it again only when it changed (a reconnecting companion gets the replay).
+                if (_lastGameCatalogMessage?.PayloadJson == catalog.PayloadJson) return true;
+                _lastGameCatalogMessage = catalog;
                 await SendAsync(_lastGameCatalogMessage);
+                return true;
+            }
+            if (IsTransientNotification(messageType))
+            {
+                // A notification is delivered but never becomes the state replayed to a (re)connecting companion.
+                // Previously it replaced the last LOCK/UNLOCK/TIMESYNC, so a Lock Screen restarted after a counter
+                // message, an extension result or a recovery-status broadcast came back locked during a paid session.
+                await SendAsync(CreateMessage(messageType, payload));
                 return true;
             }
             if (_enrollmentDenied && messageType is "UNLOCK" or "RESUME" or "TIMESYNC") return false;
@@ -316,6 +337,9 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
         }
     }
 
+    internal static bool IsTransientNotification(string messageType) =>
+        messageType is "EXTENSION_RESULT" or "PLAYER_MESSAGE" or "RECOVERY_STATUS" or "CONFIG_REFRESHED" or "UPDATE_STATUS" or "CUSTOMER_RESULT";
+
     internal static long BoundTimerDeadline(long priorDeadline, long now, int remainingSeconds) =>
         Math.Min(priorDeadline, now + (long)Math.Max(0, remainingSeconds) * 1000);
 
@@ -354,8 +378,10 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
 
             if (writer != null)
             {
-                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-                await WriteAsync(writer, JsonSerializer.Serialize(message), timeout.Token);
+                var json = JsonSerializer.Serialize(message);
+                // Two seconds, plus one for every 256 KB (cover art and photos travel in chunks).
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2 + json.Length / (256 * 1024)));
+                await WriteAsync(writer, json, timeout.Token);
             }
         }
         catch
@@ -531,9 +557,11 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
         finally { _pending.TryRemove(id, out _); }
     }
 
+    /// <summary>Writes one message, split into IPC_CHUNK frames when it is larger than the reader's line limit.</summary>
     private static async Task WriteAsync(StreamWriter writer, string json, CancellationToken ct)
     {
-        await writer.WriteLineAsync(json.AsMemory(), ct);
+        foreach (var frame in IpcChunking.Frames(json))
+            await writer.WriteLineAsync(frame.AsMemory(), ct);
         await writer.FlushAsync(ct);
     }
 
@@ -759,6 +787,8 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
                         await SendAsync(enrollmentMessage);
                     if (_lastBackendConnectionMessage is { } connectionMessage)
                         await SendAsync(connectionMessage);
+                    if (_lastTimerSettingsMessage is { } timerMessage)
+                        await SendAsync(timerMessage);
                     if (_lastGameCatalogMessage is { } catalogMessage)
                         await SendAsync(catalogMessage);
                     if (!_enrollmentDenied && _lastStateMessage is { } replayMessage)
@@ -971,6 +1001,25 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
         {
             var until = _maintenance?.ExpiresAtUtc ?? DateTimeOffset.UtcNow.AddMinutes(30);
             await PublishStateAsync("MAINTENANCE_MODE", new MaintenanceState(until));
+            return;
+        }
+
+        if (msg.MessageType == "CUSTOMER_REQUEST" && msg.RequestId != Guid.Empty)
+        {
+            string? operation = null, body = null;
+            if (!string.IsNullOrEmpty(msg.PayloadJson))
+            {
+                try
+                {
+                    using var doc = JsonDocument.Parse(msg.PayloadJson);
+                    if (doc.RootElement.TryGetProperty("operation", out var op) && op.ValueKind == JsonValueKind.String) operation = op.GetString();
+                    if (doc.RootElement.TryGetProperty("body", out var b) && b.ValueKind == JsonValueKind.Object) body = b.GetRawText();
+                }
+                catch (JsonException) { }
+            }
+            if (OnCustomerRequest is { } customerHandlers)
+                foreach (Func<Guid, string?, string?, Task> handler in customerHandlers.GetInvocationList())
+                    await handler(msg.RequestId, operation, body);
             return;
         }
 

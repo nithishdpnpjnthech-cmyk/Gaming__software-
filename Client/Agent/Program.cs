@@ -11,30 +11,59 @@ using GamingCafe.ClientAgent.Configuration;
 using GamingCafe.ClientAgent.Hardware;
 using GamingCafe.ClientAgent.Security;
 
-if (args is ["--provision-maintenance"])
-    return MaintenanceAccess.Provision();
-if (args is ["--provision-maintenance-stdin"])
-    return MaintenanceAccess.ProvisionFromStandardInput();
-if (args is ["--stage-lockscreen"])
-    return MaintenanceAccess.ConfigureEnforcement(enable: false);
-if (args is ["--check-maintenance-storage"])
-    return MaintenanceAccess.CheckStorageForSetup();
-if (args is ["--launch-staged-lockscreen"])
-    return MaintenanceAccess.RequestStagedLaunch();
-if (args is ["--enable-lockscreen"])
-    return MaintenanceAccess.ConfigureEnforcement(enable: true);
-if (args is ["--enable-lockscreen-setup"])
-    return MaintenanceAccess.EnableEnforcementFromSetup();
-if (args is ["--check-identity"])
-    return await new DeviceIdentityManager().InspectAsync();
-if (args is ["--repair-maintenance-storage"])
-    return MaintenanceAccess.RepairStorage();
-if (args is ["--check-recovery-verified"])
-    return MaintenanceAccess.CheckRecoveryVerified();
-if (args is ["--protection-state"])
-    return MaintenanceAccess.ReportProtectionState();
-if (args is ["--check-session-guard"])
-    return InstallSessionGuard.CheckForInstaller();
+var commandLine = GamingCafe.ClientAgent.AgentCommandLine.Parse(args);
+switch (commandLine.Kind)
+{
+    case GamingCafe.ClientAgent.AgentCommandLine.Kind.Help:
+        GamingCafe.ClientAgent.AgentCommandLine.WriteUsage(Console.Out, AgentWorkerService.AgentVersion);
+        return 0;
+    case GamingCafe.ClientAgent.AgentCommandLine.Kind.Version:
+        Console.WriteLine(AgentWorkerService.AgentVersion);
+        return 0;
+    case GamingCafe.ClientAgent.AgentCommandLine.Kind.Unknown:
+        Console.Error.WriteLine($"Unknown option '{commandLine.Switch}'. No Agent was started. Run GamingCafe.ClientAgent.exe --help for the supported options.");
+        return 2;
+    case GamingCafe.ClientAgent.AgentCommandLine.Kind.Administrative:
+        switch (commandLine.Switch)
+        {
+            case "--provision-maintenance": return MaintenanceAccess.Provision();
+            case "--provision-maintenance-stdin": return MaintenanceAccess.ProvisionFromStandardInput();
+            case "--stage-lockscreen": return MaintenanceAccess.ConfigureEnforcement(enable: false);
+            case "--check-maintenance-storage": return MaintenanceAccess.CheckStorageForSetup();
+            case "--launch-staged-lockscreen": return MaintenanceAccess.RequestStagedLaunch();
+            case "--enable-lockscreen": return MaintenanceAccess.ConfigureEnforcement(enable: true);
+            case "--enable-lockscreen-setup": return MaintenanceAccess.EnableEnforcementFromSetup();
+            case "--check-identity": return await new DeviceIdentityManager().InspectAsync();
+            case "--repair-maintenance-storage": return MaintenanceAccess.RepairStorage();
+            case "--check-recovery-verified": return MaintenanceAccess.CheckRecoveryVerified();
+            case "--protection-state": return MaintenanceAccess.ReportProtectionState();
+            case "--check-session-guard": return InstallSessionGuard.CheckForInstaller();
+            case "--set-endpoint": return EndpointMigration.Run(commandLine.Argument!, Console.Out, Console.Error);
+        }
+        Console.Error.WriteLine($"Option '{commandLine.Switch}' is not implemented.");
+        return 2;
+    case GamingCafe.ClientAgent.AgentCommandLine.Kind.DevInstance:
+        // Unprivileged and fully isolated; never the production host (see DevelopmentInstance).
+        return GamingCafe.ClientAgent.DevelopmentInstance.Run(commandLine.Argument!, args);
+}
+
+// Host mode: checked before anything is created under ProgramData, so an unelevated start can neither create a
+// user-owned %ProgramData%\GamingCafe nor run a second Agent next to the service.
+if (!GamingCafe.ClientAgent.AgentCommandLine.CanRunHost())
+{
+    Console.Error.WriteLine("The Client Agent runs as the GamingCafeClientAgent Windows service (LocalSystem). It was not started. " +
+        "Use 'Restart-Service GamingCafeClientAgent' from an elevated prompt, or run GamingCafe.ClientAgent.exe --help.");
+    return 1;
+}
+
+using var instanceGuard = GamingCafe.ClientAgent.AgentHostInstanceGuard.Acquire();
+if (!instanceGuard.IsOwner)
+{
+    Console.Error.WriteLine("Another GamingCafe Client Agent is already running on this PC (normally the GamingCafeClientAgent service). " +
+        "A second Agent would share its device identity and displace its server connection, so this one was not started. " +
+        "Run GamingCafe.ClientAgent.exe --help for administrative options.");
+    return 3;
+}
 
 var logDir = Path.Combine(
     Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "GamingCafe", "logs");
@@ -45,7 +74,7 @@ try
 catch (UnauthorizedAccessException)
 {
     Console.Error.WriteLine($"The Client Agent must run as the GamingCafeClientAgent Windows Service (LocalSystem) or from an elevated administrator prompt; it cannot write {logDir}.");
-    Environment.Exit(1);
+    return 1;
 }
 
 Log.Logger = new LoggerConfiguration()
@@ -70,7 +99,7 @@ try
     builder.Services.AddHttpClient<IApiClient, ApiClient>(client =>
     {
         client.Timeout = TimeSpan.FromSeconds(10);
-    });
+    }).ConfigurePrimaryHttpMessageHandler(LanConnector.CreateHandler);
 
     builder.Services.AddSingleton<IAgentConfigurationStore, AgentConfigurationStore>();
     builder.Services.AddSingleton<IDeviceIdentityManager, DeviceIdentityManager>();

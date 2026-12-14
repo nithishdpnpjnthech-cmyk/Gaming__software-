@@ -1,0 +1,72 @@
+<Window x:Class="GamingCafe.LockScreen.ExtendSessionWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Add time"
+        WindowStyle="None"
+        ResizeMode="NoResize"
+        ShowInTaskbar="False"
+        Topmost="True"
+        AllowsTransparency="True"
+        Background="Transparent"
+        SizeToContent="Height"
+        Width="480"
+        WindowStartupLocation="CenterScreen">
+    <Window.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <ResourceDictionary Source="Styles/ElectricArena.xaml" />
+            </ResourceDictionary.MergedDictionaries>
+            <BooleanToVisibilityConverter x:Key="EaBoolToVisibility" />
+        </ResourceDictionary>
+    </Window.Resources>
+    <Border Style="{StaticResource EaCardBorder}" Background="{StaticResource EaCard}">
+        <StackPanel>
+            <TextBlock Text="YOUR SESSION" Style="{StaticResource EaKicker}" />
+            <TextBlock Text="Add more time" Style="{StaticResource EaHeading}" Margin="0,4,0,8" />
+            <TextBlock Text="{Binding WalletText}" FontFamily="{StaticResource EaMonoFont}" FontSize="14" Foreground="{StaticResource EaText}" />
+
+            <!-- Reservation restriction -->
+            <Border x:Name="RestrictionBanner" Background="#2B1F0A" BorderBrush="{StaticResource EaWarning}" BorderThickness="1" CornerRadius="10" Padding="12,10" Margin="0,12,0,0">
+                <StackPanel>
+                    <TextBlock Text="{Binding Restriction}" Style="{StaticResource EaBodyText}" Foreground="{StaticResource EaWarning}" FontWeight="SemiBold" />
+                    <TextBlock Text="{Binding LimitDetail}" Style="{StaticResource EaBodyText}" FontSize="12" Margin="0,4,0,0" />
+                    <TextBlock Text="{Binding Alternatives}" Style="{StaticResource EaBodyText}" FontSize="12" Foreground="{StaticResource EaSecondary}" Margin="0,4,0,0" />
+                </StackPanel>
+            </Border>
+
+            <ItemsControl ItemsSource="{Binding Choices}" Margin="0,12,0,0">
+                <ItemsControl.ItemTemplate>
+                    <DataTemplate>
+                        <Border Background="{StaticResource EaElevated}" BorderBrush="{StaticResource EaBorder}" BorderThickness="1" CornerRadius="12" Padding="14,10" Margin="0,0,0,8">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <StackPanel>
+                                    <TextBlock Text="{Binding Label}" FontFamily="{StaticResource EaHeadingFont}" FontSize="20" FontWeight="Bold" Foreground="{StaticResource EaText}" />
+                                    <TextBlock Text="Longest possible before the reservation" Style="{StaticResource EaBodyText}" FontSize="12" Foreground="{StaticResource EaSecondary}"
+                                               Visibility="{Binding IsLongestPossible, Converter={StaticResource EaBoolToVisibility}}" />
+                                    <TextBlock Text="{Binding UnavailableReason}" Style="{StaticResource EaBodyText}" Foreground="{StaticResource EaWarning}" FontSize="12"
+                                               Visibility="{Binding HasReason, Converter={StaticResource EaBoolToVisibility}}" TextWrapping="Wrap" />
+                                </StackPanel>
+                                <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                    <TextBlock Text="{Binding Price}" FontFamily="{StaticResource EaHeadingFont}" FontSize="18" FontWeight="Bold" Foreground="{StaticResource EaAccent}" HorizontalAlignment="Right" />
+                                    <Button Content="{Binding ButtonText}" Style="{StaticResource EaPrimaryButton}" Padding="14,6" Margin="0,4,0,0" IsEnabled="{Binding Available}"
+                                            Tag="{Binding Minutes}" Click="Extend_Click" />
+                                </StackPanel>
+                            </Grid>
+                        </Border>
+                    </DataTemplate>
+                </ItemsControl.ItemTemplate>
+            </ItemsControl>
+
+            <TextBlock Text="{Binding Info}" Style="{StaticResource EaBodyText}" Foreground="{StaticResource EaSecondary}" Margin="0,8,0,0" />
+            <TextBlock Text="{Binding Error}" Style="{StaticResource EaErrorText}" />
+            <DockPanel Margin="0,14,0,0">
+                <Button Content="CLOSE" Style="{StaticResource EaGhostButton}" DockPanel.Dock="Right" Click="Close_Click" IsCancel="True" />
+                <Button x:Name="BtnCounter" Content="Ask the counter for +30 min" Style="{StaticResource EaLinkButton}" HorizontalAlignment="Left" Click="Counter_Click" />
+            </DockPanel>
+        </StackPanel>
+    </Border>
+</Window>

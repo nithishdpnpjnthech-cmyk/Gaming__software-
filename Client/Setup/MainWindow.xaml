@@ -5,7 +5,7 @@
         xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
         xmlns:vm="clr-namespace:GamingCafe.AgentSetup.ViewModels"
         mc:Ignorable="d"
-        Title="GCMS Client Installer (GCMS-Client-Setup)"
+        Title="{Binding SetupTitle}"
         Height="640" Width="840"
         WindowStartupLocation="CenterScreen"
         Background="#0B0D12" Foreground="#F1F5F9"
@@ -88,7 +88,8 @@
         <Grid Grid.Row="1" Margin="0,20,0,20">
 
             <!-- SCREEN 1: WELCOME -->
-            <StackPanel Visibility="{Binding IsStep1, Converter={StaticResource BoolToVis}}" VerticalAlignment="Center">
+            <ScrollViewer Visibility="{Binding IsStep1, Converter={StaticResource BoolToVis}}" VerticalScrollBarVisibility="Auto">
+            <StackPanel>
                 <TextBlock Text="Welcome to GCMS Client Installer" FontSize="24" FontWeight="Bold" Margin="0,0,0,10"/>
                 <TextBlock Text="This installer deploys or upgrades the Gaming Cafe Client Agent Service and LockScreen Companion onto this gaming PC while preserving device identity."
                            TextWrapping="Wrap" Foreground="#94A3B8" LineHeight="22" Margin="0,0,0,18"/>
@@ -103,8 +104,43 @@
                     </StackPanel>
                 </Border>
 
-                <TextBlock Text="Click Next to configure the central server HTTPS address, import public trust certificate, and verify TLS." Foreground="#94A3B8"/>
+                <Border Background="#151922" CornerRadius="12" Padding="20" Margin="0,0,0,16" BorderBrush="#262F42" BorderThickness="1">
+                    <StackPanel>
+                        <DockPanel Margin="0,0,0,8">
+                            <Button DockPanel.Dock="Right" Content="Re-check" Command="{Binding RecheckPrerequisitesCommand}" Padding="12,4"/>
+                            <TextBlock Text="System Prerequisites" FontWeight="Bold" Foreground="#F1F5F9" VerticalAlignment="Center"/>
+                        </DockPanel>
+                        <ItemsControl ItemsSource="{Binding Prerequisites}">
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate>
+                                    <Grid Margin="0,3">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="80"/>
+                                            <ColumnDefinition Width="190"/>
+                                            <ColumnDefinition Width="*"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock x:Name="StatusLabel" Text="{Binding StatusText}" FontWeight="Bold" Foreground="#22C55E"/>
+                                        <TextBlock Grid.Column="1" Text="{Binding Name}" Foreground="#F1F5F9" TextWrapping="Wrap"/>
+                                        <TextBlock Grid.Column="2" Text="{Binding Detail}" Foreground="#94A3B8" TextWrapping="Wrap"/>
+                                    </Grid>
+                                    <DataTemplate.Triggers>
+                                        <DataTrigger Binding="{Binding Status}" Value="Warning">
+                                            <Setter TargetName="StatusLabel" Property="Foreground" Value="#F59E0B"/>
+                                        </DataTrigger>
+                                        <DataTrigger Binding="{Binding Status}" Value="Fail">
+                                            <Setter TargetName="StatusLabel" Property="Foreground" Value="#EF4444"/>
+                                        </DataTrigger>
+                                    </DataTemplate.Triggers>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                        <TextBlock Text="{Binding PrerequisiteSummary}" Margin="0,10,0,0" TextWrapping="Wrap" FontWeight="SemiBold" Foreground="#F1F5F9"/>
+                    </StackPanel>
+                </Border>
+
+                <TextBlock Text="Click Next to configure the central server HTTPS address, import public trust certificate, and verify TLS. Next is available only when no prerequisite fails." Foreground="#94A3B8" TextWrapping="Wrap"/>
             </StackPanel>
+            </ScrollViewer>
 
             <!-- SCREEN 2: CONNECT & VERIFY SERVER TLS + ENROLLMENT -->
             <ScrollViewer Visibility="{Binding IsStep2, Converter={StaticResource BoolToVis}}" VerticalScrollBarVisibility="Auto">
@@ -137,8 +173,14 @@
                     <Border Background="#151922" BorderBrush="#262F42" BorderThickness="1" CornerRadius="10" Padding="14" Margin="0,0,0,12">
                         <StackPanel>
                             <TextBlock Text="TLS Certificate Trust &amp; Connectivity" FontWeight="SemiBold" Foreground="#F1F5F9" Margin="0,0,0,8"/>
-                            <TextBlock Text="SHA-256 fingerprint obtained independently from your administrator:" Foreground="#94A3B8" TextWrapping="Wrap"/>
-                            <TextBox Text="{Binding ExpectedCertificateSha256, UpdateSourceTrigger=PropertyChanged}" IsEnabled="{Binding CanEdit}" Margin="0,4,0,6"/>
+                            <TextBlock Text="Pairing code from the Admin PC (for example BD97-7E18-CC86-B2BE-6556), or the full SHA-256 fingerprint:" Foreground="#94A3B8" TextWrapping="Wrap"/>
+                            <TextBox Text="{Binding ExpectedCertificateSha256, UpdateSourceTrigger=PropertyChanged}" IsEnabled="{Binding CanEdit}" Margin="0,4,0,6" FontFamily="Consolas" FontSize="15"/>
+                            <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
+                                <Button Content="1. Get certificate from server" Command="{Binding FetchServerCertificateCommand}" Background="#2563EB" Margin="0,0,8,0"/>
+                                <Button Content="2. Trust server (pairing code matches)" Command="{Binding TrustFetchedCertificateCommand}" Background="#16A34A"/>
+                            </StackPanel>
+                            <TextBlock Text="{Binding FetchedCertificateText}" Foreground="#CBD5E1" FontSize="12" TextWrapping="Wrap" Margin="0,0,0,10"/>
+                            <TextBlock Text="Alternatives: import a public .cer file or the certificate embedded in a site installer (these need the checkbox below)." Foreground="#64748B" FontSize="11.5" TextWrapping="Wrap" Margin="0,0,0,4"/>
                             <CheckBox Content="I verified this fingerprint and authorize Windows to trust this certificate" IsChecked="{Binding CertificateTrustAuthorized}" Foreground="#F1F5F9" Margin="0,0,0,8"/>
                             <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
                                 <Button Content="Import Server Public .cer" Command="{Binding ImportCertificateCommand}" Background="#1C2230" Margin="0,0,8,0"/>
@@ -153,6 +195,8 @@
                     <Border Background="#151922" BorderBrush="#262F42" BorderThickness="1" CornerRadius="10" Padding="14" Margin="0,0,0,10">
                         <StackPanel>
                             <TextBlock Text="Station Enrollment Status" FontWeight="SemiBold" Foreground="#F1F5F9" Margin="0,0,0,8"/>
+                            <TextBlock Text="Enrollment code from Admin > Devices (optional; approves this PC immediately; not the certificate code):" Foreground="#94A3B8" TextWrapping="Wrap"/>
+                            <TextBox Text="{Binding EnrollmentCode, UpdateSourceTrigger=PropertyChanged}" IsEnabled="{Binding CanEdit}" Margin="0,4,0,8" FontFamily="Consolas" FontSize="15" MaxLength="20"/>
                             <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
                                 <Button Content="Submit Registration" Command="{Binding RegisterDeviceCommand}" Background="#1C2230" Margin="0,0,8,0"/>
                                 <Button Content="Refresh Approval" Command="{Binding CheckApprovalCommand}" Background="#1C2230"/>

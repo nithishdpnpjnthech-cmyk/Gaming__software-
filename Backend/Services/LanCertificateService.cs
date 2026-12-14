@@ -19,6 +19,10 @@ public sealed class LanCertificateService(
     IHostEnvironment environment,
     ILogger<LanCertificateService> logger)
 {
+    // Tests can replace only this storage boundary with ephemeral keys. Production DI always uses
+    // the Windows store implementation; there is no configuration switch for replacing it.
+    internal Func<X509Certificate2, X509Certificate2, StoreLocation, X509Certificate2> PersistCertificate { get; init; } = PersistCertificatesToStore;
+    internal Action<X509Certificate2, X509Certificate2, StoreLocation> RemoveCertificate { get; init; } = RemovePersistedCertificates;
     // Provisioning changes machine trust and a process-wide TLS binding. Serialize requests
     // within this process so two administrators cannot race through the initial-state check.
     private static readonly SemaphoreSlim ProvisionGate = new(1, 1);
@@ -105,7 +109,8 @@ public sealed class LanCertificateService(
             }
 
             using var cert = matches[0];
-            PopulateCertificateDetails(status, cert, host ?? detectedHostname, section["Subject"], environment.IsProduction(), TryLoadPublicRoot());
+            using var publicRoot = TryLoadPublicRoot();
+            PopulateCertificateDetails(status, cert, host ?? detectedHostname, section["Subject"], environment.IsProduction(), publicRoot);
             if (!status.CanExportPublicCertificate && File.Exists(GetPublicRootExportPath()))
                 status.CanExportPublicCertificate = true;
         }
@@ -209,7 +214,7 @@ public sealed class LanCertificateService(
         X509Certificate2 installedLeaf;
         try
         {
-            installedLeaf = PersistCertificatesToStore(rootCa, serverLeaf, storeLocation);
+            installedLeaf = PersistCertificate(rootCa, serverLeaf, storeLocation);
         }
         catch (Exception ex) when (ex is UnauthorizedAccessException or CryptographicException)
         {
@@ -217,7 +222,7 @@ public sealed class LanCertificateService(
             if (storeLocation == StoreLocation.LocalMachine)
             {
                 storeLocation = StoreLocation.CurrentUser;
-                installedLeaf = PersistCertificatesToStore(rootCa, serverLeaf, storeLocation);
+                installedLeaf = PersistCertificate(rootCa, serverLeaf, storeLocation);
             }
             else
             {
@@ -227,32 +232,48 @@ public sealed class LanCertificateService(
 
         using (installedLeaf)
         {
-            // Never distribute private keys: export ONLY the public Root CA X.509 cert (.cer).
             var rootCerPath = GetPublicRootExportPath();
             var leafCerPath = GetPublicTrustExportPath();
-            await WriteBytesAtomicallyAsync(rootCerPath, rootCa.Export(X509ContentType.Cert), ct);
-            await WriteBytesAtomicallyAsync(leafCerPath, serverLeaf.Export(X509ContentType.Cert), ct);
-
-            await WriteLanTlsOverrideConfigAsync(
-                host: primaryHost,
-                port: request.Port,
-                thumbprint: installedLeaf.Thumbprint,
-                subject: installedLeaf.Subject,
-                storeLocation: storeLocation,
-                ct: ct);
-
-            var status = new ServerTlsStatusDto
+            var rootBytes = rootCa.Export(X509ContentType.Cert);
+            var leafBytes = serverLeaf.Export(X509ContentType.Cert);
+            var rootWritten = false;
+            var leafWritten = false;
+            try
             {
-                Enabled = true,
-                Host = primaryHost,
-                ListenAddress = "0.0.0.0",
-                Port = request.Port,
-                DetectedHostname = detectedHostname,
-                DetectedLanIps = detectedIps,
-                CanExportPublicCertificate = true
-            };
-            PopulateCertificateDetails(status, installedLeaf, primaryHost, installedLeaf.Subject, environment.IsProduction(), rootCa);
-            return new CertificateProvisionResult(status, rootCerPath, RestartRequired: true);
+                var status = new ServerTlsStatusDto
+                {
+                    Enabled = true,
+                    Host = primaryHost,
+                    ListenAddress = "0.0.0.0",
+                    Port = request.Port,
+                    DetectedHostname = detectedHostname,
+                    DetectedLanIps = detectedIps,
+                    CanExportPublicCertificate = true
+                };
+                PopulateCertificateDetails(status, installedLeaf, primaryHost, installedLeaf.Subject, environment.IsProduction(), rootCa);
+                if (!status.ChainValid)
+                    throw new InvalidOperationException($"Generated certificate validation failed: {status.ValidationError}");
+
+                // The exports contain public certificates only. Never overwrite a concurrently created file.
+                await WriteBytesAtomicallyAsync(rootCerPath, rootBytes, ct);
+                rootWritten = true;
+                await WriteBytesAtomicallyAsync(leafCerPath, leafBytes, ct);
+                leafWritten = true;
+                await WriteLanTlsOverrideConfigAsync(primaryHost, request.Port, installedLeaf.Thumbprint,
+                    installedLeaf.Subject, storeLocation, ct);
+                return new CertificateProvisionResult(status, rootCerPath, RestartRequired: true);
+            }
+            catch (Exception provisionError)
+            {
+                var cleanupErrors = new List<Exception>();
+                void Cleanup(Action action) { try { action(); } catch (Exception ex) { cleanupErrors.Add(ex); } }
+                if (rootWritten) Cleanup(() => DeleteUnchangedFile(rootCerPath, rootBytes));
+                if (leafWritten) Cleanup(() => DeleteUnchangedFile(leafCerPath, leafBytes));
+                Cleanup(() => RemoveCertificate(rootCa, installedLeaf, storeLocation));
+                if (cleanupErrors.Count != 0)
+                    throw new AggregateException("Certificate provisioning failed and rollback was incomplete; inspect the certificate store and public exports before retrying.", new[] { provisionError }.Concat(cleanupErrors));
+                throw;
+            }
         }
     }
 
@@ -361,36 +382,74 @@ public sealed class LanCertificateService(
 
     private static X509Certificate2 PersistCertificatesToStore(X509Certificate2 rootCa, X509Certificate2 serverLeaf, StoreLocation location)
     {
-        // Only LocalMachine\Root allows unattended service installation without interactive UI prompts.
-        if (location == StoreLocation.LocalMachine)
-        {
-            using var publicRoot = X509CertificateLoader.LoadCertificate(rootCa.RawData);
-            using var rootStore = new X509Store(StoreName.Root, location);
-            rootStore.Open(OpenFlags.ReadWrite);
-            rootStore.Add(publicRoot);
-        }
-
-        // Persist leaf certificate with private key for Schannel TLS serving (non-ephemeral persisted key).
-        var pfxBytes = serverLeaf.Export(X509ContentType.Pfx);
-        X509Certificate2 persisted;
+        var rootAdded = false;
+        X509Certificate2? persisted = null;
         try
         {
-            var flags = X509KeyStorageFlags.PersistKeySet |
-                (location == StoreLocation.LocalMachine ? X509KeyStorageFlags.MachineKeySet : X509KeyStorageFlags.UserKeySet);
-            persisted = X509CertificateLoader.LoadPkcs12(pfxBytes, null, flags);
-        }
-        finally
-        {
-            CryptographicOperations.ZeroMemory(pfxBytes);
-        }
+            // Only LocalMachine\Root allows unattended service installation without interactive UI prompts.
+            if (location == StoreLocation.LocalMachine)
+            {
+                using var publicRoot = X509CertificateLoader.LoadCertificate(rootCa.RawData);
+                using var rootStore = new X509Store(StoreName.Root, location);
+                rootStore.Open(OpenFlags.ReadWrite);
+                rootStore.Add(publicRoot);
+                rootAdded = true;
+            }
 
-        using (var myStore = new X509Store(StoreName.My, location))
-        {
+            var pfxBytes = serverLeaf.Export(X509ContentType.Pfx);
+            try
+            {
+                var flags = X509KeyStorageFlags.PersistKeySet |
+                    (location == StoreLocation.LocalMachine ? X509KeyStorageFlags.MachineKeySet : X509KeyStorageFlags.UserKeySet);
+                persisted = X509CertificateLoader.LoadPkcs12(pfxBytes, null, flags);
+            }
+            finally { CryptographicOperations.ZeroMemory(pfxBytes); }
+
+            using var myStore = new X509Store(StoreName.My, location);
             myStore.Open(OpenFlags.ReadWrite);
             myStore.Add(persisted);
+            return persisted;
         }
+        catch (Exception error)
+        {
+            var cleanupErrors = new List<Exception>();
+            try
+            {
+                if (persisted != null)
+                    try { RemoveFromStore(StoreName.My, location, persisted); } catch (Exception ex) { cleanupErrors.Add(ex); }
+                if (rootAdded)
+                    try { RemoveFromStore(StoreName.Root, location, rootCa); } catch (Exception ex) { cleanupErrors.Add(ex); }
+            }
+            finally { persisted?.Dispose(); }
+            if (cleanupErrors.Count != 0)
+                throw new AggregateException("Certificate store installation failed and rollback was incomplete.", new[] { error }.Concat(cleanupErrors));
+            throw;
+        }
+    }
 
-        return persisted;
+    private static void RemovePersistedCertificates(X509Certificate2 root, X509Certificate2 leaf, StoreLocation location)
+    {
+        var errors = new List<Exception>();
+        try { RemoveFromStore(StoreName.My, location, leaf); } catch (Exception ex) { errors.Add(ex); }
+        if (location == StoreLocation.LocalMachine)
+            try { RemoveFromStore(StoreName.Root, location, root); } catch (Exception ex) { errors.Add(ex); }
+        if (errors.Count != 0) throw new AggregateException("Certificate store rollback was incomplete.", errors);
+    }
+
+    private static void RemoveFromStore(StoreName name, StoreLocation location, X509Certificate2 certificate)
+    {
+        using var store = new X509Store(name, location);
+        store.Open(OpenFlags.ReadWrite);
+        foreach (var match in store.Certificates.Find(X509FindType.FindByThumbprint, certificate.Thumbprint, validOnly: false))
+            using (match) store.Remove(match);
+    }
+
+    private static void DeleteUnchangedFile(string path, byte[] original)
+    {
+        if (!File.Exists(path)) return;
+        if (!File.ReadAllBytes(path).AsSpan().SequenceEqual(original))
+            throw new IOException("A public certificate export changed during rollback and was preserved.");
+        File.Delete(path);
     }
 
     private static void PopulateCertificateDetails(
@@ -420,6 +479,7 @@ public sealed class LanCertificateService(
         {
             LanTls.Validate(cert, expectedHost, expectedSubject, isProduction);
             status.ChainValid = true;
+            status.SystemTrustValid = true;
             status.ValidationError = null;
         }
         catch (InvalidOperationException ex)
@@ -434,7 +494,8 @@ public sealed class LanCertificateService(
                 if (customChain.Build(cert))
                 {
                     status.ChainValid = true;
-                    status.ValidationError = null;
+                    status.SystemTrustValid = false;
+                    status.ValidationError = "The chain matches the generated public CA, but the server process does not yet trust it. Verify and install the authorized CA before starting LAN HTTPS.";
                     return;
                 }
             }
@@ -471,7 +532,7 @@ public sealed class LanCertificateService(
         try
         {
             await File.WriteAllTextAsync(tempPath, json, ct);
-            File.Move(tempPath, configPath, overwrite: true);
+            File.Move(tempPath, configPath, overwrite: false);
         }
         finally
         {
@@ -487,7 +548,7 @@ public sealed class LanCertificateService(
         try
         {
             await File.WriteAllBytesAsync(temp, data, ct);
-            File.Move(temp, destination, overwrite: true);
+            File.Move(temp, destination, overwrite: false);
         }
         finally
         {

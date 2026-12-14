@@ -46,9 +46,10 @@ The `.github` folder holds only a tool runtime folder, so there are no CI workfl
 
 ### Known issues carried forward (not caused by the restructure)
 
-1. ~~M03 schema drift (5 tests)~~ resolved in code, see "M03 drift: decisions" below. **Nothing has been applied to any real
-   database**: `gamingcafe_gcms` is still at 18 applied migrations and now has 6 pending (the earlier 5 plus
-   `20261210120000_ReferentialIntegrityFollowUp`).
+1. ~~M03 schema drift (5 tests)~~ resolved in code, see "M03 drift: decisions" below. The six additive/hardening migrations
+   were applied to the local operational `gamingcafe_gcms` database on 2026-12-10 after an exact-history and no-precreated-table
+   preflight. The application runtime role remains least-privilege and cannot perform schema writes; the upgrade used the separate
+   database-owner identity through its protected local credential store. The database is now at all 24 source migrations.
 2. ~~Timing race in `SessionManagerHttpTests`~~ fixed, see "Housekeeping after Stage 1".
 
 ## Housekeeping after Stage 1
@@ -114,6 +115,21 @@ Also in this change set:
   successful bundle, `Install-Server.ps1` prints the instruction, and `Scripts/Tests/ApplicationRoleGrant.Tests.ps1` (offline, ten mutations
   caught) runs in CI together with the other script tests. Not done: making the audit tables append-only for the role (no runtime code updates
   or deletes them; recommendation only).
+
+## Operational migration repair — 2026-12-10
+
+- Root cause: `DatabaseSchemaStartupGuard` correctly stopped the API because the live database history ended at 18 of 24 source
+  migrations. The normal `gcms_app` runtime login was correctly refused DDL permission and was not used for the upgrade.
+- Preflight verified the exact six missing migration IDs and confirmed that none of the six new target tables had been created outside
+  migration history. The verified database-owner connection then applied `PricingSnapshotAndQuotes`, `SessionEventTypesUnion`,
+  `SessionFinalInvoices`, `UserNotificationsAndCustomerWallets`, `HumanSecurityRevision`, and
+  `ReferentialIntegrityFollowUp` without resetting, recreating, or manually editing migration history.
+- Post-upgrade verification: all 24 migrations are recorded; the six new tables exist; live `GET /api/health` returned `Healthy`
+  with database connectivity, `GET /api/health/ready` returned `Ready`, and the backend was left running on local HTTP port 5268.
+  Security-gate checks returned 401 for administrator session, device approval, station, session, remote-command, and Agent SignalR
+  negotiation routes. The focused backend Agent/device/command/session/auth/schema subset passed 84/84.
+- No synthetic device, station, session, approval, or remote-command record was created in the operational database. A credentialed
+  end-to-end command workflow remains a controlled acceptance test, not a startup or migration blocker.
 
 ## Core bug-fix pass: AF01 (kiosk fail-closed) and AF02 (session ordering), 2026-12-10
 
@@ -200,3 +216,13 @@ The master list is `Documentation/GCMS-FINAL-COMPLETION-TRACKER.md` (every subta
 - Stage 2: Agent / LockScreen / Admin communication.
 - Stages 3–4: behaviour-preserving architecture cleanup (one-type-per-file splits, thin controllers, ProblemDetails
   middleware, health endpoints, frontend page splits, `AgentWorkerService` split).
+# 2026-12-11: RC3 payload-integrity continuation
+
+The release builder now scans published Client content before embedding and verifies every ZIP entry against the published file's SHA-256. Required components, unexpected/duplicate entries, missing entries and hash mismatches block the build. `Scripts/Tests/ClientPayloadIntegrity.Tests.ps1` passes for a valid fixture and rejects changed and added content. The Client release README points to the single Setup EXE and independently verified server certificate fingerprint.
+
+Unsigned internal candidate: `Release/GCMS-1.0.1-rc3-20261211-141611`; installer `Client/Setup/GCMS-Client-Setup.exe`, 236,360,414 bytes, SHA-256 `4580F88C3BE46F60C5538D3D07A192E3305BBC4F709A6265C2283EE535A08D32`. ZIP-to-published check: 411 entries. Independent release checksums: 942 files, zero mismatches. Runtime 10.0.15; patched 10.0.16, signing, actual EXE payload extraction, certificate manager and physical acceptance are still pending. See the final completion tracker for the full task statuses.
+
+## CERT05 continuation
+
+Server certificate manager and development startup integration, site-specific public certificate and endpoint embedding, and internal signing key selection are implemented in source with focused automated checks. Explicit independent fingerprint verification and administrator authorization remain mandatory for Client trust; existing TLS bindings are not silently rotated. Certificate-store operations, real signatures, Client migration, HTTPS and physical acceptance remain pending. See the final completion tracker for release and test evidence.
+

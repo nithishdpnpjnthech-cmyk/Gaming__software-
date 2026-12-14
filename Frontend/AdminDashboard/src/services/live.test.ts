@@ -33,13 +33,51 @@ describe("live floor mapping", () => {
     expect(local.notices.length).toBeGreaterThan(0);
     const live = await loadLiveCafe(local);
     expect(live.games).toEqual([]);
+    expect(live.gamesUnavailable).toBe(false);
     expect(live.notices).toEqual([]);
     expect(live.bookings).toEqual([]);
+    expect(live.bookingsUnavailable).toBe(false);
     expect(live.menu).toEqual([]);
     expect(live.invoices).toEqual([]);
     expect(live.orders).toEqual([]);
     expect(live.settings.business).not.toBe(local.settings.business);
     expect(local.games.length).toBeGreaterThan(0);
+  });
+
+  it("maps real games and bookings into the live dashboard instead of hiding available module data", async () => {
+    vi.mocked(apiClient.get).mockImplementation(async (path: string) => ({ data:
+      path === "/dashboard" ? {} : path === "/games" ? [{
+        id: "game-1", title: "Valorant", category: "FPS", publisher: "Riot", isAvailable: true,
+      }] : path === "/bookings" ? [{
+        id: "booking-1", customerId: "customer-1", customer: { name: "Asha" }, deviceId: "pc-1",
+        startTimeUtc: "2026-12-03T09:30:00Z", durationMinutes: 90, status: "CONFIRMED",
+      }] : [],
+    }) as never);
+
+    const live = await loadLiveCafe(seed());
+    const bookingStart = new Date("2026-12-03T09:30:00Z");
+    const localTime = `${String(bookingStart.getHours()).padStart(2, "0")}:${String(bookingStart.getMinutes()).padStart(2, "0")}:${String(bookingStart.getSeconds()).padStart(2, "0")}`;
+    expect(live.games).toEqual([{
+      id: "game-1", name: "Valorant", category: "FPS", platform: "Riot", status: "Available", color: "#f43f5e",
+    }]);
+    expect(live.gamesUnavailable).toBe(false);
+    expect(live.bookings).toEqual([{
+      id: "booking-1", station: "pc-1", member: "Asha", date: "2026-12-03", time: localTime, hours: 1.5, state: "Confirmed",
+    }]);
+    expect(live.bookingsUnavailable).toBe(false);
+  });
+
+  it("distinguishes an unavailable optional module request from a real empty list", async () => {
+    vi.mocked(apiClient.get).mockImplementation(async (path: string) => {
+      if (path === "/games" || path === "/bookings") throw new Error("unavailable");
+      return { data: path === "/dashboard" ? {} : [] } as never;
+    });
+
+    const live = await loadLiveCafe(seed());
+    expect(live.games).toEqual([]);
+    expect(live.gamesUnavailable).toBe(true);
+    expect(live.bookings).toEqual([]);
+    expect(live.bookingsUnavailable).toBe(true);
   });
   it("adds real approved stations to the layout and respects maintenance", async () => {
     vi.mocked(apiClient.get).mockImplementation(async (path: string) => ({ data: path === "/devices" ? [

@@ -3,6 +3,7 @@ import { verifySessionAction } from "../../../../../src/services/session-actions
 import { useSessionAction } from "../../../services/live";
 import { useSearchParams } from "react-router-dom";
 import { useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { useAuth } from "../../../../../shared-ui/src/store";
 import { SessionHistory } from "../../../../../src/pages/SessionHistory";
 import {
@@ -20,6 +21,15 @@ import { StartForm } from "../components/StartForm";
 import { hasLiveSessionTime, mayManageSessions, mayStartSession } from "../../../services/sessions";
 import { useSessionCheckout } from "../components/EndSession";
 import type { Cafe, Session } from "../../../types";
+/** Server answer of GET /sessions/{id}/extension-limits (never includes who booked the station). */
+export interface ExtensionLimits {
+  currentEndUtc: string;
+  latestPermittedEndUtc: string | null;
+  maxAdditionalMinutes: number;
+  preparationBufferMinutes: number;
+  restriction: string | null;
+}
+
 export function ExtendForm({
   session,
   close,
@@ -29,12 +39,20 @@ export function ExtendForm({
 }) {
   const { run, busy } = useSessionAction();
   const now = useClock();
+  // The server enforces the reservation limit anyway; showing it here avoids offering durations that would be refused.
+  const limits = useQuery({
+    queryKey: ["extension-limits", session.id],
+    queryFn: () => apiClient.get<ExtensionLimits>("/sessions/" + session.id + "/extension-limits").then((r) => r.data),
+    staleTime: 15_000,
+  });
+  const max = Math.min(480, limits.data?.maxAdditionalMinutes ?? 480);
+  const blocked = limits.data?.maxAdditionalMinutes === 0;
   return (
     <RecordForm
       title="Extend session"
       close={close}
       busy={busy}
-      disabled={!hasLiveSessionTime(session, now)}
+      disabled={!hasLiveSessionTime(session, now) || blocked}
       submit={(v) => {
         if (!mayManageSessions() || !hasLiveSessionTime(session)) return;
         void run(async () => {
@@ -48,11 +66,19 @@ export function ExtendForm({
           name="minutes"
           type="number"
           min="1"
-          max="480"
-          defaultValue="30"
+          max={max}
+          defaultValue={String(Math.min(30, Math.max(1, max)))}
+          key={max}
           required
         />
       </FormField>
+      {limits.data?.restriction && (
+        <p role="status" className={blocked ? "error" : undefined}>
+          {limits.data.restriction}
+          {limits.data.latestPermittedEndUtc &&
+            ` Latest end: ${new Date(limits.data.latestPermittedEndUtc).toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" })} (includes ${limits.data.preparationBufferMinutes} minutes preparation).`}
+        </p>
+      )}
       <p>Extending issues an unpaid invoice. Record payment separately in Billing.</p>
     </RecordForm>
   );

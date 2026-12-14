@@ -4,8 +4,34 @@
 [CmdletBinding()]
 param(
     [string]$GamingUserGroup = "Users",
-    [switch]$EnableAppLocker = $false
+    [switch]$EnableAppLocker = $false,
+    # This PC hosts the GCMS server (or its approved LAN certificate): refuse unless explicitly overridden.
+    [switch]$AllowOnServerHost
 )
+
+function Get-GcmsWindowsKioskCapability {
+    # Which supported Windows lockdown technologies this edition offers. Read-only; decides nothing by itself.
+    param([AllowNull()][string]$EditionId = (Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -Name EditionID -ErrorAction SilentlyContinue).EditionID)
+    $edition = [string]$EditionId
+    $isHome = $edition -match '^Core'
+    $isPro = $edition -match '^Professional'
+    $isEnterprise = $edition -match '^(Enterprise|Education|IoTEnterprise)'
+    [pscustomobject]@{
+        EditionId        = $(if ($edition) { $edition } else { 'Unknown' })
+        RegistryPolicies = $true                       # Policies\System and Policies\Explorer values: every edition
+        AssignedAccess   = ($isPro -or $isEnterprise)  # Assigned Access / restricted user experience
+        AppLocker        = $isEnterprise               # AppLocker enforcement is not assumed outside Enterprise/Education
+        ShellLauncher    = $isEnterprise
+        KeyboardFilter   = $isEnterprise
+        IsHome           = $isHome
+    }
+}
+
+function Test-GcmsServerHost {
+    # Kiosk restrictions belong on a dedicated gaming client, never on the Admin server or a development workstation.
+    [bool](Get-Service -Name 'GamingCafeServer' -ErrorAction SilentlyContinue) -or
+        (Test-Path -LiteralPath (Join-Path $env:ProgramData 'GamingCafe\Certs\approved-lan-binding.json') -PathType Leaf)
+}
 
 Write-Host "============================================================" -ForegroundColor Cyan
 Write-Host " GCMS Gaming PC Anti-Tamper & Security Hardening" -ForegroundColor Cyan
@@ -17,6 +43,16 @@ try {
     if (-not $isAdmin) {
         Write-Error "Elevated administrative privileges required."
         return
+    }
+
+    # Edition and host checks before anything is recorded or changed.
+    $capability = Get-GcmsWindowsKioskCapability
+    Write-Host ("Windows edition: {0}. Assigned Access: {1}. AppLocker enforcement: {2}." -f $capability.EditionId, $capability.AssignedAccess, $capability.AppLocker)
+    if (-not $AllowOnServerHost -and (Test-GcmsServerHost)) {
+        throw 'This PC hosts the GCMS server or its approved LAN certificate. Gaming-PC policy is applied only on a dedicated gaming client; nothing was changed.'
+    }
+    if ($EnableAppLocker -and -not $capability.AppLocker) {
+        throw "AppLocker enforcement is not available on Windows edition '$($capability.EditionId)'. Rerun without -EnableAppLocker; nothing was changed."
     }
 
     $dataDir = Join-Path $env:ProgramData "GamingCafe"
@@ -83,14 +119,19 @@ try {
 
     # 4. AppLocker / WDAC Support Notice
     if ($EnableAppLocker) {
-        Write-Host "Configuring AppLocker default rules for Executables..." -ForegroundColor Green
-        Start-Service -Name "AppIDSvc" -StartupType Automatic -ErrorAction SilentlyContinue
-        Write-Host " [PASS] Application Identity Service configured for software restriction." -ForegroundColor Gray
+        # Start-Service has no -StartupType parameter: the previous call always failed. This step only prepares the
+        # Application Identity service that AppLocker enforcement needs; the allowlist rules themselves come from the
+        # site's AppLocker policy (Group Policy / secpol.msc), which this script does not author.
+        & sc.exe config AppIDSvc start= auto | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Could not set the Application Identity service (AppIDSvc) to start automatically.' }
+        Start-Service -Name 'AppIDSvc'
+        Write-Host " [PASS] Application Identity service running (required for AppLocker). Deploy the site AppLocker rules separately." -ForegroundColor Gray
     }
 
     Write-Host "`n[SUCCESS] Anti-Tamper & Security Hardening Policy successfully applied!" -ForegroundColor Green
     Write-Host "[INFO] Use 'Restore-GamingPCPolicy.ps1' to restore the recorded service DACL and UAC values." -ForegroundColor Cyan
 }
 catch {
-    Write-Error "Failed to apply security policy: $_"
+    Write-Error "Failed to apply security policy: $_" -ErrorAction Continue
+    exit 1
 }

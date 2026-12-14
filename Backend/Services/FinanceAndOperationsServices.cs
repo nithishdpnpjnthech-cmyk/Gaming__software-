@@ -700,7 +700,8 @@ public sealed class PosService(GamingCafeDbContext db)
             OccurredAt = now
         });
 
-        await db.SaveChangesAsync(ct);
+        try { await db.SaveChangesAsync(ct); }
+        catch (DbUpdateConcurrencyException) { throw new InvalidOperationException("Stock changed while the order was being saved. Please try again."); }
         if (tx != null) await tx.CommitAsync(ct);
         return order;
     }
@@ -715,6 +716,9 @@ public sealed class PosService(GamingCafeDbContext db)
             ?? throw new KeyNotFoundException("POS order not found.");
         if (order.PaymentStatus == "CANCELLED")
             throw new InvalidOperationException("POS order is already cancelled.");
+        // Gaming-PC food orders were paid from the wallet: only the kitchen cancel returns that money.
+        if (order.PaymentMethod == "WALLET")
+            throw new InvalidOperationException("Cancel this gaming-PC food order from the Kitchen screen so the wallet is refunded.");
 
         var now = DateTime.UtcNow;
         foreach (var item in order.Items)

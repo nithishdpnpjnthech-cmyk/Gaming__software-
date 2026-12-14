@@ -370,6 +370,265 @@ namespace GamingCafe.Api.Data.Migrations
                     b.ToTable("customers", (string)null);
                 });
 
+            modelBuilder.Entity("GamingCafe.Api.Models.CustomerAccount", b =>
+                {
+                    b.Property<Guid>("CustomerId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("customer_id");
+
+                    b.Property<DateTime>("CreatedAtUtc")
+                        .HasColumnType("timestamptz")
+                        .HasColumnName("created_at_utc");
+
+                    b.Property<int>("FailedLoginCount")
+                        .HasColumnType("integer")
+                        .HasColumnName("failed_login_count");
+
+                    b.Property<DateTime?>("LockedUntilUtc")
+                        .HasColumnType("timestamptz")
+                        .HasColumnName("locked_until_utc");
+
+                    b.Property<string>("MobileE164")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)")
+                        .HasColumnName("mobile_e164");
+
+                    b.Property<DateTime>("MobileVerifiedAtUtc")
+                        .HasColumnType("timestamptz")
+                        .HasColumnName("mobile_verified_at_utc");
+
+                    b.Property<DateTime>("PasswordChangedAtUtc")
+                        .HasColumnType("timestamptz")
+                        .HasColumnName("password_changed_at_utc");
+
+                    b.Property<string>("PasswordHash")
+                        .IsRequired()
+                        .HasMaxLength(100)
+                        .HasColumnType("character varying(100)")
+                        .HasColumnName("password_hash");
+
+                    b.Property<DateTime>("TermsAcceptedAtUtc")
+                        .HasColumnType("timestamptz")
+                        .HasColumnName("terms_accepted_at_utc");
+
+                    b.Property<string>("TermsVersion")
+                        .IsRequired()
+                        .HasMaxLength(20)
+                        .HasColumnType("character varying(20)")
+                        .HasColumnName("terms_version");
+
+                    b.Property<DateTime>("UpdatedAtUtc")
+                        .HasColumnType("timestamptz")
+                        .HasColumnName("updated_at_utc");
+
+                    b.Property<string>("Username")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)")
+                        .HasColumnName("username");
+
+                    b.Property<string>("UsernameNormalized")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)")
+                        .HasColumnName("username_normalized");
+
+                    b.HasKey("CustomerId");
+
+                    b.HasIndex("MobileE164")
+                        .IsUnique()
+                        .HasDatabaseName("ux_customer_accounts_mobile");
+
+                    b.HasIndex("UsernameNormalized")
+                        .IsUnique()
+                        .HasDatabaseName("ux_customer_accounts_username");
+
+                    b.ToTable("customer_accounts", (string)null);
+                });
+
+            modelBuilder.Entity("GamingCafe.Api.Models.CustomerExtensionOrder", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid")
+                        .HasColumnName("id");
+
+                    b.Property<DateTime>("CreatedAtUtc")
+                        .HasColumnType("timestamptz")
+                        .HasColumnName("created_at_utc");
+
+                    b.Property<Guid>("CustomerId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("customer_id");
+
+                    b.Property<Guid>("ExtensionRequestId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("extension_request_id");
+
+                    b.Property<string>("IdempotencyKey")
+                        .IsRequired()
+                        .HasMaxLength(120)
+                        .HasColumnType("character varying(120)")
+                        .HasColumnName("idempotency_key");
+
+                    b.Property<Guid>("SessionId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("session_id");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("CustomerId");
+
+                    b.HasIndex("ExtensionRequestId")
+                        .IsUnique()
+                        .HasDatabaseName("ux_customer_extension_orders_request");
+
+                    b.HasIndex("IdempotencyKey")
+                        .IsUnique()
+                        .HasDatabaseName("ux_customer_extension_orders_key");
+
+                    b.HasIndex("SessionId");
+
+                    b.ToTable("customer_extension_orders", (string)null);
+                });
+
+            modelBuilder.Entity("GamingCafe.Api.Models.CustomerOtpChallenge", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid")
+                        .HasColumnName("id");
+
+                    b.Property<int>("Attempts")
+                        .HasColumnType("integer")
+                        .HasColumnName("attempts");
+
+                    b.Property<string>("CodeHash")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("code_hash");
+
+                    b.Property<DateTime?>("ConsumedAtUtc")
+                        .HasColumnType("timestamptz")
+                        .HasColumnName("consumed_at_utc");
+
+                    b.Property<DateTime>("CreatedAtUtc")
+                        .HasColumnType("timestamptz")
+                        .HasColumnName("created_at_utc");
+
+                    b.Property<Guid?>("CustomerId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("customer_id");
+
+                    b.Property<Guid?>("DeviceId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("device_id");
+
+                    b.Property<DateTime>("ExpiresAtUtc")
+                        .HasColumnType("timestamptz")
+                        .HasColumnName("expires_at_utc");
+
+                    b.Property<bool>("IsDecoy")
+                        .HasColumnType("boolean")
+                        .HasColumnName("is_decoy");
+
+                    b.Property<DateTime>("LastSentAtUtc")
+                        .HasColumnType("timestamptz")
+                        .HasColumnName("last_sent_at_utc");
+
+                    b.Property<int>("MaxAttempts")
+                        .HasColumnType("integer")
+                        .HasColumnName("max_attempts");
+
+                    b.Property<string>("MobileE164")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)")
+                        .HasColumnName("mobile_e164");
+
+                    b.Property<string>("Purpose")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)")
+                        .HasColumnName("purpose");
+
+                    b.Property<string>("RegistrationPayload")
+                        .HasColumnType("jsonb")
+                        .HasColumnName("registration_payload");
+
+                    b.Property<int>("SendCount")
+                        .HasColumnType("integer")
+                        .HasColumnName("send_count");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("CustomerId");
+
+                    b.HasIndex("DeviceId", "CreatedAtUtc")
+                        .HasDatabaseName("ix_customer_otp_device_created");
+
+                    b.HasIndex("MobileE164", "CreatedAtUtc")
+                        .HasDatabaseName("ix_customer_otp_mobile_created");
+
+                    b.ToTable("customer_otp_challenges", null, t =>
+                        {
+                            t.HasCheckConstraint("ck_customer_otp_purpose", "purpose IN ('REGISTER','LOGIN','RECOVERY')");
+                        });
+                });
+
+            modelBuilder.Entity("GamingCafe.Api.Models.CustomerPortalSession", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid")
+                        .HasColumnName("id");
+
+                    b.Property<DateTime>("CreatedAtUtc")
+                        .HasColumnType("timestamptz")
+                        .HasColumnName("created_at_utc");
+
+                    b.Property<Guid>("CustomerId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("customer_id");
+
+                    b.Property<Guid>("DeviceId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("device_id");
+
+                    b.Property<DateTime>("ExpiresAtUtc")
+                        .HasColumnType("timestamptz")
+                        .HasColumnName("expires_at_utc");
+
+                    b.Property<DateTime>("LastUsedAtUtc")
+                        .HasColumnType("timestamptz")
+                        .HasColumnName("last_used_at_utc");
+
+                    b.Property<DateTime?>("RevokedAtUtc")
+                        .HasColumnType("timestamptz")
+                        .HasColumnName("revoked_at_utc");
+
+                    b.Property<string>("TokenHash")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("token_hash");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("CustomerId");
+
+                    b.HasIndex("DeviceId")
+                        .HasDatabaseName("ix_customer_portal_sessions_device");
+
+                    b.HasIndex("TokenHash")
+                        .IsUnique()
+                        .HasDatabaseName("ux_customer_portal_sessions_token");
+
+                    b.ToTable("customer_portal_sessions", (string)null);
+                });
+
             modelBuilder.Entity("GamingCafe.Api.Models.CustomerWallet", b =>
                 {
                     b.Property<Guid>("Id")
@@ -771,6 +1030,79 @@ namespace GamingCafe.Api.Data.Migrations
                     b.ToTable("device_credentials", (string)null);
                 });
 
+            modelBuilder.Entity("GamingCafe.Api.Models.DeviceEnrollmentCode", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid")
+                        .HasColumnName("id");
+
+                    b.Property<string>("CodeHash")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("code_hash");
+
+                    b.Property<DateTime>("CreatedAtUtc")
+                        .HasColumnType("timestamptz")
+                        .HasColumnName("created_at_utc");
+
+                    b.Property<Guid>("CreatedByUserId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("created_by_user_id");
+
+                    b.Property<DateTime>("ExpiresAtUtc")
+                        .HasColumnType("timestamptz")
+                        .HasColumnName("expires_at_utc");
+
+                    b.Property<DateTime?>("LastUsedAtUtc")
+                        .HasColumnType("timestamptz")
+                        .HasColumnName("last_used_at_utc");
+
+                    b.Property<Guid?>("LastUsedDeviceId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("last_used_device_id");
+
+                    b.Property<int>("MaxUses")
+                        .HasColumnType("integer")
+                        .HasColumnName("max_uses");
+
+                    b.Property<DateTime?>("RevokedAtUtc")
+                        .HasColumnType("timestamptz")
+                        .HasColumnName("revoked_at_utc");
+
+                    b.Property<Guid?>("RevokedByUserId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("revoked_by_user_id");
+
+                    b.Property<string>("StationName")
+                        .HasMaxLength(100)
+                        .HasColumnType("character varying(100)")
+                        .HasColumnName("station_name");
+
+                    b.Property<int>("UseCount")
+                        .IsConcurrencyToken()
+                        .HasColumnType("integer")
+                        .HasColumnName("use_count");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("CodeHash")
+                        .IsUnique()
+                        .HasDatabaseName("ux_device_enrollment_codes_hash");
+
+                    b.HasIndex("CreatedByUserId");
+
+                    b.HasIndex("LastUsedDeviceId");
+
+                    b.HasIndex("RevokedByUserId");
+
+                    b.ToTable("device_enrollment_codes", null, t =>
+                        {
+                            t.HasCheckConstraint("ck_device_enrollment_uses", "max_uses BETWEEN 1 AND 50 AND use_count BETWEEN 0 AND max_uses");
+                        });
+                });
+
             modelBuilder.Entity("GamingCafe.Api.Models.DeviceHeartbeat", b =>
                 {
                     b.Property<long>("Id")
@@ -1022,6 +1354,142 @@ namespace GamingCafe.Api.Data.Migrations
                         .IsUnique();
 
                     b.ToTable("expense_categories", (string)null);
+                });
+
+            modelBuilder.Entity("GamingCafe.Api.Models.FoodOrder", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid")
+                        .HasColumnName("id");
+
+                    b.Property<DateTime>("CreatedAtUtc")
+                        .HasColumnType("timestamptz")
+                        .HasColumnName("created_at_utc");
+
+                    b.Property<Guid>("CustomerId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("customer_id");
+
+                    b.Property<Guid>("DeviceId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("device_id");
+
+                    b.Property<string>("IdempotencyKey")
+                        .IsRequired()
+                        .HasMaxLength(120)
+                        .HasColumnType("character varying(120)")
+                        .HasColumnName("idempotency_key");
+
+                    b.Property<string>("Note")
+                        .HasMaxLength(200)
+                        .HasColumnType("character varying(200)")
+                        .HasColumnName("note");
+
+                    b.Property<Guid>("PosOrderId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("pos_order_id");
+
+                    b.Property<Guid?>("RefundWalletTransactionId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("refund_wallet_transaction_id");
+
+                    b.Property<Guid>("SessionId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("session_id");
+
+                    b.Property<string>("Status")
+                        .IsConcurrencyToken()
+                        .IsRequired()
+                        .HasMaxLength(20)
+                        .HasColumnType("character varying(20)")
+                        .HasColumnName("status");
+
+                    b.Property<DateTime>("UpdatedAtUtc")
+                        .HasColumnType("timestamptz")
+                        .HasColumnName("updated_at_utc");
+
+                    b.Property<Guid?>("UpdatedByUserId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("updated_by_user_id");
+
+                    b.Property<Guid>("WalletTransactionId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("wallet_transaction_id");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("CustomerId");
+
+                    b.HasIndex("DeviceId");
+
+                    b.HasIndex("IdempotencyKey")
+                        .IsUnique()
+                        .HasDatabaseName("ux_food_orders_key");
+
+                    b.HasIndex("PosOrderId")
+                        .IsUnique()
+                        .HasDatabaseName("ux_food_orders_pos_order");
+
+                    b.HasIndex("RefundWalletTransactionId");
+
+                    b.HasIndex("SessionId")
+                        .HasDatabaseName("ix_food_orders_session");
+
+                    b.HasIndex("Status")
+                        .HasDatabaseName("ix_food_orders_status");
+
+                    b.HasIndex("UpdatedByUserId");
+
+                    b.HasIndex("WalletTransactionId");
+
+                    b.ToTable("food_orders", null, t =>
+                        {
+                            t.HasCheckConstraint("ck_food_orders_status", "status IN ('NEW','PREPARING','READY','DELIVERED','CANCELLED')");
+                        });
+                });
+
+            modelBuilder.Entity("GamingCafe.Api.Models.FoodProductImage", b =>
+                {
+                    b.Property<Guid>("ProductId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("product_id");
+
+                    b.Property<int>("Height")
+                        .HasColumnType("integer")
+                        .HasColumnName("height");
+
+                    b.Property<byte[]>("Image")
+                        .IsRequired()
+                        .HasColumnType("bytea")
+                        .HasColumnName("image");
+
+                    b.Property<byte[]>("Thumbnail")
+                        .IsRequired()
+                        .HasColumnType("bytea")
+                        .HasColumnName("thumbnail");
+
+                    b.Property<DateTime>("UpdatedAtUtc")
+                        .HasColumnType("timestamptz")
+                        .HasColumnName("updated_at_utc");
+
+                    b.Property<Guid?>("UpdatedByUserId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("updated_by_user_id");
+
+                    b.Property<Guid>("Version")
+                        .HasColumnType("uuid")
+                        .HasColumnName("version");
+
+                    b.Property<int>("Width")
+                        .HasColumnType("integer")
+                        .HasColumnName("width");
+
+                    b.HasKey("ProductId");
+
+                    b.HasIndex("UpdatedByUserId");
+
+                    b.ToTable("food_product_images", (string)null);
                 });
 
             modelBuilder.Entity("GamingCafe.Api.Models.Game", b =>
@@ -1867,6 +2335,7 @@ namespace GamingCafe.Api.Data.Migrations
                         .HasColumnName("selling_price");
 
                     b.Property<int>("StockQuantity")
+                        .IsConcurrencyToken()
                         .HasColumnType("integer")
                         .HasColumnName("stock_quantity");
 
@@ -2171,6 +2640,88 @@ namespace GamingCafe.Api.Data.Migrations
                         .HasDatabaseName("idx_security_events_device_time");
 
                     b.ToTable("security_events", (string)null);
+                });
+
+            modelBuilder.Entity("GamingCafe.Api.Models.SessionActivation", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid")
+                        .HasColumnName("id");
+
+                    b.Property<decimal>("Amount")
+                        .HasPrecision(10, 2)
+                        .HasColumnType("numeric(10,2)")
+                        .HasColumnName("amount");
+
+                    b.Property<int>("Attempts")
+                        .HasColumnType("integer")
+                        .HasColumnName("attempts");
+
+                    b.Property<DateTime>("CreatedAtUtc")
+                        .HasColumnType("timestamptz")
+                        .HasColumnName("created_at_utc");
+
+                    b.Property<Guid>("CustomerId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("customer_id");
+
+                    b.Property<DateTime>("DeadlineUtc")
+                        .HasColumnType("timestamptz")
+                        .HasColumnName("deadline_utc");
+
+                    b.Property<string>("Detail")
+                        .HasMaxLength(400)
+                        .HasColumnType("character varying(400)")
+                        .HasColumnName("detail");
+
+                    b.Property<Guid>("DeviceId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("device_id");
+
+                    b.Property<Guid>("InvoiceId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("invoice_id");
+
+                    b.Property<DateTime?>("ResolvedAtUtc")
+                        .HasColumnType("timestamptz")
+                        .HasColumnName("resolved_at_utc");
+
+                    b.Property<Guid>("SessionId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("session_id");
+
+                    b.Property<string>("Status")
+                        .IsRequired()
+                        .HasMaxLength(20)
+                        .HasColumnType("character varying(20)")
+                        .HasColumnName("status");
+
+                    b.Property<Guid?>("UnlockCommandId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("unlock_command_id");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("CustomerId");
+
+                    b.HasIndex("DeviceId");
+
+                    b.HasIndex("InvoiceId");
+
+                    b.HasIndex("SessionId")
+                        .IsUnique()
+                        .HasDatabaseName("ux_session_activations_session");
+
+                    b.HasIndex("Status")
+                        .HasDatabaseName("ix_session_activations_status");
+
+                    b.HasIndex("UnlockCommandId");
+
+                    b.ToTable("session_activations", null, t =>
+                        {
+                            t.HasCheckConstraint("ck_session_activations_status", "status IN ('PENDING_UNLOCK','ACTIVE','REFUNDED','REVIEW','SUPERSEDED')");
+                        });
                 });
 
             modelBuilder.Entity("GamingCafe.Api.Models.SessionEvent", b =>
@@ -3177,6 +3728,10 @@ namespace GamingCafe.Api.Data.Migrations
                         .HasColumnType("timestamptz")
                         .HasColumnName("end_time_utc");
 
+                    b.Property<DateTime?>("HoldExpiresAtUtc")
+                        .HasColumnType("timestamptz")
+                        .HasColumnName("hold_expires_at_utc");
+
                     b.Property<string>("Notes")
                         .HasMaxLength(400)
                         .HasColumnType("character varying(400)")
@@ -3687,6 +4242,80 @@ namespace GamingCafe.Api.Data.Migrations
                     b.Navigation("Branch");
                 });
 
+            modelBuilder.Entity("GamingCafe.Api.Models.CustomerAccount", b =>
+                {
+                    b.HasOne("GamingCafe.Api.Models.Customer", "Customer")
+                        .WithOne()
+                        .HasForeignKey("GamingCafe.Api.Models.CustomerAccount", "CustomerId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("Customer");
+                });
+
+            modelBuilder.Entity("GamingCafe.Api.Models.CustomerExtensionOrder", b =>
+                {
+                    b.HasOne("GamingCafe.Api.Models.Customer", "Customer")
+                        .WithMany()
+                        .HasForeignKey("CustomerId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("GamingCafe.Api.Models.SessionExtensionRequest", "ExtensionRequest")
+                        .WithMany()
+                        .HasForeignKey("ExtensionRequestId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("GamingCafe.Api.Models.GamingSession", "Session")
+                        .WithMany()
+                        .HasForeignKey("SessionId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.Navigation("Customer");
+
+                    b.Navigation("ExtensionRequest");
+
+                    b.Navigation("Session");
+                });
+
+            modelBuilder.Entity("GamingCafe.Api.Models.CustomerOtpChallenge", b =>
+                {
+                    b.HasOne("GamingCafe.Api.Models.Customer", "Customer")
+                        .WithMany()
+                        .HasForeignKey("CustomerId")
+                        .OnDelete(DeleteBehavior.Cascade);
+
+                    b.HasOne("GamingCafe.Api.Models.Device", "Device")
+                        .WithMany()
+                        .HasForeignKey("DeviceId")
+                        .OnDelete(DeleteBehavior.SetNull);
+
+                    b.Navigation("Customer");
+
+                    b.Navigation("Device");
+                });
+
+            modelBuilder.Entity("GamingCafe.Api.Models.CustomerPortalSession", b =>
+                {
+                    b.HasOne("GamingCafe.Api.Models.Customer", "Customer")
+                        .WithMany()
+                        .HasForeignKey("CustomerId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.HasOne("GamingCafe.Api.Models.Device", "Device")
+                        .WithMany()
+                        .HasForeignKey("DeviceId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("Customer");
+
+                    b.Navigation("Device");
+                });
+
             modelBuilder.Entity("GamingCafe.Api.Models.CustomerWallet", b =>
                 {
                     b.HasOne("GamingCafe.Api.Models.Customer", "Customer")
@@ -3772,6 +4401,29 @@ namespace GamingCafe.Api.Data.Migrations
                     b.Navigation("Device");
                 });
 
+            modelBuilder.Entity("GamingCafe.Api.Models.DeviceEnrollmentCode", b =>
+                {
+                    b.HasOne("GamingCafe.Api.Models.User", "CreatedByUser")
+                        .WithMany()
+                        .HasForeignKey("CreatedByUserId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("GamingCafe.Api.Models.Device", "LastUsedDevice")
+                        .WithMany()
+                        .HasForeignKey("LastUsedDeviceId")
+                        .OnDelete(DeleteBehavior.SetNull);
+
+                    b.HasOne("GamingCafe.Api.Models.User", null)
+                        .WithMany()
+                        .HasForeignKey("RevokedByUserId")
+                        .OnDelete(DeleteBehavior.SetNull);
+
+                    b.Navigation("CreatedByUser");
+
+                    b.Navigation("LastUsedDevice");
+                });
+
             modelBuilder.Entity("GamingCafe.Api.Models.DeviceHeartbeat", b =>
                 {
                     b.HasOne("GamingCafe.Api.Models.Device", "Device")
@@ -3838,6 +4490,81 @@ namespace GamingCafe.Api.Data.Migrations
                     b.Navigation("ReversedByUser");
 
                     b.Navigation("StaffUser");
+                });
+
+            modelBuilder.Entity("GamingCafe.Api.Models.FoodOrder", b =>
+                {
+                    b.HasOne("GamingCafe.Api.Models.Customer", "Customer")
+                        .WithMany()
+                        .HasForeignKey("CustomerId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("GamingCafe.Api.Models.Device", "Device")
+                        .WithMany()
+                        .HasForeignKey("DeviceId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("GamingCafe.Api.Models.PosOrder", "PosOrder")
+                        .WithMany()
+                        .HasForeignKey("PosOrderId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("GamingCafe.Api.Models.WalletTransaction", "RefundWalletTransaction")
+                        .WithMany()
+                        .HasForeignKey("RefundWalletTransactionId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
+                    b.HasOne("GamingCafe.Api.Models.GamingSession", "Session")
+                        .WithMany()
+                        .HasForeignKey("SessionId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("GamingCafe.Api.Models.User", "UpdatedByUser")
+                        .WithMany()
+                        .HasForeignKey("UpdatedByUserId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
+                    b.HasOne("GamingCafe.Api.Models.WalletTransaction", "WalletTransaction")
+                        .WithMany()
+                        .HasForeignKey("WalletTransactionId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.Navigation("Customer");
+
+                    b.Navigation("Device");
+
+                    b.Navigation("PosOrder");
+
+                    b.Navigation("RefundWalletTransaction");
+
+                    b.Navigation("Session");
+
+                    b.Navigation("UpdatedByUser");
+
+                    b.Navigation("WalletTransaction");
+                });
+
+            modelBuilder.Entity("GamingCafe.Api.Models.FoodProductImage", b =>
+                {
+                    b.HasOne("GamingCafe.Api.Models.PosProduct", "Product")
+                        .WithMany()
+                        .HasForeignKey("ProductId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.HasOne("GamingCafe.Api.Models.User", "UpdatedByUser")
+                        .WithMany()
+                        .HasForeignKey("UpdatedByUserId")
+                        .OnDelete(DeleteBehavior.SetNull);
+
+                    b.Navigation("Product");
+
+                    b.Navigation("UpdatedByUser");
                 });
 
             modelBuilder.Entity("GamingCafe.Api.Models.GameDevice", b =>
@@ -4099,6 +4826,40 @@ namespace GamingCafe.Api.Data.Migrations
                         .OnDelete(DeleteBehavior.SetNull);
 
                     b.Navigation("Device");
+                });
+
+            modelBuilder.Entity("GamingCafe.Api.Models.SessionActivation", b =>
+                {
+                    b.HasOne("GamingCafe.Api.Models.Customer", null)
+                        .WithMany()
+                        .HasForeignKey("CustomerId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("GamingCafe.Api.Models.Device", null)
+                        .WithMany()
+                        .HasForeignKey("DeviceId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("GamingCafe.Api.Models.SessionInvoice", null)
+                        .WithMany()
+                        .HasForeignKey("InvoiceId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("GamingCafe.Api.Models.GamingSession", "Session")
+                        .WithMany()
+                        .HasForeignKey("SessionId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("GamingCafe.Api.Models.DeviceCommand", null)
+                        .WithMany()
+                        .HasForeignKey("UnlockCommandId")
+                        .OnDelete(DeleteBehavior.SetNull);
+
+                    b.Navigation("Session");
                 });
 
             modelBuilder.Entity("GamingCafe.Api.Models.SessionEvent", b =>

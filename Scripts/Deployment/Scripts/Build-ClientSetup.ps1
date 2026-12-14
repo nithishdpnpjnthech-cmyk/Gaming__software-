@@ -1,12 +1,14 @@
 <#
 .SYNOPSIS
-    Builds the single-file self-contained GCMS-Client-Setup.exe installer with embedded Agent, LockScreen, Scripts, and Configuration payload.
+    Builds the single-file self-contained GamingCafe.ClientSetup.exe installer with embedded Agent, LockScreen, Scripts, and Configuration payload.
 #>
 [CmdletBinding()]
 param(
     [string]$OutputDirectory,
     [string]$ServerPublicCertificatePath,
-    [switch]$NoRestore
+    [switch]$NoRestore,
+    # Fourth Client version part (Client\Directory.Build.props GcmsBuildRevision); use the release candidate's number.
+    [ValidateRange(0, 65534)][int]$BuildRevision = 0
 )
 
 Set-StrictMode -Version Latest
@@ -30,7 +32,7 @@ function Invoke-DotnetPublish {
     if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed for: $($Arguments -join ' ')" }
 }
 
-$extraFlags = if ($NoRestore) { @('--no-restore') } else { @() }
+$extraFlags = @("-p:GcmsBuildRevision=$BuildRevision") + $(if ($NoRestore) { @('--no-restore') } else { @() })
 if ($ServerPublicCertificatePath) {
     $ServerPublicCertificatePath = [IO.Path]::GetFullPath($ServerPublicCertificatePath)
     if (-not (Test-Path -LiteralPath $ServerPublicCertificatePath -PathType Leaf) -or
@@ -59,7 +61,8 @@ try {
         'Apply-GamingPCPolicy.ps1',
         'Restore-GamingPCPolicy.ps1',
         'Set-AgentEndpoint.ps1',
-        'Repair-AgentEnrollment.ps1')) {
+        'Repair-AgentEnrollment.ps1',
+        'Set-GcmsCustomerShellRestrictions.ps1')) {
         Copy-Item -LiteralPath (Join-Path $repoRoot "Scripts\Deployment\Scripts\$script") -Destination (Join-Path $scriptsOut $script) -Force
     }
     Copy-Item -LiteralPath (Join-Path $repoRoot 'Scripts\Deployment\Templates\agent_config.template.json') -Destination (Join-Path $configOut 'agent_config.template.json') -Force
@@ -69,7 +72,7 @@ try {
     if (Test-Path -LiteralPath $payloadZip) { Remove-Item -LiteralPath $payloadZip -Force }
     [System.IO.Compression.ZipFile]::CreateFromDirectory($payloadRoot, $payloadZip, [System.IO.Compression.CompressionLevel]::Optimal, $false)
 
-    Write-Host 'Publishing single-file GCMS-Client-Setup.exe with embedded payload...' -ForegroundColor Cyan
+    Write-Host 'Publishing single-file GamingCafe.ClientSetup.exe with embedded payload...' -ForegroundColor Cyan
     $setupArgs = @('publish', (Join-Path $repoRoot 'Client\Setup\GamingCafe.AgentSetup.csproj'),
         '-c', 'Release', '-r', 'win-x64', '--self-contained', 'true') + $extraFlags + @(
         '-p:PublishSingleFile=true', '-p:DebugType=None', '-p:DebugSymbols=false',
@@ -77,12 +80,12 @@ try {
     Invoke-DotnetPublish -Arguments $setupArgs
 
     $setupDefault = Join-Path $outDir 'GamingCafeAgentSetup-x64.exe'
-    $unifiedExe = Join-Path $outDir 'GCMS-Client-Setup.exe'
+    $unifiedExe = Join-Path $outDir 'GamingCafe.ClientSetup.exe'
     if (-not (Test-Path -LiteralPath $setupDefault)) { throw "Missing setup executable: $setupDefault" }
     Copy-Item -LiteralPath $setupDefault -Destination $unifiedExe -Force
 
     $hash = (Get-FileHash -LiteralPath $unifiedExe -Algorithm SHA256).Hash
-    Set-Content -LiteralPath (Join-Path $outDir 'GCMS-Client-Setup.exe.sha256') -Value "$hash  GCMS-Client-Setup.exe" -Encoding ASCII
+    Set-Content -LiteralPath (Join-Path $outDir 'GamingCafe.ClientSetup.exe.sha256') -Value "$hash  GamingCafe.ClientSetup.exe" -Encoding ASCII
     Write-Host "[OK] Built single-file installer: $unifiedExe (SHA-256: $hash)" -ForegroundColor Green
 }
 finally {

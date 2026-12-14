@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach } from "vitest";
 import { render, screen } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { seed } from "../../../test-fixtures/cafe";
-import { liveAttention, NeedsAttention } from "./OverviewWidgets";
+import { BookingsToday, liveAttention, NeedsAttention } from "./OverviewWidgets";
 import { useAuth } from "../../../../../shared-ui/src/store";
 import type { Cafe } from "../../../types";
 
@@ -73,5 +73,25 @@ describe("NeedsAttention", () => {
     data.stations = [];
     render(<MemoryRouter><NeedsAttention data={data} now={now} /></MemoryRouter>);
     expect(screen.getByText("All caught up")).toBeTruthy();
+  });
+});
+
+describe("BookingsToday", () => {
+  it("shows live booking data when the dashboard has a live summary", () => {
+    const data = live();
+    data.bookings = [{ id: "booking-1", station: "pc-1", member: "Asha", date: "2026-12-03", time: "09:30", state: "Confirmed" }];
+    render(<MemoryRouter><BookingsToday data={data} now={now} /></MemoryRouter>);
+
+    expect(screen.getByText("Station 1")).toBeTruthy();
+    expect(screen.getByText("Confirmed")).toBeTruthy();
+    expect(screen.queryByText("Bookings unavailable")).toBeNull();
+  });
+
+  it("reports a failed booking read instead of presenting it as an empty list", () => {
+    const data = live();
+    data.bookingsUnavailable = true;
+    render(<MemoryRouter><BookingsToday data={data} now={now} /></MemoryRouter>);
+
+    expect(screen.getByText("Bookings unavailable")).toBeTruthy();
   });
 });

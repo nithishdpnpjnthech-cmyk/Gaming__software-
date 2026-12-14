@@ -141,8 +141,16 @@ public class LockScreenStateMachine
                 try
                 {
                     var result = JsonSerializer.Deserialize<ExtensionReviewNotificationDto>(message.PayloadJson ?? "");
-                    if (result == null || result.SessionId != SessionId) return false;
-                    if (result.Status == "APPROVED") NotificationMessage = "Extension approved. The session timer will update shortly.";
+                    if (result == null) return false;
+                    // The Agent's answer to a request made from this screen: shown even after the session ended.
+                    if (result.Status == "NOT_SENT")
+                    {
+                        NotificationMessage = "Your extension request could not be sent. Please ask the counter to add time.";
+                        return true;
+                    }
+                    if (result.SessionId != SessionId) return false;
+                    if (result.Status == "REQUESTED") NotificationMessage = $"Extension request (+{Math.Max(1, result.AdditionalMinutes)} min) sent to the counter. Waiting for approval.";
+                    else if (result.Status == "APPROVED") NotificationMessage = "Extension approved. The session timer will update shortly.";
                     else if (result.Status == "REJECTED") NotificationMessage = "Extension request rejected. Please contact the counter.";
                     else return false;
                     return true;

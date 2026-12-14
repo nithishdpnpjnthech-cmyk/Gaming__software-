@@ -20,6 +20,9 @@ export interface Cafe {
   sessionPayments?: { time: number; amount: number }[];
   /** Live mode: whether billing.tax_percent is set. Sessions cannot be priced without it. */
   taxRateSet?: boolean;
+  /** The live optional module request failed; an empty list is otherwise a real server result. */
+  bookingsUnavailable?: boolean;
+  gamesUnavailable?: boolean;
   audit?: AuditEntry[];
   expenses?: Expense[];
   shifts?: Shift[];

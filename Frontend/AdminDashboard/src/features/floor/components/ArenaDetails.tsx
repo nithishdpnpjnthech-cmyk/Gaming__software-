@@ -569,14 +569,19 @@ export function ArenaDetails(props: Props) {
                     An offline PC can't be marked available by hand.
                   </small>
                 )}
-                <button
-                  className="primary"
-                  disabled={props.busy || item.status === "Offline"}
-                  aria-describedby={item.status === "Offline" ? "offline-reason-" + item.id : undefined}
-                  onClick={props.onStatus}
-                >
-                  Mark as available
-                </button>
+                {props.canDispatchCommands ? (
+                  <button
+                    className="primary"
+                    disabled={props.busy || item.status === "Offline"}
+                    aria-describedby={item.status === "Offline" ? "offline-reason-" + item.id : undefined}
+                    onClick={props.onStatus}
+                  >
+                    Mark as available
+                  </button>
+                ) : (
+                  // The server only lets an owner or manager clear maintenance; do not offer a button that is refused.
+                  <small>Only an Owner or Manager can return this station to service.</small>
+                )}
               </>
             )}
           </>

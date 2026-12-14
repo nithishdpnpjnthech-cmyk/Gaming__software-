@@ -223,7 +223,13 @@ public sealed class M03ConcurrencyTests
         var (_, invoiceId, total) = await _fx.StartSessionAsync(device);
         var replayKey = $"m03-http-replay-{Guid.NewGuid():N}";
 
+        // The API's error response and log carry no exception message. Record what the server throws, to print if a request fails.
+        var thrown = new System.Collections.Concurrent.ConcurrentDictionary<string, int>();
+        void Record(object? sender, System.Runtime.ExceptionServices.FirstChanceExceptionEventArgs e) =>
+            thrown.AddOrUpdate($"{e.Exception.GetType().Name}: {e.Exception.Message} >> {e.Exception.InnerException?.Message}", 1, (_, n) => n + 1);
+
         // Half the callers reuse one key (client retries), half use their own key (double submission by different staff).
+        AppDomain.CurrentDomain.FirstChanceException += Record;
         var results = await M03Database.RunSimultaneouslyAsync(PaymentRequests, async i =>
         {
             using var client = factory.CreateClient();
@@ -232,7 +238,10 @@ public sealed class M03ConcurrencyTests
             var resp = await client.PostAsJsonAsync($"/api/billing/invoices/{invoiceId}/cash-confirmations", new { amount = total, idempotencyKey = key });
             return (resp.StatusCode, Key: key, Body: await resp.Content.ReadAsStringAsync());
         });
+        AppDomain.CurrentDomain.FirstChanceException -= Record;
         var byStatus = results.GroupBy(r => r.Result.StatusCode).ToDictionary(g => g.Key, g => g.Count());
+        if (byStatus.ContainsKey(HttpStatusCode.InternalServerError))
+            foreach (var (what, count) in thrown.OrderByDescending(t => t.Value)) _out.WriteLine($"   thrown x{count} {what}");
         _out.WriteLine($"== POST cash-confirmations x{PaymentRequests} (10 replay one key, 10 distinct keys): " + string.Join(", ", byStatus.Select(kv => $"{(int)kv.Key} {kv.Key} x{kv.Value}")));
         foreach (var g in results.Where(r => r.Result.StatusCode != HttpStatusCode.OK).GroupBy(r => r.Result.Body)) _out.WriteLine($"   x{g.Count()} {g.Key}");
         results.Should().OnlyContain(r => r.Error == null);

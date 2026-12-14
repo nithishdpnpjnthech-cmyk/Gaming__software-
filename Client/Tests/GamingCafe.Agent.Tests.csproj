@@ -26,6 +26,7 @@
     <Compile Include="..\Setup\Services\InstallerService.cs" Link="Setup\InstallerService.cs" />
     <Compile Include="..\Setup\Services\InstallerSignature.cs" Link="Setup\InstallerSignature.cs" />
     <Compile Include="..\Setup\Services\KioskPolicyService.cs" Link="Setup\KioskPolicyService.cs" />
+    <Compile Include="..\Setup\Services\SetupPrerequisites.cs" Link="Setup\SetupPrerequisites.cs" />
     <ProjectReference Include="..\Agent\GamingCafe.ClientAgent.csproj" />
     <ProjectReference Include="..\LockScreen\GamingCafe.LockScreen.csproj" />
   </ItemGroup>

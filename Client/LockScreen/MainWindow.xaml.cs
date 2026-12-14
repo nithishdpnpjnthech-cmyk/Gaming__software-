@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.ComponentModel;
 using System.Security.Principal;
 using System.Text.Json;
@@ -20,9 +21,36 @@ public partial class MainWindow : Window
 {
     private readonly LockScreenStateMachine _stateMachine = new();
     private readonly SessionNotificationPolicy _notificationPolicy = new();
+    private readonly SessionWarningScheduler _warnings = new();
+    private TimerSettingsDto _timerSettings = new();
+    private GlobalHotkey? _hotkey;
+    private bool _hudHiddenByPlayer;
+    private Guid _hudSessionId;
+    private int? _shownWarningMinutes;
+    private long _warningVisibleUntil;
     private readonly DashboardViewModel _viewModel = new();
     private readonly MultiMonitorOverlayManager _multiMonitor = new();
     private readonly LockScreenIpcClient _ipcClient = new();
+    // The four customer fields are not set in preview mode, where the window's whole content is disabled.
+    private readonly CustomerPortalIpc _customerPortal = null!;
+    private readonly ViewModels.CustomerAccountViewModel _customerAccount = null!;
+    private readonly ViewModels.CustomerBillViewModel _bill = null!;
+    private readonly ViewModels.CustomerFoodViewModel _food = null!;
+    private long _nextFoodRefresh;
+    private string? _foodBanner;
+    private long _foodBannerUntil;
+    private static readonly SolidColorBrush Lime = Freeze(new SolidColorBrush(Color.FromRgb(0xB7, 0xF5, 0x2A)));
+    private static readonly SolidColorBrush LimeText = Freeze(new SolidColorBrush(Color.FromRgb(0x09, 0x0B, 0x10)));
+    private static readonly SolidColorBrush CardBrush = Freeze(new SolidColorBrush(Color.FromRgb(0x14, 0x19, 0x23)));
+    private static readonly SolidColorBrush ElevatedBrush = Freeze(new SolidColorBrush(Color.FromRgb(0x1B, 0x22, 0x30)));
+    private static readonly SolidColorBrush BorderLine = Freeze(new SolidColorBrush(Color.FromRgb(0x29, 0x32, 0x43)));
+    private static readonly SolidColorBrush TextBrush = Freeze(new SolidColorBrush(Color.FromRgb(0xF5, 0xF7, 0xFA)));
+    private static readonly SolidColorBrush MutedBrush = Freeze(new SolidColorBrush(Color.FromRgb(0x94, 0xA3, 0xB8)));
+    private static readonly SolidColorBrush WarningBrush = Freeze(new SolidColorBrush(Color.FromRgb(0xF5, 0x9E, 0x0B)));
+    private static readonly SolidColorBrush CriticalBrush = Freeze(new SolidColorBrush(Color.FromRgb(0xEF, 0x44, 0x44)));
+    private static readonly SolidColorBrush SuccessBrush = Freeze(new SolidColorBrush(Color.FromRgb(0x22, 0xC5, 0x5E)));
+    private static SolidColorBrush Freeze(SolidColorBrush brush) { brush.Freeze(); return brush; }
+    private bool _customerSessionWasActive;
     private readonly ApprovedStandaloneGameCatalog _gameCatalog = new();
     private readonly StandaloneGameLauncher _gameLauncher;
     private readonly DispatcherTimer _countdownTimer;
@@ -33,11 +61,42 @@ public partial class MainWindow : Window
     private QuickHudWindow? _quickHudWindow;
     private bool _adminLinkConnected;
     private bool _showGameLibrary;
+    private readonly bool _preview;
 
-    public MainWindow()
+    public MainWindow() : this(preview: false) { }
+
+    public MainWindow(bool preview)
     {
+        _preview = preview;
         InitializeComponent();
         _gameLauncher = new StandaloneGameLauncher(_stateMachine, _gameCatalog);
+        _countdownTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+        if (preview)
+        {
+            // Read-only visual preview: do not start IPC, monitoring, timers, overlays or recovery.
+            // The standard window chrome remains usable, including its close button.
+            _allowExit = true;
+            WindowState = WindowState.Normal;
+            WindowStyle = WindowStyle.SingleBorderWindow;
+            ResizeMode = ResizeMode.CanResize;
+            Topmost = false;
+            ShowInTaskbar = true;
+            Width = 1100;
+            Height = 720;
+            Title = "GCMS preview — no protection active";
+            TxtScreenHeading.Text = "Preview: station locked";
+            TxtNotificationBanner.Text = "Visual preview only. No workstation protection or server connection is active.";
+            if (Content is UIElement content) content.IsEnabled = false;
+            return;
+        }
+        SourceInitialized += (_, _) =>
+        {
+            if (PresentationSource.FromVisual(this) is System.Windows.Interop.HwndSource source)
+            {
+                _hotkey = new GlobalHotkey(source, () => Dispatcher.Invoke(ToggleHudByShortcut));
+                _hotkey.Register(_timerSettings.HudShortcut);
+            }
+        };
         Loaded += (_, _) =>
         {
             RefreshUi();
@@ -45,11 +104,11 @@ public partial class MainWindow : Window
                 _ = SendKioskObservationAsync();
         };
 
-        _countdownTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         _countdownTimer.Tick += (_, _) =>
         {
             var previousState = _stateMachine.UiState;
             _stateMachine.TickOneSecond();
+            RefreshFoodPeriodically();
             RefreshUi();
             if (previousState == CompanionUiState.Active && _stateMachine.UiState == CompanionUiState.Expired)
                 _ = SendKioskObservationAsync();
@@ -78,10 +137,28 @@ public partial class MainWindow : Window
             });
         };
 
+        _customerPortal = new CustomerPortalIpc(_ipcClient.SendMessageAsync);
+        _customerAccount = new ViewModels.CustomerAccountViewModel(_customerPortal);
+        CustomerPanel.DataContext = _customerAccount;
+        _bill = new ViewModels.CustomerBillViewModel(_customerPortal);
+        TabWalletPanel.DataContext = _bill;
+        _food = new ViewModels.CustomerFoodViewModel(_customerPortal);
+        TabFoodPanel.DataContext = _food;
+        _food.OrderStatusChanged += message =>
+        {
+            _viewModel.AddNotification("Food order", message);
+            _foodBanner = message;
+            _foodBannerUntil = Environment.TickCount64 + 10_000;
+            RefreshUi();
+        };
         _ipcClient.OnMessageReceived += msg =>
         {
+            _customerPortal.OnMessage(msg);
             Dispatcher.Invoke(() =>
             {
+                // A gaming session ended (active -> LOCK): the Agent signed the customer out; show a clean form.
+                if (msg.MessageType is "UNLOCK" or "TIMESYNC") _customerSessionWasActive = true;
+                else if (msg.MessageType == "LOCK" && _customerSessionWasActive) { _customerSessionWasActive = false; _customerAccount.ResetForNextCustomer(); _food.Reset(); }
                 if (msg.MessageType == "ADMIN_LINK")
                 {
                     _adminLinkConnected = msg.PayloadJson == "true";
@@ -99,10 +176,17 @@ public partial class MainWindow : Window
                     RefreshUi();
                     return;
                 }
+                if (msg.MessageType == "TIMER_SETTINGS")
+                {
+                    ApplyTimerSettings(msg.PayloadJson);
+                    RefreshUi();
+                    return;
+                }
                 if (msg.MessageType == "GAME_CATALOG")
                 {
                     try { _gameCatalog.Replace(JsonSerializer.Deserialize<List<ApprovedGameLaunchDto>>(msg.PayloadJson ?? "[]") ?? []); }
                     catch (JsonException) { _gameCatalog.Replace([]); }
+                    RefreshFeaturedGames();
                     RefreshUi();
                     return;
                 }
@@ -152,6 +236,30 @@ public partial class MainWindow : Window
 
     private sealed class GameLaunchRequest { public Guid GameId { get; set; } }
 
+    /// <summary>Admin timer settings from the Agent (replayed after a Lock Screen restart); unusable values fall back to defaults.</summary>
+    private void ApplyTimerSettings(string? payloadJson)
+    {
+        try
+        {
+            _timerSettings = TimerSettingsRules.Normalize(JsonSerializer.Deserialize<TimerSettingsDto>(payloadJson ?? "null",
+                new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+        }
+        catch (JsonException) { _timerSettings = new TimerSettingsDto(); }
+        _warnings.Configure(_timerSettings.WarningMinutes);
+        _quickHudWindow?.ApplySettings(_timerSettings);
+        _hotkey?.Register(_timerSettings.HudShortcut);
+    }
+
+    /// <summary>The player's shortcut (Ctrl+Shift+G by default) shows or hides the floating timer during a session.</summary>
+    private void ToggleHudByShortcut()
+    {
+        if (_stateMachine.UiState != CompanionUiState.Active) return;
+        _hudHiddenByPlayer = !_hudHiddenByPlayer;
+        if (!_hudHiddenByPlayer && _quickHudWindow?.Mode == QuickHudWindow.HudMode.Minimized)
+            _quickHudWindow.SetMode(QuickHudWindow.HudMode.Compact);
+        RefreshUi();
+    }
+
     private void TryApplyBranding(string? payloadJson)
     {
         if (string.IsNullOrWhiteSpace(payloadJson)) return;
@@ -191,6 +299,7 @@ public partial class MainWindow : Window
         var presentation = _viewModel.ResolvePresentation(_stateMachine);
 
         TxtCafeBrand.Text = _viewModel.CafeName;
+        TxtClock.Text = DateTime.Now.ToString("HH:mm");
         TxtPcName.Text = $"STATION: {_stateMachine.PcName}";
         TxtDashStationLabel.Text = _stateMachine.PcName;
         TxtCustomerName.Text = _stateMachine.CustomerName;
@@ -206,21 +315,28 @@ public partial class MainWindow : Window
                 : _stateMachine.NotificationMessage;
 
         bool hasCounterMessage = _stateMachine.NotificationMessage.StartsWith("Counter message:", StringComparison.Ordinal);
+        string? foodNews = _foodBanner != null && Environment.TickCount64 < _foodBannerUntil ? _foodBanner : null;
         var notification = _notificationPolicy.Update(_stateMachine.SessionId, _stateMachine.UiState,
             _stateMachine.RemainingSeconds, Environment.TickCount64);
-        bool showTimer = notification != SessionNotificationMode.Hidden;
-        TxtHudWarning.Text = notification switch
+        // The 15/10-minute popups of the older policy are replaced by the Admin-configured schedule (15, 10, 5, 4, 3, 2, 1 by default).
+        if (notification is SessionNotificationMode.Warning15Minutes or SessionNotificationMode.Warning10Minutes)
+            notification = SessionNotificationMode.Hidden;
+        if (_warnings.Update(_stateMachine.SessionId, _stateMachine.UiState, _stateMachine.RemainingSeconds) is int warnMinutes)
         {
-            SessionNotificationMode.Warning15Minutes => "About 15 minutes remaining.",
-            SessionNotificationMode.Warning10Minutes => "About 10 minutes remaining.",
-            SessionNotificationMode.Countdown => "Your session is ending soon.",
-            _ => string.Empty
-        };
+            _shownWarningMinutes = warnMinutes;
+            _warningVisibleUntil = Environment.TickCount64 + _timerSettings.WarningDisplaySeconds * 1000L;
+        }
+        if (_stateMachine.UiState != CompanionUiState.Active || Environment.TickCount64 >= _warningVisibleUntil) _shownWarningMinutes = null;
+        string? warningText = _shownWarningMinutes is int m
+            ? $"{(m == 1 ? "1 minute" : $"{m} minutes")} left in your session. The PC locks automatically when time runs out."
+            : null;
+        bool showTimer = notification != SessionNotificationMode.Hidden || warningText != null;
+        TxtHudWarning.Text = warningText ?? (notification == SessionNotificationMode.Countdown ? "Your session is ending soon." : string.Empty);
         TxtHudWarning.Visibility = showTimer ? Visibility.Visible : Visibility.Collapsed;
         TxtHudTimer.Visibility = showTimer ? Visibility.Visible : Visibility.Collapsed;
         BtnHudExtension.Visibility = showTimer ? Visibility.Visible : Visibility.Collapsed;
-        TxtHudNotification.Text = hasCounterMessage ? _stateMachine.NotificationMessage : string.Empty;
-        TxtHudNotification.Visibility = hasCounterMessage ? Visibility.Visible : Visibility.Collapsed;
+        TxtHudNotification.Text = hasCounterMessage ? _stateMachine.NotificationMessage : foodNews ?? string.Empty;
+        TxtHudNotification.Visibility = hasCounterMessage || foodNews != null ? Visibility.Visible : Visibility.Collapsed;
 
         string timeText = _stateMachine.FormatRemainingTime();
         TxtRemainingTime.Text = timeText;
@@ -250,12 +366,19 @@ public partial class MainWindow : Window
 
         bool canToggleLogin = presentation.ScreenState is LockScreenScreenState.AvailablePc or LockScreenScreenState.CustomerLogin;
         LockModeSwitchPanel.Visibility = canToggleLogin ? Visibility.Visible : Visibility.Collapsed;
-        LoginCheckInCard.Visibility = presentation.ScreenState == LockScreenScreenState.CustomerLogin ? Visibility.Visible : Visibility.Collapsed;
+        bool loginShown = presentation.ScreenState == LockScreenScreenState.CustomerLogin;
+        LoginCheckInCard.Visibility = loginShown ? Visibility.Visible : Visibility.Collapsed;
+        WelcomeCard.Visibility = canToggleLogin && !loginShown ? Visibility.Visible : Visibility.Collapsed;
+        BtnViewAvailable.Tag = loginShown ? null : "Selected";
+        BtnViewCheckIn.Tag = loginShown ? "Selected" : null;
+        // The time well matters only while a session exists (paused, expired, awaiting the counter).
+        RemainingWell.Visibility = _stateMachine.SessionId != Guid.Empty ? Visibility.Visible : Visibility.Collapsed;
+        FeaturedGamesSection.Visibility = FeaturedGamesPanel.Children.Count > 0 && canToggleLogin ? Visibility.Visible : Visibility.Collapsed;
 
         bool maintenance = _stateMachine.UiState == CompanionUiState.Maintenance;
         bool active = _stateMachine.UiState == CompanionUiState.Active;
         if (!active) _showGameLibrary = false;
-        bool showNotification = active && (showTimer || hasCounterMessage || guidance != null);
+        bool showNotification = active && (showTimer || hasCounterMessage || foodNews != null || guidance != null);
         MaintenancePanel.Visibility = maintenance ? Visibility.Visible : Visibility.Collapsed;
         GameLibraryPanel.Visibility = active && _showGameLibrary ? Visibility.Visible : Visibility.Collapsed;
 
@@ -266,8 +389,9 @@ public partial class MainWindow : Window
             WindowState = WindowState.Normal;
             if (_showGameLibrary)
             {
-                Width = 940;
-                Height = 640;
+                // The Player Hub uses most of the screen while the game keeps running behind it.
+                Width = Math.Max(960, SystemParameters.WorkArea.Width * 0.86);
+                Height = Math.Max(640, SystemParameters.WorkArea.Height * 0.86);
                 Left = SystemParameters.WorkArea.Left + (SystemParameters.WorkArea.Width - Width) / 2;
                 Top = SystemParameters.WorkArea.Top + (SystemParameters.WorkArea.Height - Height) / 2;
                 Topmost = false;
@@ -288,9 +412,7 @@ public partial class MainWindow : Window
                 Top = SystemParameters.WorkArea.Top + 14;
                 Topmost = true;
             }
-            TxtHudTimer.Foreground = _stateMachine.RemainingSeconds <= 300
-                ? new SolidColorBrush(Color.FromRgb(225, 29, 72))
-                : new SolidColorBrush(Color.FromRgb(34, 197, 94));
+            TxtHudTimer.Foreground = _stateMachine.RemainingSeconds <= 300 ? CriticalBrush : Lime;
         }
         else
         {
@@ -311,7 +433,7 @@ public partial class MainWindow : Window
 
         _multiMonitor.Synchronize(presentation.RequiresLockOverlay, _stateMachine.PcName, presentation.Heading, presentation.GuidanceText);
 
-        UpdateActiveOverlays(active, showNotification, timeText, guidance, hasCounterMessage, notification);
+        UpdateActiveOverlays(active, showNotification, timeText, guidance, hasCounterMessage, notification, warningText);
 
         if (IsLoaded && !active && !IsVisible)
         {
@@ -336,17 +458,28 @@ public partial class MainWindow : Window
         string timeText,
         string? guidance,
         bool hasCounterMessage,
-        SessionNotificationMode notification)
+        SessionNotificationMode notification,
+        string? warningText)
     {
-        if (active && !_showGameLibrary)
+        if (active && _stateMachine.SessionId != _hudSessionId)
+        {
+            // A new session: the timer appears automatically (unless the Admin turned that off) at the Admin's corner.
+            _hudSessionId = _stateMachine.SessionId;
+            _hudHiddenByPlayer = !_timerSettings.HudAutoShow;
+        }
+        if (!active) _hudSessionId = Guid.Empty;
+        if (active && !_showGameLibrary && !_hudHiddenByPlayer)
         {
             if (_quickHudWindow == null)
             {
                 _quickHudWindow = new QuickHudWindow();
+                _quickHudWindow.ApplySettings(_timerSettings);
                 _quickHudWindow.DashboardRequested += (_, _) => Dispatcher.Invoke(() => BtnHudGames_Click(this, new RoutedEventArgs()));
                 _quickHudWindow.ExtensionRequested += (_, _) => Dispatcher.Invoke(() => BtnExtend_Click(this, new RoutedEventArgs()));
             }
-            _quickHudWindow.UpdateHud(_stateMachine.PcName, _stateMachine.CustomerName, timeText, _stateMachine.RemainingSeconds, _stateMachine.IsIpcConnected);
+            _quickHudWindow.BeginSession(_stateMachine.SessionId);
+            _quickHudWindow.UpdateHud(_stateMachine.PcName, _stateMachine.CustomerName, timeText, _stateMachine.RemainingSeconds, _stateMachine.IsIpcConnected,
+                DateTime.Now.AddSeconds(Math.Max(0, _stateMachine.RemainingSeconds)));
             if (!_quickHudWindow.IsVisible) _quickHudWindow.Show();
         }
         else if (_quickHudWindow?.IsVisible == true)
@@ -363,7 +496,8 @@ public partial class MainWindow : Window
                 _notificationWindow.DashboardRequested += (_, _) => BtnHudGames_Click(this, new RoutedEventArgs());
             }
             _notificationWindow.Update(_stateMachine.PcName, timeText, guidance,
-                hasCounterMessage ? _stateMachine.NotificationMessage : null, notification);
+                hasCounterMessage ? _stateMachine.NotificationMessage : _foodBanner != null && Environment.TickCount64 < _foodBannerUntil ? _foodBanner : null,
+                notification, warningText);
             if (!_notificationWindow.IsVisible) _notificationWindow.Show();
         }
         else if (_notificationWindow?.IsVisible == true)
@@ -404,6 +538,18 @@ public partial class MainWindow : Window
     private void NavNotifications_Click(object sender, RoutedEventArgs e) { _viewModel.ActiveTab = DashboardTab.Notifications; RefreshDashboardWorkspace(); }
     private void NavSupport_Click(object sender, RoutedEventArgs e) { _viewModel.ActiveTab = DashboardTab.Support; RefreshDashboardWorkspace(); }
     private void NavAccount_Click(object sender, RoutedEventArgs e) { _viewModel.ActiveTab = DashboardTab.Account; RefreshDashboardWorkspace(); }
+    private void NavFood_Click(object sender, RoutedEventArgs e) { _viewModel.ActiveTab = DashboardTab.Food; RefreshDashboardWorkspace(); _ = _food.LoadAsync(); }
+
+    /// <summary>Every 15 seconds while a session runs: fresh prices while the menu is open, and the kitchen's progress on open orders.</summary>
+    private void RefreshFoodPeriodically()
+    {
+        if (_stateMachine.UiState != CompanionUiState.Active || Environment.TickCount64 < _nextFoodRefresh) return;
+        _nextFoodRefresh = Environment.TickCount64 + 15_000;
+        if (_showGameLibrary && _viewModel.ActiveTab == DashboardTab.Food) _ = _food.LoadAsync();
+        else if (_food.HasOpenOrders) _ = _food.RefreshOrdersAsync();
+    }
+
+    private void NavWallet_Click(object sender, RoutedEventArgs e) { _viewModel.ActiveTab = DashboardTab.Wallet; RefreshDashboardWorkspace(); _ = _bill.LoadAsync(); }
 
     private void TxtGameSearch_TextChanged(object sender, TextChangedEventArgs e)
     {
@@ -419,6 +565,15 @@ public partial class MainWindow : Window
         TabNotificationsPanel.Visibility = _viewModel.ActiveTab == DashboardTab.Notifications ? Visibility.Visible : Visibility.Collapsed;
         TabSupportPanel.Visibility = _viewModel.ActiveTab == DashboardTab.Support ? Visibility.Visible : Visibility.Collapsed;
         TabAccountPanel.Visibility = _viewModel.ActiveTab == DashboardTab.Account ? Visibility.Visible : Visibility.Collapsed;
+        TabWalletPanel.Visibility = _viewModel.ActiveTab == DashboardTab.Wallet ? Visibility.Visible : Visibility.Collapsed;
+        TabFoodPanel.Visibility = _viewModel.ActiveTab == DashboardTab.Food ? Visibility.Visible : Visibility.Collapsed;
+        NavBtnFood.Tag = _viewModel.ActiveTab == DashboardTab.Food ? "Selected" : null;
+        NavBtnGames.Tag = _viewModel.ActiveTab == DashboardTab.Games ? "Selected" : null;
+        NavBtnSession.Tag = _viewModel.ActiveTab == DashboardTab.Session ? "Selected" : null;
+        NavBtnWallet.Tag = _viewModel.ActiveTab == DashboardTab.Wallet ? "Selected" : null;
+        NavBtnNotifications.Tag = _viewModel.ActiveTab == DashboardTab.Notifications ? "Selected" : null;
+        NavBtnSupport.Tag = _viewModel.ActiveTab == DashboardTab.Support ? "Selected" : null;
+        NavBtnAccount.Tag = _viewModel.ActiveTab == DashboardTab.Account ? "Selected" : null;
 
         TxtDashTitle.Text = _viewModel.ActiveTab switch
         {
@@ -427,6 +582,8 @@ public partial class MainWindow : Window
             DashboardTab.Notifications => "Announcements & Alerts",
             DashboardTab.Support => "Customer Support",
             DashboardTab.Account => "Account & Station Summary",
+            DashboardTab.Wallet => "Wallet & Current Bill",
+            DashboardTab.Food => "Food & Drinks",
             _ => "Gaming Dashboard"
         };
 
@@ -445,7 +602,7 @@ public partial class MainWindow : Window
             NotificationsFeedPanel.Children.Add(new TextBlock
             {
                 Text = "No announcements yet during this session.",
-                Foreground = new SolidColorBrush(Color.FromRgb(148, 163, 184)),
+                Foreground = MutedBrush,
                 FontSize = 13
             });
             return;
@@ -455,18 +612,18 @@ public partial class MainWindow : Window
         {
             NotificationsFeedPanel.Children.Add(new Border
             {
-                Background = new SolidColorBrush(Color.FromRgb(21, 25, 34)),
-                BorderBrush = new SolidColorBrush(Color.FromRgb(38, 47, 66)),
+                Background = CardBrush,
+                BorderBrush = BorderLine,
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(10),
-                Padding = new Thickness(14, 10, 14, 10),
+                CornerRadius = new CornerRadius(12),
+                Padding = new Thickness(16, 12, 16, 12),
                 Margin = new Thickness(0, 0, 0, 8),
                 Child = new StackPanel
                 {
                     Children =
                     {
-                        new TextBlock { Text = $"{item.Category} • {item.Timestamp:HH:mm:ss}", FontSize = 11, Foreground = new SolidColorBrush(Color.FromRgb(245, 158, 11)), FontWeight = FontWeights.SemiBold },
-                        new TextBlock { Text = item.Message, FontSize = 13, Foreground = new SolidColorBrush(Color.FromRgb(241, 245, 249)), TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 0) }
+                        new TextBlock { Text = $"{item.Category} • {item.Timestamp:HH:mm:ss}", FontSize = 11, Foreground = Lime, FontWeight = FontWeights.SemiBold },
+                        new TextBlock { Text = item.Message, FontSize = 13.5, Foreground = TextBrush, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 0) }
                     }
                 }
             });
@@ -486,12 +643,11 @@ public partial class MainWindow : Window
                 Margin = new Thickness(0, 0, 8, 0),
                 Padding = new Thickness(12, 6, 12, 6),
                 Cursor = Cursors.Hand,
-                Foreground = Brushes.White,
-                Background = selected
-                    ? new SolidColorBrush(Color.FromRgb(225, 29, 72))
-                    : new SolidColorBrush(Color.FromRgb(21, 25, 34)),
-                BorderBrush = new SolidColorBrush(Color.FromRgb(38, 47, 66)),
-                BorderThickness = new Thickness(1)
+                Foreground = selected ? LimeText : TextBrush,
+                Background = selected ? Lime : CardBrush,
+                BorderBrush = BorderLine,
+                BorderThickness = new Thickness(1),
+                FontWeight = selected ? FontWeights.Bold : FontWeights.Normal
             };
             pill.Click += (_, _) => { _viewModel.SelectedCategory = category; RefreshGameLibrary(); };
             CategoryTabsPanel.Children.Add(pill);
@@ -511,87 +667,85 @@ public partial class MainWindow : Window
         }
     }
 
+    /// <summary>A cover tile: approved artwork (or a lettered placeholder), title, category and the launch / favourite actions.</summary>
     private Border BuildGameCard(GameCardViewModel game)
     {
-        var row = new DockPanel { LastChildFill = true };
-
-        var actions = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-        var favBtn = new Button
-        {
-            Content = game.IsFavorite ? "★ Favorite" : "☆ Favorite",
-            Padding = new Thickness(10, 6, 10, 6),
-            Margin = new Thickness(0, 0, 8, 0),
-            Background = new SolidColorBrush(Color.FromRgb(28, 34, 48)),
-            Foreground = game.IsFavorite ? new SolidColorBrush(Color.FromRgb(245, 158, 11)) : Brushes.White,
-            BorderBrush = new SolidColorBrush(Color.FromRgb(38, 47, 66)),
-            BorderThickness = new Thickness(1),
-            Cursor = Cursors.Hand
-        };
-        favBtn.Click += (_, _) => { _viewModel.ToggleFavorite(game.GameId); RefreshGameLibrary(); };
-        actions.Children.Add(favBtn);
-
-        var playBtn = new Button
-        {
-            Content = game.IsInstalled ? "Launch" : "Unavailable",
-            IsEnabled = game.IsInstalled,
-            Padding = new Thickness(14, 6, 14, 6),
-            Background = game.IsInstalled ? new SolidColorBrush(Color.FromRgb(225, 29, 72)) : new SolidColorBrush(Color.FromRgb(51, 65, 85)),
-            Foreground = Brushes.White,
-            BorderThickness = new Thickness(0),
-            FontWeight = FontWeights.Bold,
-            Cursor = game.IsInstalled ? Cursors.Hand : Cursors.Arrow
-        };
-        playBtn.Click += (_, _) => LaunchFromLibrary(game);
-        actions.Children.Add(playBtn);
-        DockPanel.SetDock(actions, Dock.Right);
-        row.Children.Add(actions);
-
-        var info = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        var cover = new Grid { Height = 220 };
         if (TryLoadArtwork(game.ArtworkDataUri) is { } artwork)
-        {
-            info.Children.Add(new Image { Source = artwork, Width = 48, Height = 48, Stretch = Stretch.UniformToFill, Margin = new Thickness(0, 0, 12, 0) });
-        }
+            cover.Children.Add(new Image { Source = artwork, Stretch = Stretch.UniformToFill });
         else
-        {
-            info.Children.Add(new Border
+            cover.Children.Add(new Border
             {
-                Width = 48,
-                Height = 48,
-                CornerRadius = new CornerRadius(8),
-                Background = new SolidColorBrush(Color.FromRgb(28, 34, 48)),
-                Margin = new Thickness(0, 0, 12, 0),
+                Background = new LinearGradientBrush(Color.FromRgb(0x1B, 0x22, 0x30), Color.FromRgb(0x10, 0x14, 0x1C), 90),
                 Child = new TextBlock
                 {
                     Text = game.Title.Length >= 2 ? game.Title[..2].ToUpperInvariant() : "GC",
-                    Foreground = new SolidColorBrush(Color.FromRgb(225, 29, 72)),
-                    FontWeight = FontWeights.Black,
-                    HorizontalAlignment = HorizontalAlignment.Center,
-                    VerticalAlignment = VerticalAlignment.Center
+                    Foreground = Lime, FontSize = 46, FontWeight = FontWeights.Black,
+                    FontFamily = new FontFamily("Bahnschrift, Segoe UI"),
+                    HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center
                 }
             });
-        }
-
-        var meta = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
-        meta.Children.Add(new TextBlock { Text = game.Title, FontSize = 15, FontWeight = FontWeights.SemiBold, Foreground = Brushes.White });
-        meta.Children.Add(new TextBlock
+        var fav = new Button
         {
-            Text = $"{game.Category}{(string.IsNullOrWhiteSpace(game.Publisher) ? string.Empty : $" • {game.Publisher}")} • {game.AvailabilityLabel}",
-            FontSize = 11.5,
-            Foreground = game.IsInstalled ? new SolidColorBrush(Color.FromRgb(34, 197, 94)) : new SolidColorBrush(Color.FromRgb(245, 158, 11))
-        });
-        info.Children.Add(meta);
-        row.Children.Add(info);
+            Content = game.IsFavorite ? "★" : "☆",
+            Width = 34, Height = 34, Margin = new Thickness(8),
+            HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Top,
+            Background = new SolidColorBrush(Color.FromArgb(0xCC, 0x09, 0x0B, 0x10)),
+            Foreground = game.IsFavorite ? WarningBrush : TextBrush,
+            BorderThickness = new Thickness(0), Cursor = Cursors.Hand, FontSize = 16,
+            ToolTip = game.IsFavorite ? "Remove from favourites" : "Add to favourites"
+        };
+        fav.Click += (_, _) => { _viewModel.ToggleFavorite(game.GameId); RefreshGameLibrary(); };
+        cover.Children.Add(fav);
 
+        var play = new Button
+        {
+            Content = game.IsInstalled ? "PLAY" : "UNAVAILABLE",
+            IsEnabled = game.IsInstalled,
+            Style = (Style)FindResource(game.IsInstalled ? "EaPrimaryButton" : "EaGhostButton"),
+            Padding = new Thickness(12, 8, 12, 8), FontSize = 13, Margin = new Thickness(0, 10, 0, 0)
+        };
+        play.Click += (_, _) => LaunchFromLibrary(game);
+
+        var details = new StackPanel { Margin = new Thickness(14, 12, 14, 14) };
+        details.Children.Add(new TextBlock { Text = game.Title, FontSize = 15, FontWeight = FontWeights.SemiBold, Foreground = TextBrush, TextTrimming = TextTrimming.CharacterEllipsis });
+        details.Children.Add(new TextBlock
+        {
+            Text = $"{game.Category}{(string.IsNullOrWhiteSpace(game.Publisher) ? string.Empty : $" • {game.Publisher}")}",
+            FontSize = 11.5, Foreground = MutedBrush, TextTrimming = TextTrimming.CharacterEllipsis
+        });
+        details.Children.Add(new TextBlock { Text = game.AvailabilityLabel, FontSize = 11.5, Foreground = game.IsInstalled ? SuccessBrush : WarningBrush });
+        details.Children.Add(play);
+
+        var body = new StackPanel();
+        body.Children.Add(new Border { CornerRadius = new CornerRadius(14, 14, 0, 0), ClipToBounds = true, Child = cover });
+        body.Children.Add(details);
         return new Border
         {
-            Background = new SolidColorBrush(Color.FromRgb(21, 25, 34)),
-            BorderBrush = new SolidColorBrush(Color.FromRgb(38, 47, 66)),
+            Width = 196,
+            Background = CardBrush,
+            BorderBrush = BorderLine,
             BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(10),
-            Padding = new Thickness(14, 10, 14, 10),
-            Margin = new Thickness(0, 0, 0, 8),
-            Child = row
+            CornerRadius = new CornerRadius(14),
+            Margin = new Thickness(0, 0, 14, 14),
+            Child = body
         };
+    }
+
+    /// <summary>Approved covers on the lock screen (read-only teaser; launching needs an active session).</summary>
+    private void RefreshFeaturedGames()
+    {
+        FeaturedGamesPanel.Children.Clear();
+        foreach (var game in _viewModel.FilterGames(_gameCatalog.List()).Take(6))
+        {
+            UIElement face = TryLoadArtwork(game.ArtworkDataUri) is { } art
+                ? new Image { Source = art, Stretch = Stretch.UniformToFill }
+                : new TextBlock { Text = game.Title.Length >= 2 ? game.Title[..2].ToUpperInvariant() : "GC", Foreground = Lime, FontSize = 30, FontWeight = FontWeights.Black, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+            var tile = new StackPanel { Width = 118, Margin = new Thickness(0, 0, 12, 12) };
+            tile.Children.Add(new Border { Height = 156, CornerRadius = new CornerRadius(12), Background = ElevatedBrush, BorderBrush = BorderLine, BorderThickness = new Thickness(1), ClipToBounds = true, Child = face });
+            tile.Children.Add(new TextBlock { Text = game.Title, Foreground = TextBrush, FontSize = 12, Margin = new Thickness(2, 6, 2, 0), TextTrimming = TextTrimming.CharacterEllipsis });
+            FeaturedGamesPanel.Children.Add(tile);
+        }
     }
 
     private static BitmapImage? TryLoadArtwork(string? dataUri)
@@ -637,16 +791,19 @@ public partial class MainWindow : Window
         };
     }
 
-    private async void BtnExtend_Click(object sender, RoutedEventArgs e)
+    private ExtendSessionWindow? _extendWindow;
+
+    /// <summary>
+    /// Add time: a signed-in customer pays from the wallet in the popup, which explains any reservation limit. Without a signed-in
+    /// customer the popup offers the counter request (staff approval), as before.
+    /// </summary>
+    private void BtnExtend_Click(object sender, RoutedEventArgs e)
     {
-        bool sent = await _ipcClient.SendExtensionRequestAsync(30);
-        MessageBox.Show(
-            sent
-                ? "Extension request (+30 min) sent to the counter. Please wait for approval."
-                : "Unable to contact station service right now. Please try again or visit the counter.",
-            "Extension Request",
-            MessageBoxButton.OK,
-            sent ? MessageBoxImage.Information : MessageBoxImage.Warning);
+        if (_extendWindow != null) { _extendWindow.Activate(); return; }
+        _extendWindow = new ExtendSessionWindow(new ViewModels.CustomerExtensionViewModel(_customerPortal), () => _ipcClient.SendExtensionRequestAsync(30));
+        if (IsVisible) _extendWindow.Owner = this;
+        _extendWindow.Closed += (_, _) => _extendWindow = null;
+        _extendWindow.Show();
     }
 
     private void BtnSupportHelp_Click(object sender, RoutedEventArgs e)
@@ -660,6 +817,7 @@ public partial class MainWindow : Window
 
     private void Window_KeyDown(object sender, KeyEventArgs e)
     {
+        if (_preview) return;
         var key = e.Key == Key.System ? e.SystemKey : e.Key;
         if (key == Key.F12 && Keyboard.IsKeyDown(Key.RightCtrl) && Keyboard.IsKeyDown(Key.RightAlt) &&
             !Keyboard.IsKeyDown(Key.LeftAlt) && (Keyboard.Modifiers & (ModifierKeys.Shift | ModifierKeys.Windows)) == 0)
@@ -718,6 +876,7 @@ public partial class MainWindow : Window
         }
 
         _countdownTimer.Stop();
+        _hotkey?.Dispose();
         _notificationWindow?.Close();
         _quickHudWindow?.Close();
         _multiMonitor.Dispose();

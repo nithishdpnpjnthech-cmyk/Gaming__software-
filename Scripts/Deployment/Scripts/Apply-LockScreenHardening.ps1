@@ -36,11 +36,37 @@ param(
     [string]$AgentExecutable = (Join-Path $env:ProgramFiles 'GamingCafe\Agent\GamingCafe.ClientAgent.exe'),
     [ValidatePattern('^(HKLM|HKCU):\\')]
     [string]$PolicyRoot = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies',
-    [string]$StateDirectory = (Join-Path $env:ProgramData 'GamingCafe')
+    [string]$StateDirectory = (Join-Path $env:ProgramData 'GamingCafe'),
+    # This PC hosts the GCMS server (or its approved LAN certificate): refuse unless explicitly overridden.
+    [switch]$AllowOnServerHost
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+
+function Get-GcmsWindowsKioskCapability {
+    # Which supported Windows lockdown technologies this edition offers. Read-only; decides nothing by itself.
+    param([AllowNull()][string]$EditionId = (Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -Name EditionID -ErrorAction SilentlyContinue).EditionID)
+    $edition = [string]$EditionId
+    $isHome = $edition -match '^Core'
+    $isPro = $edition -match '^Professional'
+    $isEnterprise = $edition -match '^(Enterprise|Education|IoTEnterprise)'
+    [pscustomobject]@{
+        EditionId        = $(if ($edition) { $edition } else { 'Unknown' })
+        RegistryPolicies = $true                       # Policies\System and Policies\Explorer values: every edition
+        AssignedAccess   = ($isPro -or $isEnterprise)  # Assigned Access / restricted user experience
+        AppLocker        = $isEnterprise               # AppLocker enforcement is not assumed outside Enterprise/Education
+        ShellLauncher    = $isEnterprise
+        KeyboardFilter   = $isEnterprise
+        IsHome           = $isHome
+    }
+}
+
+function Test-GcmsServerHost {
+    # Kiosk restrictions belong on a dedicated gaming client, never on the Admin server or a development workstation.
+    [bool](Get-Service -Name 'GamingCafeServer' -ErrorAction SilentlyContinue) -or
+        (Test-Path -LiteralPath (Join-Path $env:ProgramData 'GamingCafe\Certs\approved-lan-binding.json') -PathType Leaf)
+}
 
 if ($ForceRemove -and -not $Revert) { throw '-ForceRemove is only valid together with -Revert.' }
 
@@ -152,6 +178,12 @@ if ($Revert) {
         Write-Host "[OK] Restored the pre-GamingCafe LockScreen Windows policy values." -ForegroundColor Green
     }
 } else {
+    $capability = Get-GcmsWindowsKioskCapability
+    Write-Host ("Windows edition: {0}. Registry kiosk policies: supported. Assigned Access: {1}. AppLocker: {2}. Shell Launcher / Keyboard Filter: {3}." -f `
+        $capability.EditionId, $capability.AssignedAccess, $capability.AppLocker, $capability.ShellLauncher)
+    if ($PolicyRoot -like 'HKLM:*' -and -not $AllowOnServerHost -and (Test-GcmsServerHost)) {
+        throw 'This PC hosts the GCMS server or its approved LAN certificate. Kiosk restrictions are applied only on a dedicated gaming client; nothing was changed.'
+    }
     # Verify BEFORE any registry or backup write, so a refusal changes nothing.
     Assert-RecoveryVerified
     if (-not (Test-Path $hklmSystemPolicies)) { New-Item -Path $hklmSystemPolicies -Force | Out-Null }

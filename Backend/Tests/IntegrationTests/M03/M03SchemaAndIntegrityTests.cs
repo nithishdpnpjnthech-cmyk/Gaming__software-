@@ -81,7 +81,12 @@ public sealed class M03SchemaAndIntegrityTests
             "20261209110000_GameCatalogArtwork",
             "20261209140000_UserNotificationsAndCustomerWallets",
             "20261209180000_HumanSecurityRevision",
-            "20261210120000_ReferentialIntegrityFollowUp");
+            "20261210120000_ReferentialIntegrityFollowUp",
+            "20261213120000_BookingOccupancyProtection",
+            "20261213140010_CustomerPortalAndDeviceEnrollment",
+            "20261213181133_SessionActivationRecovery",
+            "20261213190238_CustomerSelfServiceExtensions",
+            "20261214051748_FoodOrderingAndPhotos");
         applied.Should().Equal(defined, "history must list every migration in timestamp order");
         (await db.Database.GetPendingMigrationsAsync()).Should().BeEmpty();
     }

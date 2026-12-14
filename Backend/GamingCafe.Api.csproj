@@ -22,6 +22,12 @@
     <None Remove="Tests\**" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- The LAN certificate approval belongs to one PC (host, address, thumbprint). Each server writes its own; publishing it
+         gave every installation this PC's approval, which also conflicts with the HTTPS settings Install-Server.ps1 writes. -->
+    <Content Update="appsettings.LanTls.json" CopyToPublishDirectory="Never" />
+  </ItemGroup>
+
   <ItemGroup Condition="'$(EnableExperimentalMembership)' != 'true'">
     <!-- The default release excludes membership until the isolated implementation and migration are verified. -->
     <Compile Remove="Controllers\WalletAndMembershipController.cs" />
@@ -60,7 +66,9 @@
          copy wins (NU1510 says so), so it stays at the runtime's version (10.0.15 on this build host) until the build host has
          the 10.0.16 SDK. It is kept so the dependency scan stays clean. -->
     <PackageReference Include="Microsoft.Bcl.Cryptography" Version="10.0.16" />
-    <PackageReference Include="System.Text.Json" Version="10.0.16" />
+    <PackageReference Include="SkiaSharp" Version="4.159.0" />
+    <PackageReference Include="SkiaSharp.NativeAssets.Linux.NoDependencies" Version="4.159.0" />
+    <PackageReference Include="System.Text.Json" Version="10.0.16" NoWarn="NU1510" />
     <PackageReference Include="Microsoft.AspNetCore.OpenApi" Version="10.0.15" />
     <PackageReference Include="Microsoft.Extensions.Hosting.WindowsServices" Version="10.0.15" />
     <PackageReference Include="Swashbuckle.AspNetCore.SwaggerUI" Version="11.0.0" />

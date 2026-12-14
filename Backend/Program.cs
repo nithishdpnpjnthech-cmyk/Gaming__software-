@@ -36,19 +36,58 @@ using Microsoft.OpenApi;
 using Microsoft.AspNetCore.Authorization;
 
 var runningAsWindowsService = OperatingSystem.IsWindows() && WindowsServiceHelpers.IsWindowsService();
+// Backend\.env (the content root's .env) is read automatically when this API is the running program: under VS Code and
+// `dotnet run` that is Backend\.env, for the installed service the Server folder. Test hosts (WebApplicationFactory) do
+// not pick up a developer's file; they and other tools opt in with GCMS_CONFIG_DIR.
+var apiIsEntryProgram = string.Equals(System.Reflection.Assembly.GetEntryAssembly()?.GetName().Name, "GamingCafe.Api", StringComparison.Ordinal);
+var gcmsConfigDirectory = Environment.GetEnvironmentVariable("GCMS_CONFIG_DIR");
+string? environmentFromFile = null;
+if (apiIsEntryProgram && string.IsNullOrWhiteSpace(gcmsConfigDirectory) &&
+    string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("ASPNETCORE_ENVIRONMENT")) &&
+    string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("DOTNET_ENVIRONMENT")))
+    environmentFromFile = EnvironmentFiles.ReadEnvironmentName(runningAsWindowsService ? AppContext.BaseDirectory : System.IO.Directory.GetCurrentDirectory());
 var builder = WebApplication.CreateBuilder(new WebApplicationOptions
 {
     Args = args,
     // Services otherwise inherit C:\Windows\System32 as their working directory.
     // Keep configuration, static Admin files and logs beside the installed binary.
-    ContentRootPath = runningAsWindowsService ? AppContext.BaseDirectory : null
+    ContentRootPath = runningAsWindowsService ? AppContext.BaseDirectory : null,
+    EnvironmentName = environmentFromFile
 });
 if (runningAsWindowsService)
     builder.Host.UseWindowsService();
-builder.Configuration.AddJsonFile(
-    System.IO.Path.Combine(builder.Environment.ContentRootPath, "appsettings.LanTls.json"),
-    optional: true,
-    reloadOnChange: false);
+// Order (lowest to highest): appsettings*.json and user secrets < .env files < GCMS_* translations <
+// appsettings.LanTls.json (protected certificate approval) < GCMS_TLS_MODE listener selection < environment < command line.
+IDictionary<string, string?> environmentFileValues = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+IReadOnlyList<string> environmentFileSources = [];
+if (!string.IsNullOrWhiteSpace(gcmsConfigDirectory))
+{
+    environmentFileValues = EnvironmentFiles.Read(gcmsConfigDirectory, builder.Environment.EnvironmentName);
+    environmentFileSources = [$"GCMS_CONFIG_DIR={gcmsConfigDirectory}"];
+}
+else if (apiIsEntryProgram)
+{
+    environmentFileValues = EnvironmentFiles.ReadComponent(builder.Environment.ContentRootPath, builder.Environment.EnvironmentName);
+    environmentFileSources = EnvironmentFiles.LoadedFiles(builder.Environment.ContentRootPath, builder.Environment.EnvironmentName);
+}
+var gcmsTranslation = GcmsSettings.Translate(environmentFileValues, builder.Environment.EnvironmentName);
+builder.Configuration.AddInMemoryCollection(environmentFileValues);
+builder.Configuration.AddInMemoryCollection(gcmsTranslation.Settings);
+// The certificate approval applies to the real server only; in-process test hosts never listen on the LAN.
+if (apiIsEntryProgram)
+    builder.Configuration.AddJsonFile(
+        System.IO.Path.Combine(builder.Environment.ContentRootPath, "appsettings.LanTls.json"),
+        optional: true,
+        reloadOnChange: false);
+// GCMS_TLS_MODE=DevelopmentCertificate (Development only) binds localhost with the .NET development certificate even if
+// an approved LAN binding exists, so a Wi-Fi change never blocks local work and appsettings.LanTls.json need not be renamed.
+builder.Configuration.AddInMemoryCollection(gcmsTranslation.TlsOverrides);
+// The LAN TLS file is added after the default sources, so without this it would override environment variables and the
+// command line. Local development could then not turn LAN TLS off (LanTls__Enabled=false or --LanTls:Enabled=false) and
+// the API refused to start whenever the approved LAN IP was no longer on an adapter (Wi-Fi address changed). Re-adding
+// the two sources restores the documented precedence: file < environment < command line.
+builder.Configuration.AddEnvironmentVariables();
+builder.Configuration.AddCommandLine(args);
 
 if (args.Contains("--provision-first-admin", StringComparer.Ordinal))
 {
@@ -194,6 +233,39 @@ builder.Services.AddScoped<NotificationService>();
 builder.Services.AddScoped<CustomerWalletService>();
 builder.Services.AddScoped<ReceiptService>();
 builder.Services.AddScoped<ReportingAndAnalyticsService>();
+builder.Services.AddSingleton<SecretCodeHasher>();
+builder.Services.AddScoped<CustomerAuthService>();
+builder.Services.AddScoped<CustomerSessionService>();
+builder.Services.AddScoped<SessionActivationReconciler>();
+builder.Services.AddScoped<TimerSettingsService>();
+builder.Services.AddScoped<FoodOrderService>();
+builder.Services.AddHostedService<SessionActivationReconcilerService>();
+builder.Services.AddScoped<DeviceEnrollmentService>();
+// SMS for customer OTP (and later invoice links). Default None: sending fails clearly instead of pretending.
+switch ((builder.Configuration["Sms:Provider"] ?? "None").Trim())
+{
+    case "Test":
+        // Development-only: keeps messages in memory (and optionally a local file). Never an OTP bypass in production.
+        if (!builder.Environment.IsDevelopment())
+            throw new InvalidOperationException("Sms:Provider=Test is a development-only provider and is refused outside Development.");
+        builder.Services.AddSingleton(new TestSmsSender(builder.Configuration["Sms:TestOutboxFile"]));
+        builder.Services.AddSingleton<ISmsSender>(sp => sp.GetRequiredService<TestSmsSender>());
+        break;
+    case "Http":
+        var smsUrl = builder.Configuration["Sms:Http:Url"];
+        var smsKey = builder.Configuration["Sms:Http:ApiKey"];
+        if (string.IsNullOrWhiteSpace(smsUrl) || !smsUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase) || string.IsNullOrWhiteSpace(smsKey))
+            throw new InvalidOperationException("Sms:Provider=Http needs Sms:Http:Url (https) and Sms:Http:ApiKey (a secret: user-secrets or the service environment).");
+        builder.Services.AddHttpClient("sms", c => c.Timeout = TimeSpan.FromSeconds(15));
+        builder.Services.AddSingleton<ISmsSender>(sp => new HttpSmsSender(sp.GetRequiredService<IHttpClientFactory>().CreateClient("sms"),
+            smsUrl, smsKey, builder.Configuration["Sms:Http:Sender"]));
+        break;
+    case "None":
+        builder.Services.AddSingleton<ISmsSender, DisabledSmsSender>();
+        break;
+    default:
+        throw new InvalidOperationException("Sms:Provider must be None, Http or Test.");
+}
 builder.Services.AddSingleton<LanCertificateService>();
 
 // Hosted Services
@@ -380,6 +452,16 @@ builder.Services.AddRateLimiter(options =>
         PermitLimit = 30,
         QueueLimit = 0
     }));
+    // A signed-in gaming PC polls while unlocking, loads menu photos one by one and refreshes orders and the bill, so it
+    // needs far more than the sign-in limit. Counted per station (not per address: several PCs can share one behind NAT).
+    options.AddPolicy("StationPortalPolicy", context => RateLimitPartition.GetFixedWindowLimiter(
+        context.User.FindFirst("device_id")?.Value ?? context.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+        _ => new FixedWindowRateLimiterOptions
+        {
+            Window = TimeSpan.FromMinutes(1),
+            PermitLimit = 600,
+            QueueLimit = 0
+        }));
 });
 
 if (builder.Configuration["DataProtection:KeyRingPath"] is { Length: > 0 } keyRingPath)
@@ -391,8 +473,13 @@ if (builder.Configuration["DataProtection:KeyRingPath"] is { Length: > 0 } keyRi
     builder.Services.AddDataProtection().PersistKeysToFileSystem(directory).ProtectKeysWithDpapi();
 }
 
-builder.Services.AddControllers()
-    .AddJsonOptions(o => o.JsonSerializerOptions.ReferenceHandler = System.Text.Json.Serialization.ReferenceHandler.IgnoreCycles);
+// Times from callers are read as UTC (see UtcDateInput).
+builder.Services.AddControllers(o => o.ModelBinderProviders.Insert(0, new GamingCafe.Api.Middleware.UtcDateTimeModelBinderProvider()))
+    .AddJsonOptions(o =>
+    {
+        o.JsonSerializerOptions.ReferenceHandler = System.Text.Json.Serialization.ReferenceHandler.IgnoreCycles;
+        o.JsonSerializerOptions.Converters.Add(new GamingCafe.Api.Middleware.UtcDateTimeJsonConverter());
+    });
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddOpenApi(options =>
 {
@@ -455,7 +542,15 @@ builder.Services.AddOpenApi(options =>
 
 try
 {
+    GcmsSettings.ValidateAgainstApproval(builder.Configuration, gcmsTranslation.Host);
     LanTls.Configure(builder);
+    // One line of configuration facts for diagnostics. Never values of secrets: only where a connection came from.
+    var connectionSource = builder.Configuration is IConfigurationRoot configurationRoot
+        ? configurationRoot.Providers.Reverse().FirstOrDefault(provider => provider.TryGet("ConnectionStrings:DefaultConnection", out _))?.ToString() ?? "none"
+        : "unknown";
+    Console.WriteLine($"GCMS configuration: environment {builder.Environment.EnvironmentName}; TLS mode {gcmsTranslation.Host.Mode ?? "(not set)"}; " +
+        $"endpoint {gcmsTranslation.Host.Describe()}; files {(environmentFileSources.Count == 0 ? "none" : string.Join(", ", environmentFileSources))}; " +
+        $"database {(builder.Configuration.GetValue<bool>("UseInMemoryDatabase") ? "in-memory (Development)" : "PostgreSQL, connection from " + connectionSource)}.");
 }
 catch (InvalidOperationException ex)
 {
@@ -521,7 +616,6 @@ if (app.Environment.IsDevelopment())
 
 app.UseRouting();
 app.UseCors("AdminDashboardPolicy");
-app.UseRateLimiter();
 
 app.UseAuthentication();
 app.Use(async (context, next) =>
@@ -533,6 +627,8 @@ app.Use(async (context, next) =>
     }
     await next(context);
 });
+// After authentication so that a policy can count per gaming PC; anonymous requests are still counted per address.
+app.UseRateLimiter();
 app.UseAuthorization();
 
 app.MapControllers();

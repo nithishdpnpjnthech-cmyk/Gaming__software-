@@ -30,23 +30,24 @@ public partial class SessionNotificationWindow : Window
         return new IntPtr(MaNoActivate);
     }
 
-    public void Update(string station, string remaining, string? guidance, string? message, SessionNotificationMode mode)
+    public void Update(string station, string remaining, string? guidance, string? message, SessionNotificationMode mode, string? warning = null)
     {
         StationText.Text = station;
         GuidanceText.Text = guidance ?? string.Empty;
         GuidanceText.Visibility = string.IsNullOrEmpty(guidance) ? Visibility.Collapsed : Visibility.Visible;
         MessageText.Text = message ?? string.Empty;
         MessageText.Visibility = string.IsNullOrEmpty(message) ? Visibility.Collapsed : Visibility.Visible;
-        WarningText.Text = mode switch
+        WarningText.Text = warning ?? mode switch
         {
             SessionNotificationMode.Warning15Minutes => "About 15 minutes remaining in your session.",
             SessionNotificationMode.Warning10Minutes => "About 10 minutes remaining in your session.",
             SessionNotificationMode.Countdown => "Less than 5 minutes remaining.",
             _ => string.Empty
         };
-        WarningText.Visibility = mode == SessionNotificationMode.Hidden ? Visibility.Collapsed : Visibility.Visible;
+        var showWarning = warning != null || mode != SessionNotificationMode.Hidden;
+        WarningText.Visibility = showWarning ? Visibility.Visible : Visibility.Collapsed;
         TimerText.Text = remaining;
-        TimerPanel.Visibility = mode == SessionNotificationMode.Hidden ? Visibility.Collapsed : Visibility.Visible;
+        TimerPanel.Visibility = showWarning ? Visibility.Visible : Visibility.Collapsed;
         Left = SystemParameters.WorkArea.Right - Width - 16;
         Top = SystemParameters.WorkArea.Top + 72;
     }

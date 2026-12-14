@@ -194,7 +194,7 @@ public static class KioskPolicyService
             using var embedded = Assembly.GetExecutingAssembly().GetManifestResourceStream(InstallerService.EmbeddedPayloadResourceName);
             if (embedded != null)
             {
-                staging = Path.Combine(InstallerService.DataDir, "setup-staging-" + Guid.NewGuid().ToString("N"));
+                staging = Path.Combine(InstallerService.StagingParentDir, Guid.NewGuid().ToString("N"));
                 InstallerService.CreateProtectedStagingDirectory(staging);
                 InstallerService.ExtractZipSafely(embedded, staging);
                 script = Path.Combine(staging, "Scripts", ScriptFileName);

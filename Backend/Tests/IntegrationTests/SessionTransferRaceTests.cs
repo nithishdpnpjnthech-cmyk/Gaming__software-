@@ -146,7 +146,7 @@ public sealed class SessionTransferRaceTests
     /// <summary>
     /// With <c>allowSends: false</c> any use fails the test: a transfer that did not commit must not notify either PC.
     /// </summary>
-    private sealed class HubContextDouble(bool allowSends) : IHubContext<AgentHub>
+    internal sealed class HubContextDouble(bool allowSends) : IHubContext<AgentHub>
     {
         public IHubClients Clients => allowSends
             ? new QuietClients()

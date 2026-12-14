@@ -34,14 +34,14 @@ public sealed class BookingService(GamingCafeDbContext db, IGamingSessionService
         if (DeviceState.IsInMaintenance(device, DateTime.UtcNow))
             throw new InvalidOperationException("Station is in maintenance mode.");
 
-        bool overlaps = await db.StationBookings.AnyAsync(b =>
-            b.DeviceId == deviceId &&
-            (b.Status == "CONFIRMED" || b.Status == "PENDING") &&
-            b.StartTimeUtc < end && b.EndTimeUtc > start, ct);
-        if (overlaps)
-            throw new InvalidOperationException("Selected station already has an overlapping booking in this time window.");
-
         var now = DateTime.UtcNow;
+        if (start < now.AddMinutes(-1))
+            throw new ArgumentException("A booking cannot start in the past.");
+        // Serialized with session starts/extensions and other bookings of this station; checked again inside the lock.
+        await using var transaction = await DeviceWriteTransaction.BeginAsync(db, StationOccupancyGuard.LockKey(deviceId), ct);
+        await StationOccupancyGuard.EnsureBookingFitsAsync(db, deviceId, start, end, excludeBookingId: null, confirmedOnly: false, now, ct);
+        var holdMinutes = await StationOccupancyGuard.PendingHoldMinutesAsync(db, ct);
+
         var booking = new StationBooking
         {
             Id = Guid.NewGuid(),
@@ -52,14 +52,16 @@ public sealed class BookingService(GamingCafeDbContext db, IGamingSessionService
             DurationMinutes = durationMinutes,
             EndTimeUtc = end,
             Status = "PENDING",
+            HoldExpiresAtUtc = now.AddMinutes(holdMinutes),
             Notes = notes?.Trim(),
             CreatedByUserId = userId,
             CreatedAtUtc = now,
             UpdatedAtUtc = now
         };
         db.StationBookings.Add(booking);
-        db.AuditLogs.Add(new AuditLog { UserId = userId, Action = "BOOKING_CREATED", TargetType = "StationBooking", TargetId = booking.Id, Details = JsonSerializer.Serialize(new { deviceId, start, durationMinutes }), OccurredAt = now });
+        db.AuditLogs.Add(new AuditLog { UserId = userId, Action = "BOOKING_CREATED", TargetType = "StationBooking", TargetId = booking.Id, Details = JsonSerializer.Serialize(new { deviceId, start, durationMinutes, holdExpiresAtUtc = booking.HoldExpiresAtUtc }), OccurredAt = now });
         await db.SaveChangesAsync(ct);
+        if (transaction != null) await transaction.CommitAsync(ct);
         return booking;
     }
 
@@ -70,16 +72,27 @@ public sealed class BookingService(GamingCafeDbContext db, IGamingSessionService
         if (booking.Status != "PENDING")
             throw new InvalidOperationException("Only pending bookings can be confirmed.");
 
-        bool overlapsConfirmed = await db.StationBookings.AnyAsync(b =>
-            b.Id != booking.Id && b.DeviceId == booking.DeviceId && b.Status == "CONFIRMED" &&
-            b.StartTimeUtc < booking.EndTimeUtc && b.EndTimeUtc > booking.StartTimeUtc, ct);
-        if (overlapsConfirmed)
-            throw new InvalidOperationException("Cannot confirm: another confirmed booking overlaps this slot.");
+        // A hold that expired may have been taken meanwhile: re-check against every other booking and session, under the lock.
+        var now = DateTime.UtcNow;
+        await using var transaction = await DeviceWriteTransaction.BeginAsync(db, StationOccupancyGuard.LockKey(booking.DeviceId), ct);
+        try
+        {
+            await StationOccupancyGuard.EnsureBookingFitsAsync(db, booking.DeviceId, booking.StartTimeUtc, booking.EndTimeUtc, booking.Id, confirmedOnly: false, now, ct);
+        }
+        catch (InvalidOperationException ex)
+        {
+            throw new InvalidOperationException("Cannot confirm: " + ex.Message, ex);
+        }
 
         booking.Status = "CONFIRMED";
-        booking.UpdatedAtUtc = DateTime.UtcNow;
+        booking.UpdatedAtUtc = now;
         db.AuditLogs.Add(new AuditLog { UserId = userId, Action = "BOOKING_CONFIRMED", TargetType = "StationBooking", TargetId = booking.Id, OccurredAt = booking.UpdatedAtUtc });
-        await db.SaveChangesAsync(ct);
+        try { await db.SaveChangesAsync(ct); }
+        catch (DbUpdateException ex) when (ex.InnerException is Npgsql.PostgresException { SqlState: "23P01" })
+        {
+            throw new InvalidOperationException("Cannot confirm: another confirmed booking overlaps this slot.", ex);
+        }
+        if (transaction != null) await transaction.CommitAsync(ct);
         return booking;
     }
 

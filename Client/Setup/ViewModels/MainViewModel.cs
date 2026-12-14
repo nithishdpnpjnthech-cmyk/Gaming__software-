@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.IO;
 using System.Linq;
@@ -40,6 +41,13 @@ public class MainViewModel : INotifyPropertyChanged
 {
     private static readonly string StorageDir = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "GamingCafe");
+
+    /// <summary>The Client release this wizard installs (Client\Directory.Build.props); same version as the embedded Agent.</summary>
+    public static string SetupVersion { get; } =
+        (typeof(MainViewModel).Assembly
+            .GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
+            .OfType<System.Reflection.AssemblyInformationalVersionAttribute>().FirstOrDefault()?.InformationalVersion ?? "0.0.0")
+        .Split('+')[0];
     private static readonly string ConfigPath = Path.Combine(StorageDir, "agent_config.json");
 
     private readonly HttpClient _http = new(new HttpClientHandler { AllowAutoRedirect = false })
@@ -101,6 +109,26 @@ public class MainViewModel : INotifyPropertyChanged
     {
         get => _expectedCertificateSha256;
         set { _expectedCertificateSha256 = value; OnPropertyChanged(); }
+    }
+
+    private string _enrollmentCode = string.Empty;
+    /// <summary>
+    /// Optional Admin-issued enrollment code (XXXX-XXXX-XXXX). With a valid code the server approves this PC at registration;
+    /// without one an administrator approves it in Device Approval. It is unrelated to the certificate pairing code.
+    /// </summary>
+    public string EnrollmentCode
+    {
+        get => _enrollmentCode;
+        set { _enrollmentCode = value; OnPropertyChanged(); }
+    }
+
+    private X509Certificate2? _fetchedCertificate;
+    private string _fetchedCertificateText = "Easiest: enter the server name and port above, choose 'Get certificate from server', then type the pairing code shown on the Admin PC.";
+    /// <summary>What the server presented (not trusted yet): subject, names, validity. The operator compares the pairing code.</summary>
+    public string FetchedCertificateText
+    {
+        get => _fetchedCertificateText;
+        set { _fetchedCertificateText = value; OnPropertyChanged(); }
     }
 
     private bool _certificateTrustAuthorized;
@@ -183,6 +211,56 @@ public class MainViewModel : INotifyPropertyChanged
         get => _identityPreservationNotice;
         set { _identityPreservationNotice = value; OnPropertyChanged(); }
     }
+
+    private string _installPlan = string.Empty;
+    /// <summary>Fresh install / upgrade from X to Y / repair / refused downgrade, detected before anything changes.</summary>
+    public string InstallPlan
+    {
+        get => _installPlan;
+        set { _installPlan = value; OnPropertyChanged(); }
+    }
+
+    private IReadOnlyList<PrerequisiteResult> _prerequisites = Array.Empty<PrerequisiteResult>();
+    /// <summary>Windows version/edition, architecture, privileges, disk, runtime, pending restart, existing install, rollback.</summary>
+    public IReadOnlyList<PrerequisiteResult> Prerequisites
+    {
+        get => _prerequisites;
+        private set
+        {
+            _prerequisites = value;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(PrerequisitesPassed));
+            OnPropertyChanged(nameof(PrerequisiteSummary));
+            UpdateNavState();
+        }
+    }
+
+    public bool PrerequisitesPassed => _prerequisites.Count > 0 && SetupPrerequisites.CanInstall(_prerequisites);
+
+    public string PrerequisiteSummary => _prerequisites.Count == 0
+        ? "Checking this PC..."
+        : PrerequisitesPassed
+            ? (_prerequisites.Any(r => r.Status == PrerequisiteStatus.Warning)
+                ? "This PC can be installed. Review the warnings above."
+                : "All prerequisites passed.")
+            : "Installation is blocked until every FAIL above is resolved. Fix it, then choose Re-check.";
+
+    /// <summary>Captures and evaluates the prerequisites again; returns whether installation may proceed.</summary>
+    public bool RefreshPrerequisites()
+    {
+        try
+        {
+            Prerequisites = SetupPrerequisites.Evaluate(SetupPrerequisites.Capture(),
+                Version.TryParse(SetupVersion, out var v) ? v : new Version(0, 0));
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            Prerequisites = new[] { new PrerequisiteResult("Prerequisite check", PrerequisiteStatus.Fail, $"The check could not run: {ex.Message}") };
+        }
+        return PrerequisitesPassed;
+    }
+
+    public string SetupTitle => $"GamingCafe Client Setup {SetupVersion}";
 
     private string _installProgressText = "Waiting to start installation...";
     public string InstallProgressText
@@ -294,7 +372,7 @@ public class MainViewModel : INotifyPropertyChanged
     public bool IsStep3 => CurrentStep == 3;
     public bool IsStep4 => CurrentStep == 4;
     public bool CanGoBack => CurrentStep == 2 && !IsBusy;
-    public bool CanGoNext => CurrentStep == 1 && !IsBusy;
+    public bool CanGoNext => CurrentStep == 1 && !IsBusy && PrerequisitesPassed;
 
     public string BaseUrl
     {
@@ -310,8 +388,11 @@ public class MainViewModel : INotifyPropertyChanged
     }
 
     public ICommand NextCommand { get; }
+    public ICommand RecheckPrerequisitesCommand { get; }
     public ICommand BackCommand { get; }
     public ICommand ImportCertificateCommand { get; }
+    public ICommand FetchServerCertificateCommand { get; }
+    public ICommand TrustFetchedCertificateCommand { get; }
     public ICommand ImportEmbeddedCertificateCommand { get; }
     public ICommand TestConnectionCommand { get; }
     public ICommand RegisterDeviceCommand { get; }
@@ -330,7 +411,10 @@ public class MainViewModel : INotifyPropertyChanged
     {
         NextCommand = new RelayCommand(() => { if (CanGoNext) CurrentStep = 2; }, () => CanGoNext);
         BackCommand = new RelayCommand(() => { if (CanGoBack) CurrentStep = 1; }, () => CanGoBack);
+        RecheckPrerequisitesCommand = new RelayCommand(() => RefreshPrerequisites(), () => CurrentStep == 1 && !IsBusy);
         ImportCertificateCommand = new RelayCommand(ImportPublicCertificate, () => !IsBusy);
+        FetchServerCertificateCommand = new RelayCommand(async () => await FetchServerCertificateAsync(), () => !IsBusy);
+        TrustFetchedCertificateCommand = new RelayCommand(TrustFetchedCertificate, () => !IsBusy && _fetchedCertificate is not null);
         ImportEmbeddedCertificateCommand = new RelayCommand(ImportEmbeddedCertificate, () => !IsBusy && InstallerService.HasEmbeddedServerTrustCertificate());
         TestConnectionCommand = new RelayCommand(async () => await TestConnectionAsync(), () => !IsBusy);
         RegisterDeviceCommand = new RelayCommand(async () => await RegisterDeviceAsync(), () => !IsBusy);
@@ -346,6 +430,7 @@ public class MainViewModel : INotifyPropertyChanged
         FinishCommand = new RelayCommand(FinishSetup, () => !IsBusy);
 
         LoadInitialData();
+        if (_prerequisites.Count == 0) RefreshPrerequisites();
     }
 
     private void UpdateNavState()
@@ -381,11 +466,12 @@ public class MainViewModel : INotifyPropertyChanged
                 }
             }
 
+            // Read-only detection first, so the operator sees what Install will do before anything changes.
+            InstallPlan = InstallerService.DescribeInstallPlan(InstallerService.DetectExistingInstallation(),
+                Version.TryParse(SetupVersion, out var setupVersion) ? setupVersion : new Version(0, 0));
+            IdentityPreservationNotice = InstallPlan;
+            RefreshPrerequisites();
             Directory.CreateDirectory(StorageDir);
-            bool existingIdentity = File.Exists(Path.Combine(StorageDir, "identity.bin"));
-            IdentityPreservationNotice = existingIdentity
-                ? "Upgrade detected: existing identity.bin and enrollment will be preserved cleanly."
-                : "Fresh install: cryptographic X.509 device identity ready.";
             bool existingCred = File.Exists(Path.Combine(StorageDir, "maintenance", "credential.bin"));
             MaintenanceHint = existingCred
                 ? "Existing maintenance credential found (leave blank to keep current password, or enter a new 16+ char password to rotate)."
@@ -480,6 +566,47 @@ public class MainViewModel : INotifyPropertyChanged
         CertificateStatus = msg;
         StatusMessage = msg;
         if (ok) { CertificateTrustAuthorized = false; _ = TestConnectionAsync(); }
+    }
+
+    /// <summary>Reads (does not trust) the certificate the server presents, so no .cer file has to be copied to this PC.</summary>
+    public async Task FetchServerCertificateAsync()
+    {
+        if (IsBusy) return;
+        if (!int.TryParse(ServerPort, out var port))
+        {
+            FetchedCertificateText = "Enter a valid HTTPS port first.";
+            return;
+        }
+        IsBusy = true;
+        try
+        {
+            FetchedCertificateText = "Reading the server certificate (nothing is trusted yet)...";
+            var (cert, message) = await InstallerService.FetchServerCertificateAsync(ServerIp.Trim(), port);
+            _fetchedCertificate?.Dispose();
+            _fetchedCertificate = cert;
+            if (cert is null) { FetchedCertificateText = message; return; }
+            var names = cert.Extensions.OfType<X509SubjectAlternativeNameExtension>()
+                .SelectMany(e => e.EnumerateDnsNames().Concat(e.EnumerateIPAddresses().Select(ip => ip.ToString())));
+            FetchedCertificateText =
+                $"{message} Not trusted yet.\n" +
+                $"Issued to: {cert.GetNameInfo(X509NameType.SimpleName, false)}   Names: {string.Join(", ", names)}   Valid until: {cert.NotAfter:yyyy-MM-dd}\n" +
+                "Type the pairing code shown on the Admin PC into the box above and choose 'Trust server'. " +
+                "If the Admin PC shows a different code, do not continue: you may not be talking to your server.";
+        }
+        finally { IsBusy = false; }
+    }
+
+    private void TrustFetchedCertificate()
+    {
+        if (_fetchedCertificate is null) return;
+        var (ok, msg, _) = InstallerService.InstallFetchedServerCertificate(_fetchedCertificate, ExpectedCertificateSha256, ServerIp.Trim());
+        CertificateStatus = msg;
+        StatusMessage = msg;
+        if (ok)
+        {
+            FetchedCertificateText = "Server certificate trusted after the pairing code matched. Testing HTTPS...";
+            _ = TestConnectionAsync();
+        }
     }
 
     private void ImportEmbeddedCertificate()
@@ -644,11 +771,12 @@ public class MainViewModel : INotifyPropertyChanged
                 DisplayName = displayName,
                 Hostname = MachineName,
                 HardwareFingerprintHash = _hardwareFingerprint,
-                AgentVersion = "1.0.0",
+                AgentVersion = SetupVersion,
                 CertificateThumbprint = Thumbprint,
                 CertificateSerialNumber = _certificateSerial,
                 CertificateSubject = _certificateSubject,
                 PublicKeyPem = _publicKeyPem,
+                EnrollmentCode = string.IsNullOrWhiteSpace(EnrollmentCode) ? null : EnrollmentCode.Trim(),
                 NetworkInterfaces = _primaryInterface is { } primary ? [primary] : []
             };
 
@@ -768,10 +896,23 @@ public class MainViewModel : INotifyPropertyChanged
             StatusMessage = "Verify the trusted HTTPS server connection before installing the Client service.";
             return;
         }
+        // The PC may have changed since the first page (disk filled, another installer ran): check again right before installing.
+        if (!RefreshPrerequisites())
+        {
+            StatusMessage = "A prerequisite now fails: " + string.Join(" ", Prerequisites.Where(r => r.Status == PrerequisiteStatus.Fail).Select(r => r.Line));
+            return;
+        }
         string pendingMaintPassword = MaintenancePassword;
         if (!string.IsNullOrEmpty(pendingMaintPassword) && (pendingMaintPassword.Length < 16 || pendingMaintPassword.Length > 128))
         {
             StatusMessage = "Maintenance password must contain between 16 and 128 characters (or leave empty if already provisioned).";
+            return;
+        }
+        if (string.IsNullOrEmpty(pendingMaintPassword) && !File.Exists(Path.Combine(StorageDir, "maintenance", "credential.bin")))
+        {
+            // Without a recovery credential the service never starts the Lock Screen (and its session timer), and recovery
+            // verification and enforcement activation are impossible. Require it here instead of finishing half-installed.
+            StatusMessage = "This PC has no maintenance (recovery) password yet. Enter or generate one (16-128 characters) and record it securely before installing.";
             return;
         }
 
@@ -1078,8 +1219,14 @@ public class MainViewModel : INotifyPropertyChanged
             var config = File.Exists(ConfigPath)
                 ? JsonNode.Parse(File.ReadAllText(ConfigPath))?.AsObject() ?? new JsonObject()
                 : new JsonObject();
-            config["ServerHost"] = ServerIp.Trim();
-            config["ServerPort"] = int.Parse(ServerPort);
+            // A registered PC has its server bound in the protected device identity. Its endpoint is changed by the installer
+            // through the Agent's --set-endpoint migration (identity and approval kept), never by editing this file.
+            var registered = config["BackendDeviceId"]?.GetValue<string>() is { } id && Guid.TryParse(id, out var parsedId) && parsedId != Guid.Empty;
+            if (!registered || config["ServerHost"] is null)
+            {
+                config["ServerHost"] = ServerIp.Trim();
+                config["ServerPort"] = int.Parse(ServerPort);
+            }
             config["UseHttps"] = UseHttps;
             config["DisplayName"] = DisplayName.Trim();
             if (BackendDeviceId != Guid.Empty) config["BackendDeviceId"] = BackendDeviceId.ToString();

@@ -235,6 +235,13 @@ public class AgentHub : Hub, IAgentHubServer
 
             Context.ConnectionAborted.ThrowIfCancellationRequested();
             _connections.Add(Context.ConnectionId, deviceId, Context.Abort);
+            // This connection now owns the device's observation epoch, so any older connection for the same device can
+            // only have its heartbeats rejected. Close it instead of leaving a half-open duplicate receiving commands.
+            var superseded = _connections.AbortOthers(deviceId, Context.ConnectionId);
+            if (superseded > 0)
+                _logger.LogWarning("Device {DeviceCode} ({DeviceId}) connected again; closed {Count} older connection(s). " +
+                    "Repeated occurrences indicate more than one Agent process using this device identity.",
+                    device.DeviceCode, deviceId, superseded);
             await AdminRealtime.SendAsync(Clients, device.BranchId, "DeviceConnected", new
             {
                 deviceId,
@@ -568,17 +575,35 @@ public class AgentHub : Hub, IAgentHubServer
         }
 
         if (!DeviceObservationValidation.IsValid(heartbeat))
+        {
+            _logger.LogWarning("Heartbeat rejected for device {DeviceId}: INVALID (telemetry failed validation).", deviceId);
             return Reply(false, "INVALID");
+        }
         if (heartbeat.ConnectionId != Context.ConnectionId || heartbeat.SequenceNumber <= 0 ||
             !Context.Items.TryGetValue(HeartbeatStateKey, out var value) || value is not HeartbeatState state)
+        {
+            _logger.LogWarning("Heartbeat rejected for device {DeviceId}: INVALID_SEQUENCE (payload connection {PayloadConnection}, sequence {Sequence}).",
+                deviceId, heartbeat.ConnectionId, heartbeat.SequenceNumber);
             return Reply(false, "INVALID_SEQUENCE");
+        }
 
         await state.Gate.WaitAsync(ct);
         try
         {
-            if ((_db != null && device.Status?.ObservationEpoch != Context.ConnectionId) ||
-                heartbeat.SequenceNumber <= state.LastSequence || device.Status?.LastSeenAt >= receivedAt)
+            if (_db != null && device.Status?.ObservationEpoch != Context.ConnectionId)
+            {
+                // A newer connection authenticated with this device's credential. The usual cause is a second Agent
+                // process on the PC (or a copied identity). Reported distinctly so it is not mistaken for packet reordering.
+                _logger.LogWarning("Heartbeat rejected for device {DeviceId}: SUPERSEDED (connection {ConnectionId} is no longer the device's current connection {CurrentConnection}).",
+                    deviceId, Context.ConnectionId, device.Status?.ObservationEpoch);
+                return Reply(false, "SUPERSEDED");
+            }
+            if (heartbeat.SequenceNumber <= state.LastSequence || device.Status?.LastSeenAt >= receivedAt)
+            {
+                _logger.LogWarning("Heartbeat rejected for device {DeviceId}: STALE_SEQUENCE (sequence {Sequence}, last accepted {LastSequence}).",
+                    deviceId, heartbeat.SequenceNumber, state.LastSequence);
                 return Reply(false, "STALE_SEQUENCE");
+            }
 
             var remoteIp = Context.GetHttpContext()?.Connection.RemoteIpAddress?.ToString();
             var timeout = _db == null ? null : await _db.SystemSettings
@@ -755,7 +780,13 @@ public class AgentHub : Hub, IAgentHubServer
                 return;
             }
 
-            var extReq = await sessionService.RequestExtensionAsync(request.SessionId, request.AdditionalMinutes);
+            SessionExtensionRequestDto extReq;
+            try { extReq = await sessionService.RequestExtensionAsync(request.SessionId, request.AdditionalMinutes); }
+            catch (SessionConflictException ex)
+            {
+                // Reservation limit: the PC shows the reason (never who booked); nothing was requested or charged.
+                throw new HubException(ex.Message);
+            }
 
             // Broadcast to Admin Dashboard immediately!
             await AdminRealtime.SendAsync(Clients, session.BranchId, "ExtensionRequestReceived", extReq, Context.ConnectionAborted);

@@ -2,12 +2,88 @@
   "version": "2.0.0",
   "tasks": [
     {
+      "label": "GCMS: Configure Local (localhost)",
+      "type": "shell",
+      "command": "powershell",
+      "args": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "${workspaceFolder}/Configure-GCMS.ps1", "-Mode", "Local", "-NonInteractive"],
+      "problemMatcher": [],
+      "detail": "Writes Backend\\.env and Frontend\\.env for localhost (development certificate, in-memory database). Previous files are backed up in .local\\config-backups."
+    },
+    {
+      "label": "GCMS: Configure LAN (approved certificate)",
+      "type": "shell",
+      "command": "powershell",
+      "args": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "${workspaceFolder}/Configure-GCMS.ps1", "-Mode", "Lan"],
+      "problemMatcher": [],
+      "detail": "Detects Wi-Fi/Ethernet adapters, writes the LAN .env files and checks the approved certificate. Certificate changes need an elevated, explicit command."
+    },
+    {
+      "label": "GCMS: Test configuration",
+      "type": "shell",
+      "command": "powershell",
+      "args": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "${workspaceFolder}/Test-GCMSConfiguration.ps1"],
+      "problemMatcher": [],
+      "detail": "Read-only PASS / FAIL / ACTION REQUIRED / NOT CONFIGURED report: .env files, certificate, DNS, firewall, running services."
+    },
+    {
+      "label": "GCMS: Start isolated local server",
+      "type": "shell",
+      "command": "powershell",
+      "args": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "${workspaceFolder}/Start-LocalGCMS.ps1"],
+      "problemMatcher": [],
+      "detail": "Backend from Backend\\.env (Local mode) and Vite on localhost; verifies proxy, login and SignalR. Requires a trusted .NET development certificate."
+    },
+    {
+      "label": "GCMS: Start local server with development Agent",
+      "type": "shell",
+      "command": "powershell",
+      "args": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "${workspaceFolder}/Start-LocalGCMS.ps1", "-WithAgent", "-PreviewLockScreen"],
+      "problemMatcher": [],
+      "detail": "Also starts the isolated development Agent (.local\\dev-agent; power, update and kiosk actions disabled) and the Lock Screen preview window."
+    },
+    {
+      "label": "GCMS: Stop isolated local server",
+      "type": "shell",
+      "command": "powershell",
+      "args": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "${workspaceFolder}/Stop-LocalGCMS.ps1"],
+      "problemMatcher": []
+    },
+    {
+      "label": "GCMS: Start LAN server",
+      "type": "shell",
+      "command": "powershell",
+      "args": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "${workspaceFolder}/Start-LanGCMS.ps1"],
+      "problemMatcher": [],
+      "detail": "Validates the approved certificate, starts the Backend on https://<host>:<port> and Vite with NODE_EXTRA_CA_CERTS; prints the gaming-PC setup values."
+    },
+    {
+      "label": "GCMS: Stop LAN server",
+      "type": "shell",
+      "command": "powershell",
+      "args": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "${workspaceFolder}/Stop-LanGCMS.ps1"],
+      "problemMatcher": []
+    },
+    {
+      "label": "GCMS: Build Backend",
+      "type": "process",
+      "command": "dotnet",
+      "args": ["build", "${workspaceFolder}/Backend/GamingCafe.Api.csproj", "--nologo", "-v", "q"],
+      "problemMatcher": "$msCompile"
+    },
+    {
+      "label": "GCMS: Build Client Agent",
+      "type": "process",
+      "command": "dotnet",
+      "args": ["build", "${workspaceFolder}/Client/Agent/GamingCafe.ClientAgent.csproj", "--nologo", "-v", "q"],
+      "problemMatcher": "$msCompile"
+    },
+    {
       "label": "GCMS: Start Backend (approved LAN HTTPS)",
       "type": "shell",
       "command": "powershell",
       "args": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "${workspaceFolder}/Scripts/Deployment/Scripts/Start-DevelopmentLanServer.ps1"],
       "problemMatcher": [],
-      "detail": "Checks the approved certificate (host, LAN IP, expiry, key access) and starts the Backend with it. Never generates a certificate."
+      "detail": "Earlier Backend-only launcher (dotnet run, no Vite). Checks the approved certificate (host, LAN IP, expiry, key access). Never generates a certificate."
     },
     {
       "label": "GCMS: Open Server Certificate Manager (administrator)",
@@ -15,7 +91,7 @@
       "command": "powershell",
       "args": ["-NoProfile", "-Command", "Start-Process -Verb RunAs -FilePath dotnet -ArgumentList 'run','--project','${workspaceFolder}/Server/CertificateManager/GamingCafe.ServerCertificateManager.csproj','-c','Release'"],
       "problemMatcher": [],
-      "detail": "Generate and Configure, view status, verify connection, or build the site Client installer."
+      "detail": "Generate, import, renew, change endpoint, export public trust, roll back, verify connection, build the site Client installer."
     }
   ]
 }

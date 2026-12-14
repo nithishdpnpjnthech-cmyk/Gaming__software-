@@ -36,7 +36,7 @@ try {
 
     $componentPaths = @('Server/GamingCafe.Api.exe', 'Server/GamingCafe.Api.dll', 'Server/GamingCafe.Migrations.exe', 'Server/CertificateManager/GCMS-Server-Certificate-Manager.exe',
         'Client/Agent/GamingCafe.ClientAgent.exe', 'Client/LockScreen/GamingCafe.LockScreen.exe', 'Client/LockScreen/GamingCafe.LockScreen.dll',
-        'Client/Setup/GamingCafeAgentSetup-x64.exe', 'Client/Setup/GCMS-Client-Setup.exe')
+        'Client/GamingCafe.ClientSetup.exe')
     foreach ($component in $componentPaths) { New-StandIn $component "stand-in for $component" }
     # One real executable, so the version information in the manifest comes from a real PE file.
     $apiExe = Join-Path $root 'Server\GamingCafe.Api.exe'
@@ -66,7 +66,7 @@ try {
         'the source commit and the working-tree provenance are carried through unchanged'
     Assert-True ($manifest.tools.dotnetSdk -eq '10.0.0') 'tool versions are carried through'
 
-    Assert-True (@($manifest.components).Count -eq $componentPaths.Count) "all $($componentPaths.Count) key components are listed (Backend, migrations, Agent, Lock Screen and Recovery Center, setup wizard, GCMS-Client-Setup.exe)"
+    Assert-True (@($manifest.components).Count -eq $componentPaths.Count) "all $($componentPaths.Count) key components are listed (Backend, migrations, Agent, Lock Screen and Recovery Center, single Client setup entry point)"
     foreach ($component in @($manifest.components)) {
         $file = Join-Path $root ($component.path.Replace('/', '\'))
         $same = ($component.sha256 -ceq (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash) -and ($component.sizeBytes -eq (Get-Item -LiteralPath $file).Length)
@@ -143,7 +143,7 @@ try {
     $allValid = @($signatures | ForEach-Object { [pscustomobject]@{ RelativePath = $_.RelativePath; Status = 'Valid'; Signer = 'CN=Test Signer' } })
     $signed = (Get-ManifestJson $allValid) | ConvertFrom-Json
     Assert-True ($signed.classification -ceq 'signed release candidate' -and $signed.unsignedArtifactCount -eq 0) 'a package whose executables and scripts all validate is classified as a signed release candidate'
-    $setup = @($signed.components | Where-Object { $_.path -eq 'Client/Setup/GCMS-Client-Setup.exe' })[0]
+    $setup = @($signed.components | Where-Object { $_.path -eq 'Client/GamingCafe.ClientSetup.exe' })[0]
     Assert-True ($setup.authenticode.status -eq 'Valid' -and $setup.authenticode.signer -eq 'CN=Test Signer') 'a component takes its Authenticode status and signer from the release-wide inspection'
     Assert-True ((@($signed.componentsNotValidlySigned) -join ',') -ceq 'Server/GamingCafe.Api.dll,Client/LockScreen/GamingCafe.LockScreen.dll') 'components the release-wide scan does not cover (the .dll files) are listed when they are not validly signed'
     $incompleteInternal = (Get-ManifestJson $allValid 'Internal') | ConvertFrom-Json
@@ -186,4 +186,20 @@ foreach ($name in 'Build-ProductionRelease.ps1', 'ReleasePreflight.ps1', 'Comple
     $bytes = [IO.File]::ReadAllBytes((Join-Path $deploy $name))
     Assert-True (@($bytes | Where-Object { $_ -gt 127 }).Count -eq 0) "$name is ASCII only (Windows PowerShell 5.1 reads a script without a byte-order mark as ANSI)"
 }
+# --- 7. One PC's LAN certificate approval never ships ------------------------------------------------------------------------
+# It was published into every package, and the server then refused to start with the HTTPS settings Install-Server.ps1 writes.
+$lanRoot = Join-Path ([IO.Path]::GetTempPath()) ('gcms-lantls-' + [guid]::NewGuid().ToString('N'))
+try {
+    [void](New-Item -ItemType Directory -Path (Join-Path $lanRoot 'Server') -Force)
+    [IO.File]::WriteAllText((Join-Path $lanRoot 'Server\appsettings.json'), '{ "AllowedHosts": "*" }')
+    $clean = $null
+    try { Assert-ReleaseContent -Root $lanRoot } catch { $clean = $_.Exception.Message }
+    Assert-True ($null -eq $clean) 'control: the ordinary server settings file is accepted'
+    [IO.File]::WriteAllText((Join-Path $lanRoot 'Server\appsettings.LanTls.json'), '{ "LanTls": { "Enabled": true } }')
+    $refused = $null
+    try { Assert-ReleaseContent -Root $lanRoot } catch { $refused = $_.Exception.Message }
+    Assert-True ($refused -and $refused -match 'appsettings\.LanTls\.json') 'a package carrying a LAN certificate approval is rejected'
+}
+finally { Remove-Item -LiteralPath $lanRoot -Recurse -Force -ErrorAction SilentlyContinue }
+
 Write-Host 'ReleaseManifest tests complete.'

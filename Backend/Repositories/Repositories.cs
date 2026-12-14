@@ -852,6 +852,10 @@ public class SessionRepository : ISessionRepository
              (command.CommandType == "ENTER_MAINTENANCE" && command.CommandStatus == "SCHEDULED")), ct);
         if (reservation)
             throw new InvalidOperationException("A disruptive power command or active maintenance lease is reserved for this PC; wait for its completion before starting a session.");
+        // Reservations: serialized with bookings and extensions of this station, checked before anything is written.
+        await GamingCafe.Api.Services.StationOccupancyGuard.LockAsync(_db, session.DeviceId, ct);
+        await GamingCafe.Api.Services.StationOccupancyGuard.EnsureSessionFitsAsync(_db, session.DeviceId, session.CustomerId,
+            session.StartTimeUtc ?? now, session.EndTimeUtc ?? now, ct);
         await SaveSessionAsync(session, auditLog, ct);
         if (transaction != null) await transaction.CommitAsync(ct);
     }
@@ -913,6 +917,18 @@ public class SessionRepository : ISessionRepository
 
     public async Task SaveLifecycleAsync(GamingSession session, SessionEvent sessionEvent, AuditLog? audit, CancellationToken ct = default)
     {
+        // Resuming moves the end later by the pause length: it must not run into a booking made while the session was paused.
+        await using var occupancy = sessionEvent.EventType == "SESSION_RESUMED"
+            ? await DeviceWriteTransaction.BeginAsync(_db, GamingCafe.Api.Services.StationOccupancyGuard.LockKey(session.DeviceId), ct)
+            : null;
+        if (sessionEvent.EventType == "SESSION_RESUMED")
+        {
+            try { await GamingCafe.Api.Services.StationOccupancyGuard.EnsureExtendedEndFitsAsync(_db, session, DateTime.UtcNow, ct); }
+            catch (SessionConflictException ex)
+            {
+                throw new SessionConflictException("The session cannot resume here: " + ex.Message.Replace("The extension was rejected and nothing was charged.", "Transfer the session to another station or reschedule the booking."), ex);
+            }
+        }
         _db.SessionEvents.Add(sessionEvent);
         if (audit != null) _db.AuditLogs.Add(audit);
 
@@ -925,18 +941,22 @@ public class SessionRepository : ISessionRepository
             _db.Entry(session).State = EntityState.Detached;
             throw new SessionConflictException("The session changed. Refresh its state and retry.", ex);
         }
+        if (occupancy != null) await occupancy.CommitAsync(ct);
     }
 
     public async Task SaveExtensionAsync(GamingSession session, SessionExtensionRequest? request, SessionInvoice invoice, SessionEvent sessionEvent, AuditLog audit, CancellationToken ct = default)
     {
+        // Serialized with bookings of this station: the new end is re-checked under the lock, before anything is charged.
+        await using var transaction = await DeviceWriteTransaction.BeginAsync(_db, GamingCafe.Api.Services.StationOccupancyGuard.LockKey(session.DeviceId), ct);
+        await GamingCafe.Api.Services.StationOccupancyGuard.EnsureExtendedEndFitsAsync(_db, session, DateTime.UtcNow, ct);
         _db.Entry(session).State = EntityState.Modified;
         if (request != null) _db.Entry(request).State = EntityState.Modified;
         _db.SessionInvoices.Add(invoice);
         _db.SessionEvents.Add(sessionEvent);
         _db.AuditLogs.Add(audit);
-        // EF Core wraps one SaveChanges in a transaction on relational providers.
         try { await _db.SaveChangesAsync(ct); }
         catch (DbUpdateConcurrencyException ex) { throw new SessionConflictException("The session or extension request changed; refresh and retry.", ex); }
+        if (transaction != null) await transaction.CommitAsync(ct);
     }
 
     public async Task SaveCancellationAsync(GamingSession session, IReadOnlyCollection<SessionInvoice> invoices, SessionEvent sessionEvent, AuditLog audit, CancellationToken ct = default)
@@ -1087,6 +1107,11 @@ public class SessionRepository : ISessionRepository
 
     public async Task AddExtensionRequestAsync(GamingSession session, SessionExtensionRequest request, CancellationToken ct = default)
     {
+        // A request that could never be approved (a reservation follows) is refused at once instead of waiting for staff.
+        // Approval re-checks under the lock (SaveExtensionAsync), so a booking made in between still wins.
+        var limit = await GamingCafe.Api.Services.StationOccupancyGuard.GetExtensionLimitAsync(_db, session, DateTime.UtcNow, ct);
+        if (request.RequestedDurationMinutes > limit.MaxAdditionalMinutes)
+            throw new SessionConflictException(limit.Restriction ?? "This session cannot be extended by that much.");
         // Persist the request with the session's optimistic concurrency check.
         _db.Entry(session).Property(s => s.UpdatedAt).IsModified = true;
         _db.SessionExtensionRequests.Add(request);

@@ -80,6 +80,26 @@ public sealed class DeviceConnectionTracker
             abort();
     }
 
+    /// <summary>
+    /// Aborts every tracked connection of <paramref name="deviceId"/> except <paramref name="keepConnectionId"/> and returns
+    /// how many were aborted. Entries stay tracked until their own disconnect handler removes them.
+    /// </summary>
+    public int AbortOthers(Guid deviceId, string keepConnectionId)
+    {
+        Action[] callbacks;
+        lock (_gate)
+        {
+            if (!_deviceConnections.TryGetValue(deviceId, out var ids))
+                return 0;
+            callbacks = ids.Where(id => !string.Equals(id, keepConnectionId, StringComparison.Ordinal) && _abort.ContainsKey(id))
+                .Select(id => _abort[id]).ToArray();
+        }
+
+        foreach (var abort in callbacks)
+            abort();
+        return callbacks.Length;
+    }
+
     private IReadOnlyList<string> GetConnectionIdsSnapshot(Guid deviceId)
     {
         lock (_gate)

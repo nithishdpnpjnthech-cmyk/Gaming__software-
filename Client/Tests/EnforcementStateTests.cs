@@ -442,6 +442,49 @@ public sealed class EnforcementStateTests : IDisposable
     }
 
     [Fact]
+    public void Repair_SecuresTheDataDirectoryRootFirst_BecauseTheRootIsValidatedToo()
+    {
+        // Regression: the validator checks the GamingCafe data directory itself, but the repair only secured maintenance\,
+        // so a parent owned by an interactive user failed validation again immediately after "repair".
+        WriteValidCredential();
+        var order = new List<string>();
+
+        MaintenanceAccess.RepairStorageAt(_dir.FullName, path => order.Add("tree:" + path), path => order.Add("validate:" + path),
+            path => order.Add("root:" + path));
+
+        order.Should().Equal("root:" + _dir.FullName, "tree:" + Store, "validate:" + _dir.FullName);
+    }
+
+    [Fact]
+    public void ValidationFailure_NamesTheDirectoryAndTheOffendingPrincipal()
+    {
+        var security = _dir.GetAccessControl();
+        security.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.WorldSid, null),
+            FileSystemRights.Read, AccessControlType.Allow));
+        _dir.SetAccessControl(security);
+
+        Action validate = () => MaintenanceAccess.ValidateSetupStorageAt(_dir.FullName);
+
+        // The per-user temp directory fails either on its owner or on an extra allow rule; both messages must say where.
+        validate.Should().Throw<IOException>()
+            .Which.Message.Should().Contain(_dir.FullName).And.Contain("--repair-maintenance-storage");
+    }
+
+    [Fact]
+    public void ValidationFailure_ForAnUntrustedAllowRule_NamesTheSid()
+    {
+        var security = new DirectorySecurity();
+        security.SetOwner(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null));
+        security.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null),
+            FileSystemRights.Write, AccessControlType.Allow));
+
+        Action validate = () => MaintenanceAccess.ValidateDirectorySecurity(@"C:\ProgramData\GamingCafe", security);
+
+        validate.Should().Throw<IOException>().Which.Message.Should()
+            .Contain(@"C:\ProgramData\GamingCafe").And.Contain("S-1-5-32-545").And.Contain("unexpected access rule");
+    }
+
+    [Fact]
     public void Repair_IsIdempotent()
     {
         WriteValidCredential();
