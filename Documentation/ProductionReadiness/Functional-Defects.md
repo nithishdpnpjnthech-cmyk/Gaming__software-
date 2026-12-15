@@ -10,10 +10,10 @@ December 1, 2026. Evidence comes from the running API on localhost:5022 with iso
 
 ## Fixes and retest
 
-- **FT-01** was fixed in `backend/GamingCafeApi/Services/Services.cs`. Rejection logs use the stored device ID when available and a null foreign key for an unknown device. Both original requests returned 401 on PostgreSQL after rebuilding.
-- **FT-02** was fixed in `backend/GamingCafeApi/Controllers/SessionsController.cs`. The five mutations return 404 with a message for an absent session. Each original request passed its HTTP retest. A positive discount against an absent session also returned 404.
+- **FT-01** was fixed in `Backend/Services/Services.cs`. Rejection logs use the stored device ID when available and a null foreign key for an unknown device. Both original requests returned 401 on PostgreSQL after rebuilding.
+- **FT-02** was fixed in `Backend/Controllers/SessionsController.cs`. The five mutations return 404 with a message for an absent session. Each original request passed its HTTP retest. A positive discount against an absent session also returned 404.
 - **FT-03** was fixed in the same controller. The invalid discount now returns 400. The full paid session workflow and all 50 xUnit tests passed after the changes. No routes, DTOs or database schema were changed.
 
 ## Outstanding high-severity finding
 
-**FT-04 — Device identity proof | High | Source-confirmed, functional bypass test NOT TESTED.** The Device Agent and backend use the certificate thumbprint as the HMAC key during challenge-response. A thumbprint identifies a certificate and is not a private secret, so this design cannot establish possession of the private key. The relevant files are `backend/GamingCafeApi/Services/Services.cs` and the Agent authentication/identity code in `client/GamingCafeClientAgent`. The required change is a coordinated authentication protocol and re-enrollment change. It remains open. No critical runtime failure was reproduced in the executed cases.
+**FT-04 — Device identity proof | High | Source-confirmed, functional bypass test NOT TESTED.** The Device Agent and backend use the certificate thumbprint as the HMAC key during challenge-response. A thumbprint identifies a certificate and is not a private secret, so this design cannot establish possession of the private key. The relevant files are `Backend/Services/Services.cs` and the Agent authentication/identity code in `client/GamingCafeClientAgent`. The required change is a coordinated authentication protocol and re-enrollment change. It remains open. No critical runtime failure was reproduced in the executed cases.

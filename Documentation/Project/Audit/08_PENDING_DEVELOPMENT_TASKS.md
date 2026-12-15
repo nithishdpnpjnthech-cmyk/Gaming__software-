@@ -1,0 +1,21 @@
+# GCMS source audit and development work allocation
+
+Audit date: 14 December 2026. The supplied baseline is inventoried and traced to available source; some detailed behaviors remain unverified. “Needs verification” is not a failure or a claim of completion. Automated and physical acceptance are separate. No application changes were made.
+
+All work and effort estimates are proposals; team lead approval required. Estimates exclude waiting for hardware/provider credentials, source review of unknowns, and integration rework.
+
+- AUD-01 / P0 / Roopesh / 3–8 developer-days: make extension and wallet settlement atomic or explicitly reserved; protect retry, restart and accounting. Evidence F-01. Accept: forced debit failure never grants uncollectable time; ledger and expiry reconcile under concurrency. Coordinate session, wallet and DB ownership.
+- AUD-02 / P0 / Roopesh + Karthik / 4–10 days: correlate activation to an exact command; verify refund, late ACK, cancellation, offline and restart behavior on isolated PostgreSQL and authorized PC2. Acceptance: no duplicate money movement or access after cancellation, including unknown device state. Confirm findings before changing existing recovery.
+- AUD-03 / P0 / Karthik / 5–12 days: verify and finish installer upgrade/repair/rollback, certificate-code pairing, Agent command outcomes, recovery and supported kiosk. Gate activation on demonstrated independent admin recovery; signed update depends on approved certificate.
+- AUD-04 / P1 / Amrutha / 4–10 days: exercise existing AUD-F screens, HUD, warnings, reservation popup and food flow; address only verified gaps. Test resolutions, DPI, multi-monitor and game performance. Coordinate API contracts with Roopesh and Jagadesh.
+- AUD-05 / P1 / Jagadesh / 6–15 days: food workflow and kitchen state/permissions, stock/refund races, current and final invoice integration. Preserve existing food/wallet services. Requires stable ledger contract, approved billing rules and tests.
+- AUD-06 / P1 / Jagadesh with Roopesh review / 8–20 days: CRM, excluded memberships and reports; identify scope, migration, entitlement idempotency and accounting behavior before implementation. No separate wallet engine.
+- AUD-07 / P1 / Roopesh / 6–15 days: audit and prepare single-cafe cloud architecture, TLS, proxy, storage, secret injection, monitored backups and verified restore. External infrastructure separate.
+- AUD-08 / P1 / Karthik + QA / 4–10 days: exact source build and complete tests, package checksum and signing, PC2 and offline/reboot acceptance. Add SMS/gateway sandbox and physical provider verification when available.
+- AUD-09 / P1 / team / unknown until traced: finish every baseline ID and original 78-section scope; enumerate every Admin and AUD-F action, endpoints, DB, role enforcement, positive/negative tests and physical/provider evidence. Re-estimate after tracing.
+
+- AUD-10 / P0 / Roopesh with Jagadesh / 3–8 days: correct wallet cash inflow, liability and analytics using authoritative ledger data. Deliver a documented accounting mapping and isolated database reconciliation tests for recharge, session spend, food spend, refund and cash shift. Coordinate shared reports and wallet schema; no duplicate ledger.
+- AUD-11 / P1 / Jagadesh with Roopesh security review / 2–5 days: remove customer identity enumeration at registration while preserving duplicate prevention and a usable recovery path. Add approved-device negative, rate-limit, timing and concurrency tests.
+- AUD-12 / P1 / Jagadesh and Amrutha / 2–5 days: confirm whether kitchen requires explicit ACCEPTED state, agree transitions and event DTO, update existing service/UI if necessary and test permissions, cancellation and player notification.
+- AUD-13 / P1 / Roopesh and Jagadesh / 4–10 days: final invoice includes correctly snapped food, payments, refund and paid/due totals; test session expiry with outstanding orders and preserve historical invoices. Agree tax and revenue policy with owner.
+- AUD-14 / P1 / Karthik and QA / 2–5 days: independently run exact release on disposable PC2, prove offline expiry, late unlock, service recovery, safe kiosk rollback and every remote command. Record observed outcomes, not delivery alone.

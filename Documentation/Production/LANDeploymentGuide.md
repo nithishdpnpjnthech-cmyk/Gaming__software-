@@ -7,7 +7,7 @@ Before rollout, complete the [multi-PC acceptance tests](MultiPCAcceptanceTests.
 From the repository, build a clean release using an approved PowerShell execution policy and the installed .NET 10 SDK. Use npm ci only when a matching lockfile is available. Otherwise use npm install, review the resolved dependencies, then run the publish script.
 
 ~~~powershell
-.\Deployment\Scripts\Publish-GamingCafe.ps1 -OutputDirectory C:\Deployment\GamingCafe
+.\Scripts\Deployment\Scripts\Publish-GamingCafe.ps1 -OutputDirectory C:\Deployment\GamingCafe
 Set-Location C:\Deployment\GamingCafe
 $ServerName = Read-Host 'DNS name from the server certificate'
 $LanAddress = Read-Host 'Static IPv4 address on the admin PC'
@@ -48,12 +48,12 @@ The diagnostic script checks unauthenticated WSS rejection. Verify a full authen
 
 ## Local development
 
-Leave `VITE_API_BASE_URL` unset in `frontend/GamingCafeAdmin/.env.local` and in the frontend shell. Remove any old `http://localhost:5022` override and restart Vite. The development API launch profile listens on loopback port 5268, and Vite proxies both `/api` and `/hubs` to it. Start the API with the isolated development database and a development JWT key, then start the frontend.
+Leave `VITE_API_BASE_URL` unset in `Frontend/.env.local` and in the frontend shell. Remove any old `http://localhost:5022` override and restart Vite. The development API launch profile listens on loopback port 5268, and Vite proxies both `/api` and `/hubs` to it. Start the API with the isolated development database and a development JWT key, then start the frontend.
 
 ~~~powershell
-dotnet run --project backend/GamingCafeApi --launch-profile http
+dotnet run --project Backend --launch-profile http
 # In a separate shell from the repository root
-npm.cmd --prefix frontend/GamingCafeAdmin run dev
+npm.cmd --prefix Frontend run dev
 ~~~
 
 Open Vite's printed URL. The browser's login request should use the Vite origin, such as `http://localhost:5173/api/auth/login`. The LAN release uses the HTTPS listener on TCP 5022.

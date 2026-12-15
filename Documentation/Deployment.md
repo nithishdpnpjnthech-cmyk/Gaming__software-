@@ -26,8 +26,8 @@
    ```
 2. Run database migration scripts in order:
    ```powershell
-   psql -U postgres -d gamingcafe -f Database\Scripts\01_schema.sql
-   psql -U postgres -d gamingcafe -f Database\Seeds\02_seeds.sql
+   psql -U postgres -d gamingcafe -f Scripts\Database\Scripts\01_schema.sql
+   psql -U postgres -d gamingcafe -f Scripts\Database\Seeds\02_seeds.sql
    ```
 
 ### Step 2: Configure Server AppSettings

@@ -1,0 +1,150 @@
+# GCMS source audit and development work allocation
+
+Audit date: 14 December 2026. The supplied baseline is inventoried and traced to available source; some detailed behaviors remain unverified. “Needs verification” is not a failure or a claim of completion. Automated and physical acceptance are separate. No application changes were made.
+
+A complete button audit has not been performed. `Frontend/AdminDashboard/src/App.tsx:550` maps routes; `Backend/Controllers/FoodController.cs:19` defines food routes and role authorization. Kitchen source exists at `Frontend/AdminDashboard/src/features/food/pages/Kitchen.tsx`; it was not exercised. Enumerate every route, action, API, permission, DB change and failure state before acceptance. No button is classified passed by this audit. Preserve the Admin theme.
+
+## Static action inventory (140 declarations)
+
+A declaration can represent multiple rendered buttons or none. Labels, route context, API, authorization and outcomes require manual trace; this is not a claim that every button was exercised. Shared controls and dynamically constructed actions may not be included.
+
+- `Frontend/AdminDashboard/src/App.tsx:152` — `<button className="primary" disabled={isSubmitting}>{isSubmitting ? "Signing in?" : "Sign in"}</button>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/App.tsx:399` — `<button className="secondary" disabled={!hasLiveSessionTime(s, now)} onClick={() => setExtend(s.id)}>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/App.tsx:402` — `<button` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/components/ui/RecordForm.tsx:33` — `<button className="primary" disabled={busy || disabled}>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/components/ui/RecordForm.tsx:36` — `<button className="secondary" type="button" onClick={close}>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/bookings/pages/Bookings.tsx:74` — `<button className="primary" disabled={busy || !customerId || !deviceId}>Create booking</button>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/bookings/pages/Bookings.tsx:88` — `{r.status === "PENDING" && <button className="secondary" disabled={busy} onClick={() => void runAction(() => bookingsApi.confirm(r.id), "Booking confirmed.")}>Confirm</button>}` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/bookings/pages/Bookings.tsx:89` — `{r.status === "CONFIRMED" && <button className="primary" disabled={busy} onClick={() => void runAction(() => bookingsApi.convertToSession(r.id), "Booking converted to active session.")}>Start session</button>}` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/bookings/pages/Bookings.tsx:90` — `{(r.status === "PENDING" || r.status === "CONFIRMED") && <button className="secondary" disabled={busy} onClick={() => void runAction(() => bookingsApi.cancel(r.id), "Booking cancelled.")}>Cancel</button>}` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/design-system/pages/DesignSystem.tsx:79` — `<button className="secondary" onClick={() => setDrawer(true)}>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/design-system/pages/DesignSystem.tsx:91` — `<button className="primary" onClick={() => setModal(true)}>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/design-system/pages/DesignSystem.tsx:94` — `<button className="secondary" onClick={() => setDrawer(true)}>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/design-system/pages/DesignSystem.tsx:97` — `<button` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/device-operations.tsx:76` — `<button className="secondary" onClick={() => void copy(info.correlationId!)}>Copy</button>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/device-operations.tsx:78` — `{retry && <button className="secondary" onClick={retry}>{retryLabel}</button>}` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/device-operations.tsx:301` — `<button className="primary" disabled={busy || disabled || !!unavailable}>{busy ? "Saving…" : "Confirm"}</button>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/device-operations.tsx:302` — `<button type="button" className="secondary" disabled={busy} onClick={close}>Cancel</button>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/device-operations.tsx:375` — `: <button className="primary" disabled={busy || pending.isError} onClick={() => startReview("approve", device)}>Approve</button>}` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/device-operations.tsx:376` — `<button className="secondary" disabled={busy || pending.isError} onClick={() => startReview("reject", device)}>Reject</button>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/device-operations.tsx:503` — `<button className={tab === item ? "primary" : "secondary"} key={item} aria-pressed={tab === item} onClick={() => setTab(item)}>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/device-operations.tsx:508` — `{["All", "Online", "Offline"].map(value => <button key={value} className={filter === value ? "primary" : "secondary"}` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/device-operations.tsx:527` — `<button className="primary" disabled={Boolean(device.awaitingClientReenrollment)} onClick={() => startReview("approve", device)}>Approve</button>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/device-operations.tsx:528` — `<button className="secondary" onClick={() => startReview("reject", device)}>Reject</button>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/device-operations.tsx:530` — `<button className="secondary" onClick={() => setDetails(device.id)}>View details</button>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/device-operations.tsx:549` — `<button className="secondary" onClick={() => setDetails(device.id)}>View details</button>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/device-operations.tsx:550` — `{canManage && <button className="secondary" onClick={() => startReview("rename", device)}>Rename</button>}` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/device-operations.tsx:551` — `{canReview && device.registrationStatus === "APPROVED" && <button className="secondary" onClick={() => {` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/device-operations.tsx:561` — `<button className="secondary" onClick={() => startReview("revoke", device)}>Revoke</button>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/device-operations.tsx:564` — `<button className="primary" onClick={() => startReview("reenroll", device)}>Authorize re-enrollment</button>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/device-operations.tsx:618` — `<button className="primary" disabled={busy}>{busy ? "Assigning…" : "Confirm assignment"}</button>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/device-operations.tsx:619` — `<button type="button" className="secondary" disabled={busy} onClick={() => setAssignTarget(undefined)}>Cancel</button>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/device-operations.tsx:694` — `{history.isError && <button className="secondary" onClick={() => void history.refetch()}>Retry status</button>}` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/device-operations.tsx:881` — `<button className={tab === value ? "primary" : "secondary"} key={value} aria-pressed={tab === value} onClick={() => setTab(value)}>{value}</button>)}</div>}` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/device-operations.tsx:922` — `<button className="secondary" onClick={() => setSelected(visible.filter(device => device.isOnline && device.registrationStatus === "APPROVED").slice(0, 50).map(device => device.id))}>Select all online</button>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/device-operations.tsx:923` — `<button className="secondary" onClick={() => setSelected([])}>Clear</button>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/device-operations.tsx:925` — `<button type="button" className="secondary" disabled={!hasActiveFilters} onClick={resetFilters}>Reset filters</button>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/device-operations.tsx:938` — `<button type="button" className="secondary" onClick={resetFilters}>Reset filters</button>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/device-operations.tsx:966` — `<button type="button" className="secondary" disabled={busy || inventory.isFetching || powerState.isFetching}` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/device-operations.tsx:976` — `return <button key={command.type} type="button" className="secondary device-command"` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/device-operations.tsx:994` — `{historyDevice && dispatchError == null && <button type="button" className="secondary" disabled={history.isFetching}` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/device-operations.tsx:1023` — `<div className="row"><button className="secondary" disabled={busy} onClick={() => setConfirmation(undefined)}>Go back</button>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/device-operations.tsx:1024` — `<button className="primary" disabled={busy || (isDisruptivePowerCommand(confirmation.command.type) && !!powerRestriction)}` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/EnrollmentCodes.tsx:71` — `<button className="primary" disabled={busy} onClick={() => void create()}>Create code</button>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/EnrollmentCodes.tsx:90` — `<td>{c.status === "ACTIVE" && <button className="secondary" onClick={() => void revoke(c.id)}>Revoke</button>}</td>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/floor/components/ArenaDetails.tsx:151` — `<button` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/floor/components/ArenaDetails.tsx:196` — `<button` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/floor/components/ArenaDetails.tsx:213` — `<button` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/floor/components/ArenaDetails.tsx:222` — `<button` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/floor/components/ArenaDetails.tsx:243` — `<button` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/floor/components/ArenaDetails.tsx:254` — `<button` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/floor/components/ArenaDetails.tsx:362` — `<button className="secondary" disabled={props.busy || !hasLiveSessionTime(session, props.now)} onClick={() => props.onAction("extend")}>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/floor/components/ArenaDetails.tsx:365` — `<button` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/floor/components/ArenaDetails.tsx:372` — `{props.canDispatchCommands && <button` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/floor/components/ArenaDetails.tsx:378` — `<button className="secondary" onClick={() => props.onAction("message")}>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/floor/components/ArenaDetails.tsx:381` — `{props.canDispatchCommands && <button` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/floor/components/ArenaDetails.tsx:388` — `<button className="primary" onClick={() => props.onAction("end")}>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/floor/components/ArenaDetails.tsx:443` — `<button` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/floor/components/ArenaDetails.tsx:459` — `<button` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/floor/components/ArenaDetails.tsx:478` — `<button` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/floor/components/ArenaDetails.tsx:531` — `<button` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/floor/components/ArenaDetails.tsx:538` — `<button` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/floor/components/ArenaDetails.tsx:550` — `<button` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/floor/components/ArenaDetails.tsx:573` — `<button` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/floor/components/ArenaPlan.tsx:152` — `<button` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/floor/components/ArenaPlan.tsx:356` — `<button` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/floor/components/ArenaPlan.tsx:363` — `<button` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/floor/components/ArenaPlan.tsx:370` — `<button` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/floor/components/ArenaPlan.tsx:377` — `<button` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/floor/components/ArenaPlan.tsx:395` — `<button` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/floor/components/ArenaSlot.tsx:76` — `<button` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/floor/components/ArenaSlot.tsx:90` — `<button` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/floor/components/ArenaSlot.tsx:99` — `<button` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/floor/components/ArenaViews.tsx:61` — `<button` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/floor/components/ArenaViews.tsx:71` — `<button` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/floor/components/ArenaViews.tsx:123` — `<button` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/floor/components/ArenaViews.tsx:133` — `<button` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/floor/components/ArenaViews.tsx:145` — `<button className="primary" aria-label={(item.status === "Available" ? "Set up session at " : "Manage session at ") + stationLabel(item)} onClick={() => onOpen(item.id)}>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/floor/components/ServerLayoutEditor.tsx:68` — `<div className="row spread"><h2>Server floor layout</h2><button className="secondary" onClick={close}>Done</button></div>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/floor/components/ServerLayoutEditor.tsx:71` — `{list.isError && <p role="alert">Layouts could not be loaded. <button onClick={() => void list.refetch()}>Retry</button></p>}` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/floor/components/ServerLayoutEditor.tsx:76` — `<label>New layout name <input required maxLength={100} value={layoutName} onChange={e => setLayoutName(e.target.value)} /></label><button disabled={busy}>Create layout</button>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/floor/components/ServerLayoutEditor.tsx:78` — `{selectedId && detail.isError && <p role="alert">This layout could not be loaded. <button onClick={() => void detail.refetch()}>Retry</button></p>}` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/floor/components/ServerLayoutEditor.tsx:93` — `<button type="button" draggable className="server-layout-station" onClick={() => edit(s)} onDragStart={e => e.dataTransfer.setData("text/plain", s.id)}>{s.name}</button>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/floor/components/ServerLayoutEditor.tsx:94` — `{stationId === s.id && <button type="button" aria-label={`Resize ${s.name}`} className="server-layout-resize-handle" onMouseDown={e => { e.stopPropagation(); setResizing({ startX: e.clientX, startY: e.clientY, startW: p.width, startH: p.hei` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/floor/components/ServerLayoutEditor.tsx:98` — `<div className="row"><button type="button" onClick={() => { setStationId(""); setForm(empty); }}>New station</button>{detail.data.stations.map(s => <button type="button" key={s.id} aria-pressed={s.id === stationId} onClick={() => edit(s)}>{` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/floor/components/ServerLayoutEditor.tsx:102` — `<button className="primary" disabled={busy}>{stationId ? "Save station" : "Create station"}</button>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/floor/components/ServerLayoutEditor.tsx:106` — `{!station.deviceId && <button disabled={busy} onClick={() => void run(async () => { await layoutsApi.deleteStation(selectedId, station.id, detail.data!.revision); setStationId(""); setForm(empty); }, "Unassigned station removed.")}>Remove u` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/floor/components/ServerLayoutEditor.tsx:107` — `{station.deviceId ? <button disabled={busy} onClick={() => void run(() => layoutsApi.unassign(selectedId, station.id, detail.data!.revision), "Device unassigned.")}>Unassign device</button> : <>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/floor/components/ServerLayoutEditor.tsx:110` — `<button disabled={busy || !deviceId} onClick={() => void run(() => layoutsApi.assign(selectedId, station.id, deviceId, detail.data!.revision), "Device assigned.")}>Assign device</button>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/floor/pages/Floor.tsx:271` — `<button className="secondary" onClick={() => setEditing(true)}>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/floor/pages/Floor.tsx:282` — `{serverLayouts.isError ? <p role="alert">Saved layouts could not be loaded, so PCs are shown in default order. <button onClick={() => void serverLayouts.refetch()}>Retry</button></p> : <label>Server layout <select value={selectedLayout} onC` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/floor/pages/Floor.tsx:283` — `{serverLayout.isError && <p role="alert">The selected layout could not be loaded, so PCs are shown in default order. <button onClick={() => void serverLayout.refetch()}>Retry</button></p>}` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/floor/pages/Floor.tsx:311` — `<button` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/floor/pages/Floor.tsx:324` — `<button` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/food/pages/Food.tsx:165` — `<button className="secondary" disabled={busy}>Add category</button>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/food/pages/Food.tsx:176` — `<button className="primary" disabled={busy || !prodCatId}>Add product</button>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/food/pages/Food.tsx:192` — `<button className="secondary" disabled={busy} onClick={() => void restock(r.id, r.name, r.sellingPrice, r.isAvailable)}>Restock</button>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/food/pages/Food.tsx:207` — `<button className="primary" disabled={busy || Object.values(cart).every(q => q <= 0)} onClick={() => void submitOrder()}>Create POS order</button>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/food/pages/Food.tsx:224` — `<button className="secondary" onClick={() => void viewOrderReceipt(r.id)}>Receipt</button>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/food/pages/Food.tsx:225` — `<button className="secondary" onClick={() => void downloadOrderPdf(r.id, r.orderNumber)}>PDF</button>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/food/pages/Food.tsx:226` — `{r.paymentStatus === "PAID" && <button className="secondary" disabled={busy} onClick={() => void cancelOrder(r.id)}>Cancel</button>}` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/food/pages/Kitchen.tsx:80` — `{column.next && <button type="button" disabled={busy === order.id} onClick={() => run(order.id, () => kitchenApi.status(order.id, column.next!.status))}>{column.next.label}</button>}` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/food/pages/Kitchen.tsx:81` — `<button type="button" disabled={busy === order.id} onClick={() => cancel(order)}>Cancel order</button>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/food/pages/Kitchen.tsx:90` — `<button type="button" onClick={() => setShowClosed((v) => !v)}>{showClosed ? "Hide closed orders" : "Show delivered and cancelled"}</button>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/food/ProductPhotos.tsx:129` — `{photo && <button type="button" disabled={busy} onClick={remove}>Remove photo</button>}` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/food/ProductPhotos.tsx:140` — `<button type="button" disabled={busy} onClick={upload}>{busy ? "Saving…" : "Save photo"}</button>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/food/ProductPhotos.tsx:141` — `<button type="button" disabled={busy} onClick={() => setSource(null)}>Cancel</button>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/games/pages/Games.tsx:104` — `<button type="button" disabled={devices.isFetching} onClick={() => void devices.refetch()}>Retry supported PCs</button>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/games/pages/Games.tsx:125` — `{artworkDataUri && <button type="button" className="secondary" onClick={() => setArtworkDataUri("")}>Remove artwork</button>}` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/games/pages/Games.tsx:151` — `{device && <button type="button" className="secondary" disabled={busy} onClick={() => void setStationMaintenance(device, !device.isMaintenance)}>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/games/pages/Games.tsx:158` — `<button className="primary" disabled={busy || devices.isError || devices.isLoading || missingAssignments}>{editingId ? "Save game" : "Add game"}</button>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/games/pages/Games.tsx:159` — `{editingId && <button type="button" className="secondary" onClick={resetForm}>Cancel edit</button>}` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/games/pages/Games.tsx:173` — `actions={r => <button className="secondary" onClick={() => startEdit(r)}>Edit</button>}` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/operations/AuditBackup.tsx:18` — `<button` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/operations/CashDrawer.tsx:119` — `<button className="secondary" disabled={busy}>Record movement</button>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/operations/CashDrawer.tsx:128` — `<button className="primary" disabled={busy}>Close shift</button>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/operations/CashDrawer.tsx:135` — `<button className="primary" disabled={busy}>Open shift</button>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/operations/Display.tsx:23` — `<button` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/operations/Expenses.tsx:85` — `<button className="secondary" disabled={busy}>Add category</button>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/operations/Expenses.tsx:95` — `<button className="primary" disabled={busy || !categoryId}>Record expense</button>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/operations/Expenses.tsx:113` — `actions={r => r.status === "RECORDED" ? <button className="secondary" disabled={busy} onClick={() => void reverseExpense(r.id)}>Reverse</button> : null}` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/operations/Help.tsx:17` — `<button className="secondary" onClick={() => setShortcuts(true)}>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/overview/pages/Overview.tsx:216` — `<button` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/overview/pages/OverviewWidgets.tsx:42` — `<button className="secondary" onClick={() => setSelected(row.id)}>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/sessions/components/EndSession.tsx:90` — `<div className="row"><button className="primary" disabled={busy} onClick={() => void confirm()}>{busy ? "Ending…" : "Confirm and end"}</button><button className="secondary" disabled={busy} onClick={close}>Cancel</button></div>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/sessions/components/StartForm.tsx:151` — `<button type="button" disabled={checking || startCheck.refreshing} onClick={() => void startCheck.refresh()}>Refresh station state</button>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/sessions/components/StartForm.tsx:212` — `<button type="button" onClick={() => void quote.refetch()}>Refresh quote</button>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/sessions/pages/Sessions.tsx:148` — `<button className="primary" onClick={() => setStarting(true)}>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/sessions/pages/Sessions.tsx:160` — `<button` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/sessions/pages/Sessions.tsx:169` — `<button` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/sessions/pages/Sessions.tsx:211` — `<button` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/sessions/pages/Sessions.tsx:218` — `<button` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/sessions/pages/Sessions.tsx:232` — `<button` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/settings/pages/OffersPage.tsx:62` — `<button className="primary" disabled={busy}>Create offer</button>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/settings/pages/OffersPage.tsx:74` — `actions={r => <button className="secondary" disabled={busy} onClick={() => void toggle(r.id, !r.isActive)}>{r.isActive ? "Disable" : "Enable"}</button>}` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/settings/pages/TimerSettingsPage.tsx:116` — `<button type="submit" disabled={busy}>{busy ? "Saving…" : "Save timer settings"}</button>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/tournaments/pages/Tournaments.tsx:84` — `<button className="primary" disabled={busy || !gameId}>Create tournament</button>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/tournaments/pages/Tournaments.tsx:98` — `<button className="secondary" onClick={() => setSelectedId(r.id)}>Manage</button>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/tournaments/pages/Tournaments.tsx:99` — `{r.status !== "COMPLETED" && <button className="primary" disabled={busy} onClick={() => void recordWinner(r)}>Record result</button>}` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/tournaments/pages/Tournaments.tsx:109` — `<button className="primary" disabled={busy}>Register participant</button>` — NEEDS VERIFICATION.
+- `Frontend/AdminDashboard/src/features/tournaments/pages/Tournaments.tsx:115` — `<button className="secondary" disabled={busy} onClick={() => void tournamentsApi.removeParticipant(active.id, p.id).then(refresh)}>Remove</button>` — NEEDS VERIFICATION.

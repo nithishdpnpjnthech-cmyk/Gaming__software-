@@ -1,6 +1,6 @@
 # Release build report
 
-Release target: a new timestamped directory such as `Release/GamingCafe-Production-20261202-153000`. Existing release directories are preserved and must not be relabelled as a new release.
+Release target: a new timestamped directory such as `Release/GamingCafe-Production-20261202-153000`, or `Release/GCMS-<label>-<timestamp>` when the build is given `-ReleaseLabel <label>` (for example `1.0.1-rc1`). Existing release directories are preserved and must not be relabelled as a new release.
 
 The build publishes self-contained win-x64 Server, Client Agent, Lock Screen, and Agent Setup artifacts; packages the frontend in `Server/wwwroot`; includes an explicit self-contained EF migration bundle; omits `appsettings.Development.json` and the development administrator seed; and emits `SHA256SUMS.txt` after all artifacts are written. The migration bundle is never invoked by startup or installation.
 
@@ -19,6 +19,20 @@ after packaging. The fingerprint does not cover ignored files, external
 dependencies, or environment inputs. Review those inputs separately on the
 controlled build host. `SHA256SUMS.txt` covers every packaged file except
 itself, including the source manifest.
+
+`RELEASE-MANIFEST.json` is the one record of what the package is made from. It holds
+the release label, the classification (`unsigned internal testing candidate` unless
+every packaged executable and PowerShell script passed Authenticode validation), the
+source commit and working-tree fingerprint, the .NET, EF, Node and npm versions, and for
+the Backend API, migration bundle, Client Agent, Lock Screen (which contains the kiosk
+components and the Recovery Center), setup wizard and `GCMS-Client-Setup.exe` the file
+version, product version, size, SHA-256 and Authenticode status. It also holds a digest of
+the Admin dashboard build, a digest of the database scripts with the migration order,
+and the SHA-256 of every deployment script. Physical acceptance is recorded in it as
+`PENDING`. It contains no absolute paths, host names, credentials, keys, backups or device
+identity files, and the content check scans it like every other file. The label is a
+package label; assembly versions are not rewritten, so the manifest records the versions
+the binaries really carry.
 
 The offline migration gate compares the embedded API resources for scripts
 06 (branch), 07 (stations), 08 (outbox and maintenance), and 09 (enrollment

@@ -1,0 +1,27 @@
+<Project>
+  <!-- Keep the repository-wide settings. -->
+  <Import Project="$([MSBuild]::GetPathOfFileAbove('Directory.Build.props', '$(MSBuildThisFileDirectory)../'))" />
+
+  <!--
+    One release version for every Client component (Agent, Lock Screen, Setup wizard, Shared). The installer compares the
+    file versions of the packaged and installed components to choose fresh install / upgrade / repair, to refuse an
+    unauthorized downgrade, and to verify that the Agent and the Lock Screen come from the same release.
+    Bump this for every Client release.
+
+    GcmsBuildRevision is the fourth version part (file and informational version): it distinguishes builds of the same
+    release, e.g. 1.0.2.3 for 1.0.2-rc3. Build-ProductionRelease.ps1 sets it (-BuildRevision, or N from an "-rcN" label);
+    developer builds use 0. The installer compares all four parts, so a newer candidate of the same release is an upgrade,
+    not a repair, and an older one is refused. AssemblyVersion stays at .0 so assembly binding never depends on the build.
+  -->
+  <PropertyGroup>
+    <GcmsClientVersion>1.0.2</GcmsClientVersion>
+    <GcmsBuildRevision Condition="'$(GcmsBuildRevision)' == ''">0</GcmsBuildRevision>
+    <Version>$(GcmsClientVersion)</Version>
+    <AssemblyVersion>$(GcmsClientVersion).0</AssemblyVersion>
+    <FileVersion>$(GcmsClientVersion).$(GcmsBuildRevision)</FileVersion>
+    <InformationalVersion>$(GcmsClientVersion).$(GcmsBuildRevision)</InformationalVersion>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <Company>GamingCafe</Company>
+    <Product>GamingCafe Client Suite</Product>
+  </PropertyGroup>
+</Project>

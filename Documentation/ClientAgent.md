@@ -51,7 +51,7 @@ sc.exe start "GamingCafeClientAgent"
 
 ## Emergency maintenance access
 
-Deploy the published Client Suite with `Deployment/Scripts/Install-ClientSuite.ps1`. The installer deploys WPF, starts the automatic `GamingCafeClientAgent` LocalSystem service, and secures `%ProgramData%\GamingCafe` with persistent enforcement staged off. Follow the [staged installation and Windows administrator recovery procedure](Production/AgentLockScreenRecoveryVerification.md) before enabling enforcement. On an existing PostgreSQL database, apply `Database/Scripts/06_maintenance_access.sql` before upgrading the backend. Keep the existing TLS endpoint and device identity.
+Deploy the published Client Suite with `Scripts/Deployment/Scripts/Install-ClientSuite.ps1`. The installer deploys WPF, starts the automatic `GamingCafeClientAgent` LocalSystem service, and secures `%ProgramData%\GamingCafe` with persistent enforcement staged off. Follow the [staged installation and Windows administrator recovery procedure](Production/AgentLockScreenRecoveryVerification.md) before enabling enforcement. On an existing PostgreSQL database, apply `Scripts/Database/Scripts/06_maintenance_access.sql` before upgrading the backend. Keep the existing TLS endpoint and device identity.
 
 On each station, open an elevated PowerShell console and run:
 

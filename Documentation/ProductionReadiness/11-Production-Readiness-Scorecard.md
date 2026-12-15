@@ -21,7 +21,7 @@
 | **Testing** | `NOT READY` | 41/41 in-memory tests pass, **but** zero real PostgreSQL tests, zero `WebApplicationFactory` controller auth tests, zero SignalR E2E tests, zero frontend tests, zero load tests, and **0 of 19 Physical PC acceptance scenarios tested**. |
 | **Deployment** | `NOT READY` | `Release/Server` has stale duplicate binaries + Roslyn `BuildHost` artifacts + plaintext `appsettings.json`; server has no Windows Service installer; no TLS certificate setup; `InstallerService` cannot upgrade a running agent without stopping the service first. |
 | **Monitoring** | `NEEDS IMPROVEMENT` | Serilog daily file logging and `GET /api/health` exist, **but** server logs lack retention limits, `HealthController.ActiveConnections` is hardcoded to `1`, and Agent CPU/GPU/user metrics are inaccurate stubs. |
-| **Backup & Disaster Recovery** | `NOT READY` | `Database/Backup/` is empty. Zero `pg_dump` backup scripts, zero restore scripts, and zero tested recovery procedures exist. |
+| **Backup & Disaster Recovery** | `NOT READY` | `Scripts/Database/Backup/` is empty. Zero `pg_dump` backup scripts, zero restore scripts, and zero tested recovery procedures exist. |
 | **Documentation** | `NEEDS IMPROVEMENT` | Extensive architectural & Phase 21 documentation exists, **but** several prior reports (e.g., `Phase21-Physical-PC-Test-Execution-Record.md`, `Phase21-Implementation-Report.md`) overstate implemented features (claiming Kiosk lock screen, Task Manager blocking, and Watchdog exist when they do not). |
 
 ---
