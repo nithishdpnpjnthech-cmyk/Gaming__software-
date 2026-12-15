@@ -7,7 +7,8 @@
         WindowStartupLocation="CenterOwner"
         ShowInTaskbar="False"
         Topmost="True"
-        Background="#0B0D12">
+        Background="#0B0D12"
+        FocusManager.FocusedElement="{Binding ElementName=TxtAuthPassword}">
 
     <Grid Margin="20" Background="#0B0D12">
         <Grid.RowDefinitions>
@@ -42,11 +43,16 @@
                 <TextBlock Text="Enter the provisioned Maintenance Password (or launch elevated Windows Administrator tools) to unlock recovery controls."
                            Foreground="#94A3B8" FontSize="12.5" TextWrapping="Wrap" Margin="0,0,0,16" />
                 <TextBlock Text="Maintenance Password" Foreground="#F1F5F9" FontWeight="SemiBold" Margin="0,0,0,6" />
-                <PasswordBox x:Name="TxtAuthPassword" Padding="10,8" Background="#0B0D12" Foreground="#F1F5F9" BorderBrush="#262F42" BorderThickness="1" MaxLength="128" Margin="0,0,0,12" />
+                <Grid Margin="0,0,0,8">
+                    <PasswordBox x:Name="TxtAuthPassword" Padding="10,8" Background="#0B0D12" Foreground="#F1F5F9" CaretBrush="#F1F5F9" BorderBrush="#262F42" BorderThickness="1" MaxLength="128" />
+                    <TextBox x:Name="TxtAuthPasswordVisible" Visibility="Collapsed" Padding="10,8" Background="#0B0D12" Foreground="#F1F5F9" CaretBrush="#F1F5F9" BorderBrush="#262F42" BorderThickness="1" MaxLength="128" IsUndoEnabled="False"
+                             AutomationProperties.Name="Maintenance Password" />
+                </Grid>
+                <CheckBox x:Name="ChkShowPassword" Content="Show password" Foreground="#94A3B8" Margin="0,0,0,12" Checked="ToggleAuthPassword" Unchecked="ToggleAuthPassword" />
                 <TextBlock x:Name="TxtAuthError" Foreground="#E11D48" TextWrapping="Wrap" Margin="0,0,0,12" Visibility="Collapsed" />
                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
-                    <Button Content="Cancel" Click="BtnCloseOnly_Click" Style="{StaticResource SecondaryDarkButtonStyle}" Margin="0,0,8,0" />
-                    <Button x:Name="BtnAuthenticate" Content="Unlock Recovery Controls" Click="BtnAuthenticate_Click" Style="{StaticResource PrimaryCtaButtonStyle}" />
+                    <Button x:Name="BtnCancelAuth" Content="Cancel" IsCancel="True" Click="BtnCloseOnly_Click" Style="{StaticResource SecondaryDarkButtonStyle}" Margin="0,0,8,0" />
+                    <Button x:Name="BtnAuthenticate" Content="Unlock Recovery Controls" IsDefault="True" Click="BtnAuthenticate_Click" Style="{StaticResource PrimaryCtaButtonStyle}" />
                 </StackPanel>
             </StackPanel>
         </Border>

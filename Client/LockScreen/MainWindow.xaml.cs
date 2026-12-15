@@ -191,9 +191,10 @@ public partial class MainWindow : Window
                     return;
                 }
 
+                var announced = _stateMachine.CounterMessageSequence;
                 if (_stateMachine.ApplyIpcMessage(msg))
                 {
-                    if (msg.MessageType == "PLAYER_MESSAGE")
+                    if (_stateMachine.CounterMessageSequence != announced)
                         _viewModel.AddNotification("Counter Message", _stateMachine.NotificationMessage);
                     if (_stateMachine.UiState is CompanionUiState.Active or CompanionUiState.Paused)
                         _maintenanceWindow?.Close();
@@ -210,31 +211,25 @@ public partial class MainWindow : Window
             if (msg.MessageType == "UI_PING") return true;
             if (msg.MessageType == "LAUNCH_GAME")
             {
-                try
-                {
-                    var request = JsonSerializer.Deserialize<GameLaunchRequest>(msg.PayloadJson ?? "");
-                    if (request is { GameId: var gameId } && _gameLauncher.Launch(gameId) == GameLaunchResult.Started)
-                    {
-                        _viewModel.RecordGameLaunched(gameId);
-                        return true;
-                    }
+                if (StandaloneGameLauncher.ReadRequestedGame(msg.PayloadJson) is not { } gameId ||
+                    _gameLauncher.Launch(gameId) != GameLaunchResult.Started)
                     return false;
-                }
-                catch (JsonException) { return false; }
+                _viewModel.RecordGameLaunched(gameId);
+                return true;
             }
-            if (msg.MessageType is not ("LOCK" or "UNLOCK" or "PLAYER_MESSAGE")) return false;
+            if (msg.MessageType is not ("LOCK" or "UNLOCK" or "PLAYER_MESSAGE" or "MAINTENANCE_MODE")) return false;
+            var announcedMessages = _stateMachine.CounterMessageSequence;
             if (!_stateMachine.ApplyIpcMessage(msg)) return false;
-            if (msg.MessageType == "PLAYER_MESSAGE")
+            if (_stateMachine.CounterMessageSequence != announcedMessages)
                 _viewModel.AddNotification("Counter Message", _stateMachine.NotificationMessage);
             RefreshUi();
-            return true;
+            // "Displayed" is reported only when a surface that carries the message is actually on screen.
+            return msg.MessageType != "PLAYER_MESSAGE" || _stateMachine.CounterMessage == null || IsCounterMessageOnScreen();
         });
 
         _ipcClient.Start();
         RefreshUi();
     }
-
-    private sealed class GameLaunchRequest { public Guid GameId { get; set; } }
 
     /// <summary>Admin timer settings from the Agent (replayed after a Lock Screen restart); unusable values fall back to defaults.</summary>
     private void ApplyTimerSettings(string? payloadJson)
@@ -307,14 +302,18 @@ public partial class MainWindow : Window
         TxtScreenHeading.Text = presentation.Heading;
         TxtEnrollmentStatus.Text = $"Enrollment: {_stateMachine.EnrollmentStatusText}";
         bool showRecoveryHint = _stateMachine.IsRecoveryRequired && _stateMachine.UiState == CompanionUiState.Locked;
+        string? counterMessage = _stateMachine.CounterMessage;
+        TxtCounterMessage.Text = counterMessage ?? string.Empty;
+        CounterMessagePanel.Visibility = counterMessage == null ? Visibility.Collapsed : Visibility.Visible;
         TxtNotificationBanner.Text = showRecoveryHint
             ? "Setup Recovery Verification Required: Click 'Admin Recovery' (top right), unlock with your Maintenance Password, then click 'Close & Relock' to activate kiosk protection."
             : _stateMachine.UiState == CompanionUiState.Locked &&
-              presentation.ScreenState is LockScreenScreenState.AvailablePc or LockScreenScreenState.CustomerLogin
+              (presentation.ScreenState is LockScreenScreenState.AvailablePc or LockScreenScreenState.CustomerLogin ||
+               _stateMachine.NotificationMessage.StartsWith("Counter message:", StringComparison.Ordinal))
                 ? presentation.GuidanceText
                 : _stateMachine.NotificationMessage;
 
-        bool hasCounterMessage = _stateMachine.NotificationMessage.StartsWith("Counter message:", StringComparison.Ordinal);
+        bool hasCounterMessage = counterMessage != null;
         string? foodNews = _foodBanner != null && Environment.TickCount64 < _foodBannerUntil ? _foodBanner : null;
         var notification = _notificationPolicy.Update(_stateMachine.SessionId, _stateMachine.UiState,
             _stateMachine.RemainingSeconds, Environment.TickCount64);
@@ -335,8 +334,9 @@ public partial class MainWindow : Window
         TxtHudWarning.Visibility = showTimer ? Visibility.Visible : Visibility.Collapsed;
         TxtHudTimer.Visibility = showTimer ? Visibility.Visible : Visibility.Collapsed;
         BtnHudExtension.Visibility = showTimer ? Visibility.Visible : Visibility.Collapsed;
-        TxtHudNotification.Text = hasCounterMessage ? _stateMachine.NotificationMessage : foodNews ?? string.Empty;
-        TxtHudNotification.Visibility = hasCounterMessage || foodNews != null ? Visibility.Visible : Visibility.Collapsed;
+        string? overlayMessage = hasCounterMessage ? $"Counter message: {counterMessage}" : _stateMachine.ExtensionNotice ?? foodNews;
+        TxtHudNotification.Text = overlayMessage ?? string.Empty;
+        TxtHudNotification.Visibility = overlayMessage != null ? Visibility.Visible : Visibility.Collapsed;
 
         string timeText = _stateMachine.FormatRemainingTime();
         TxtRemainingTime.Text = timeText;
@@ -350,8 +350,8 @@ public partial class MainWindow : Window
         TxtAccountSummary.Text = $"Seat: {_stateMachine.PcName} | Player: {_stateMachine.CustomerName} | Remaining: {timeText}";
 
         bool connected = _stateMachine.IsIpcConnected;
-        string ipcStatus = connected ? "Agent IPC: Connected" : "Agent IPC: Reconnecting";
-        string backendStatus = $"Backend: {_stateMachine.BackendConnectionState}";
+        string ipcStatus = connected ? "Station service: Connected" : "Station service: Reconnecting";
+        string backendStatus = _stateMachine.ServerStatusText;
         TxtConnectionStatus.Text = TxtHudIpcStatus.Text = ipcStatus;
         TxtBackendConnectionStatus.Text = TxtHudBackendStatus.Text = backendStatus;
         var guidance = _stateMachine.ConnectionGuidance;
@@ -378,7 +378,7 @@ public partial class MainWindow : Window
         bool maintenance = _stateMachine.UiState == CompanionUiState.Maintenance;
         bool active = _stateMachine.UiState == CompanionUiState.Active;
         if (!active) _showGameLibrary = false;
-        bool showNotification = active && (showTimer || hasCounterMessage || foodNews != null || guidance != null);
+        bool showNotification = active && (showTimer || overlayMessage != null || guidance != null);
         MaintenancePanel.Visibility = maintenance ? Visibility.Visible : Visibility.Collapsed;
         GameLibraryPanel.Visibility = active && _showGameLibrary ? Visibility.Visible : Visibility.Collapsed;
 
@@ -433,17 +433,18 @@ public partial class MainWindow : Window
 
         _multiMonitor.Synchronize(presentation.RequiresLockOverlay, _stateMachine.PcName, presentation.Heading, presentation.GuidanceText);
 
-        UpdateActiveOverlays(active, showNotification, timeText, guidance, hasCounterMessage, notification, warningText);
+        _extendWindow?.ShowCounterRequest(_stateMachine.ExtensionRequestPending, _stateMachine.ExtensionNotice);
+        UpdateActiveOverlays(active, showNotification, timeText, guidance, overlayMessage, hasCounterMessage, notification, warningText);
 
         if (IsLoaded && !active && !IsVisible)
         {
             Show();
-            if (!maintenance) Activate();
+            if (!maintenance) HoldForeground();
         }
         else if (IsLoaded && !active && !maintenance)
         {
             Topmost = true;
-            Activate();
+            HoldForeground();
         }
         else if (IsLoaded && active && IsVisible && !_showGameLibrary)
             Hide();
@@ -452,11 +453,48 @@ public partial class MainWindow : Window
             RefreshDashboardWorkspace();
     }
 
+    /// <summary>Keeps the locked kiosk in front without taking the keyboard away from a dialog it owns.</summary>
+    private void HoldForeground()
+    {
+        var dialog = OwnedWindows.OfType<Window>().LastOrDefault(window => window.IsVisible && window.ShowActivated);
+        switch (KioskFocusPolicy.Decide(dialog != null, ForegroundIsThisProcess()))
+        {
+            case KioskFocusAction.ActivateKiosk: Activate(); break;
+            case KioskFocusAction.ActivateDialog: dialog!.Activate(); break;
+        }
+    }
+
+    private static bool ForegroundIsThisProcess()
+    {
+        var foreground = GetForegroundWindow();
+        if (foreground == IntPtr.Zero) return false;
+        _ = GetWindowThreadProcessId(foreground, out var processId);
+        return processId == (uint)Environment.ProcessId;
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+
+    private bool IsCounterMessageOnScreen() =>
+        CounterMessagePanel.IsVisible || _notificationWindow is { IsVisible: true };
+
+    private void DismissCounterMessage()
+    {
+        _stateMachine.DismissCounterMessage();
+        RefreshUi();
+    }
+
+    private void BtnDismissCounterMessage_Click(object sender, RoutedEventArgs e) => DismissCounterMessage();
+
     private void UpdateActiveOverlays(
         bool active,
         bool showNotification,
         string timeText,
         string? guidance,
+        string? overlayMessage,
         bool hasCounterMessage,
         SessionNotificationMode notification,
         string? warningText)
@@ -494,10 +532,11 @@ public partial class MainWindow : Window
                 _notificationWindow = new SessionNotificationWindow();
                 _notificationWindow.ExtensionRequested += (_, _) => BtnExtend_Click(this, new RoutedEventArgs());
                 _notificationWindow.DashboardRequested += (_, _) => BtnHudGames_Click(this, new RoutedEventArgs());
+                _notificationWindow.MessageDismissed += (_, _) => DismissCounterMessage();
             }
             _notificationWindow.Update(_stateMachine.PcName, timeText, guidance,
-                hasCounterMessage ? _stateMachine.NotificationMessage : _foodBanner != null && Environment.TickCount64 < _foodBannerUntil ? _foodBanner : null,
-                notification, warningText);
+                overlayMessage,
+                notification, warningText, dismissible: hasCounterMessage);
             if (!_notificationWindow.IsVisible) _notificationWindow.Show();
         }
         else if (_notificationWindow?.IsVisible == true)
@@ -803,12 +842,13 @@ public partial class MainWindow : Window
         _extendWindow = new ExtendSessionWindow(new ViewModels.CustomerExtensionViewModel(_customerPortal), () => _ipcClient.SendExtensionRequestAsync(30));
         if (IsVisible) _extendWindow.Owner = this;
         _extendWindow.Closed += (_, _) => _extendWindow = null;
+        _extendWindow.ShowCounterRequest(_stateMachine.ExtensionRequestPending, _stateMachine.ExtensionNotice);
         _extendWindow.Show();
     }
 
     private void BtnSupportHelp_Click(object sender, RoutedEventArgs e)
     {
-        TxtSupportConfirmation.Text = "Staff assistance noted. Please speak with or signal the counter team for immediate help at your seat.";
+        TxtSupportConfirmation.Text = "No request was sent from this PC. Please speak with or signal the counter team.";
         TxtSupportConfirmation.Visibility = Visibility.Visible;
         _viewModel.AddNotification("Support", $"Customer support requested for {_stateMachine.PcName}.");
     }

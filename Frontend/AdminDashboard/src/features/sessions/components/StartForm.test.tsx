@@ -75,6 +75,15 @@ describe("session start pricing", () => {
     expect(screen.getByRole("button", { name: "Start session" })).toBeDisabled();
   });
 
+  it("warns that starting a session does not lift an administrator lock", async () => {
+    vi.mocked(apiClient.get).mockResolvedValue({ data: [] } as never);
+    const cafe = seed();
+    cafe.stations = [{ id: "pc-1", name: "PC 1", type: "PC", status: "Available", adminLocked: true }];
+    cafe.sessions = [];
+    render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><MemoryRouter><StartForm data={cafe} close={() => {}} /></MemoryRouter></QueryClientProvider>);
+    expect(await screen.findByText(/locked by an administrator.*send Unlock/i)).toBeVisible();
+  });
+
   it("blocks session start when an approved station is unassigned or has an active UNKNOWN power command", async () => {
     vi.mocked(apiClient.get).mockImplementation(async (path: string) => {
       if (path === "/devices/pc-2") return { data: { id: "pc-2", registrationStatus: "APPROVED", isOnline: true, isMaintenance: false } };

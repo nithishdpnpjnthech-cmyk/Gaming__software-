@@ -104,7 +104,7 @@ export const devices = {
             fromUtc: limitOrParams.fromUtc || undefined,
             toUtc: limitOrParams.toUtc || undefined,
           };
-    const data = (await apiClient.get<AuditLog[]>(routes.auditLog, { params })).data;
+    const data = (await apiClient.get<AuditLog[]>(routes.auditLog, { params, allBranches: true })).data;
     return Array.isArray(data) ? data : [];
   },
   async securityEvents(limit: number) {

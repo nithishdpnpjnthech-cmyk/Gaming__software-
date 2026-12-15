@@ -251,8 +251,24 @@ public sealed class CommandJournal
         finally { CryptographicOperations.ZeroMemory(raw); }
     }
 
+    // The whole journal is rewritten on every command, so finished entries are dropped. This cannot cause a second
+    // execution: a redelivery carries the original expiry, and an expired command is never executed.
+    private static readonly TimeSpan DeliveredRetention = TimeSpan.FromHours(24);
+    private static readonly TimeSpan UndeliveredRetention = TimeSpan.FromDays(30);
+
+    private void Prune()
+    {
+        var now = DateTime.UtcNow;
+        foreach (var id in _entries!
+            .Where(pair => pair.Value.ExpiresAtUtc <
+                now - (pair.Value.Acknowledged || pair.Value.Rejected ? DeliveredRetention : UndeliveredRetention))
+            .Select(pair => pair.Key).ToArray())
+            _entries!.Remove(id);
+    }
+
     private async Task SaveAsync()
     {
+        Prune();
         Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
         var raw = JsonSerializer.SerializeToUtf8Bytes(_entries);
         var temp = _path + "." + Guid.NewGuid().ToString("N") + ".tmp";

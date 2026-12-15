@@ -271,6 +271,21 @@ RC10 was never built. Full account: `GCMS_SESSION_PAYMENT_SIGNIN_FIXES.md`.
 - **Open:** `ConcurrentCashPayments_HttpApi_DistinctAndReplayedKeys` failed once in one full run (20 of 20 requests, `InvalidOperationException`); not reproduced since; cause unknown. The test now prints server exceptions if it recurs.
 - **Final results:** build with no errors or warnings; Backend 417, Security 29, Integration 274, Client 522, Frontend 519, PowerShell 25/25.
 
+## 4g. Client Setup blocker, rc12 (14 Dec 2026)
+
+- **"… is a link or junction" on a new maintenance folder** (rc11 and earlier): a `DirectoryInfo` that had checked the path before it existed still reported every attribute bit after the ACL-aware `Create`. Attributes are now read from disk. Reproduced with the packaged rc11 Agent. FIXED; AUTOMATED TEST PASSED (`MaintenanceStorageDirectoryTests`).
+- **Also fixed:** repair no longer creates the outbox inside a linked `maintenance` folder; the folder walk never enters links; setup completion has one mandatory health gate; failures show in red; the setup log names the real version.
+- **Not run here:** three tests of the unmodified ACL rules need an elevated prompt, and the symbolic-link test needs that or developer mode.
+- **Pending:** repair of the second PC with the rc12 Client Setup.
+
+## 4h. Core stability and remote commands, rc13 (15 Dec 2026)
+
+- **Seven remote commands failed with a server error** (Player message, Launch game, Enter and Exit maintenance, Refresh configuration, Close approved app, Update client): the database check constraint listed only the original types. FIXED, migration `20261215090000_RemoteCommandTypes`; AUTOMATED TEST PASSED on PostgreSQL (`RemoteCommandStorageTests`). **Applied to `gamingcafe_gcms` on 15 December 2026 with the owner's approval:** backup `C:\GCMS-DbWork\backups\gamingcafe_gcms_20261214T202542Z.dump`, rehearsed on a restored copy first; 30 updates; row counts unchanged (12,726).
+- The server refused the Agent's "received" notice for those commands and logged a false denied security event. FIXED.
+- Agent command history grew without limit and slowed every command (3.4 s at 20,000 entries). FIXED.
+- Also fixed: restart proof, command conflicts, maintenance rules, Lock Screen launch, focus, layout and message handling, reconnect delay, Agent keep-alive, dashboard extension and lock information. See `Documentation/Project/ReleaseNotes/1.0.2-rc13.md`.
+- **Not done:** physical two-PC verification; code signing; Update client (needs a signing certificate); "Request staff" sends nothing; remote maintenance is not restored after an Agent restart and the dashboard can show Maintenance after the PC relocks; a long command delays the next one on the same PC.
+
 ## 5. Next planned order (dependencies first)
 
 **Milestone 3 (wallet-paid sessions from the gaming PC): done 13 Dec 2026 (rc7).**

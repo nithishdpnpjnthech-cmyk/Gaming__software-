@@ -503,7 +503,12 @@ export function ArenaDetails(props: Props) {
             ) : item.status === "In Use" ? (
               <Live item={item} props={props} />
             ) : item.status === "Reserved" ? (
-              item.reservation ? (
+              item.heldByCommand ? (
+                <p>
+                  Waiting for the result of a {item.heldByCommand} command on this PC. A session can start when it is
+                  confirmed, or after a successful Get status.
+                </p>
+              ) : item.reservation ? (
                 <>
                   <dl className="arena-facts">
                     <div>

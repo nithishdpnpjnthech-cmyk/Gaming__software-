@@ -57,6 +57,14 @@ public class InstallerService
         Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "GamingCafe");
     public const string ServiceName = "GamingCafeClientAgent";
 
+    /// <summary>
+    /// The product version this setup installs, e.g. 1.0.2.12. Not the AssemblyVersion, which is pinned to x.y.z.0 and so
+    /// names every release candidate alike (Client\Directory.Build.props).
+    /// </summary>
+    internal static string ProductVersion { get; } =
+        (typeof(InstallerService).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion
+            ?? "0.0.0").Split('+')[0];
+
     public static bool HasEmbeddedPayload()
     {
         using var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream(EmbeddedPayloadResourceName);
@@ -358,12 +366,12 @@ public class InstallerService
             bool lockBinaryOk = File.Exists(Path.Combine(LockInstallDir, "GamingCafe.LockScreen.exe"));
             bool identityPreserved = !hadIdentityBefore || File.Exists(Path.Combine(DataDir, "identity.bin"));
 
-            if (!serviceRunning || !agentBinaryOk || !lockBinaryOk)
+            if (!serviceRunning || !agentBinaryOk || !lockBinaryOk || !identityPreserved)
             {
                 var failedHealth = ReadClientHealthState(hadIdentityBefore);
                 return new InstallExecutionResult(
                     false,
-                    $"Health verification failed (Service Running: {serviceRunning}, Agent: {agentBinaryOk}, LockScreen: {lockBinaryOk}).",
+                    $"Health verification failed (Service Running: {serviceRunning}, Agent: {agentBinaryOk}, LockScreen: {lockBinaryOk}, Device identity preserved: {identityPreserved}).",
                     serviceRunning,
                     identityPreserved,
                     failedHealth);
@@ -587,7 +595,7 @@ public class InstallerService
             Directory.CreateDirectory(directory);
             var path = Path.Combine(directory, $"setup-{DateTime.Now:yyyyMMdd-HHmmss}.log");
             File.WriteAllText(path,
-                $"GamingCafe Client setup {typeof(InstallerService).Assembly.GetName().Version}\r\n" +
+                $"GamingCafe Client setup {ProductVersion}\r\n" +
                 $"Started script: {scriptPath}\r\nExit code: {exitCode}{(timedOut ? " (timed out)" : string.Empty)}\r\n\r\n{text}");
             return path;
         }
@@ -770,6 +778,27 @@ public class InstallerService
             element.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) return false;
         value = element.GetBoolean();
         return true;
+    }
+
+    /// <summary>
+    /// What every path to "setup complete" must pass, staged or enforced; empty means complete. A stopped service, a missing
+    /// component, a lost identity, an unreported state or an unusable credential is a partial installation.
+    /// The Lock Screen process is not listed: it needs a signed-in console session, and activation checks it separately.
+    /// </summary>
+    internal static IReadOnlyList<string> FailedMandatoryChecks(ClientHealthState health)
+    {
+        var failed = new List<string>();
+        if (!health.ServiceRunning) failed.Add($"the {ServiceName} service is not running");
+        if (!health.AgentBinaryOk) failed.Add("the Client Agent is not installed");
+        if (!health.LockScreenBinaryOk) failed.Add("the Lock Screen is not installed");
+        if (!health.IdentityPreserved) failed.Add("the existing device identity (identity.bin) is missing");
+        if (health.Protection is not { } protection) failed.Add("the installed Agent did not report its protection state");
+        else
+        {
+            if (!protection.CredentialReadable) failed.Add("no readable maintenance (recovery) password is provisioned");
+            if (protection is { Enforced: true, Healthy: false }) failed.Add($"kiosk protection needs recovery ({protection.Reason})");
+        }
+        return failed;
     }
 
     /// <summary>

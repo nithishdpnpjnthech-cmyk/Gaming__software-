@@ -39,15 +39,47 @@ public partial class ExtendSessionWindow : Window
         if (sender is Button { Tag: int minutes }) await _viewModel.ExtendAsync(minutes);
     }
 
+    // While a click is unanswered the button stays disabled, so one request is not sent several times.
+    private long _awaitingAnswerUntil;
+    private string? _shownNotice;
+    private string? _noticeBeforeRequest;
+
     private async void Counter_Click(object sender, RoutedEventArgs e)
     {
+        _noticeBeforeRequest = _shownNotice;
+        _awaitingAnswerUntil = Environment.TickCount64 + 15_000;
         BtnCounter.IsEnabled = false;
-        var sent = await _requestFromCounter();
-        MessageBox.Show(this,
-            sent ? "Your +30 min request was sent to the counter. Please wait for staff approval."
-                 : "Unable to contact the station service right now. Please try again or visit the counter.",
-            "Extension request", MessageBoxButton.OK, sent ? MessageBoxImage.Information : MessageBoxImage.Warning);
+        SetCounterText("Sending your request to the counter...");
+        // Handing the request to the station service is not delivery: the answer arrives through ShowCounterRequest.
+        if (await _requestFromCounter()) return;
+        _awaitingAnswerUntil = 0;
+        SetCounterText("Unable to contact the station service right now. Please try again or visit the counter.");
         BtnCounter.IsEnabled = true;
+    }
+
+    /// <summary>The station's knowledge about the request made to the counter: pending, or its latest answer.</summary>
+    public void ShowCounterRequest(bool pending, string? notice)
+    {
+        _shownNotice = notice;
+        var awaiting = _awaitingAnswerUntil != 0;
+        if (awaiting && !pending && (notice == null || notice == _noticeBeforeRequest))
+        {
+            if (Environment.TickCount64 < _awaitingAnswerUntil) return;
+            _awaitingAnswerUntil = 0;
+            SetCounterText("No answer yet from the station service. Please check with the counter.");
+            BtnCounter.IsEnabled = true;
+            return;
+        }
+        _awaitingAnswerUntil = 0;
+        if (notice != null) SetCounterText(notice);
+        else if (pending) SetCounterText("Your request is waiting for staff approval.");
+        BtnCounter.IsEnabled = !pending;
+    }
+
+    private void SetCounterText(string? text)
+    {
+        TxtCounterRequest.Text = text ?? string.Empty;
+        TxtCounterRequest.Visibility = text == null ? Visibility.Collapsed : Visibility.Visible;
     }
 
     private void Close_Click(object sender, RoutedEventArgs e) => Close();

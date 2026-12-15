@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using System.IO;
 using System.Text.Json;
 using System.Threading;
@@ -52,7 +53,12 @@ public sealed class CommandExecutionExtensions(
         if (games == null)
             return (false, "FAILED", apiClient.LastConnectionError ?? "Server rejected or failed game catalog refresh.", null);
 
+        var before = gameCatalog.GetAll().ToDictionary(game => game.GameId, game => JsonSerializer.Serialize(game));
         gameCatalog.Replace(games);
+        var after = gameCatalog.GetAll();
+        var added = after.Where(game => !before.ContainsKey(game.GameId)).Select(game => game.Title).ToArray();
+        var updated = after.Count(game => before.TryGetValue(game.GameId, out var previous) && previous != JsonSerializer.Serialize(game));
+        var removed = before.Keys.Except(after.Select(game => game.GameId)).Count();
         await ipcServer.BroadcastMessageAsync("GAME_CATALOG", games);
         await ipcServer.BroadcastMessageAsync("CONFIG_REFRESHED", new
         {
@@ -66,10 +72,15 @@ public sealed class CommandExecutionExtensions(
         var payload = JsonSerializer.Serialize(new
         {
             refreshedAtUtc = DateTime.UtcNow,
-            catalogCount = games.Count,
+            catalogCount = after.Count,
+            addedTitles = added.Take(20),
+            added = added.Length,
+            updated,
+            removed,
             displayName = configStore.Config.DisplayName
         });
-        return (true, "SUCCEEDED", $"Synchronized configuration and {games.Count} approved catalog entries.", payload);
+        return (true, "SUCCEEDED",
+            $"Synchronized {after.Count} approved games ({added.Length} added, {removed} removed, {updated} updated).", payload);
     }
 
     public Task<(bool Succeeded, string Status, string? Message, string? ResultPayload)> CloseApprovedApplicationAsync(

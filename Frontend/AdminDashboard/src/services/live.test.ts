@@ -94,6 +94,24 @@ describe("live floor mapping", () => {
     expect(seats).not.toContain("pc-3");
   });
 
+  it("does not offer a session on a PC the server is holding for a power command", async () => {
+    vi.mocked(apiClient.get).mockImplementation(async (path: string) => ({ data: path === "/devices" ? [
+      { id: "pc-1", displayName: "Station 1", registrationStatus: "APPROVED", isOnline: true, heldByCommand: "RESTART" },
+      { id: "pc-2", displayName: "Station 2", registrationStatus: "APPROVED", isOnline: true, heldByCommand: null },
+    ] : path === "/dashboard" ? {} : [] }) as never);
+    const [held, free] = (await loadLiveCafe(seed())).stations;
+    expect(held).toMatchObject({ status: "Reserved", heldByCommand: "RESTART" });
+    expect(free.status).toBe("Available");
+  });
+
+  it("carries an administrator lock onto the station", async () => {
+    vi.mocked(apiClient.get).mockImplementation(async (path: string) => ({ data: path === "/devices" ? [
+      { id: "pc-1", displayName: "Station 1", registrationStatus: "APPROVED", isOnline: true, adminLocked: true },
+    ] : path === "/dashboard" ? {} : [] }) as never);
+    const [station] = (await loadLiveCafe(seed())).stations;
+    expect(station).toMatchObject({ status: "Available", adminLocked: true });
+  });
+
   it("carries heartbeat and connection information onto each station", async () => {
     vi.mocked(apiClient.get).mockImplementation(async (path: string) => ({ data: path === "/devices" ? [
       { id: "pc-1", displayName: "Station 1", registrationStatus: "APPROVED", isOnline: true, agentVersion: "1.4.2",

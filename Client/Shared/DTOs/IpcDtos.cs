@@ -19,7 +19,8 @@ public class LockScreenIpcMessage
     public Guid RequestId { get; set; }
 }
 
-public sealed record MaintenanceState(DateTimeOffset ExpiresAtUtc);
+// MayClearAdministrativeLock: set only for maintenance that an administrator requested from the server.
+public sealed record MaintenanceState(DateTimeOffset ExpiresAtUtc, bool MayClearAdministrativeLock = false);
 
 public sealed record LockScreenObservationSnapshot(string State, bool AdministrativeLock, bool CompanionConnected,
     DateTime ObservedAtUtc, bool OverlayVerified = false, string? Source = null);

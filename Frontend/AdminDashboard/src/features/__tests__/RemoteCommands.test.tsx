@@ -302,6 +302,31 @@ describe('Remote Commands', () => {
     return row;
   }
 
+  it('disables conflicting commands while a restart is scheduled, says what is running, and restores them on the outcome', async () => {
+    const history = mockCommandHistory('SCHEDULED', 300_000);
+    vi.useFakeTimers();
+    renderCommands();
+    await advance(1_000);
+
+    for (const name of ['Launch game', 'Update client', 'Enter maintenance', 'Unlock'])
+      expect(screen.getByRole('button', { name })).toBeDisabled();
+    for (const name of ['Refresh status', 'Lock', 'Player message'])
+      expect(screen.getByRole('button', { name })).toBeEnabled();
+    const running = screen.getByRole('region', { name: 'Commands in progress' });
+    expect(running).toHaveTextContent('RESTART on Station One');
+    expect(running).toHaveTextContent(/\d+ s elapsed/);
+
+    history.update('SUCCEEDED', '');
+    await advance(10_000);
+
+    expect(screen.queryByRole('region', { name: 'Commands in progress' })).not.toBeInTheDocument();
+    for (const name of ['Launch game', 'Update client', 'Enter maintenance', 'Unlock'])
+      expect(screen.getByRole('button', { name })).toBeEnabled();
+    // Let scheduled animation frames run while the fake clock still owns them, or they never run for later tests.
+    cleanup();
+    await advance(1_000);
+  });
+
   it('shows the actual ID, FAILED status, and server error in command history', async () => {
     mockCommandHistory('FAILED', 0, { errorMessage: 'Windows rejected the power request.' });
     renderCommands();

@@ -291,6 +291,10 @@ foreach ($document in @(
 }
 
 Copy-Item -LiteralPath (Join-Path $repoRoot "Documentation\Production\EnvironmentConfiguration.md") -Destination (Join-Path $documentationOut "ENVIRONMENT_CONFIGURATION.md") -Force
+# Operator guides kept directly under Documentation.
+foreach ($guide in @("GCMS_REMOTE_COMMAND_USER_GUIDE.md", "GCMS_TWO_PC_PHYSICAL_TEST_CHECKLIST.md", "GCMS_CERTIFICATES_AND_ENROLLMENT.md")) {
+    Copy-Item -LiteralPath (Join-Path $repoRoot "Documentation\$guide") -Destination $documentationOut -Force
+}
 
 # 3. Publish Client Suite (Agent, LockScreen, AgentSetup)
 New-Item -ItemType Directory -Path (Join-Path $clientOut "Agent"), (Join-Path $clientOut "LockScreen"), (Join-Path $clientOut "Scripts"), (Join-Path $clientOut "Configuration") -Force | Out-Null

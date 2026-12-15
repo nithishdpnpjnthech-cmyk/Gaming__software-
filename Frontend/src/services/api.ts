@@ -84,13 +84,20 @@ export async function logoutBackendSession(): Promise<void> {
   }
 }
 
+declare module 'axios' {
+  interface AxiosRequestConfig {
+    /** A business-wide read: the selected branch is not sent. */
+    allBranches?: boolean;
+  }
+}
+
 apiClient.interceptors.request.use((config) => {
   const token = localStorage.getItem('gcms_token');
   if (token && config.headers) {
     config.headers.Authorization = `Bearer ${token}`;
   }
   const selectedBranchId = localStorage.getItem('gcms_branch_id');
-  if (selectedBranchId && config.headers && !config.headers['X-Branch-Id']) {
+  if (selectedBranchId && !config.allBranches && config.headers && !config.headers['X-Branch-Id']) {
     config.headers['X-Branch-Id'] = selectedBranchId;
   }
   return config;

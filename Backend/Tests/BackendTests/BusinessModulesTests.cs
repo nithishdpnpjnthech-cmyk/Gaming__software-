@@ -314,8 +314,55 @@ public class BusinessModulesTests
         transfer.ToDeviceId.Should().Be(toDevice.Id);
         (await db.GamingSessions.FindAsync(session.Id))!.DeviceId.Should().Be(toDevice.Id);
 
-        var okMsg = await arena.SendPlayerMessageAsync(toDevice.Id, "Enjoy PC B!", staff);
+        var confirming = new ArenaActionsService(db, new NoopHubContext(), tracker, StationAnswers(db, "SUCCEEDED", null));
+        var okMsg = await confirming.SendPlayerMessageAsync(toDevice.Id, "Enjoy PC B!", staff);
         okMsg.DeliveryStatus.Should().Be("DELIVERED");
+
+        var refusing = new ArenaActionsService(db, new NoopHubContext(), tracker, StationAnswers(db, "REJECTED", "Station is in maintenance."));
+        var refused = await refusing.SendPlayerMessageAsync(toDevice.Id, "Hello?", staff);
+        refused.DeliveryStatus.Should().Be("FAILED");
+        refused.FailureReason.Should().Be("Station is in maintenance.");
+    }
+
+    [Fact]
+    public async Task ArenaActions_AMessageIsNotReportedDeliveredUntilTheStationConfirmsIt()
+    {
+        await using var db = CreateDb();
+        var device = new Device { Id = Guid.NewGuid(), DeviceCode = "PC-SLOW", DisplayName = "Slow", RegistrationStatus = "APPROVED" };
+        db.Devices.Add(device);
+        await db.SaveChangesAsync();
+        var tracker = new DeviceConnectionTracker();
+        tracker.Add("conn-slow", device.Id);
+        var arena = new ArenaActionsService(db, new NoopHubContext(), tracker, StationAnswers(db, "DISPATCHED", null));
+
+        var message = await arena.SendPlayerMessageAsync(device.Id, "Are you there?", Guid.NewGuid());
+
+        message.DeliveryStatus.Should().Be("FAILED");
+        message.FailureReason.Should().Contain("not confirmed");
+
+        // The confirmation arrives afterwards: the message list shows it.
+        (await db.DeviceCommands.SingleAsync(c => c.Id == message.Id)).CommandStatus = "SUCCEEDED";
+        await db.SaveChangesAsync();
+        (await arena.ListMessagesAsync(device.Id)).Single().DeliveryStatus.Should().Be("DELIVERED");
+    }
+
+    private static IDeviceCommandService StationAnswers(GamingCafeDbContext db, string status, string? error)
+    {
+        var commands = new Moq.Mock<IDeviceCommandService>();
+        commands.Setup(x => x.DispatchCommandAsync(Moq.It.IsAny<Guid>(), Moq.It.IsAny<Guid>(), "PLAYER_MESSAGE", null,
+                Moq.It.IsAny<int>(), Moq.It.IsAny<CancellationToken>(), Moq.It.IsAny<string?>()))
+            .Returns(async (Guid device, Guid by, string type, string? reason, int expiry, CancellationToken ct, string? payload) =>
+            {
+                var command = new DeviceCommand
+                {
+                    Id = Guid.NewGuid(), DeviceId = device, RequestedBy = by, CommandType = type, CommandStatus = status,
+                    PayloadJson = payload, ErrorMessage = error, RequestedAt = DateTime.UtcNow, ExpiresAt = DateTime.UtcNow.AddSeconds(expiry)
+                };
+                db.DeviceCommands.Add(command);
+                await db.SaveChangesAsync(ct);
+                return command;
+            });
+        return commands.Object;
     }
 
     [Fact]

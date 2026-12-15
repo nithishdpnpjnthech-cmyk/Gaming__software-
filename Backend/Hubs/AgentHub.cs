@@ -154,26 +154,26 @@ public class AgentHub : Hub, IAgentHubServer
                     _db.DeviceCommandLogs.Add(new DeviceCommandLog { CommandId = wake.Id, EventType = "UNKNOWN", Details = wake.ErrorMessage, EventTime = observedAt });
                 }
 
-                // A fresh authenticated reconnect after a disruptive power request proves the workstation
-                // is back online and awake, clearing prior SCHEDULED/UNKNOWN power reservations.
+                // A PC that is connected again is not asleep, so a sleep request no longer holds the station. Whether it
+                // ever slept cannot be verified. Restart and shutdown wait for boot evidence in the heartbeat.
                 var reconnectCutoff = observedAt.AddSeconds(-2);
                 var resolvedPower = await _db.DeviceCommands.Where(c => c.DeviceId == deviceId &&
-                    (c.CommandType == "SHUTDOWN" || c.CommandType == "RESTART" || c.CommandType == "SLEEP" || c.CommandType == "HIBERNATE") &&
+                    (c.CommandType == "SLEEP" || c.CommandType == "HIBERNATE") &&
                     (c.CommandStatus == "SCHEDULED" || c.CommandStatus == "UNKNOWN") &&
                     c.ExpiresAt > observedAt &&
                     (c.DispatchedAt ?? c.RequestedAt) < reconnectCutoff)
                     .ToListAsync(Context.ConnectionAborted);
                 foreach (var powerCmd in resolvedPower)
                 {
-                    powerCmd.CommandStatus = "SUCCEEDED";
+                    powerCmd.CommandStatus = "UNKNOWN";
                     powerCmd.CompletedAt = observedAt;
-                    powerCmd.ErrorMessage = null;
-                    powerCmd.ResultPayload = JsonSerializer.Serialize(new { verifiedOnline = true, reconnectedAtUtc = observedAt });
+                    powerCmd.ExpiresAt = observedAt;
+                    powerCmd.ErrorMessage = "The PC is connected again; whether it slept cannot be verified.";
                     _db.DeviceCommandLogs.Add(new DeviceCommandLog
                     {
                         CommandId = powerCmd.Id,
-                        EventType = "SUCCEEDED",
-                        Details = "Device reconnected online after power operation.",
+                        EventType = "UNKNOWN",
+                        Details = powerCmd.ErrorMessage,
                         EventTime = observedAt
                     });
                 }
@@ -652,6 +652,7 @@ public class AgentHub : Hub, IAgentHubServer
                 await _deviceRepo.AddNetworkInterfacesAsync(nics, ct);
             }
 
+            IReadOnlyList<DeviceCommand> confirmedPower = [];
             var telemetry = new
             {
                 deviceId,
@@ -684,10 +685,17 @@ public class AgentHub : Hub, IAgentHubServer
                 }
                 latest.ReceivedAtUtc = receivedAt;
                 latest.Payload = JsonSerializer.Serialize(telemetry, JsonSerializerOptions.Web);
+                // The device list shows the version the Agent is running now, not the one it enrolled with.
+                if (!string.IsNullOrWhiteSpace(heartbeat.AgentVersion) &&
+                    await _db.Devices.FindAsync([deviceId], ct) is { } stored && stored.AgentVersion != heartbeat.AgentVersion)
+                    stored.AgentVersion = heartbeat.AgentVersion;
+                confirmedPower = await PowerCommandEvidence.ApplyBootAsync(_db, deviceId, heartbeat.UptimeSeconds, receivedAt, ct);
                 await _db.SaveChangesAsync(ct);
             }
             if (transaction != null) await transaction.CommitAsync(ct);
             state.LastSequence = heartbeat.SequenceNumber;
+            foreach (var confirmed in confirmedPower)
+                await AdminRealtime.SendAsync(Clients, device.BranchId, "CommandAcknowledged", new { CommandId = confirmed.Id, DeviceId = deviceId }, ct);
 
             await AdminRealtime.SendAsync(Clients, device.BranchId, "HeartbeatReceived", telemetry, ct);
             return Reply(true, "ACCEPTED");
@@ -777,7 +785,8 @@ public class AgentHub : Hub, IAgentHubServer
             {
                 _logger.LogWarning("Rejected cross-device extension request: Device {DeviceId} requested extension for Session {SessionId}",
                     deviceId, request.SessionId);
-                return;
+                // Returning normally would tell the player the counter had received the request.
+                throw new HubException("This session does not belong to this station.");
             }
 
             SessionExtensionRequestDto extReq;

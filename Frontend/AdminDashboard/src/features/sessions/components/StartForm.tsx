@@ -146,6 +146,9 @@ export function StartForm({
         </select>
       </FormField>
       {checkError && <p role="alert">{checkError}</p>}
+      {selected?.adminLocked && <p role="status">
+        This PC was locked by an administrator. Starting a session will not unlock it: send Unlock from Remote commands after starting.
+      </p>}
       {selected && startCheck.reason && <p role="status">
         {startCheck.reason}{" "}
         <button type="button" disabled={checking || startCheck.refreshing} onClick={() => void startCheck.refresh()}>Refresh station state</button>

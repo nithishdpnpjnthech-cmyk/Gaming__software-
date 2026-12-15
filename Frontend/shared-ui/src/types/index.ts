@@ -13,6 +13,10 @@ export interface Station {
   status: Status;
   locked?: boolean;
   notes?: string;
+  /** A power command the server is still holding this PC for; no session can start until it ends. */
+  heldByCommand?: string;
+  /** An administrator lock is in force; starting a session does not lift it. */
+  adminLocked?: boolean;
   /** Live agent link from /api/devices; absent for demo stations. Times are epoch ms. */
   connection?: StationConnection;
 }

@@ -193,7 +193,7 @@ public class MaintenanceAccessTests
             security.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.WorldSid, null),
                 FileSystemRights.Read, AccessControlType.Allow));
             directory.SetAccessControl(security);
-            var validate = typeof(MaintenanceAccess).GetMethod("ValidateDirectory", BindingFlags.Static | BindingFlags.NonPublic)!;
+            var validate = typeof(MaintenanceAccess).GetMethod("ValidateDirectory", BindingFlags.Static | BindingFlags.NonPublic, [typeof(DirectoryInfo)])!;
             Action act = () => validate.Invoke(null, [directory]);
             act.Should().Throw<TargetInvocationException>().WithInnerException<IOException>();
         }

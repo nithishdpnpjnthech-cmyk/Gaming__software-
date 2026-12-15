@@ -1163,6 +1163,11 @@ public class DeviceService : IDeviceService
         if (device.IsMaintenance == isMaintenance && device.MaintenanceReason == maintenanceReason && device.MaintenanceUntilUtc == expiresAt)
             return true;
 
+        // A paid session is not interrupted by switching maintenance on: staff end or move the session first.
+        if (isMaintenance && !device.IsMaintenance && _db != null && await _db.GamingSessions.AnyAsync(s => s.DeviceId == deviceId &&
+                (s.SessionStatus == "CREATED" || s.SessionStatus == "ACTIVE" || s.SessionStatus == "PAUSED"), ct))
+            throw new InvalidOperationException("This PC has a gaming session. End it or move it to another PC before starting maintenance.");
+
         device.IsMaintenance = isMaintenance;
         device.MaintenanceReason = maintenanceReason;
         device.MaintenanceUntilUtc = expiresAt;
@@ -1332,6 +1337,8 @@ public class DeviceCommandService : IDeviceCommandService
             if (blockingSession != null)
                 throw new InvalidOperationException($"Command '{commandType}' cannot be dispatched while a gaming session ({blockingSession.SessionStatus}) is active or reserved.");
         }
+
+        CommandConflicts.Ensure(await _commandRepo.GetByDeviceIdAsync(deviceId, 50, ct) ?? [], commandType, DateTime.UtcNow);
 
         var wake = string.Equals(commandType, CommandTypes.Wake, StringComparison.OrdinalIgnoreCase);
         var connectionId = _connections?.Find(deviceId);
@@ -1835,9 +1842,8 @@ public class DeviceCommandService : IDeviceCommandService
         evidenceSessionRevision = ack.SessionRevision;
         if (command.CompletionSessionId is null)
         {
-            if (ack.SessionId.HasValue || ack.DeviceRevision.HasValue || ack.SessionRevision.HasValue || status == "CANCELLED" ||
-                (status == "ACKNOWLEDGED" && command.CommandType is not (CommandTypes.Lock or CommandTypes.Unlock or
-                    CommandTypes.GetStatus or CommandTypes.Restart or CommandTypes.Shutdown or CommandTypes.Sleep or CommandTypes.Hibernate)))
+            // The Agent reports receipt for every command it runs (WAKE never reaches an Agent and is refused earlier).
+            if (ack.SessionId.HasValue || ack.DeviceRevision.HasValue || ack.SessionRevision.HasValue || status == "CANCELLED")
                 return false;
             return true;
         }
@@ -3042,6 +3048,18 @@ public class GamingSessionService : IGamingSessionService
         var session = await _sessionRepo.GetByIdAsync(sessionId, ct);
         if (session == null) throw new KeyNotFoundException("Session not found.");
         EnsurePlayable(session, DateTime.UtcNow, "request an extension for");
+
+        // A second press, a retry or a reconnect asks for the same thing: staff keep one pending entry to act on.
+        var pending = (await _sessionRepo.GetPendingExtensionRequestsAsync(ct))
+            .FirstOrDefault(r => r.SessionId == sessionId && r.RequestedDurationMinutes == additionalMinutes);
+        if (pending != null)
+            return new SessionExtensionRequestDto
+            {
+                Id = pending.Id, SessionId = pending.SessionId, DeviceId = pending.DeviceId,
+                DeviceCode = session.Device?.DeviceCode ?? "", CustomerName = session.CustomerName,
+                RequestedDurationMinutes = pending.RequestedDurationMinutes, CalculatedAmount = pending.CalculatedAmount,
+                RequestStatus = pending.RequestStatus, RequestedAt = pending.RequestedAt
+            };
 
         var pricing = await _pricingEngine.CalculateExtensionPriceAsync(session, additionalMinutes, DateTime.UtcNow, ct);
 

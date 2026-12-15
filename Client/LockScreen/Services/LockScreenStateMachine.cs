@@ -48,6 +48,15 @@ public class LockScreenStateMachine
     public bool IsIpcConnected { get; private set; }
     public DateTimeOffset? MaintenanceExpiresAtUtc { get; private set; }
     public AgentBackendConnectionState BackendConnectionState { get; private set; } = AgentBackendConnectionState.Unavailable;
+    /// <summary>The server link as shown to players; the screen never uses internal component names.</summary>
+    public string ServerStatusText => "Server: " + BackendConnectionState switch
+    {
+        AgentBackendConnectionState.Connected => "Connected",
+        AgentBackendConnectionState.Connecting => "Connecting",
+        AgentBackendConnectionState.Reconnecting => "Reconnecting",
+        AgentBackendConnectionState.Disconnected => "Offline",
+        _ => "Status unknown"
+    };
     public string? ConnectionGuidance
     {
         get
@@ -79,6 +88,30 @@ public class LockScreenStateMachine
     }
 
     public string NotificationMessage { get; private set; } = "Station Locked. Please contact the counter to start a session.";
+
+    // A counter message is shown separately from the status banner: state syncs rewrite the banner every few seconds.
+    public static readonly TimeSpan CounterMessageDuration = TimeSpan.FromSeconds(60);
+    private string? _counterMessage;
+    private long _counterMessageUntil;
+    private Guid? _counterMessageId;
+    public string? CounterMessage => _counterMessage != null && _monotonicMilliseconds() < _counterMessageUntil ? _counterMessage : null;
+    /// <summary>Increases once per new message, so a retried delivery is not announced twice.</summary>
+    public int CounterMessageSequence { get; private set; }
+    public void DismissCounterMessage() => _counterMessage = null;
+
+    // The answer to an "Add time" request. Shown in the in-game overlay, where the lock-screen banner is not visible.
+    public static readonly TimeSpan ExtensionNoticeDuration = TimeSpan.FromSeconds(30);
+    private string? _extensionNotice;
+    private long _extensionNoticeUntil;
+    public string? ExtensionNotice => _extensionNotice != null && _monotonicMilliseconds() < _extensionNoticeUntil ? _extensionNotice : null;
+    public bool ExtensionRequestPending { get; private set; }
+
+    private void Notify(string text)
+    {
+        NotificationMessage = text;
+        _extensionNotice = text;
+        _extensionNoticeUntil = _monotonicMilliseconds() + (long)ExtensionNoticeDuration.TotalMilliseconds;
+    }
 
     public LockScreenStateMachine(string? pcName = null, Func<long>? monotonicMilliseconds = null)
     {
@@ -145,19 +178,23 @@ public class LockScreenStateMachine
                     // The Agent's answer to a request made from this screen: shown even after the session ended.
                     if (result.Status == "NOT_SENT")
                     {
-                        NotificationMessage = "Your extension request could not be sent. Please ask the counter to add time.";
+                        ExtensionRequestPending = false;
+                        Notify("Your extension request could not be sent. Please ask the counter to add time.");
                         return true;
                     }
                     if (result.SessionId != SessionId) return false;
-                    if (result.Status == "REQUESTED") NotificationMessage = $"Extension request (+{Math.Max(1, result.AdditionalMinutes)} min) sent to the counter. Waiting for approval.";
-                    else if (result.Status == "APPROVED") NotificationMessage = "Extension approved. The session timer will update shortly.";
-                    else if (result.Status == "REJECTED") NotificationMessage = "Extension request rejected. Please contact the counter.";
+                    if (result.Status == "REQUESTED") Notify($"Extension request (+{Math.Max(1, result.AdditionalMinutes)} min) sent to the counter. Waiting for approval.");
+                    else if (result.Status == "APPROVED") Notify("Extension approved. The session timer will update shortly.");
+                    else if (result.Status == "REJECTED") Notify("Extension request rejected. Please contact the counter.");
                     else return false;
+                    ExtensionRequestPending = result.Status == "REQUESTED";
                     return true;
                 }
                 catch (JsonException) { return false; }
 
             case "PLAYER_MESSAGE":
+                // The maintenance strip has no room for a message: report that it cannot be displayed.
+                if (UiState == CompanionUiState.Maintenance) return false;
                 try
                 {
                     using var doc = JsonDocument.Parse(message.PayloadJson ?? "");
@@ -168,12 +205,26 @@ public class LockScreenStateMachine
                     var sanitized = new string(raw.Select(c => char.IsControl(c) ? ' ' : c).ToArray()).Trim();
                     if (string.IsNullOrWhiteSpace(sanitized)) return false;
                     if (sanitized.Length > 500) sanitized = sanitized[..500];
+                    Guid? commandId = doc.RootElement.TryGetProperty("commandId", out var idElement) &&
+                        idElement.ValueKind == JsonValueKind.String && idElement.TryGetGuid(out var parsedId) ? parsedId : null;
+                    if (commandId != null && commandId == _counterMessageId) return true;
+                    _counterMessageId = commandId;
+                    _counterMessage = sanitized;
+                    _counterMessageUntil = _monotonicMilliseconds() + (long)CounterMessageDuration.TotalMilliseconds;
+                    CounterMessageSequence++;
                     NotificationMessage = $"Counter message: {sanitized}";
                     return true;
                 }
                 catch (JsonException) { return false; }
 
             case "LOCK":
+                // A session ended: its message must not be left on screen for the next customer.
+                if (SessionId != Guid.Empty)
+                {
+                    _counterMessage = null;
+                    _extensionNotice = null;
+                    ExtensionRequestPending = false;
+                }
                 _entitlementDeadline = null;
                 _administrativeLock = HasAdministrativeLock(message.PayloadJson) || _administrativeLock;
                 MaintenanceExpiresAtUtc = null;
@@ -193,8 +244,10 @@ public class LockScreenStateMachine
                 try
                 {
                     var lease = JsonSerializer.Deserialize<MaintenanceState>(message.PayloadJson ?? "null");
-                    if (!IsIpcConnected || _administrativeLock || lease == null || lease.ExpiresAtUtc <= DateTimeOffset.UtcNow)
+                    if (!IsIpcConnected || lease == null || lease.ExpiresAtUtc <= DateTimeOffset.UtcNow ||
+                        (_administrativeLock && !lease.MayClearAdministrativeLock))
                         return false;
+                    _administrativeLock = false;
                     MaintenanceExpiresAtUtc = lease.ExpiresAtUtc;
                     UiState = CompanionUiState.Maintenance;
                     SessionStatusText = "MAINTENANCE_MODE";
@@ -293,6 +346,7 @@ public class LockScreenStateMachine
             : _enrollment with { IsAvailable = false };
         if (_enrollment.IsAuthorizationDenied)
         {
+            _counterMessage = null;
             MaintenanceExpiresAtUtc = null;
             UiState = CompanionUiState.Locked;
             SessionStatusText = "LOCKED";

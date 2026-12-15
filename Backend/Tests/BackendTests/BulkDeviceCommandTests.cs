@@ -15,6 +15,22 @@ namespace GamingCafe.Api.Tests;
 public class BulkDeviceCommandTests
 {
     [Fact]
+    public async Task DispatchBulk_WithAnIncompleteCommand_ReportsTheReasonInsteadOfAServerError()
+    {
+        using var db = CreateDatabase();
+        var device = new Device { Id = Guid.NewGuid(), DeviceCode = "PC-009", DisplayName = "Station", RegistrationStatus = RegistrationStatuses.Approved };
+        db.Devices.Add(device);
+        await db.SaveChangesAsync();
+        var controller = CreateController(db, Guid.NewGuid());
+
+        var action = Assert.IsType<OkObjectResult>(await controller.DispatchBulk(new([device.Id], CommandTypes.PlayerMessage, null)));
+
+        var result = Assert.Single(Assert.IsAssignableFrom<IReadOnlyList<BulkDeviceCommandsController.BulkDispatchResult>>(action.Value));
+        Assert.Null(result.CommandId);
+        Assert.Contains("message", result.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
     public async Task DispatchBulk_ReportsEachDistinctTargetAndPersistsDispatchAndAudit()
     {
         using var db = CreateDatabase();

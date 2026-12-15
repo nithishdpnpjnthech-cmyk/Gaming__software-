@@ -63,6 +63,9 @@ export interface Device {
   approvedAt?: string;
   isMaintenance?: boolean;
   maintenanceReason?: string;
+  /** A power command the server is holding this PC for (no session can start yet). */
+  heldByCommand?: string | null;
+  adminLocked?: boolean;
   desiredKioskState?: string;
   observedKioskState?: string;
   kioskStateUpdatedAtUtc?: string;

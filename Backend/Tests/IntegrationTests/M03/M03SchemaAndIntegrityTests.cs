@@ -86,7 +86,8 @@ public sealed class M03SchemaAndIntegrityTests
             "20261213140010_CustomerPortalAndDeviceEnrollment",
             "20261213181133_SessionActivationRecovery",
             "20261213190238_CustomerSelfServiceExtensions",
-            "20261214051748_FoodOrderingAndPhotos");
+            "20261214051748_FoodOrderingAndPhotos",
+            "20261215090000_RemoteCommandTypes");
         applied.Should().Equal(defined, "history must list every migration in timestamp order");
         (await db.Database.GetPendingMigrationsAsync()).Should().BeEmpty();
     }

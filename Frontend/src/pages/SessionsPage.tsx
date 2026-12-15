@@ -483,12 +483,19 @@ export const SessionsPage: React.FC = () => {
             </h3>
           </div>
           <div className="mt-3 space-y-2">
-            {extensionRequests.map(req => (
-              <div key={req.id} className="flex justify-between items-center bg-slate-900/90 border border-amber-900/40 p-3 rounded-lg text-sm">
+            {extensionRequests.map(req => {
+              const stationName = devices.find(device => device.id === req.deviceId)?.displayName;
+              const current = activeSessions.find(session => session.id === req.sessionId);
+              return (
+              <div key={req.id} data-testid={`extension-request-${req.id}`} className="flex justify-between items-center bg-slate-900/90 border border-amber-900/40 p-3 rounded-lg text-sm">
                 <div>
-                  <span className="font-bold text-white">{req.deviceCode}</span> – {req.customerName} requests
-                  <span className="font-bold text-amber-400 ml-1">+{req.requestedDurationMinutes} mins</span>
-                  (₹{req.calculatedAmount})
+                  <span className="font-bold text-white">{stationName ? `${stationName} (${req.deviceCode})` : req.deviceCode}</span> – {req.customerName} requests{' '}
+                  <span className="font-bold text-amber-400">+{req.requestedDurationMinutes} mins</span>
+                  {' '}(₹{req.calculatedAmount})
+                  <div className="text-xs text-slate-400 mt-0.5">
+                    {current && (current.sessionStatus === 'PAUSED' ? 'Session paused · ' : `Time ends ${formatSessionTime(current.endTimeUtc)} · `)}
+                    Asked {formatSessionTime(req.requestedAt)}
+                  </div>
                 </div>
                 {canStartOrReview && <div className="flex gap-2">
                   <button
@@ -507,7 +514,8 @@ export const SessionsPage: React.FC = () => {
                   </button>
                 </div>}
               </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       )}

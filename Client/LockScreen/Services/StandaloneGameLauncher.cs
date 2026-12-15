@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IO;
+using System.Text.Json;
 using GamingCafe.Shared.DTOs;
 
 namespace GamingCafe.LockScreen.Services;
@@ -122,6 +123,22 @@ public sealed class StandaloneGameLauncher
         _exists = exists ?? throw new ArgumentNullException(nameof(exists));
         _start = start ?? throw new ArgumentNullException(nameof(start));
     }
+
+    // The server and the dashboard write camelCase names; the default parser matches names exactly.
+    private static readonly JsonSerializerOptions PayloadOptions = new() { PropertyNameCaseInsensitive = true };
+
+    /// <summary>The game named by a remote LAUNCH_GAME command, or null when the payload names none.</summary>
+    public static Guid? ReadRequestedGame(string? payloadJson)
+    {
+        try
+        {
+            var request = JsonSerializer.Deserialize<LaunchRequest>(payloadJson ?? "", PayloadOptions);
+            return request is { GameId: var gameId } && gameId != Guid.Empty ? gameId : null;
+        }
+        catch (JsonException) { return null; }
+    }
+
+    private sealed class LaunchRequest { public Guid GameId { get; set; } }
 
     public GameLaunchResult Launch(Guid gameId)
     {

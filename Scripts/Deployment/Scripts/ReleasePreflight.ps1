@@ -210,6 +210,7 @@ function Get-RequiredReleaseMigrationIds {
         '20261213181133_SessionActivationRecovery'
         '20261213190238_CustomerSelfServiceExtensions'
         '20261214051748_FoodOrderingAndPhotos'
+        '20261215090000_RemoteCommandTypes'
     )
 }
 

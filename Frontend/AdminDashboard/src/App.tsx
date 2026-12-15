@@ -57,6 +57,7 @@ import { EmptyState, useClock } from "../../shared-ui/src/ui";
 import "./admin.css";
 import "./shell.css";
 import { DeviceApproval, RemoteCommands, usePendingDevices } from "./features/device-operations";
+import { useExtensionRequestAlerts } from "./features/sessions/extensionAlerts";
 import "./features/device-operations.css";
 import { StartForm } from "./features/sessions/components/StartForm";
 import { useBranch } from "./services/branches";
@@ -435,6 +436,10 @@ function Dashboard() {
   const closeCheckout = useSessionCheckout((s) => s.close);
   const query = useCafe();
   const data = query.data;
+  const extensionRequests = useExtensionRequestAlerts({
+    enabled: !!user,
+    stationName: id => data?.stations.find(station => station.id === id)?.name,
+  });
   const unreadQuery = useQuery({
     queryKey: ["notifications", "unread-count"],
     queryFn: ({ signal }) => getUnreadNotificationCount(signal).catch(() => 0),
@@ -460,7 +465,10 @@ function Dashboard() {
     links: paths.flatMap((path) =>
       [
         ...modules.filter(module => module.path === path && permitted(module)),
-        ...(path === sessionManagerPath ? [sessionManagerLink] : []),
+        ...(path === sessionManagerPath ? [extensionRequests === 0 ? sessionManagerLink : {
+          ...sessionManagerLink,
+          icon: <span className="device-nav-icon">{sessionManagerLink.icon}<b title={extensionRequests + " extension requests waiting"}>{extensionRequests}</b></span>,
+        }] : []),
         ...deviceModules.filter(module => module.path === path && canReadDevices).map(module => ({
           ...module,
           icon: module.path === "/devices" ? (

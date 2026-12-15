@@ -304,7 +304,7 @@ public class CommandExecutor : ICommandExecutor
                     {
                         bool entered = await _ipcServer.TryEnterRemoteMaintenanceAsync(command.Reason);
                         ack.Status = entered ? "SUCCEEDED" : "FAILED";
-                        ack.ErrorMessage = entered ? null : "Cannot enter maintenance mode while a customer session is active or enrollment is denied.";
+                        ack.ErrorMessage = entered ? null : "The station did not enter maintenance mode: a session is active or paused, enrollment is not authorized, or the Lock Screen did not confirm it.";
                         if (entered)
                         {
                             ack.ResultPayload = JsonSerializer.Serialize(new { maintenanceMode = true, reason = command.Reason, enteredAtUtc = DateTime.UtcNow });
@@ -322,7 +322,7 @@ public class CommandExecutor : ICommandExecutor
                     {
                         bool exited = await _ipcServer.ExitRemoteMaintenanceAsync(command.Reason);
                         ack.Status = exited ? "SUCCEEDED" : "FAILED";
-                        ack.ErrorMessage = exited ? null : "Failed to exit maintenance mode and restore lock screen.";
+                        ack.ErrorMessage = exited ? null : "Maintenance was ended, but the Lock Screen did not confirm that the station is locked. Check the station.";
                         if (exited)
                         {
                             ack.ResultPayload = JsonSerializer.Serialize(new { maintenanceMode = false, reason = command.Reason, exitedAtUtc = DateTime.UtcNow });

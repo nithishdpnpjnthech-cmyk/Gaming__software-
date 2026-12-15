@@ -657,6 +657,8 @@ public sealed class MaintenanceAccess(
         secureRoot?.Invoke(dataDirectory);
         var store = Path.Combine(dataDirectory, "maintenance");
         Directory.CreateDirectory(store);
+        // Before anything is created underneath it: a junction here would carry the outbox into its target.
+        RequireLocalDirectory(store);
         Directory.CreateDirectory(Path.Combine(store, "outbox"));
         secureTree(store);
         validate(dataDirectory);
@@ -698,7 +700,7 @@ public sealed class MaintenanceAccess(
         directory.SetAccessControl(security);
     }
 
-    private static void SecureTree(string root)
+    internal static void SecureTree(string root)
     {
         void Apply(string path, bool directory)
         {
@@ -724,15 +726,21 @@ public sealed class MaintenanceAccess(
             }
         }
 
-        if ((File.GetAttributes(root) & FileAttributes.ReparsePoint) != 0)
-            throw new IOException("Maintenance storage must be a local directory.");
+        RequireLocalDirectory(root);
         Apply(root, directory: true);
-        foreach (var entry in Directory.EnumerateFileSystemEntries(root, "*", SearchOption.AllDirectories))
+        // Walked by hand so that a link is refused when it is found and is never listed, let alone re-secured.
+        var pending = new Stack<string>([root]);
+        while (pending.Count > 0)
         {
-            var attributes = File.GetAttributes(entry);
-            if ((attributes & FileAttributes.ReparsePoint) != 0)
-                throw new IOException("Maintenance storage must not contain links.");
-            Apply(entry, (attributes & FileAttributes.Directory) != 0);
+            foreach (var entry in Directory.EnumerateFileSystemEntries(pending.Pop()))
+            {
+                var attributes = File.GetAttributes(entry);
+                if ((attributes & FileAttributes.ReparsePoint) != 0)
+                    throw new IOException($"Maintenance storage must not contain links: '{entry}' is a link or junction.");
+                var isDirectory = (attributes & FileAttributes.Directory) != 0;
+                Apply(entry, isDirectory);
+                if (isDirectory) pending.Push(entry);
+            }
         }
     }
 
@@ -822,29 +830,69 @@ public sealed class MaintenanceAccess(
         EnsurePrivateDirectory(Path.Combine(store, "outbox"));
     }
 
-    private static void EnsurePrivateDirectory(string path)
+    // The two delegates exist so tests can run this exact create-and-check sequence without elevation (only SYSTEM or an
+    // administrator may make Administrators the owner). Production callers never pass them.
+    internal static void EnsurePrivateDirectory(string path, Func<DirectorySecurity>? newSecurity = null,
+        Action<string, DirectorySecurity>? checkSecurity = null)
     {
         var directory = new DirectoryInfo(path);
         if (!directory.Exists)
         {
-            var security = new DirectorySecurity();
-            security.SetOwner(AdminSid);
-            security.SetAccessRuleProtection(true, false);
-            foreach (var sid in new[] { SystemSid, AdminSid })
-                security.AddAccessRule(new FileSystemAccessRule(sid, FileSystemRights.FullControl,
-                    InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
-                    PropagationFlags.None, AccessControlType.Allow));
-            directory.Create(security);
+            directory.Create((newSecurity ?? PrivateDirectorySecurity)());
+            // The ACL-aware Create does not reset what this object already read: without this it still says "not there".
+            directory.Refresh();
         }
-
-        ValidateDirectory(directory);
+        ValidateDirectory(directory, checkSecurity ?? ValidateDirectorySecurity);
     }
 
-    private static void ValidateDirectory(DirectoryInfo directory)
+    private static DirectorySecurity PrivateDirectorySecurity()
     {
-        if ((directory.Attributes & FileAttributes.ReparsePoint) != 0)
-            throw new IOException($"Maintenance storage must be a local directory: '{directory.FullName}' is a link or junction.");
-        ValidateDirectorySecurity(directory.FullName, directory.GetAccessControl());
+        var security = new DirectorySecurity();
+        security.SetOwner(AdminSid);
+        security.SetAccessRuleProtection(true, false);
+        foreach (var sid in new[] { SystemSid, AdminSid })
+            security.AddAccessRule(new FileSystemAccessRule(sid, FileSystemRights.FullControl,
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                PropagationFlags.None, AccessControlType.Allow));
+        return security;
+    }
+
+    private static void ValidateDirectory(DirectoryInfo directory) =>
+        ValidateDirectory(directory, ValidateDirectorySecurity);
+
+    private static void ValidateDirectory(DirectoryInfo directory, Action<string, DirectorySecurity> checkSecurity)
+    {
+        RequireLocalDirectory(directory.FullName);
+        checkSecurity(directory.FullName, directory.GetAccessControl());
+    }
+
+    /// <summary>
+    /// Passes only for a directory that is on disk now and is not a link. The attributes are read from the path, never
+    /// from a DirectoryInfo: one that looked before the directory existed reports -1, which has the reparse-point bit set,
+    /// so rc11 called every directory it had just created a junction. If they cannot be read, the path is rejected.
+    /// </summary>
+    private static void RequireLocalDirectory(string path)
+    {
+        FileAttributes attributes;
+        try
+        {
+            attributes = File.GetAttributes(path);
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            throw new DirectoryNotFoundException($"Maintenance storage is missing: '{path}' does not exist. " + RepairHint, ex);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw new IOException($"Maintenance storage cannot be checked: the attributes of '{path}' could not be read " +
+                $"({ex.Message}) " + RepairHint, ex);
+        }
+
+        // Tested first: a link is refused whatever it points to.
+        if ((attributes & FileAttributes.ReparsePoint) != 0)
+            throw new IOException($"Maintenance storage must be a local directory: '{path}' is a link or junction.");
+        if ((attributes & FileAttributes.Directory) == 0)
+            throw new IOException($"Maintenance storage must be a local directory: '{path}' is a file, not a directory.");
     }
 
     // The checks are unchanged; the messages now name the directory and the offending owner or rule. The validation covers

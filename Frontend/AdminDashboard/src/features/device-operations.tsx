@@ -8,7 +8,7 @@ import { useAuth, useToasts } from "../../../shared-ui/src/store";
 import { apiClient } from "../../../src/services/api";
 import { EnrollmentCodes } from "./EnrollmentCodes";
 import { devices, type PendingDevice } from "../../../src/services/devices";
-import { commandDispatchNotice, deviceOperations, deviceOperationsKeys as keys, devicePresenceNotice, deviceReviewError, formatCompletionCommandProgress, formatDeviceLockState, refreshDeviceReview } from "../services/device-operations";
+import { commandDispatchNotice, conflictingCommand, deviceOperations, deviceOperationsKeys as keys, devicePresenceNotice, deviceReviewError, formatCompletionCommandProgress, formatDeviceLockState, formatElapsed, refreshDeviceReview } from "../services/device-operations";
 import { useAuth as useBackendAuth } from "../../../src/contexts/AuthContext";
 import { commands } from "../../../src/services/commands";
 import { readApiError } from "../../../src/services/api-error";
@@ -51,6 +51,11 @@ function useDevices(enabled = true) {
 function useCanManage() {
   const role = useAuth(s => s.user?.role);
   return role === "Owner" || role === "Manager";
+}
+
+/** The server gives the business-wide audit feed to the Owner only. */
+function useCanReadAudit() {
+  return useAuth(s => s.user?.role) === "Owner";
 }
 
 export function ApiFailure({ error, retry, announce = true, message, retryLabel = "Retry" }: {
@@ -237,10 +242,10 @@ function useHistory(id: string, poll = true, tracked?: TrackedCommand) {
 }
 
 function DeviceDetails({ id, close }: { id: string; close: () => void }) {
-  const canManage = useCanManage();
+  const canReadAudit = useCanReadAudit();
   const detail = useQuery({ queryKey: [...keys.devices, id], queryFn: () => devices.get(id), retry: false });
   const history = useHistory(id);
-  const audit = useQuery({ queryKey: keys.audit, queryFn: () => devices.auditLog(100), enabled: canManage, retry: false });
+  const audit = useQuery({ queryKey: keys.audit, queryFn: () => devices.auditLog(100), enabled: canReadAudit, retry: false });
   const visibleAudit = audit.data?.filter(entry => entry.targetId === id || history.data?.some(command => command.id === entry.targetId)) ?? [];
   return <Drawer title={detail.data?.displayName ?? "Device details"} open onOpen={open => !open && close()}>
     <div className="stack device-operations">
@@ -252,7 +257,7 @@ function DeviceDetails({ id, close }: { id: string; close: () => void }) {
       <LoadState query={history} />
       {history.data && <HistoryTable history={history.data}
         deviceName={detail.data ? `${detail.data.displayName} (${detail.data.deviceCode})` : id} />}
-      {canManage && <><h3>Recent audit entries</h3><LoadState query={audit} />
+      {canReadAudit && <><h3>Recent audit entries</h3><LoadState query={audit} />
         {audit.data && <AuditTable entries={visibleAudit} />}</>}
     </div>
   </Drawer>;
@@ -721,7 +726,8 @@ export function RemoteCommands() {
   const cache = useQueryClient();
   const historyDevice = selected.length === 1 ? selected[0] : "";
   const history = useHistory(historyDevice, true, result.find(row => row.deviceId === historyDevice));
-  const audit = useQuery({ queryKey: keys.audit, queryFn: () => devices.auditLog(100), enabled: canManage && tab === "Activity", retry: false });
+  const canReadAudit = useCanReadAudit();
+  const audit = useQuery({ queryKey: keys.audit, queryFn: () => devices.auditLog(100), enabled: canReadAudit && tab === "Activity", retry: false });
   const all = Array.isArray(inventory.data) ? inventory.data.filter(device => !!device) : [];
   const approvedDevices = all.filter(device => device.registrationStatus === "APPROVED");
   const targets = all.filter(device => selected.includes(device.id) && device.registrationStatus === "APPROVED");
@@ -748,6 +754,14 @@ export function RemoteCommands() {
       }
     }
   }
+  // Elapsed times, and buttons held by a command that expires while the page is open, follow the clock.
+  const commandsRunning = targets.length === 1 && inFlightByType.size > 0;
+  const [, setClock] = useState(0);
+  useEffect(() => {
+    if (!commandsRunning) return;
+    const timer = setInterval(() => setClock(tick => tick + 1), 1000);
+    return () => clearInterval(timer);
+  }, [commandsRunning]);
   const offlineTargets = targets.filter(target => !target.isOnline);
   const online = presenceFilter === "ONLINE";
   const approved = statusFilter === "APPROVED";
@@ -793,6 +807,9 @@ export function RemoteCommands() {
     if (active) {
       return `A ${command.label} command is already ${commandLifecycleLabel(active.commandStatus, active.acknowledgedAt)}. Wait for completion or expiry before dispatching again.`;
     }
+    // Several targets are judged one by one by the server, so a busy PC never blocks the others.
+    const running = targets.length === 1 ? conflictingCommand([...inFlightByType.values()], command.type, nowMs) : undefined;
+    if (running) return `Wait for the ${running.commandType} command on this PC to finish before sending ${command.label}.`;
     return null;
   }
 
@@ -827,6 +844,8 @@ export function RemoteCommands() {
         if (duplicate) {
           throw new Error(`A ${command.label} command is already ${commandLifecycleLabel(duplicate.commandStatus, duplicate.acknowledgedAt)}. Refresh history before sending again.`);
         }
+        const running = conflictingCommand(latestHistory.data ?? [], command.type, Date.now());
+        if (running) throw new Error(`Wait for the ${running.commandType} command on this PC to finish before sending ${command.label}.`);
       }
       let payloadJson: string | undefined;
       if (command.type === "PLAYER_MESSAGE") {
@@ -879,7 +898,8 @@ export function RemoteCommands() {
     <PageHeading title="Remote commands" />
     {canManage && <div className="row device-filters" aria-label="Command views">{["Commands", "Activity"].map(value =>
       <button className={tab === value ? "primary" : "secondary"} key={value} aria-pressed={tab === value} onClick={() => setTab(value)}>{value}</button>)}</div>}
-    {tab === "Activity" && canManage ? <><LoadState query={audit} />{audit.data && <AuditTable entries={audit.data} />}</> : <>
+    {tab === "Activity" && canManage ? !canReadAudit ? <p role="note">Activity history is available to the Owner. Command results are listed under Commands.</p>
+      : <><LoadState query={audit} />{audit.data && <AuditTable entries={audit.data} />}</> : <>
       {dispatchError != null && <>
         <ApiFailure error={dispatchError} message={dispatchFailure(dispatchError)} announce={false}
           retryLabel="Refresh command history" retry={selected.length === 1 ? () => void history.refetch() : undefined} />
@@ -944,7 +964,7 @@ export function RemoteCommands() {
                 <input type={canManage ? "checkbox" : "radio"} name={canManage ? undefined : "history-device"}
                   disabled={busy || (canManage && (device.registrationStatus !== "APPROVED" || (selected.length >= 50 && !selected.includes(device.id))))}
                   checked={selected.includes(device.id)} onChange={() => canManage ? toggle(device.id) : setSelected([device.id])} />
-                <span>{device.displayName}<small>{device.deviceCode} / {presence(device)} / {device.registrationStatus}{device.isMaintenance ? " / Maintenance" : ""}</small>
+                <span>{device.displayName}<small>{device.deviceCode} / {presence(device)} / {device.registrationStatus}{device.isMaintenance ? " / Maintenance" : ""}{device.adminLocked ? " / Locked by administrator" : ""}</small>
                   {deviceSession && <small>Session {deviceSession.sessionStatus} · {deviceSession.id}</small>}
                   <small>Last seen {time(device.status?.lastSeenAt)}</small></span>
               </label>;
@@ -966,10 +986,14 @@ export function RemoteCommands() {
               <button type="button" className="secondary" disabled={busy || inventory.isFetching || powerState.isFetching}
                 onClick={() => { setPowerCheckError(""); void inventory.refetch(); void powerState.refetch(); }}>Refresh power command eligibility</button>
             </div>}
-            {targets.length === 1 && inFlightByType.size > 0 && <p role="status">
-              Active unresolved commands on {targets[0].displayName}:{" "}
-              {[...inFlightByType.values()].map(cmd => `${cmd.commandType} (${commandLifecycleLabel(cmd.commandStatus, cmd.acknowledgedAt)})`).join(", ")}. Duplicate dispatch is disabled until completion or expiry.
-            </p>}
+            {commandsRunning && <section aria-label="Commands in progress" className="stack">
+              {[...inFlightByType.values()].map(cmd => <p key={cmd.id}>
+                <strong>{cmd.commandType} on {targets[0].displayName}</strong>
+                {" · "}{commandLifecycleLabel(cmd.commandStatus, cmd.acknowledgedAt)}
+                {formatElapsed(cmd.requestedAt, nowMs) && ` · ${formatElapsed(cmd.requestedAt, nowMs)}`}
+              </p>)}
+              <small>Buttons that conflict with these commands stay disabled until each has a result or expires.</small>
+            </section>}
             <FormField label="Reason (optional)"><input value={reason} disabled={busy} onChange={event => setReason(event.target.value)} /></FormField>
             {targets.length > 0 ? <div className="device-card-grid">{supportedCommands.map(command => {
               const blocked = commandBlockReason(command);
@@ -1019,9 +1043,9 @@ export function RemoteCommands() {
           <FormField label="Signed package HTTPS URL"><input value={updateUrl} disabled={busy} placeholder="https://..." onChange={event => setUpdateUrl(event.target.value)} /></FormField>
           <FormField label="SHA-256 checksum"><input value={updateSha} disabled={busy} placeholder="64-hex SHA-256" onChange={event => setUpdateSha(event.target.value)} /></FormField>
         </>}
-        {isDisruptivePowerCommand(confirmation.command.type) && powerRestriction && <p role="status">{powerRestriction}</p>}
+        {commandBlockReason(confirmation.command) && <p role="status">{commandBlockReason(confirmation.command)}</p>}
         <div className="row"><button className="secondary" disabled={busy} onClick={() => setConfirmation(undefined)}>Go back</button>
-          <button className="primary" disabled={busy || (isDisruptivePowerCommand(confirmation.command.type) && !!powerRestriction)}
+          <button className="primary" disabled={busy || !!commandBlockReason(confirmation.command)}
             onClick={() => void dispatch(confirmation.command, confirmation.targets)}>{busy ? "Dispatching…" : "Confirm dispatch"}</button></div></div>
     </Modal>}
     {resultOpen && <Modal open title="Bulk dispatch results" onOpen={setResultOpen}>

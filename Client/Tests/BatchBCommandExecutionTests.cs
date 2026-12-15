@@ -266,5 +266,24 @@ public class BatchBCommandExecutionTests
         store.GetAll().Should().ContainSingle(g => g.Title == "Dota 2");
         ipc.Verify(x => x.BroadcastMessageAsync("GAME_CATALOG", games), Times.Once);
         ipc.Verify(x => x.BroadcastMessageAsync("CONFIG_REFRESHED", It.IsAny<object?>()), Times.Once);
+
+        // The operator is told what the refresh changed, not only how many entries there are.
+        ack.ErrorMessage.Should().Contain("1 added").And.Contain("0 removed").And.Contain("0 updated");
+
+        games =
+        [
+            new() { GameId = games[0].GameId, Title = "Dota 2", ExecutablePath = @"D:\Games\Dota2\dota2.exe" },
+            new() { GameId = Guid.NewGuid(), Title = "Valorant", ExecutablePath = @"C:\Games\Valorant\valorant.exe" }
+        ];
+        api.Setup(x => x.GetApprovedGamesAsync("jwt-token", It.IsAny<CancellationToken>())).ReturnsAsync(games);
+        var second = await executor.ExecuteCommandAsync(new DeviceCommandDto
+        {
+            CommandId = Guid.NewGuid(), DeviceId = deviceId,
+            CommandType = CommandTypes.RefreshConfiguration,
+            ExpiresAtUtc = DateTime.UtcNow.AddMinutes(2)
+        });
+
+        second.ErrorMessage.Should().Contain("2 approved games").And.Contain("1 added").And.Contain("0 removed").And.Contain("1 updated");
+        second.ResultPayload.Should().Contain("Valorant");
     }
 }

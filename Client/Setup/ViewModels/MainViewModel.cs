@@ -43,11 +43,7 @@ public class MainViewModel : INotifyPropertyChanged
         Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "GamingCafe");
 
     /// <summary>The Client release this wizard installs (Client\Directory.Build.props); same version as the embedded Agent.</summary>
-    public static string SetupVersion { get; } =
-        (typeof(MainViewModel).Assembly
-            .GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
-            .OfType<System.Reflection.AssemblyInformationalVersionAttribute>().FirstOrDefault()?.InformationalVersion ?? "0.0.0")
-        .Split('+')[0];
+    public static string SetupVersion => InstallerService.ProductVersion;
     private static readonly string ConfigPath = Path.Combine(StorageDir, "agent_config.json");
 
     private readonly HttpClient _http = new(new HttpClientHandler { AllowAutoRedirect = false })
@@ -268,6 +264,17 @@ public class MainViewModel : INotifyPropertyChanged
         get => _installProgressText;
         set { _installProgressText = value; OnPropertyChanged(); }
     }
+
+    private bool _installFailed;
+    /// <summary>Shows the progress message in red instead of green.</summary>
+    public bool InstallFailed
+    {
+        get => _installFailed;
+        set { _installFailed = value; OnPropertyChanged(); }
+    }
+
+    // Kept across retries: a PC that had a device identity when setup started must still have it when setup finishes.
+    private bool _hadIdentity;
 
     private string _healthCheckSummary = "Pending installation.";
     public string HealthCheckSummary
@@ -921,7 +928,9 @@ public class MainViewModel : INotifyPropertyChanged
         CurrentStep = 3;
         IsBusy = true;
         InstallSucceeded = false;
+        InstallFailed = false;
         NeedsRecoveryVerification = false;
+        _hadIdentity |= File.Exists(Path.Combine(StorageDir, "identity.bin"));
         StopRecoveryWatch();
         InstallProgressText = "Preparing single-file installer payload...";
         HealthCheckSummary = "Installing Client Agent Service and LockScreen Companion...";
@@ -935,7 +944,7 @@ public class MainViewModel : INotifyPropertyChanged
 
             if (!result.Succeeded)
             {
-                InstallProgressText = result.Summary;
+                ReportInstallFailure(result.Summary);
                 HealthCheckSummary = FormatHealthSummary(result.Health ?? InstallerService.ReadClientHealthState());
                 return;
             }
@@ -946,7 +955,7 @@ public class MainViewModel : INotifyPropertyChanged
                 var prov = await InstallerService.ProvisionMaintenancePasswordAsync(pendingMaintPassword);
                 if (!prov.Succeeded)
                 {
-                    InstallProgressText = prov.Message;
+                    ReportInstallFailure(prov.Message);
                     HealthCheckSummary = FormatHealthSummary(InstallerService.ReadClientHealthState());
                     return;
                 }
@@ -954,26 +963,26 @@ public class MainViewModel : INotifyPropertyChanged
                 MaintenanceHint = "Maintenance recovery password provisioned and protected cleanly.";
             }
 
-            var health = InstallerService.ReadClientHealthState();
+            var health = InstallerService.ReadClientHealthState(_hadIdentity);
             if (!health.EnforcementEnabled)
             {
                 InstallProgressText = "Requesting Agent service to start LockScreen Companion in console session...";
                 var stagedLaunch = await InstallerService.RequestStagedLockScreenLaunchAsync();
                 if (!stagedLaunch.Succeeded)
                 {
-                    health = InstallerService.ReadClientHealthState();
+                    health = InstallerService.ReadClientHealthState(_hadIdentity);
                     LockScreenActive = health.LockScreenRunning;
                     HealthCheckSummary = FormatHealthSummary(health);
                     NeedsRecoveryVerification = true;
-                    InstallProgressText = $"Client service was installed, but LockScreen staging failed: {stagedLaunch.Message} " +
-                        "Keep the workstation supervised and retry LockScreen verification before treating the installation as operational.";
+                    ReportInstallFailure($"Client service was installed, but LockScreen staging failed: {stagedLaunch.Message} " +
+                        "Keep the workstation supervised and retry LockScreen verification before treating the installation as operational.");
                     StartRecoveryWatch();
                     return;
                 }
                 for (int i = 0; i < 16; i++)
                 {
                     await Task.Delay(500);
-                    health = InstallerService.ReadClientHealthState();
+                    health = InstallerService.ReadClientHealthState(_hadIdentity);
                     if (health.LockScreenRunning) break;
                 }
             }
@@ -981,7 +990,7 @@ public class MainViewModel : INotifyPropertyChanged
             {
                 for (int i = 0; i < 12; i++)
                 {
-                    health = InstallerService.ReadClientHealthState();
+                    health = InstallerService.ReadClientHealthState(_hadIdentity);
                     if (health.LockScreenRunning) break;
                     await Task.Delay(500);
                 }
@@ -993,18 +1002,12 @@ public class MainViewModel : INotifyPropertyChanged
             LockScreenActive = health.LockScreenRunning;
             HealthCheckSummary = FormatHealthSummary(health);
 
-            if (health.EnforcementEnabled && health.LockScreenRunning && health.ServiceRunning)
-            {
-                InstallSucceeded = true;
-                InstallProgressText = "Client Suite installed, LockScreen is running in console session, and kiosk protection is active.";
-                CurrentStep = 4;
-            }
-            else if (health.EnforcementEnabled)
+            if (health.EnforcementEnabled)
             {
                 NeedsRecoveryVerification = false;
-                InstallSucceeded = true;
-                InstallProgressText = "Service installed with persistent enforcement enabled. Wait a moment for active console desktop login if LockScreen has not appeared yet.";
-                CurrentStep = 4;
+                CompleteInstall(health, health.LockScreenRunning
+                    ? "Client Suite installed, LockScreen is running in console session, and kiosk protection is active."
+                    : "Service installed with persistent enforcement enabled. Wait a moment for active console desktop login if LockScreen has not appeared yet.");
             }
             else
             {
@@ -1015,11 +1018,38 @@ public class MainViewModel : INotifyPropertyChanged
                 StartRecoveryWatch();
             }
         }
+        catch (Exception ex)
+        {
+            ReportInstallFailure($"Installation failed: {ex.Message}");
+        }
         finally
         {
             IsBusy = false;
             UpdateNavState();
         }
+    }
+
+    private void ReportInstallFailure(string message)
+    {
+        InstallFailed = true;
+        InstallSucceeded = false;
+        InstallProgressText = message;
+    }
+
+    /// <summary>The only way to the completion page: any failed mandatory check keeps setup here and says which.</summary>
+    private void CompleteInstall(ClientHealthState health, string message)
+    {
+        var failed = InstallerService.FailedMandatoryChecks(health);
+        if (failed.Count > 0)
+        {
+            ReportInstallFailure($"Installation is NOT complete: {string.Join("; ", failed)}. Fix the cause and use Retry Install.");
+            return;
+        }
+        StopRecoveryWatch();
+        InstallFailed = false;
+        InstallSucceeded = true;
+        InstallProgressText = message;
+        CurrentStep = 4;
     }
 
     private void GenerateMaintenancePassphrase()
@@ -1037,13 +1067,14 @@ public class MainViewModel : INotifyPropertyChanged
     {
         if (IsBusy) return;
         IsBusy = true;
+        InstallFailed = false;
         InstallProgressText = "Requesting interactive LockScreen launch for verification...";
         try
         {
             var req = await InstallerService.RequestStagedLockScreenLaunchAsync();
             if (!req.Succeeded)
             {
-                InstallProgressText = req.Message;
+                ReportInstallFailure(req.Message);
                 return;
             }
             for (int i = 0; i < 16; i++)
@@ -1072,14 +1103,15 @@ public class MainViewModel : INotifyPropertyChanged
         if (IsBusy) return;
         StopRecoveryWatch();
         IsBusy = true;
+        InstallFailed = false;
         try
         {
             var enable = await InstallerService.EnableVerifiedLockScreenAsync();
-            var h = InstallerService.ReadClientHealthState();
+            var h = InstallerService.ReadClientHealthState(_hadIdentity);
             HealthCheckSummary = FormatHealthSummary(h);
             if (!enable.Succeeded)
             {
-                InstallProgressText = enable.Message + " (Open LockScreen -> Admin Recovery -> Maintenance Password -> Close & Relock first.)";
+                ReportInstallFailure(enable.Message + " (Open LockScreen -> Admin Recovery -> Maintenance Password -> Close & Relock first.)");
                 StartRecoveryWatch();
                 return;
             }
@@ -1087,14 +1119,12 @@ public class MainViewModel : INotifyPropertyChanged
             for (int i = 0; i < 12 && !h.LockScreenRunning; i++)
             {
                 await Task.Delay(500);
-                h = InstallerService.ReadClientHealthState();
+                h = InstallerService.ReadClientHealthState(_hadIdentity);
             }
             HealthCheckSummary = FormatHealthSummary(h);
             NeedsRecoveryVerification = false;
             LockScreenActive = h.LockScreenRunning;
-            InstallSucceeded = true;
-            InstallProgressText = "Recovery verified and persistent LockScreen enforcement activated!";
-            CurrentStep = 4;
+            CompleteInstall(h, "Recovery verified and persistent LockScreen enforcement activated!");
         }
         finally
         {
@@ -1154,12 +1184,9 @@ public class MainViewModel : INotifyPropertyChanged
 
     private void FinishAsStagedOnly()
     {
-        StopRecoveryWatch();
-        var h = InstallerService.ReadClientHealthState();
+        var h = InstallerService.ReadClientHealthState(_hadIdentity);
         HealthCheckSummary = FormatHealthSummary(h) + "\nWARNING: Installed in STAGED mode only — kiosk LockScreen enforcement is INACTIVE until recovery verification completes.";
-        InstallProgressText = "Agent installed in staged mode (LockScreen kiosk protection not yet active).";
-        InstallSucceeded = true;
-        CurrentStep = 4;
+        CompleteInstall(h, "Agent installed in staged mode (LockScreen kiosk protection not yet active).");
     }
 
     private void StartRecoveryWatch()

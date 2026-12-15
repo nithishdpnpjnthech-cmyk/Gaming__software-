@@ -163,4 +163,26 @@ describe("J01 SignalR command and device invalidation", () => {
     expect(invalidate).toHaveBeenCalledWith({ queryKey: deviceOperationsKeys.history });
     stop();
   });
+
+  it("shows a command outcome and a new extension request without waiting for the slow page reload", () => {
+    vi.useFakeTimers();
+    const handlers = new Map<string, Array<() => void>>();
+    const cache = new QueryClient();
+    const invalidate = vi.spyOn(cache, "invalidateQueries");
+    const hub = {
+      state: "Connected",
+      on: (event: string, cb: () => void) => handlers.set(event, [...(handlers.get(event) ?? []), cb]),
+      off: vi.fn(),
+      start: vi.fn().mockResolvedValue(undefined),
+    } as unknown as HubConnection;
+    const stop = subscribeToLiveUpdates(hub, cache, vi.fn(), { subscribe: () => () => undefined, start: async () => undefined });
+
+    handlers.get("CommandAcknowledged")?.forEach(run => run());
+    vi.advanceTimersByTime(200);
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: deviceOperationsKeys.history });
+
+    handlers.get("ExtensionRequestReceived")?.forEach(run => run());
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["session-manager", "extensions"] });
+    stop();
+  });
 });

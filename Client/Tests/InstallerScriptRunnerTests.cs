@@ -54,7 +54,8 @@ public sealed class InstallerScriptRunnerTests : IDisposable
         result.Succeeded.Should().BeTrue();
         result.Output.Should().Contain("step 4000").And.Contain("diagnostic 2000");
         result.LogPath.Should().NotBeNull();
-        File.ReadAllText(result.LogPath!).Should().Contain("Installation mode: Upgrade");
+        File.ReadAllText(result.LogPath!).Should().Contain("Installation mode: Upgrade")
+            .And.StartWith($"GamingCafe Client setup {InstallerService.ProductVersion}\r\n");
         lock (_dir) progress.Should().Contain(line => line.StartsWith("Installation mode:"));
     }
 

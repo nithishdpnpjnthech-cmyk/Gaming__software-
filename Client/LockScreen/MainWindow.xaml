@@ -66,11 +66,11 @@
                         <Border x:Name="ConnectionBadge" Background="{StaticResource EaCard}" BorderBrush="{StaticResource EaBorder}" BorderThickness="1" CornerRadius="16" Padding="14,7" Margin="0,0,10,0">
                             <StackPanel Orientation="Horizontal">
                                 <Ellipse x:Name="ConnectionDot" Width="9" Height="9" Fill="#F59E0B" Margin="0,0,8,0" VerticalAlignment="Center" />
-                                <TextBlock x:Name="TxtConnectionStatus" Text="Agent IPC: Connecting..." FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource EaText}" />
+                                <TextBlock x:Name="TxtConnectionStatus" Text="Station service: Connecting" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource EaText}" />
                             </StackPanel>
                         </Border>
                         <Border Background="{StaticResource EaCard}" BorderBrush="{StaticResource EaBorder}" BorderThickness="1" CornerRadius="16" Padding="14,7" Margin="0,0,10,0">
-                            <TextBlock x:Name="TxtBackendConnectionStatus" Text="Backend: Unavailable" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource EaText}" />
+                            <TextBlock x:Name="TxtBackendConnectionStatus" Text="Server: Status unknown" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource EaText}" />
                         </Border>
                         <Button Content="Admin recovery" Click="BtnAdminRecovery_Click" Style="{StaticResource EaGhostButton}" FontSize="12" Padding="12,7" />
                     </StackPanel>
@@ -91,7 +91,10 @@
                         <Border x:Name="StatusPill" Background="#1AB7F52A" BorderBrush="{StaticResource EaAccent}" BorderThickness="1" CornerRadius="16" Padding="16,6" HorizontalAlignment="Left" Margin="0,0,0,16">
                             <TextBlock x:Name="TxtSessionStatus" Text="LOCKED" FontSize="13" FontWeight="Black" FontFamily="{StaticResource EaHeadingFont}" Foreground="{StaticResource EaText}" />
                         </Border>
-                        <TextBlock x:Name="TxtScreenHeading" Text="Station Locked" FontSize="64" FontWeight="Bold" FontFamily="{StaticResource EaHeadingFont}" Foreground="{StaticResource EaText}" TextWrapping="Wrap" Margin="0,0,0,6" />
+                        <!-- A lock heading never breaks across lines: it shrinks to fit the column on small or highly scaled screens. -->
+                        <Viewbox StretchDirection="DownOnly" HorizontalAlignment="Left" Margin="0,0,0,6">
+                            <TextBlock x:Name="TxtScreenHeading" Text="Station Locked" FontSize="64" FontWeight="Bold" FontFamily="{StaticResource EaHeadingFont}" Foreground="{StaticResource EaText}" />
+                        </Viewbox>
                         <TextBlock x:Name="TxtCustomerName" Text="No Active Session" FontSize="20" FontWeight="SemiBold" FontFamily="{StaticResource EaHeadingFont}" Foreground="{StaticResource EaSecondary}" Margin="0,0,0,14" />
                         <TextBlock x:Name="TxtNotificationBanner" Text="Station Locked. Please contact the counter to start a session."
                                    FontSize="17" Foreground="{StaticResource EaText}" Opacity="0.9" TextWrapping="Wrap" MaxWidth="720" HorizontalAlignment="Left" Margin="0,0,0,12" />
@@ -99,15 +102,15 @@
                         <TextBlock x:Name="TxtEnrollmentStatus" Text="Enrollment: Unavailable" Foreground="{StaticResource EaMuted}" FontSize="12" Margin="0,0,0,22" />
 
                         <!-- Remaining time (shown while a session exists: paused or expired) -->
-                        <StackPanel x:Name="RemainingWell" Orientation="Horizontal" Margin="0,0,0,26">
-                            <Border Background="{StaticResource EaGlass}" BorderBrush="{StaticResource EaBorder}" BorderThickness="1" CornerRadius="16" Padding="28,14" Margin="0,0,16,0">
+                        <WrapPanel x:Name="RemainingWell" Orientation="Horizontal" Margin="0,0,0,18">
+                            <Border Background="{StaticResource EaGlass}" BorderBrush="{StaticResource EaBorder}" BorderThickness="1" CornerRadius="16" Padding="28,14" Margin="0,0,16,8">
                                 <StackPanel>
                                     <TextBlock Text="REMAINING TIME" Style="{StaticResource EaKicker}" Foreground="{StaticResource EaMuted}" FontSize="11" />
                                     <TextBlock x:Name="TxtRemainingTime" Text="00:00:00" FontSize="48" Style="{StaticResource EaTimerText}" />
                                 </StackPanel>
                             </Border>
-                            <Button x:Name="BtnRequestExtension" Content="ADD TIME" Click="BtnExtend_Click" Style="{StaticResource EaPrimaryButton}" FontSize="16" Padding="26,14" VerticalAlignment="Center" />
-                        </StackPanel>
+                            <Button x:Name="BtnRequestExtension" Content="ADD TIME" Click="BtnExtend_Click" Style="{StaticResource EaPrimaryButton}" FontSize="16" Padding="26,14" Margin="0,0,0,8" VerticalAlignment="Center" />
+                        </WrapPanel>
 
                         <!-- Approved games on this station (cover art from the server catalogue) -->
                         <StackPanel x:Name="FeaturedGamesSection" Visibility="Collapsed">
@@ -164,6 +167,20 @@
             <TextBlock Grid.Row="2" HorizontalAlignment="Center" Margin="0,0,0,18"
                        Text="Authorized maintenance: Right Ctrl + Right Alt + F12   |   Recovery center: Ctrl + Alt + Shift + F12"
                        FontSize="11" Foreground="#64748B" />
+            <!-- Message from the counter: visible on every locked, paused and expired screen until dismissed or timed out -->
+            <Border x:Name="CounterMessagePanel" Grid.RowSpan="3" Panel.ZIndex="20" Visibility="Collapsed"
+                    VerticalAlignment="Bottom" HorizontalAlignment="Center" MaxWidth="820" Margin="32,0,32,72"
+                    Background="#F2141923" BorderBrush="{StaticResource EaWarning}" BorderThickness="1.5" CornerRadius="14" Padding="22,16"
+                    AutomationProperties.LiveSetting="Assertive">
+                <DockPanel>
+                    <Button DockPanel.Dock="Right" Content="DISMISS" Click="BtnDismissCounterMessage_Click"
+                            Style="{StaticResource EaGhostButton}" VerticalAlignment="Center" Margin="22,0,0,0" Padding="16,8" />
+                    <StackPanel>
+                        <TextBlock Text="MESSAGE FROM THE COUNTER" FontSize="11" FontWeight="Bold" Foreground="{StaticResource EaWarning}" FontFamily="{StaticResource EaHeadingFont}" />
+                        <TextBlock x:Name="TxtCounterMessage" FontSize="20" Foreground="{StaticResource EaText}" TextWrapping="Wrap" Margin="0,6,0,0" />
+                    </StackPanel>
+                </DockPanel>
+            </Border>
         </Grid>
 
         <!-- Compact active-session HUD anchor (kept for UiObservationPolicy while unlocked) -->
@@ -179,8 +196,8 @@
                         <Ellipse x:Name="HudConnDot" Width="8" Height="8" Fill="#22C55E" Margin="0,0,6,0" VerticalAlignment="Center" />
                         <TextBlock x:Name="TxtHudCustomer" Text="Player" FontSize="12" FontWeight="Bold" Foreground="{StaticResource EaText}" />
                     </StackPanel>
-                    <TextBlock x:Name="TxtHudIpcStatus" Text="Agent IPC: Connecting" FontSize="11" Foreground="{StaticResource EaMuted}" />
-                    <TextBlock x:Name="TxtHudBackendStatus" Text="Backend: Unavailable" FontSize="11" Foreground="{StaticResource EaMuted}" />
+                    <TextBlock x:Name="TxtHudIpcStatus" Text="Station service: Connecting" FontSize="11" Foreground="{StaticResource EaMuted}" />
+                    <TextBlock x:Name="TxtHudBackendStatus" Text="Server: Status unknown" FontSize="11" Foreground="{StaticResource EaMuted}" />
                     <TextBlock x:Name="TxtHudConnectionGuidance" Visibility="Collapsed" FontSize="11" Foreground="{StaticResource EaWarning}" TextWrapping="Wrap" />
                     <TextBlock x:Name="TxtHudNotification" Visibility="Collapsed" FontSize="11" Foreground="{StaticResource EaText}" TextWrapping="Wrap" Margin="0,2,0,2" />
                     <TextBlock x:Name="TxtHudWarning" Visibility="Collapsed" FontSize="11" Foreground="{StaticResource EaWarning}" TextWrapping="Wrap" />
@@ -353,7 +370,7 @@
                         <Border Style="{StaticResource EaCardBorder}" Padding="28">
                             <StackPanel>
                                 <TextBlock Text="Need help at your seat?" Style="{StaticResource EaHeading}" FontSize="22" Margin="0,0,0,8" />
-                                <TextBlock Text="Notify the counter without leaving your seat. Staff can pause your timer or come to your desk."
+                                <TextBlock Text="This screen cannot call staff. Please speak with or signal the counter team; they can pause your timer or come to your desk."
                                            Style="{StaticResource EaBodyText}" Margin="0,0,0,18" />
                                 <StackPanel Orientation="Horizontal">
                                     <Button Content="REQUEST STAFF" Click="BtnSupportHelp_Click" Style="{StaticResource EaPrimaryButton}" Margin="0,0,10,0" />

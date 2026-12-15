@@ -577,6 +577,16 @@ describe('Session Manager', () => {
     expect(screen.getByText('PARTIALLY PAID', { exact: false })).toBeVisible();
   });
 
+  it('shows where a pending extension request comes from and when the time runs out', async () => {
+    responses['/sessions/extension-requests/pending'] = [{ ...extension, sessionId: activeSession.id, deviceId: station.id, requestedAt: new Date().toISOString() }];
+    renderSessions();
+    const request = await screen.findByTestId('extension-request-ext-1');
+    await waitFor(() => expect(request).toHaveTextContent('Station 1'));
+    expect(request).toHaveTextContent('Aarav requests +30 mins');
+    expect(request).toHaveTextContent('Time ends');
+    expect(request).toHaveTextContent('Asked');
+  });
+
   it('keeps active sessions visible through supporting failures and retries the failed request', async () => {
     responses['/sessions/packages'] = new Error('Pricing packages unavailable');
     responses['/sessions/extension-requests/pending'] = new Error('Extensions unavailable');

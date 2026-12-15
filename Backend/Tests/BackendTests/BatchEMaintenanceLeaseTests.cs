@@ -53,6 +53,76 @@ public class BatchEMaintenanceLeaseTests
     }
 
     [Theory]
+    [InlineData("SCHEDULED", "RESTART")]
+    [InlineData("SUCCEEDED", null)]
+    public async Task DeviceList_SaysWhichPowerCommandIsHoldingAPc(string status, string? expected)
+    {
+        var (controller, _, _, db, deviceId, adminId) = CreateFixture();
+        var now = DateTime.UtcNow;
+        db.DeviceCommands.Add(new DeviceCommand
+        {
+            Id = Guid.NewGuid(), DeviceId = deviceId, RequestedBy = adminId, CommandType = "RESTART", CommandStatus = status,
+            RequestedAt = now, ExpiresAt = now.AddMinutes(5)
+        });
+        await db.SaveChangesAsync();
+
+        var response = Assert.IsType<OkObjectResult>(await controller.GetAll(null));
+
+        var listed = System.Text.Json.JsonSerializer.SerializeToElement(response.Value)[0];
+        Assert.Equal(expected, listed.GetProperty("HeldByCommand").GetString());
+    }
+
+    // An administrator lock outlives session creation, so the dashboard has to be able to say so.
+    [Theory]
+    [InlineData("LOCK SUCCEEDED", true)]
+    [InlineData("LOCK FAILED delivered", true)] // the agent stores the lock before the screen confirms it
+    [InlineData("LOCK FAILED", false)]
+    [InlineData("LOCK SUCCEEDED, UNLOCK FAILED delivered", true)]
+    [InlineData("LOCK SUCCEEDED, UNLOCK SUCCEEDED", false)]
+    [InlineData("LOCK SUCCEEDED, ENTER_MAINTENANCE SCHEDULED", false)]
+    [InlineData("LOCK SUCCEEDED completion", false)] // the automatic lock at session end is not an administrator lock
+    public async Task DeviceList_SaysWhetherAnAdministratorLockIsStillInForce(string history, bool expected)
+    {
+        var (controller, _, _, db, deviceId, adminId) = CreateFixture();
+        var requested = DateTime.UtcNow.AddHours(-2);
+        foreach (var entry in history.Split(", "))
+        {
+            var parts = entry.Split(' ');
+            requested = requested.AddMinutes(1);
+            db.DeviceCommands.Add(new DeviceCommand
+            {
+                Id = Guid.NewGuid(), DeviceId = deviceId, RequestedBy = adminId, CommandType = parts[0], CommandStatus = parts[1],
+                RequestedAt = requested, ExpiresAt = requested.AddMinutes(5),
+                CommandLogs = entry.EndsWith("delivered")
+                    ? [new DeviceCommandLog { EventType = "ACKNOWLEDGED", Details = DeviceCommandLog.AgentReceipt }]
+                    : [],
+                CompletionSessionId = entry.EndsWith("completion") ? Guid.NewGuid() : null
+            });
+        }
+        await db.SaveChangesAsync();
+
+        var response = Assert.IsType<OkObjectResult>(await controller.GetAll(null));
+
+        var listed = System.Text.Json.JsonSerializer.SerializeToElement(response.Value)[0];
+        Assert.Equal(expected, listed.GetProperty("AdminLocked").GetBoolean());
+    }
+
+    [Theory]
+    [InlineData(SessionStatuses.Active)]
+    [InlineData(SessionStatuses.Paused)]
+    public async Task SetMaintenance_IsRefusedWhileAPaidSessionExists(string status)
+    {
+        var (controller, _, _, db, deviceId, _) = CreateFixture();
+        db.GamingSessions.Add(new GamingSession { Id = Guid.NewGuid(), DeviceId = deviceId, CustomerName = "Player", SessionStatus = status });
+        await db.SaveChangesAsync();
+
+        var result = await controller.SetMaintenance(deviceId, new DevicesController.MaintenanceModeRequest(true, "Cleaning"));
+
+        Assert.IsType<ConflictObjectResult>(result);
+        Assert.False((await db.Devices.AsNoTracking().SingleAsync(d => d.Id == deviceId)).IsMaintenance);
+    }
+
+    [Theory]
     [InlineData(SessionStatuses.Active)]
     [InlineData(SessionStatuses.Paused)]
     [InlineData(SessionStatuses.Created)]

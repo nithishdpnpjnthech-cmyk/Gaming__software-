@@ -63,6 +63,9 @@
 
             <TextBlock Text="{Binding Info}" Style="{StaticResource EaBodyText}" Foreground="{StaticResource EaSecondary}" Margin="0,8,0,0" />
             <TextBlock Text="{Binding Error}" Style="{StaticResource EaErrorText}" />
+            <!-- Request to the counter: what happened to it -->
+            <TextBlock x:Name="TxtCounterRequest" Visibility="Collapsed" Style="{StaticResource EaBodyText}" Foreground="{StaticResource EaWarning}"
+                       TextWrapping="Wrap" Margin="0,8,0,0" AutomationProperties.LiveSetting="Polite" />
             <DockPanel Margin="0,14,0,0">
                 <Button Content="CLOSE" Style="{StaticResource EaGhostButton}" DockPanel.Dock="Right" Click="Close_Click" IsCancel="True" />
                 <Button x:Name="BtnCounter" Content="Ask the counter for +30 min" Style="{StaticResource EaLinkButton}" HorizontalAlignment="Left" Click="Counter_Click" />

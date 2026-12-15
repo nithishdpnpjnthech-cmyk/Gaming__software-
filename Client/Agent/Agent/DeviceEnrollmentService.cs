@@ -30,6 +30,10 @@ public sealed class DeviceEnrollmentService(
     private DeviceEnrollmentSnapshot _enrollment = new(null, null, false);
     public DeviceEnrollmentSnapshot CurrentEnrollment => _enrollment;
 
+    // This wait is also how a PC finds its server again after a restart or an outage, so it stays short:
+    // one small request every ten seconds is nothing on a cafe LAN.
+    internal static int NextPollSeconds(int current) => Math.Min(current * 2, 10);
+
     public async Task<bool> TryRegisterAsync(string agentVersion, CancellationToken ct)
     {
         var nics = hardwareMonitor.GetNetworkInterfaces();
@@ -161,7 +165,7 @@ public sealed class DeviceEnrollmentService(
             }
 
             await Task.Delay(TimeSpan.FromSeconds(backoffSeconds), ct);
-            backoffSeconds = Math.Min(backoffSeconds * 2, 30);
+            backoffSeconds = NextPollSeconds(backoffSeconds);
         }
 
         return false;

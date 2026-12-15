@@ -223,7 +223,18 @@
             <!-- SCREEN 3: INSTALL PROGRESS & HEALTH CHECK -->
             <StackPanel Visibility="{Binding IsStep3, Converter={StaticResource BoolToVis}}" VerticalAlignment="Center">
                 <TextBlock Text="Installation Progress &amp; Service Health" FontSize="24" FontWeight="Bold" Margin="0,0,0,10"/>
-                <TextBlock Text="{Binding InstallProgressText}" TextWrapping="Wrap" Foreground="#22C55E" FontWeight="SemiBold" FontSize="14" Margin="0,0,0,18"/>
+                <TextBlock Text="{Binding InstallProgressText}" TextWrapping="Wrap" FontWeight="SemiBold" FontSize="14" Margin="0,0,0,18">
+                    <TextBlock.Style>
+                        <Style TargetType="TextBlock">
+                            <Setter Property="Foreground" Value="#22C55E"/>
+                            <Style.Triggers>
+                                <DataTrigger Binding="{Binding InstallFailed}" Value="True">
+                                    <Setter Property="Foreground" Value="#EF4444"/>
+                                </DataTrigger>
+                            </Style.Triggers>
+                        </Style>
+                    </TextBlock.Style>
+                </TextBlock>
 
                 <Border Background="#151922" BorderBrush="#262F42" BorderThickness="1" CornerRadius="12" Padding="20" Margin="0,0,0,18">
                     <StackPanel>

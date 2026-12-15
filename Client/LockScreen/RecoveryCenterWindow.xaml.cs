@@ -50,6 +50,24 @@ public partial class RecoveryCenterWindow : Window
             _authTcs?.TrySetResult(allowed);
     }
 
+    private void ToggleAuthPassword(object sender, RoutedEventArgs e)
+    {
+        bool show = ChkShowPassword.IsChecked == true;
+        if (show)
+        {
+            TxtAuthPasswordVisible.Text = TxtAuthPassword.Password;
+            TxtAuthPassword.Clear();
+        }
+        else
+        {
+            TxtAuthPassword.Password = TxtAuthPasswordVisible.Text;
+            TxtAuthPasswordVisible.Clear();
+        }
+
+        TxtAuthPassword.Visibility = show ? Visibility.Collapsed : Visibility.Visible;
+        TxtAuthPasswordVisible.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+    }
+
     private void UnlockTabs(string modeLabel)
     {
         AuthGatePanel.Visibility = Visibility.Collapsed;
@@ -78,8 +96,9 @@ public partial class RecoveryCenterWindow : Window
         BtnAuthenticate.IsEnabled = false;
         TxtAuthError.Visibility = Visibility.Collapsed;
 
-        var password = TxtAuthPassword.Password;
+        var password = ChkShowPassword.IsChecked == true ? TxtAuthPasswordVisible.Text : TxtAuthPassword.Password;
         TxtAuthPassword.Clear();
+        TxtAuthPasswordVisible.Clear();
 
         if (string.IsNullOrWhiteSpace(password))
         {

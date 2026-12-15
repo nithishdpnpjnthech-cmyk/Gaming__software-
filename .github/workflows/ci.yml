@@ -89,7 +89,8 @@ jobs:
     timeout-minutes: 45
     env:
       PGPORT: "5433"
-      CI_DB: gcms_ci_integration
+      # The tests only run against a database with this prefix, so they can never touch a real one.
+      CI_DB: gcms_branch_stage1_test_ci
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
@@ -105,6 +106,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { Get-Content (Join-Path $env:RUNNER_TEMP 'pg.log'); throw 'PostgreSQL did not start.' }
           & "$bin\psql.exe" -h 127.0.0.1 -p $env:PGPORT -U postgres -d postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE $env:CI_DB"
           "PGBIN_RESOLVED=$bin" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          # A runner has no user secrets and the server will not start without a signing key: a throw-away one per run.
+          "Jwt__SecretKey=$([guid]::NewGuid().ToString('N'))$([guid]::NewGuid().ToString('N'))" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "CI_CONNECTION=Host=127.0.0.1;Port=$env:PGPORT;Database=$env:CI_DB;Username=postgres" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: Build
         run: dotnet build Backend/Tests/IntegrationTests -c Release --nologo

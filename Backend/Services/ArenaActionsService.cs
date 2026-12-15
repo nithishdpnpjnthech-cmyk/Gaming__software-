@@ -3,6 +3,7 @@ using GamingCafe.Api.Data;
 using GamingCafe.Api.Hubs;
 using GamingCafe.Api.Interfaces;
 using GamingCafe.Api.Models;
+using GamingCafe.Shared.Constants;
 using GamingCafe.Shared.DTOs;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
@@ -12,8 +13,12 @@ namespace GamingCafe.Api.Services;
 public sealed class ArenaActionsService(
     GamingCafeDbContext db,
     IHubContext<AgentHub> hubContext,
-    DeviceConnectionTracker? connectionTracker = null)
+    DeviceConnectionTracker? connectionTracker = null,
+    IDeviceCommandService? commands = null)
 {
+    // How long the sender waits for the station to say it displayed a message.
+    private static readonly TimeSpan MessageConfirmationWait = TimeSpan.FromSeconds(4);
+
     private bool IsConnected(Guid deviceId) => (connectionTracker?.CountForDevice(deviceId) ?? 0) > 0;
 
     public async Task<SessionTransfer> TransferSessionAsync(Guid sessionId, Guid targetDeviceId, string? reason, Guid adminUserId, CancellationToken ct = default)
@@ -180,24 +185,24 @@ public sealed class ArenaActionsService(
             msg.DeliveryStatus = "FAILED";
             msg.FailureReason = "Target PC is not connected to SignalR.";
         }
+        else if (commands is null)
+        {
+            msg.DeliveryStatus = "FAILED";
+            msg.FailureReason = "Message delivery is unavailable.";
+        }
         else
         {
-            try
+            // Sent as a device command, so "delivered" means the Lock Screen confirmed it put the message on screen.
+            var command = await commands.DispatchCommandAsync(deviceId, adminUserId, CommandTypes.PlayerMessage, null, 60, ct,
+                JsonSerializer.Serialize(new { message = text }))
+                ?? throw new InvalidOperationException("The message could not be dispatched.");
+            msg.Id = command.Id;
+            var (status, error) = await WaitForOutcomeAsync(command.Id, ct);
+            msg.DeliveryStatus = status == "SUCCEEDED" ? "DELIVERED" : "FAILED";
+            if (status != "SUCCEEDED")
             {
-                await hubContext.Clients.Group($"device_{deviceId}").SendAsync("PlayerMessage", new
-                {
-                    messageId = msg.Id,
-                    deviceId,
-                    sessionId = msg.SessionId,
-                    message = text,
-                    sentAtUtc = now
-                }, ct);
-                msg.DeliveryStatus = "DELIVERED";
-            }
-            catch (Exception ex)
-            {
-                msg.DeliveryStatus = "FAILED";
-                msg.FailureReason = ex.Message.Length > 300 ? ex.Message[..300] : ex.Message;
+                var reason = error ?? "The station has not confirmed that the message was displayed.";
+                msg.FailureReason = reason.Length > 300 ? reason[..300] : reason;
             }
         }
 
@@ -215,10 +220,36 @@ public sealed class ArenaActionsService(
         return msg;
     }
 
-    public Task<List<PlayerMessage>> ListMessagesAsync(Guid? deviceId, int limit = 50, CancellationToken ct = default)
+    private async Task<(string Status, string? Error)> WaitForOutcomeAsync(Guid commandId, CancellationToken ct)
+    {
+        var deadline = DateTime.UtcNow + MessageConfirmationWait;
+        while (true)
+        {
+            var command = await db.DeviceCommands.AsNoTracking().Where(c => c.Id == commandId)
+                .Select(c => new { c.CommandStatus, c.ErrorMessage }).SingleOrDefaultAsync(ct);
+            var status = command?.CommandStatus ?? "UNKNOWN";
+            if (status is not ("PENDING" or "DISPATCHED" or "ACKNOWLEDGED") || DateTime.UtcNow >= deadline)
+                return (status, command?.ErrorMessage);
+            await Task.Delay(100, ct);
+        }
+    }
+
+    public async Task<List<PlayerMessage>> ListMessagesAsync(Guid? deviceId, int limit = 50, CancellationToken ct = default)
     {
         var query = db.PlayerMessages.AsNoTracking().Include(m => m.Device).AsQueryable();
         if (deviceId.HasValue) query = query.Where(m => m.DeviceId == deviceId.Value);
-        return query.OrderByDescending(m => m.SentAtUtc).Take(Math.Clamp(limit, 1, 100)).ToListAsync(ct);
+        var messages = await query.OrderByDescending(m => m.SentAtUtc).Take(Math.Clamp(limit, 1, 100)).ToListAsync(ct);
+
+        // A confirmation that arrived after the sender stopped waiting still counts.
+        var unconfirmed = messages.Where(m => m.DeliveryStatus == "FAILED").Select(m => m.Id).ToList();
+        if (unconfirmed.Count == 0) return messages;
+        var confirmed = await db.DeviceCommands.AsNoTracking()
+            .Where(c => unconfirmed.Contains(c.Id) && c.CommandStatus == "SUCCEEDED").Select(c => c.Id).ToListAsync(ct);
+        foreach (var message in messages.Where(m => confirmed.Contains(m.Id)))
+        {
+            message.DeliveryStatus = "DELIVERED";
+            message.FailureReason = null;
+        }
+        return messages;
     }
 }

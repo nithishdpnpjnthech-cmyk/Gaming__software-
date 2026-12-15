@@ -29,7 +29,7 @@ public partial class MaintenanceWindow : Window
     }
 
     public void SetAdminLink(bool connected) =>
-        AdminLink.Text = connected ? "Admin dashboard connected" : "No Admin dashboard connection";
+        AdminLink.Text = connected ? "Connected to the cafe server" : "Not connected to the cafe server";
 
     public void ReceiveResult(Guid requestId, bool allowed)
     {

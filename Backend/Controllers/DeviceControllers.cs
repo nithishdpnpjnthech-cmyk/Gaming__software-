@@ -125,6 +125,42 @@ public class DevicesController : ControllerBase
                 latestLocks.TryAdd(cmd.DeviceId, cmd);
         }
 
+        // The same power commands that stop a session from being started (SessionRepository), so the floor
+        // does not offer a PC as available and then refuse it.
+        var held = new Dictionary<Guid, string>();
+        if (_db != null && devices.Count > 0)
+        {
+            var ids = devices.Select(d => d.Id).ToArray();
+            var powerCommands = await _db.DeviceCommands.AsNoTracking()
+                .Where(c => ids.Contains(c.DeviceId) && c.ExpiresAt > now &&
+                    (c.CommandType == "SHUTDOWN" || c.CommandType == "RESTART" || c.CommandType == "SLEEP" || c.CommandType == "HIBERNATE") &&
+                    (c.CommandStatus == "PENDING" || c.CommandStatus == "DISPATCHED" || c.CommandStatus == "ACKNOWLEDGED" ||
+                     c.CommandStatus == "SCHEDULED" || c.CommandStatus == "UNKNOWN"))
+                .Select(c => new { c.DeviceId, c.CommandType })
+                .ToListAsync(ct);
+            foreach (var command in powerCommands)
+                held.TryAdd(command.DeviceId, command.CommandType);
+        }
+
+        // An administrator LOCK stays in force across a new session until an UNLOCK (or maintenance) succeeds.
+        // The agent stores the lock on receipt, so a delivered LOCK counts even if the screen did not confirm it.
+        var adminLocked = new HashSet<Guid>();
+        if (_db != null && devices.Count > 0)
+        {
+            var ids = devices.Select(d => d.Id).ToArray();
+            var lastChange = await _db.DeviceCommands.AsNoTracking()
+                .Where(c => ids.Contains(c.DeviceId) && c.CompletionSessionId == null &&
+                    ((c.CommandType == "LOCK" && (c.CommandStatus == "SUCCEEDED" ||
+                        ((c.CommandStatus == "FAILED" || c.CommandStatus == "UNKNOWN") &&
+                         c.CommandLogs.Any(log => log.EventType == "ACKNOWLEDGED" && log.Details == DeviceCommandLog.AgentReceipt)))) ||
+                     (c.CommandType == "UNLOCK" && c.CommandStatus == "SUCCEEDED") ||
+                     (c.CommandType == "ENTER_MAINTENANCE" && (c.CommandStatus == "SUCCEEDED" || c.CommandStatus == "SCHEDULED"))))
+                .GroupBy(c => c.DeviceId)
+                .Select(g => new { DeviceId = g.Key, CommandType = g.OrderByDescending(c => c.RequestedAt).Select(c => c.CommandType).First() })
+                .ToListAsync(ct);
+            adminLocked.UnionWith(lastChange.Where(x => x.CommandType == "LOCK").Select(x => x.DeviceId));
+        }
+
         var dtos = devices.Select(d =>
         {
             var isOnline = DeviceConnectivity.IsOnline(d, cutoff);
@@ -153,6 +189,8 @@ public class DevicesController : ControllerBase
                 d.ObservedKioskState,
                 d.KioskStateUpdatedAtUtc,
                 LockState = lockState,
+                HeldByCommand = held.GetValueOrDefault(d.Id),
+                AdminLocked = adminLocked.Contains(d.Id),
                 LatestCompletionLock = DeviceState.ToSummary(latestLock),
                 d.CreatedAt,
                 d.UpdatedAt,
@@ -298,8 +336,16 @@ public class DevicesController : ControllerBase
         if (_branchAccess != null)
             await _branchAccess.EnsureEntityBranchAsync(User, existing.BranchId, null, HttpContext?.RequestAborted ?? default);
 
-        var success = await _deviceService.SetMaintenanceModeAsync(id, request.IsMaintenance, request.Reason,
-            adminId, HttpContext?.RequestAborted ?? default, request.DurationMinutes);
+        bool success;
+        try
+        {
+            success = await _deviceService.SetMaintenanceModeAsync(id, request.IsMaintenance, request.Reason,
+                adminId, HttpContext?.RequestAborted ?? default, request.DurationMinutes);
+        }
+        catch (InvalidOperationException ex)
+        {
+            return Conflict(new { message = ex.Message });
+        }
         if (!success) return NotFound();
 
         return Ok(new { id, request.IsMaintenance, request.Reason });
@@ -1134,7 +1180,7 @@ public class BulkDeviceCommandsController(IDeviceCommandService commandService, 
                     ? new(deviceId, null, null, "Dispatch could not be confirmed.")
                     : new(deviceId, command.Id, command.CommandStatus, command.ErrorMessage) { ExpiresAt = command.ExpiresAt });
             }
-            catch (InvalidOperationException ex)
+            catch (Exception ex) when (ex is InvalidOperationException or ArgumentException)
             {
                 results.Add(new(deviceId, null, null, ex.Message));
             }

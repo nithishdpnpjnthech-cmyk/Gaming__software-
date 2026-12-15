@@ -10,6 +10,7 @@ public partial class SessionNotificationWindow : Window
 {
     public event EventHandler? ExtensionRequested;
     public event EventHandler? DashboardRequested;
+    public event EventHandler? MessageDismissed;
 
     public SessionNotificationWindow()
     {
@@ -30,8 +31,9 @@ public partial class SessionNotificationWindow : Window
         return new IntPtr(MaNoActivate);
     }
 
-    public void Update(string station, string remaining, string? guidance, string? message, SessionNotificationMode mode, string? warning = null)
+    public void Update(string station, string remaining, string? guidance, string? message, SessionNotificationMode mode, string? warning = null, bool dismissible = false)
     {
+        DismissMessage.Visibility = dismissible ? Visibility.Visible : Visibility.Collapsed;
         StationText.Text = station;
         GuidanceText.Text = guidance ?? string.Empty;
         GuidanceText.Visibility = string.IsNullOrEmpty(guidance) ? Visibility.Collapsed : Visibility.Visible;
@@ -46,11 +48,15 @@ public partial class SessionNotificationWindow : Window
         };
         var showWarning = warning != null || mode != SessionNotificationMode.Hidden;
         WarningText.Visibility = showWarning ? Visibility.Visible : Visibility.Collapsed;
+        BadgeText.Text = showWarning ? "TIME CHECK" : dismissible ? "MESSAGE" : "NOTICE";
         TimerText.Text = remaining;
         TimerPanel.Visibility = showWarning ? Visibility.Visible : Visibility.Collapsed;
         Left = SystemParameters.WorkArea.Right - Width - 16;
         Top = SystemParameters.WorkArea.Top + 72;
     }
+
+    private void DismissMessage_Click(object sender, RoutedEventArgs e) =>
+        MessageDismissed?.Invoke(this, EventArgs.Empty);
 
     private void RequestExtension_Click(object sender, RoutedEventArgs e) =>
         ExtensionRequested?.Invoke(this, EventArgs.Empty);

@@ -12,6 +12,9 @@ import { floorLayout } from "../../../shared-ui/src/floor";
 import axios from "axios";
 import { deadlineFrom, steadyDeadline } from "../../../src/services/session-clock";
 
+/** Shared with the Session manager page, which lists the same requests. */
+export const pendingExtensionsKey = ["session-manager", "extensions"] as const;
+
 /** Events that change what the dashboard shows and need a reload of the live data. */
 export const refreshEvents = [
   "DeviceConnected",
@@ -114,7 +117,6 @@ export function subscribeToLiveUpdates(hub: HubConnection, cache: QueryClient, s
     let refreshTimer: number | undefined;
     let refreshInventory = false;
     let refreshLayout = false;
-    let refreshHistory = false;
     let recoveringConnection = false;
     const invalidate = () => {
       if (disposed || refreshTimer !== undefined) return;
@@ -122,7 +124,6 @@ export function subscribeToLiveUpdates(hub: HubConnection, cache: QueryClient, s
         refreshTimer = undefined;
         if (disposed) return;
         if (refreshInventory) { refreshInventory = false; void cache.invalidateQueries({ queryKey: deviceOperationsKeys.devices }); }
-        if (refreshHistory) { refreshHistory = false; void cache.invalidateQueries({ queryKey: deviceOperationsKeys.history }); }
         if (refreshLayout) {
           refreshLayout = false;
           void cache.invalidateQueries({ queryKey: ["server-layouts"] });
@@ -139,11 +140,19 @@ export function subscribeToLiveUpdates(hub: HubConnection, cache: QueryClient, s
       void cache.invalidateQueries({ queryKey: deviceOperationsKeys.devices });
       invalidate();
     };
+    // A command's outcome is what the administrator is watching for: it does not wait for the page reload below.
+    const reloadHistory = throttle(() => { if (!disposed) void cache.invalidateQueries({ queryKey: deviceOperationsKeys.history }); }, 500, 100);
     const invalidateCommandHistory = () => {
       if (disposed) return;
-      refreshHistory = true;
+      reloadHistory();
       invalidate();
     };
+    const invalidateExtensionRequests = () => {
+      if (!disposed) void cache.invalidateQueries({ queryKey: pendingExtensionsKey });
+    };
+    // The request list is small and reloads at once; the page reload follows on the usual schedule.
+    const onExtensionEvent = () => { invalidateExtensionRequests(); invalidate(); };
+    const extensionEvents = ["ExtensionRequestReceived", "ExtensionReviewed"];
     const onHeartbeat = (event: HeartbeatEvent) => {
       let reload = false;
       if (typeof cache.setQueriesData !== "function") { invalidateDevices(); return; }
@@ -169,8 +178,10 @@ export function subscribeToLiveUpdates(hub: HubConnection, cache: QueryClient, s
     };
     const change = (value: string) => { if (!disposed) setState(value); };
     const presence = ["DeviceConnected", "DeviceDisconnected", "DeviceStatusChanged"];
-    refreshEvents.filter(event => !presence.includes(event) && event !== "CommandAcknowledged").forEach(event => hub.on(event, invalidate));
+    const reloadOnly = refreshEvents.filter(event => !presence.includes(event) && event !== "CommandAcknowledged" && !extensionEvents.includes(event));
+    reloadOnly.forEach(event => hub.on(event, invalidate));
     hub.on("CommandAcknowledged", invalidateCommandHistory);
+    extensionEvents.forEach(event => hub.on(event, onExtensionEvent));
     presence.forEach(event => hub.on(event, invalidateDevices));
     hub.on("DeviceEnrollmentChanged", invalidateEnrollment);
     hub.on("LayoutChanged", invalidateLayout);
@@ -181,7 +192,7 @@ export function subscribeToLiveUpdates(hub: HubConnection, cache: QueryClient, s
       change(value);
       if (value === "Reconnecting" || value === "Offline") recoveringConnection = true;
       if (value === "Connected") {
-        if (recoveringConnection) invalidateCommandHistory();
+        if (recoveringConnection) { invalidateCommandHistory(); invalidateExtensionRequests(); }
         recoveringConnection = false;
         // Reload the authoritative session state after a (re)connect; timers re-anchor to it.
         void cache.invalidateQueries({ queryKey: ["session-manager", "active"] });
@@ -207,8 +218,10 @@ export function subscribeToLiveUpdates(hub: HubConnection, cache: QueryClient, s
       disposed = true;
       window.clearInterval(retry);
       if (refreshTimer !== undefined) window.clearTimeout(refreshTimer);
-      refreshEvents.filter(event => !presence.includes(event) && event !== "CommandAcknowledged").forEach(event => hub.off(event, invalidate));
+      reloadOnly.forEach(event => hub.off(event, invalidate));
       hub.off("CommandAcknowledged", invalidateCommandHistory);
+      reloadHistory.cancel();
+      extensionEvents.forEach(event => hub.off(event, onExtensionEvent));
       presence.forEach(event => hub.off(event, invalidateDevices));
       hub.off("DeviceEnrollmentChanged", invalidateEnrollment);
       hub.off("LayoutChanged", invalidateLayout);
@@ -370,7 +383,9 @@ export async function loadLiveCafe(data: Cafe): Promise<Cafe> {
     id: device.id,
     name: stationByDevice.get(device.id)?.displayName || device.displayName || device.deviceCode,
     type: floorType(stationByDevice.get(device.id)?.stationType),
-    status: (device.isMaintenance || maintenanceStations.has(device.id)) ? "Maintenance" : !device.isOnline ? "Offline" : records.some(s => s.station === device.id && s.state !== "Ended") ? "In Use" : "Available",
+    status: (device.isMaintenance || maintenanceStations.has(device.id)) ? "Maintenance" : !device.isOnline ? "Offline" : records.some(s => s.station === device.id && s.state !== "Ended") ? "In Use" : device.heldByCommand ? "Reserved" : "Available",
+    heldByCommand: device.heldByCommand ?? undefined,
+    adminLocked: !!device.adminLocked,
     connection: {
       online: device.isOnline === true,
       lastHeartbeat: epoch(device.status?.lastSeenAt),

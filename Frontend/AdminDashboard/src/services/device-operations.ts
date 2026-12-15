@@ -10,6 +10,27 @@ export const deviceOperationsKeys = {
   history: ["device-operations", "history"],
 };
 
+// Mirrors Backend/Services/CommandConflicts.cs, which enforces the same rule for every caller.
+const exclusiveCommands = new Set(["RESTART", "SHUTDOWN", "SLEEP", "HIBERNATE", "UPDATE_CLIENT", "ENTER_MAINTENANCE", "EXIT_MAINTENANCE"]);
+const alwaysAllowedCommands = new Set(["GET_STATUS", "LOCK", "PLAYER_MESSAGE", "WAKE"]);
+
+/** The running command that stops `commandType` from being sent to the same PC. */
+export function conflictingCommand<T extends { commandType: string; commandStatus: string; expiresAt: string }>(
+  history: T[], commandType: string, now: number) {
+  if (alwaysAllowedCommands.has(commandType)) return undefined;
+  return history.find(entry => exclusiveCommands.has(entry.commandType) && Date.parse(entry.expiresAt) > now &&
+    (entry.commandStatus === "DISPATCHED" || entry.commandStatus === "ACKNOWLEDGED" ||
+      // A scheduled restart or shutdown has not happened yet. A scheduled maintenance entry is a lease.
+      (entry.commandStatus === "SCHEDULED" && (entry.commandType === "RESTART" || entry.commandType === "SHUTDOWN"))));
+}
+
+export function formatElapsed(since: string | null | undefined, now: number) {
+  const started = since ? Date.parse(since) : NaN;
+  if (!Number.isFinite(started)) return undefined;
+  const seconds = Math.max(0, Math.floor((now - started) / 1000));
+  return seconds < 60 ? `${seconds} s elapsed` : `${Math.floor(seconds / 60)} min ${seconds % 60} s elapsed`;
+}
+
 export function refreshDeviceReview(cache: QueryClient) {
   return Promise.all([
     cache.invalidateQueries({ queryKey: deviceOperationsKeys.pending }),

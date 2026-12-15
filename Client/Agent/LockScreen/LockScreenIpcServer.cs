@@ -8,6 +8,7 @@ using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
+using System.Threading.Channels;
 using System.Threading.Tasks;
 using System.Collections.Concurrent;
 using Microsoft.Extensions.Logging;
@@ -30,6 +31,12 @@ public enum LockScreenCommandFailure
 
 public sealed record LockScreenCommandOutcome(bool Accepted, LockScreenObservationSnapshot? Observation,
     LockScreenCommandFailure Failure = LockScreenCommandFailure.None, string? Detail = null);
+
+/// <summary>
+/// The "there is no session here" LOCK that the Agent repeats with every state reconciliation. It keeps an idle
+/// station locked, but it is not an instruction to end maintenance: an administrator re-lock is any other LOCK.
+/// </summary>
+public sealed record RoutineLockSync([property: System.Text.Json.Serialization.JsonPropertyName("reason")] string Reason);
 
 public interface ILockScreenIpcServer
 {
@@ -105,6 +112,9 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
     private LockScreenObservationSnapshot? _lastCompanionObservation;
     private bool _enrollmentDenied;
     private bool _remoteMaintenanceActive;
+    private DateTimeOffset _remoteMaintenanceExpiresAt;
+    private static readonly TimeSpan RemoteMaintenanceWindow = TimeSpan.FromMinutes(30);
+    private static readonly TimeSpan MaintenanceConfirmationTimeout = TimeSpan.FromSeconds(5);
 
     public bool HasActiveCustomerSession
     {
@@ -260,7 +270,9 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
             if (_enrollmentDenied && messageType is "UNLOCK" or "RESUME" or "TIMESYNC") return false;
             if (_maintenance?.ExpiresAtUtc != null || _remoteMaintenanceActive)
             {
-                if (messageType != "LOCK") return false;
+                // The heartbeat's "there is no session" sync repeats every few seconds. It must not end maintenance;
+                // any other LOCK (administrator re-lock, revoked credential) does.
+                if (messageType != "LOCK" || payload is RoutineLockSync) return false;
                 _remoteMaintenanceActive = false;
                 _maintenance?.End("ADMIN_RELOCK");
             }
@@ -421,6 +433,7 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
                             "Maintenance mode permits only a re-lock request.");
                     _maintenance.End("ADMIN_RELOCK");
                 }
+                if (messageType == "LOCK") _remoteMaintenanceActive = false;
                 if (_enrollmentDenied && messageType == "UNLOCK")
                     return new(false, GetObservation(), LockScreenCommandFailure.RejectedByCompanion,
                         "Device enrollment is not authorized for unlock.");
@@ -449,17 +462,9 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
                     };
                     message = new LockScreenIpcMessage { MessageType = "UNLOCK", CorrelationId = id, PayloadJson = JsonSerializer.Serialize(allowed) };
                 }
-                await _sendGate.WaitAsync(deadline.Token);
-                try
-                {
-                    StreamWriter? writer;
-                    lock (_lockObj) { writer = _writer; }
-                    if (writer == null)
-                        return new(false, GetObservation(), LockScreenCommandFailure.NoCompanion,
-                            "No connected LockScreen companion is available.");
-                    await WriteAsync(writer, JsonSerializer.Serialize(message), deadline.Token);
-                }
-                finally { _sendGate.Release(); }
+                if (!await TryWriteAsync(message, deadline.Token))
+                    return new(false, GetObservation(), LockScreenCommandFailure.NoCompanion,
+                        "No connected LockScreen companion is available.");
                 var outcome = await completion.Task.WaitAsync(deadline.Token);
                 if (messageType == "UNLOCK" && outcome.Accepted)
                 {
@@ -510,7 +515,7 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
             await _transitions.WaitAsync(deadline.Token);
             try
             {
-                if (_maintenance?.ExpiresAtUtc != null)
+                if (_maintenance?.ExpiresAtUtc != null || _remoteMaintenanceActive)
                     return new(false, GetObservation());
 
                 // End local customer entitlement without setting _administrativeLock,
@@ -625,7 +630,8 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
                 await _transitions.WaitAsync(ct);
                 try
                 {
-                    if (_maintenance?.HasExpired == true)
+                    if (_maintenance?.HasExpired == true ||
+                        (_remoteMaintenanceActive && DateTimeOffset.UtcNow >= _remoteMaintenanceExpiresAt))
                         await RelockAsync("TIMEOUT_RELOCK");
                     if (_customerAuthorized && _customerDeadline is long end && end <= Environment.TickCount64)
                     {
@@ -653,21 +659,38 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
     }
 
+    /// <summary>
+    /// Puts an idle station into maintenance. True only after the Lock Screen confirmed that it shows maintenance mode.
+    /// </summary>
     public async Task<bool> TryEnterRemoteMaintenanceAsync(string? reason, CancellationToken ct = default)
     {
         await _transitions.WaitAsync(ct);
         try
         {
-            if (_enrollmentDenied || (_customerAuthorized && _customerDeadline > Environment.TickCount64))
+            // A paused session is still a paid session.
+            if (_enrollmentDenied || (_customerAuthorized && _customerDeadline > Environment.TickCount64) ||
+                string.Equals(_lastEntitlement?.SessionStatus, "PAUSED", StringComparison.OrdinalIgnoreCase))
                 return false;
 
+            var alreadyActive = _remoteMaintenanceActive;
+            var expiresAt = _maintenance?.ExpiresAtUtc ?? DateTimeOffset.UtcNow.Add(RemoteMaintenanceWindow);
+            var confirmed = await RequestLockedTransitionAsync("MAINTENANCE_MODE",
+                new MaintenanceState(expiresAt, MayClearAdministrativeLock: true), ct);
+            if (!confirmed)
+            {
+                // Fail closed: a screen that may have half-applied the request is told to lock again.
+                if (!alreadyActive && _maintenance?.ExpiresAtUtc == null)
+                    await PublishStateAsync("LOCK");
+                return false;
+            }
+
             _remoteMaintenanceActive = true;
+            _remoteMaintenanceExpiresAt = expiresAt;
             _customerAuthorized = false;
             _customerDeadline = null;
             _administrativeLock = false;
             _lockStore?.Save(false);
-            var expiresAt = _maintenance?.ExpiresAtUtc ?? DateTimeOffset.UtcNow.AddMinutes(30);
-            await PublishStateAsync("MAINTENANCE_MODE", new MaintenanceState(expiresAt));
+            _lastStateMessage = CreateMessage("MAINTENANCE_MODE", new MaintenanceState(expiresAt));
             return true;
         }
         finally
@@ -676,6 +699,10 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
         }
     }
 
+    /// <summary>
+    /// Ends maintenance and locks the station. The station is treated as locked even when the Lock Screen does not
+    /// answer (it receives the LOCK when it reconnects), but only a confirmed lock is reported as success.
+    /// </summary>
     public async Task<bool> ExitRemoteMaintenanceAsync(string? reason, CancellationToken ct = default)
     {
         await _transitions.WaitAsync(ct);
@@ -685,13 +712,60 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
             _maintenance?.End("ADMIN_RELOCK");
             _customerAuthorized = false;
             _customerDeadline = null;
-            await PublishStateAsync("LOCK");
-            return true;
+            _lastStateMessage = CreateMessage("LOCK", null);
+            return await RequestLockedTransitionAsync("LOCK", null, ct);
         }
         finally
         {
             _transitions.Release();
         }
+    }
+
+    /// <summary>Sends a state change and waits for the Lock Screen's answer. The caller holds <c>_transitions</c>.</summary>
+    private async Task<bool> RequestLockedTransitionAsync(string messageType, object? payload, CancellationToken ct)
+    {
+        var id = Guid.NewGuid();
+        var completion = new TaskCompletionSource<LockScreenCommandOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!_pending.TryAdd(id, completion)) return false;
+        try
+        {
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            deadline.CancelAfter(MaintenanceConfirmationTimeout);
+            var message = CreateMessage(messageType, payload);
+            message.CorrelationId = id;
+            if (!await TryWriteAsync(message, deadline.Token)) return false;
+            var outcome = await completion.Task.WaitAsync(deadline.Token);
+            if (!outcome.Accepted)
+                _logger.LogWarning("LockScreen did not apply {MessageType}: {Failure} {Detail}",
+                    messageType, outcome.Failure, outcome.Detail);
+            return outcome.Accepted;
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            _logger.LogWarning("LockScreen did not confirm {MessageType} in time.", messageType);
+            return false;
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException)
+        {
+            _logger.LogWarning(ex, "LockScreen {MessageType} delivery failed.", messageType);
+            return false;
+        }
+        finally { _pending.TryRemove(id, out _); }
+    }
+
+    /// <summary>Writes to the connected Lock Screen; false when none is connected.</summary>
+    private async Task<bool> TryWriteAsync(LockScreenIpcMessage message, CancellationToken ct)
+    {
+        await _sendGate.WaitAsync(ct);
+        try
+        {
+            StreamWriter? writer;
+            lock (_lockObj) { writer = _writer; }
+            if (writer == null) return false;
+            await WriteAsync(writer, JsonSerializer.Serialize(message), ct);
+            return true;
+        }
+        finally { _sendGate.Release(); }
     }
 
     private async Task RelockAsync(string reason)
@@ -815,25 +889,42 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
                 finally { _transitions.Release(); }
 
                 using var reader = new StreamReader(pipeServer, Encoding.UTF8, false, 4096, leaveOpen: true);
-                while (!ct.IsCancellationRequested && pipeServer.IsConnected)
+                // Requests may wait for the state lock, which a command in flight holds until this loop reads its
+                // result. So results and observations are handled here, and everything else in order on the side.
+                var requests = Channel.CreateBounded<LockScreenIpcMessage>(64);
+                using var closed = new CancellationTokenSource();
+                var handling = HandleRequestsAsync(requests.Reader, serviceSession, closed.Token);
+                try
                 {
-                    string? line = await ReadBoundedLineAsync(reader, MaxMessageBytes, ct);
-                    if (string.IsNullOrWhiteSpace(line)) break;
-                    if (serviceSession && WTSGetActiveConsoleSessionId() != consoleSession)
-                        break;
-
-                    try
+                    while (!ct.IsCancellationRequested && pipeServer.IsConnected)
                     {
-                        var incoming = JsonSerializer.Deserialize<LockScreenIpcMessage>(line);
-                        if (incoming != null)
+                        string? line = await ReadBoundedLineAsync(reader, MaxMessageBytes, ct);
+                        if (string.IsNullOrWhiteSpace(line)) break;
+                        if (serviceSession && WTSGetActiveConsoleSessionId() != consoleSession)
+                            break;
+
+                        try
                         {
-                            await HandleIncomingMessageAsync(incoming, serviceSession);
+                            var incoming = JsonSerializer.Deserialize<LockScreenIpcMessage>(line);
+                            if (incoming == null) continue;
+                            if (incoming.MessageType is "COMMAND_RESULT" or "KIOSK_OBSERVATION")
+                                await HandleIncomingMessageAsync(incoming, serviceSession);
+                            else if (!requests.Writer.TryWrite(incoming))
+                                _logger.LogWarning("Too many pending LockScreen requests; one was dropped.");
+                        }
+                        catch
+                        {
+                            _logger.LogWarning("Invalid LockScreen IPC request.");
                         }
                     }
-                    catch
-                    {
-                        _logger.LogWarning("Invalid LockScreen IPC request.");
-                    }
+                }
+                finally
+                {
+                    // Nothing queued by this connection may run once it is gone (for example a maintenance sign-in).
+                    closed.Cancel();
+                    requests.Writer.TryComplete();
+                    FailPending();
+                    await handling;
                 }
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -863,6 +954,16 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
                     finally { _transitions.Release(); }
                 }
             }
+        }
+    }
+
+    private async Task HandleRequestsAsync(ChannelReader<LockScreenIpcMessage> requests, bool serviceSession, CancellationToken closed)
+    {
+        await foreach (var request in requests.ReadAllAsync(CancellationToken.None))
+        {
+            if (closed.IsCancellationRequested) continue;
+            try { await HandleIncomingMessageAsync(request, serviceSession); }
+            catch { _logger.LogWarning("Invalid LockScreen IPC request."); }
         }
     }
 
@@ -1000,7 +1101,8 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
             (_maintenance?.ExpiresAtUtc != null || _remoteMaintenanceActive))
         {
             var until = _maintenance?.ExpiresAtUtc ?? DateTimeOffset.UtcNow.AddMinutes(30);
-            await PublishStateAsync("MAINTENANCE_MODE", new MaintenanceState(until));
+            await PublishStateAsync("MAINTENANCE_MODE",
+                new MaintenanceState(until, MayClearAdministrativeLock: _remoteMaintenanceActive));
             return;
         }
 

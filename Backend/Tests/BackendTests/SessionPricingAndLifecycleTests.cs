@@ -261,6 +261,25 @@ public class SessionPricingAndLifecycleTests
     }
 
     [Fact]
+    public async Task RepeatedExtensionRequest_ReturnsThePendingOneInsteadOfCreatingAnother()
+    {
+        var (db, pricing, sessions, devices, commands, logs) = CreateContext();
+        var device = new Device { Id = Guid.NewGuid(), DeviceCode = "PC-DUP", DisplayName = "Test", RegistrationStatus = "APPROVED" };
+        db.Devices.Add(device);
+        await db.SaveChangesAsync();
+        var service = new GamingSessionService(sessions, devices, pricing, logs, new DeviceCommandService(commands, devices, logs));
+        var session = await service.StartSessionAsync(new Shared.DTOs.StartSessionRequestDto { DeviceId = device.Id, CustomerName = "Test", DurationMinutes = 60, PricingType = "HOURLY" }, Guid.NewGuid());
+
+        var first = await service.RequestExtensionAsync(session.Id, 30);
+        var again = await service.RequestExtensionAsync(session.Id, 30);
+        var different = await service.RequestExtensionAsync(session.Id, 60);
+
+        again.Id.Should().Be(first.Id);
+        different.Id.Should().NotBe(first.Id);
+        db.SessionExtensionRequests.Count().Should().Be(2);
+    }
+
+    [Fact]
     public async Task ExtensionReview_NotifiesOnlyAfterStateIsSaved_AndDeliveryFailureDoesNotUndoIt()
     {
         var (db, pricing, sessions, devices, commands, logs) = CreateContext();

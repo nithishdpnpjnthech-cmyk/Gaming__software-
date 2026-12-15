@@ -429,7 +429,7 @@ public class AgentWorkerService : BackgroundService
                 _authService.ClearToken();
                 _currentJwtToken = null;
                 var delayMs = Random.Shared.Next(retrySeconds * 500, retrySeconds * 1000 + 1);
-                retrySeconds = Math.Min(retrySeconds * 2, 30);
+                retrySeconds = Math.Min(retrySeconds * 2, 10);
                 await Task.Delay(delayMs, stoppingToken);
             }
         }
@@ -461,6 +461,19 @@ public class AgentWorkerService : BackgroundService
         return ok;
     }
 
+    // The server drops a client that is silent for 15 s. Heartbeats normally cover that, but their interval is
+    // configurable, so the keep-alive ping itself stays well inside the limit (the Admin dashboard uses the same value).
+    internal static HubConnection BuildHubConnection(string hubUrl, Func<Task<string?>> accessToken) =>
+        new HubConnectionBuilder()
+            .WithUrl(hubUrl, options =>
+            {
+                options.AccessTokenProvider = accessToken;
+                // IPv4-first connection (see LanConnector); certificate validation is unchanged.
+                options.HttpMessageHandlerFactory = _ => LanConnector.CreateHandler();
+            })
+            .WithKeepAliveInterval(TimeSpan.FromSeconds(5))
+            .Build();
+
     private async Task EnsureSignalRConnectedAsync(CancellationToken ct)
     {
         if (_hubConnection != null && _hubConnection.State == HubConnectionState.Connected)
@@ -468,14 +481,8 @@ public class AgentWorkerService : BackgroundService
 
         await RetireConnectionAsync();
 
-        var connection = _connectionFactory?.Invoke() ?? new HubConnectionBuilder()
-            .WithUrl(_configStore.Config.HubUrl, options =>
-            {
-                options.AccessTokenProvider = () => Task.FromResult(_currentJwtToken);
-                // IPv4-first connection (see LanConnector); certificate validation is unchanged.
-                options.HttpMessageHandlerFactory = _ => LanConnector.CreateHandler();
-            })
-            .Build();
+        var connection = _connectionFactory?.Invoke() ??
+            BuildHubConnection(_configStore.Config.HubUrl, () => Task.FromResult(_currentJwtToken));
 
         _hubConnection = connection;
 
@@ -1131,7 +1138,7 @@ public class AgentWorkerService : BackgroundService
                 _activeSessionId = session?.SessionStatus == SessionStatuses.Created ? session.SessionId : Guid.Empty;
                 _activeSessionStatus = session?.SessionStatus ?? "NONE";
                 _activeSessionEndUtc = null;
-                await _ipcServer.BroadcastMessageAsync(action, new { reason = "No active session" });
+                await _ipcServer.BroadcastMessageAsync(action, new LockScreen.RoutineLockSync("No active session"));
                 return;
             }
 
@@ -1172,7 +1179,7 @@ public class AgentWorkerService : BackgroundService
                     if (!transportFailure || !await _ipcServer.HasTrustedSessionAsync(_activeSessionId, ct))
                     {
                         _activeSessionId = Guid.Empty;
-                        await _ipcServer.BroadcastMessageAsync("LOCK", new { reason = "Session state unavailable" });
+                        await _ipcServer.BroadcastMessageAsync("LOCK", new LockScreen.RoutineLockSync("Session state unavailable"));
                     }
                 }
             }
