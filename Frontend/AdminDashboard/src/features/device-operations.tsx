@@ -11,6 +11,7 @@ import { devices, type PendingDevice } from "../../../src/services/devices";
 import { commandDispatchNotice, conflictingCommand, deviceOperations, deviceOperationsKeys as keys, devicePresenceNotice, deviceReviewError, formatCompletionCommandProgress, formatDeviceLockState, formatElapsed, refreshDeviceReview } from "../services/device-operations";
 import { useAuth as useBackendAuth } from "../../../src/contexts/AuthContext";
 import { commands } from "../../../src/services/commands";
+import { clientUpdates, formatPackageSize } from "../../../src/services/client-updates";
 import { readApiError } from "../../../src/services/api-error";
 import { isDisruptivePowerCommand, powerSessionRestriction, usePowerSessionState } from "../../../src/services/operational-state";
 import type { AuditLog, Device, DeviceCommand, GamingSession } from "../../../src/types";
@@ -712,8 +713,9 @@ export function RemoteCommands() {
   const [sessionFilter, setSessionFilter] = useState<SessionFilter>("");
   const [reason, setReason] = useState("");
   const [payloadText, setPayloadText] = useState("");
-  const [updateUrl, setUpdateUrl] = useState("");
-  const [updateSha, setUpdateSha] = useState("");
+  const [updateVersion, setUpdateVersion] = useState("");
+  const [uploading, setUploading] = useState(false);
+  const [uploadMessage, setUploadMessage] = useState("");
   const [tab, setTab] = useState("Commands");
   const [confirmation, setConfirmation] = useState<{ command: CatalogCommand; targets: Device[] }>();
   const [result, setResult] = useState<DispatchRow[]>([]);
@@ -723,6 +725,10 @@ export function RemoteCommands() {
   const [busy, setBusy] = useState(false);
   const dispatching = useRef(false);
   const canManage = useCanManage();
+  const backendRoles = useBackendAuth().user?.roles ?? [];
+  const canUploadUpdates = backendRoles.includes("SUPER_ADMIN");
+  const updateDialogOpen = confirmation?.command.type === "UPDATE_CLIENT";
+  const updatePackages = useQuery({ queryKey: ["client-updates", "packages"], enabled: updateDialogOpen, queryFn: ({ signal }) => clientUpdates.list(signal), retry: false });
   const cache = useQueryClient();
   const historyDevice = selected.length === 1 ? selected[0] : "";
   const history = useHistory(historyDevice, true, result.find(row => row.deviceId === historyDevice));
@@ -801,7 +807,26 @@ export function RemoteCommands() {
     setSelected(ids => ids.includes(id) ? ids.filter(other => other !== id) : [...ids, id].slice(0, 50));
   }
 
+  async function uploadPackage(file: File | undefined) {
+    if (!file) return;
+    setUploading(true);
+    setUploadMessage("");
+    try {
+      const stored = await clientUpdates.upload(file);
+      await updatePackages.refetch();
+      setUpdateVersion(stored.version);
+      setUploadMessage(stored.eligible ? `Version ${stored.version} is stored and ready to send.` : `Version ${stored.version} is stored but cannot be sent: ${stored.blocker ?? "not eligible"}`);
+    } catch (error) {
+      setUploadMessage(readApiError(error).message);
+    } finally {
+      setUploading(false);
+    }
+  }
+
   function commandBlockReason(command: CatalogCommand) {
+    if (command.type === "ENTER_MAINTENANCE" && targets.length === 1 && targets[0].isMaintenance) {
+      return "This PC is already in maintenance. Use Exit maintenance when the work is finished.";
+    }
     if (isDisruptivePowerCommand(command.type) && powerRestriction) return powerRestriction;
     const active = targets.length === 1 ? inFlightByType.get(command.type) : undefined;
     if (active) {
@@ -861,11 +886,11 @@ export function RemoteCommands() {
         if (!target) throw new Error("Enter an approved executable path, game ID, or title.");
         payloadJson = JSON.stringify({ target, executablePath: target, title: target });
       } else if (command.type === "UPDATE_CLIENT") {
-        const version = payloadText.trim();
-        if (!version || !updateUrl.trim() || !updateSha.trim()) {
-          throw new Error("Provide version, HTTPS package URL, and SHA-256 checksum for client update.");
-        }
-        payloadJson = JSON.stringify({ version, packageUrl: updateUrl.trim(), sha256: updateSha.trim() });
+        // Only a release the server has stored and validated is sent. The server adds the download address and the SHA-256.
+        const chosenPackage = updatePackages.data?.find(item => item.version === updateVersion);
+        if (!chosenPackage) throw new Error("Choose an update package from the list.");
+        if (!chosenPackage.eligible) throw new Error(chosenPackage.blocker || "This package cannot be sent to gaming PCs.");
+        payloadJson = JSON.stringify({ packageVersion: chosenPackage.version });
       }
       dispatchAttempted = true;
       setResult([]);
@@ -1039,9 +1064,24 @@ export function RemoteCommands() {
           <input value={payloadText} disabled={busy} placeholder="e.g. Valorant or Game UUID" onChange={event => setPayloadText(event.target.value)} />
         </FormField>}
         {confirmation.command.type === "UPDATE_CLIENT" && <>
-          <FormField label="Target version"><input value={payloadText} disabled={busy} placeholder="1.0.2" onChange={event => setPayloadText(event.target.value)} /></FormField>
-          <FormField label="Signed package HTTPS URL"><input value={updateUrl} disabled={busy} placeholder="https://..." onChange={event => setUpdateUrl(event.target.value)} /></FormField>
-          <FormField label="SHA-256 checksum"><input value={updateSha} disabled={busy} placeholder="64-hex SHA-256" onChange={event => setUpdateSha(event.target.value)} /></FormField>
+          <FormField label="Client release">
+            <select value={updateVersion} disabled={busy || updatePackages.isPending} onChange={event => setUpdateVersion(event.target.value)}>
+              <option value="">{updatePackages.isPending ? "Loading releases…" : "Choose a release"}</option>
+              {(updatePackages.data ?? []).map(item => <option key={item.version} value={item.version} disabled={!item.eligible}>
+                {item.version} · {formatPackageSize(item.sizeBytes)} · {item.eligible ? "signed, approved" : "cannot be sent"}</option>)}
+            </select>
+          </FormField>
+          {updatePackages.isError && <p role="alert">The release list could not be loaded. {readApiError(updatePackages.error).message}</p>}
+          {updatePackages.isSuccess && !updatePackages.data.length && <p role="status">No client release has been uploaded yet.</p>}
+          {(() => { const picked = updatePackages.data?.find(item => item.version === updateVersion);
+            return picked && <p role="status">{picked.eligible
+              ? `Signed by ${picked.signerSubject ?? "an approved publisher"}. SHA-256 ${picked.sha256.slice(0, 16)}… The PC re-checks the hash and the signature before installing.`
+              : picked.blocker}</p>; })()}
+          {canUploadUpdates && <FormField label="Upload a client release (GamingCafe.ClientSetup.exe)">
+            <input type="file" accept=".exe" disabled={busy || uploading} onChange={event => { void uploadPackage(event.target.files?.[0]); event.target.value = ""; }} />
+          </FormField>}
+          {uploading && <p role="status">Uploading and checking the package…</p>}
+          {uploadMessage && <p role="status">{uploadMessage}</p>}
         </>}
         {commandBlockReason(confirmation.command) && <p role="status">{commandBlockReason(confirmation.command)}</p>}
         <div className="row"><button className="secondary" disabled={busy} onClick={() => setConfirmation(undefined)}>Go back</button>

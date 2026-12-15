@@ -129,7 +129,7 @@ public class BatchBCommandLifecycleTests
             (CommandTypes.ExitMaintenance, "Patch complete", null),
             (CommandTypes.RefreshConfiguration, "Sync catalog", null),
             (CommandTypes.CloseApprovedApplication, null, "{\"title\":\"Counter-Strike 2\"}"),
-            (CommandTypes.UpdateClient, "Upgrade", "{\"version\":\"1.2.0\",\"packageUrl\":\"https://cafe.local/setup.exe\",\"sha256\":\"" + new string('A', 64) + "\"}"),
+            // UPDATE_CLIENT is covered by ClientUpdateTests: it takes a stored package, never a typed address or hash.
             (CommandTypes.PlayerMessage, null, "{\"message\":\"Tournament starts soon\"}"),
             (CommandTypes.WakeOnLan, "Wake batch", null)
         };

@@ -75,6 +75,8 @@ public sealed class CommandJournal
                 if (entry.Result.CommandId != command.CommandId || entry.Result.DeviceId != command.DeviceId)
                     throw new InvalidDataException("Executor returned a mismatched acknowledgement.");
             }
+            // The installer replaces this Agent mid-command. The entry stays open so the new Agent can report what happened.
+            catch (OperationCanceledException) when (command.CommandType == "UPDATE_CLIENT") { throw; }
             catch (Exception) { entry.Result = Unknown(command, "Command execution was interrupted or could not be verified; outcome is unknown."); }
             await SaveAsync();
             return entry.Result;
@@ -181,6 +183,29 @@ public sealed class CommandJournal
             }
             await SaveAsync();
             return entry.Result;
+        }
+        catch { _entries = null; throw; }
+        finally { _gate.Release(); }
+    }
+
+    /// <summary>
+    /// Records the real outcome of a command whose execution was cut short on purpose (a client update that restarted this
+    /// Agent). Only an entry that is still open can be resolved; a recorded result is never overwritten.
+    /// </summary>
+    public async Task<bool> ResolveInterruptedAsync(Guid commandId, Guid deviceId, CommandAckDto result)
+    {
+        if (commandId == Guid.Empty || result.CommandId != commandId || result.DeviceId != deviceId) return false;
+        await _gate.WaitAsync();
+        try
+        {
+            if (!File.Exists(_path)) return false;
+            await using var processLock = new FileStream(_path + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            _entries = null;
+            await LoadAsync();
+            if (!_entries!.TryGetValue(commandId, out var entry) || entry.DeviceId != deviceId || entry.Result != null) return false;
+            entry.Result = result;
+            await SaveAsync();
+            return true;
         }
         catch { _entries = null; throw; }
         finally { _gate.Release(); }

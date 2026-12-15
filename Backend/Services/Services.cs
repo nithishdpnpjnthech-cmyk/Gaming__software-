@@ -1246,6 +1246,7 @@ public class DeviceCommandService : IDeviceCommandService
     private readonly AgentConnections? _connections;
     private readonly GamingCafeDbContext? _db;
     private readonly IWakeOnLanSender? _wakeOnLan;
+    private readonly IClientUpdateCatalog? _updates;
     /// <summary>Sends the magic packet; returns null on success or the reason it could not be sent.</summary>
     internal Func<Device, CancellationToken, Task<string?>> WakeSender { get; set; }
 
@@ -1256,8 +1257,10 @@ public class DeviceCommandService : IDeviceCommandService
         IHubContext<AgentHub>? hubContext = null, AgentConnections? connections = null,
         ISessionRepository? sessions = null,
         GamingCafeDbContext? db = null,
-        IWakeOnLanSender? wakeOnLan = null)
+        IWakeOnLanSender? wakeOnLan = null,
+        IClientUpdateCatalog? updates = null)
     {
+        _updates = updates;
         _commandRepo = commandRepo;
         _deviceRepo = deviceRepo;
         _logRepo = logRepo;
@@ -1284,6 +1287,46 @@ public class DeviceCommandService : IDeviceCommandService
             }
         }
         return null;
+    }
+
+    /// <summary>A download, install and restart takes minutes; the standard five-minute deadline would report it as unconfirmed.</summary>
+    internal const int ClientUpdateMinimumExpirySeconds = 1500;
+
+    /// <summary>
+    /// The administrator chooses a package; the server, not the request, supplies the download address and SHA-256, and
+    /// refuses an update that a gaming PC would refuse anyway (unsigned, unapproved publisher, not newer, PC offline).
+    /// </summary>
+    private async Task<(string Payload, int ExpirySeconds)> PrepareClientUpdateAsync(
+        Device device, string? requestedPayload, int expirySeconds, CancellationToken ct)
+    {
+        if (_updates is null)
+            throw new InvalidOperationException("Remote client updates are not set up on this server.");
+        string? version = null;
+        if (!string.IsNullOrWhiteSpace(requestedPayload))
+        {
+            using var document = JsonDocument.Parse(requestedPayload);
+            version = ExtractJsonText(document, "packageVersion");
+        }
+        if (string.IsNullOrWhiteSpace(version))
+            throw new ArgumentException("Choose an update package from the list. Typed download addresses and hashes are not accepted.");
+        var package = await _updates.GetAsync(version, ct)
+            ?? throw new ArgumentException($"Update package {version} is not on this server.");
+        if (package.Blocker is { } blocker)
+            throw new InvalidOperationException($"Update {package.Version} cannot be sent: {blocker}");
+        if (!Version.TryParse(package.Version, out var target))
+            throw new ArgumentException($"Update package {package.Version} has an invalid version.");
+        if (Version.TryParse(device.AgentVersion, out var installed))
+        {
+            if (installed == target)
+                throw new InvalidOperationException($"This PC already runs {installed}. Choose a newer package.");
+            if (installed > target)
+                throw new InvalidOperationException($"This PC runs {installed}, which is newer than {target}. Downgrades are not sent remotely.");
+        }
+        if (_connections is not null && _connections.Find(device.Id) is null)
+            throw new InvalidOperationException("This PC is offline. A client update is only sent to a PC that is connected.");
+
+        var payload = JsonSerializer.Serialize(new { version = package.Version, packageUrl = _updates.DownloadUrl(package.Version), sha256 = package.Sha256 });
+        return (payload, Math.Max(expirySeconds, ClientUpdateMinimumExpirySeconds));
     }
 
     public async Task<DeviceCommand?> DispatchCommandAsync(
@@ -1328,6 +1371,9 @@ public class DeviceCommandService : IDeviceCommandService
         if (device == null || device.RegistrationStatus != RegistrationStatuses.Approved)
             throw new InvalidOperationException("Commands can only be dispatched to approved devices.");
 
+        if (commandType == CommandTypes.EnterMaintenance && DeviceState.IsInMaintenance(device, DateTime.UtcNow))
+            throw new InvalidOperationException("This PC is already in maintenance. Use Exit maintenance when the work is finished, or Get status to see its current state.");
+
         var disruptivePower = commandType is "SHUTDOWN" or "RESTART" or "SLEEP" or "HIBERNATE";
         if (disruptivePower && _sessions == null)
             throw new InvalidOperationException("Session state is unavailable; power commands are disabled.");
@@ -1339,6 +1385,10 @@ public class DeviceCommandService : IDeviceCommandService
         }
 
         CommandConflicts.Ensure(await _commandRepo.GetByDeviceIdAsync(deviceId, 50, ct) ?? [], commandType, DateTime.UtcNow);
+
+        // Last, so that a busy PC is reported as busy before the package is looked at.
+        if (commandType == CommandTypes.UpdateClient)
+            (payloadJson, expirySeconds) = await PrepareClientUpdateAsync(device, payloadJson, expirySeconds, ct);
 
         var wake = string.Equals(commandType, CommandTypes.Wake, StringComparison.OrdinalIgnoreCase);
         var connectionId = _connections?.Find(deviceId);
@@ -1556,7 +1606,7 @@ public class DeviceCommandService : IDeviceCommandService
                     var entering = command.CommandType == CommandTypes.EnterMaintenance;
                     dev.IsMaintenance = entering;
                     dev.MaintenanceReason = entering ? (command.Reason ?? "Remote maintenance") : null;
-                    dev.MaintenanceUntilUtc = null;
+                    dev.MaintenanceUntilUtc = entering ? MaintenanceLease.ResolveExpiry(ack.ResultPayload, now) : null;
                     if (!entering) dev.DesiredKioskState = "LOCKED";
                     dev.UpdatedAt = now;
                     await _deviceRepo.UpdateAsync(dev, ct);
@@ -1633,7 +1683,7 @@ public class DeviceCommandService : IDeviceCommandService
                 var entering = command.CommandType == CommandTypes.EnterMaintenance;
                 cmdDevice.IsMaintenance = entering;
                 cmdDevice.MaintenanceReason = entering ? (command.Reason ?? "Remote maintenance") : null;
-                cmdDevice.MaintenanceUntilUtc = null;
+                cmdDevice.MaintenanceUntilUtc = entering ? MaintenanceLease.ResolveExpiry(ack.ResultPayload, now) : null;
                 if (!entering) cmdDevice.DesiredKioskState = "LOCKED";
                 cmdDevice.UpdatedAt = now;
                 var maintPayload = new { deviceId = cmdDevice.Id, isMaintenance = entering, reason = cmdDevice.MaintenanceReason, timestamp = now };

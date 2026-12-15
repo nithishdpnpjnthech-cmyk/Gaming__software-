@@ -40,6 +40,8 @@ public class AgentWorkerService : BackgroundService
     private HubConnection? _hubConnection;
     // Optional connection factory is set only by in-process integration tests.
     private Func<HubConnection>? _connectionFactory = null;
+    private readonly Updates.UpdateProgress? _updateProgress;
+    private readonly Updates.UpdateResumeService? _updateResume;
     private Func<OrderedSessionSnapshotDto, CancellationToken, Task>? _snapshotReceived = null;
     private string? _currentJwtToken;
     private readonly GamingCafe.ClientAgent.Communication.CustomerPortalRelay _customerRelay;
@@ -94,8 +96,13 @@ public class AgentWorkerService : BackgroundService
         IHeartbeatService? heartbeatService = null,
         Commands.IGameCatalogStore? gameCatalogStore = null,
         Commands.ICommandRouterService? commandRouterService = null,
-        ISessionSyncService? sessionSyncService = null)
+        ISessionSyncService? sessionSyncService = null,
+        Updates.UpdateProgress? updateProgress = null,
+        Updates.UpdateResumeService? updateResume = null)
     {
+        _updateProgress = updateProgress;
+        _updateResume = updateResume;
+        if (updateResume is not null) updateResume.Resolved += DeliverResolvedUpdateAsync;
         _configStore = configStore;
         _identityManager = identityManager;
         _apiClient = apiClient;
@@ -741,9 +748,19 @@ public class AgentWorkerService : BackgroundService
         }
         await PublishConnectionStatusAsync(connection);
         _logger.LogInformation("SignalR connected to {HubUrl}! State: ONLINE.", _configStore.Config.HubUrl);
+        _updateProgress?.Attach(connection);
         await RecoverSessionAsync(connection, ct);
         await ReplayPendingAcknowledgementsAsync(connection, ct);
         await RequestCommandReplayAsync(connection, ct);
+    }
+
+    /// <summary>Sends the outcome of a finished remote update as soon as it is recorded, without waiting for a reconnect.</summary>
+    private async Task DeliverResolvedUpdateAsync()
+    {
+        var connection = _hubConnection;
+        if (connection is null || connection.State != HubConnectionState.Connected) return;
+        try { await ReplayPendingAcknowledgementsAsync(connection, CancellationToken.None); }
+        catch (Exception ex) { _logger.LogWarning(ex, "The client update outcome will be sent when the connection is next checked."); }
     }
 
     internal async Task ReplayPendingAcknowledgementsAsync(HubConnection connection, CancellationToken ct)

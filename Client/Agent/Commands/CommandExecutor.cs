@@ -307,7 +307,11 @@ public class CommandExecutor : ICommandExecutor
                         ack.ErrorMessage = entered ? null : "The station did not enter maintenance mode: a session is active or paused, enrollment is not authorized, or the Lock Screen did not confirm it.";
                         if (entered)
                         {
-                            ack.ResultPayload = JsonSerializer.Serialize(new { maintenanceMode = true, reason = command.Reason, enteredAtUtc = DateTime.UtcNow });
+                            ack.ResultPayload = JsonSerializer.Serialize(new
+                            {
+                                maintenanceMode = true, reason = command.Reason, enteredAtUtc = DateTime.UtcNow,
+                                expiresAtUtc = _ipcServer.RemoteMaintenanceExpiresAtUtc, confirmedByLockScreen = true
+                            });
                         }
                     }
                     break;
@@ -422,6 +426,11 @@ public class CommandExecutor : ICommandExecutor
                     _logger.LogWarning("Command type {Type} rejected by security allowlist.", command.CommandType);
                     break;
             }
+        }
+        catch (OperationCanceledException) when (command.CommandType == CommandTypes.UpdateClient)
+        {
+            // The installer is replacing this Agent. The new Agent reports the result; no acknowledgement is invented here.
+            throw;
         }
         catch (Exception ex)
         {

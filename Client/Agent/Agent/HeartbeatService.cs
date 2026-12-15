@@ -30,6 +30,9 @@ public sealed class HeartbeatService(
 
     public string? LastRejectionStatus => _lastRejectionStatus;
 
+    internal static DateTimeOffset? LatestExpiry(DateTimeOffset? first, DateTimeOffset? second) =>
+        first is null ? second : second is null ? first : first > second ? first : second;
+
     /// <summary>Operator-facing explanation of a server heartbeat status. Kept here so the log and tests agree.</summary>
     internal static string DescribeRejection(string? status) => status switch
     {
@@ -64,7 +67,8 @@ public sealed class HeartbeatService(
             }
 
             var heartbeat = hardwareMonitor.CollectTelemetry(deviceId, agentVersion);
-            heartbeat.MaintenanceExpiresAtUtc = maintenance?.ExpiresAtUtc;
+            // Local emergency maintenance and administrator-requested maintenance both keep the station open.
+            heartbeat.MaintenanceExpiresAtUtc = LatestExpiry(maintenance?.ExpiresAtUtc, ipcServer.RemoteMaintenanceExpiresAtUtc);
             heartbeat.ConnectionId = connectionId;
             heartbeat.SequenceNumber = checked(++_sequence);
 

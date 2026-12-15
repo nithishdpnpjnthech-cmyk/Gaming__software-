@@ -742,6 +742,36 @@ public class AgentHub : Hub, IAgentHubServer
         return true;
     }
 
+    /// <summary>
+    /// Records which stage a remote client update has reached. Only the PC that was sent the update can report, only while
+    /// the update command is unresolved, and only the known stages are accepted, so this can neither complete a command nor
+    /// write free text into the log. The final outcome still arrives as the command acknowledgement.
+    /// </summary>
+    [Authorize(Roles = "Device")]
+    public async Task ReportCommandProgress(Guid commandId, string phase, string? detail)
+    {
+        var claim = Context.User?.FindFirstValue("device_id") ?? Context.User?.FindFirstValue(ClaimTypes.NameIdentifier);
+        if (!Guid.TryParse(claim, out var deviceId) || commandId == Guid.Empty || _db is null) return;
+        var stage = phase?.Trim().ToUpperInvariant();
+        if (stage is null || !UpdatePhases.All.Contains(stage)) return;
+        var ct = Context.ConnectionAborted;
+
+        var device = await GetAuthorizedDeviceAsync(deviceId);
+        if (device is null) { Context.Abort(); return; }
+        var command = await _db.DeviceCommands.FirstOrDefaultAsync(c => c.Id == commandId && c.DeviceId == deviceId, ct);
+        if (command is null || command.CommandType != CommandTypes.UpdateClient ||
+            command.CommandStatus is "SUCCEEDED" or "FAILED" or "EXPIRED" or "REJECTED" or "UNSUPPORTED" or "UNKNOWN" or "CANCELLED")
+            return;
+
+        var text = string.IsNullOrWhiteSpace(detail) ? stage : $"{stage}: {(detail.Length > 300 ? detail[..300] : detail)}";
+        _db.DeviceCommandLogs.Add(new DeviceCommandLog { CommandId = commandId, EventType = "EXECUTING", Details = text, EventTime = DateTime.UtcNow });
+        await _db.SaveChangesAsync(ct);
+        await AdminRealtime.SendAsync(Clients, device.BranchId, "CommandProgress", new
+        {
+            deviceId, commandId, commandType = command.CommandType, phase = stage, detail = text, timestamp = DateTime.UtcNow,
+        }, ct);
+    }
+
     [Authorize(Roles = "Device")]
     public async Task ForwardLogs(List<AgentLogDto> logs)
     {

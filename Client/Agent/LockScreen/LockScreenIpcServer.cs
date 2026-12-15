@@ -52,6 +52,8 @@ public interface ILockScreenIpcServer
     bool HasActiveCustomerSession => false;
     Task<bool> TryEnterRemoteMaintenanceAsync(string? reason, CancellationToken ct = default) => Task.FromResult(false);
     Task<bool> ExitRemoteMaintenanceAsync(string? reason, CancellationToken ct = default) => Task.FromResult(false);
+    /// <summary>When the administrator-requested maintenance ends, or null when the station is not in it.</summary>
+    DateTimeOffset? RemoteMaintenanceExpiresAtUtc => null;
     LockScreenObservationSnapshot GetObservation();
     event Func<int, Task>? OnExtensionRequested;
     event Func<Task>? OnReconnectRequested { add { } remove { } }
@@ -113,6 +115,7 @@ public class LockScreenIpcServer : ILockScreenIpcServer, IDisposable
     private bool _enrollmentDenied;
     private bool _remoteMaintenanceActive;
     private DateTimeOffset _remoteMaintenanceExpiresAt;
+    public DateTimeOffset? RemoteMaintenanceExpiresAtUtc => _remoteMaintenanceActive ? _remoteMaintenanceExpiresAt : null;
     private static readonly TimeSpan RemoteMaintenanceWindow = TimeSpan.FromMinutes(30);
     private static readonly TimeSpan MaintenanceConfirmationTimeout = TimeSpan.FromSeconds(5);
 

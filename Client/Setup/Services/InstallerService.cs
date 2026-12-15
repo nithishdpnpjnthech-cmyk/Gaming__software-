@@ -309,6 +309,21 @@ public class InstallerService
         }
     }
 
+    /// <summary>The script arguments of an install. A signer is pinned only when this installer's own signature is trusted.</summary>
+    public static IReadOnlyList<string> BuildInstallArguments(string serverHost, int serverPort, string? trustedSignerSha256)
+    {
+        var arguments = new List<string>
+        {
+            "-ServerHost", serverHost, "-ServerPort", serverPort.ToString(System.Globalization.CultureInfo.InvariantCulture), "-MigrateEndpoint",
+        };
+        if (!string.IsNullOrWhiteSpace(trustedSignerSha256))
+        {
+            arguments.Add("-TrustedUpdateSignerSha256");
+            arguments.Add(trustedSignerSha256);
+        }
+        return arguments;
+    }
+
     public static async Task<bool> InstallAndStartServiceAsync(string serverHost, int serverPort) =>
         (await InstallAndVerifyAsync(serverHost, serverPort)).Succeeded;
 
@@ -347,7 +362,7 @@ public class InstallerService
 
             onProgress?.Invoke("Deploying binaries, hardening directory ACLs, and configuring service...");
             var run = await RunInstallerScriptAsync(scriptPath,
-                ["-ServerHost", serverHost, "-ServerPort", serverPort.ToString(System.Globalization.CultureInfo.InvariantCulture), "-MigrateEndpoint"],
+                BuildInstallArguments(serverHost, serverPort, InstallerSignature.TrustedOwnSignerSha256()),
                 onProgress, InstallerTimeout);
             if (!run.Succeeded)
             {

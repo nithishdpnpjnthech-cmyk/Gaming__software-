@@ -207,6 +207,7 @@ builder.Services.AddScoped<IDeviceService, DeviceService>();
 builder.Services.AddSingleton<IWakeOnLanSender, UdpWakeOnLanSender>();
 builder.Services.AddScoped<LayoutRepository>();
 builder.Services.AddScoped<LayoutService>();
+builder.Services.AddSingleton<IClientUpdateCatalog, ClientUpdateCatalog>();
 builder.Services.AddScoped<IDeviceCommandService, DeviceCommandService>();
 builder.Services.AddScoped<IDashboardService, DashboardService>();
 builder.Services.AddScoped<ITaxConfigurationProvider, TaxConfigurationProvider>();

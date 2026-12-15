@@ -65,6 +65,14 @@ public sealed class RemoteCommandStorageTests
                 try
                 {
                     var commands = scope.ServiceProvider.GetRequiredService<IDeviceCommandService>();
+                    if (commandType == CommandTypes.UpdateClient)
+                    {
+                        // An update names a stored, signed release; with none stored, the server must refuse it
+                        // (ClientUpdateTests cover the accepted path), and must never accept a typed address.
+                        await Assert.ThrowsAsync<ArgumentException>(() => commands.DispatchCommandAsync(
+                            pc.Id, admin.Id, commandType, "storage check", 120, default, "{\"version\":\"1.2.0\",\"packageUrl\":\"https://cafe.local/setup.exe\"}"));
+                        continue;
+                    }
                     var command = await commands.DispatchCommandAsync(pc.Id, admin.Id, commandType, "storage check", 120, default, payload);
                     Assert.NotNull(command);
                     if (commandType == CommandTypes.Wake) continue; // a magic packet has no agent to answer it

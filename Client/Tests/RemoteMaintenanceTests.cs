@@ -16,9 +16,11 @@ public class RemoteMaintenanceTests
 
         (await station.Server.TryEnterRemoteMaintenanceAsync("Driver update")).Should().BeTrue();
         station.Ui.UiState.Should().Be(CompanionUiState.Maintenance, "success is reported only after the screen entered maintenance");
+        station.Server.RemoteMaintenanceExpiresAtUtc.Should().NotBeNull("the heartbeat reports when the lease ends");
 
         (await station.Server.ExitRemoteMaintenanceAsync("Done")).Should().BeTrue();
         station.Ui.UiState.Should().Be(CompanionUiState.Locked);
+        station.Server.RemoteMaintenanceExpiresAtUtc.Should().BeNull();
     }
 
     [Fact]
