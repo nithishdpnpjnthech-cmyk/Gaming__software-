@@ -1,0 +1,5 @@
+# GCMS source audit and development work allocation
+
+Audit date: 14 December 2026. The supplied baseline is inventoried and traced to available source; some detailed behaviors remain unverified. “Needs verification” is not a failure or a claim of completion. Automated and physical acceptance are separate. No application changes were made.
+
+The Agent journals execution and retries acknowledgements (`Client/Agent/Agent/AgentWorkerService.cs:488`, `:537`, `:742`). `Client/Agent/Commands/CommandExecutor.cs:130` lists handlers for status, power, lock/unlock, messages, maintenance, configuration, close, update and launch. Wake is explicitly unsupported by a running Agent at :171; backend Wake-on-LAN needs separate verification. Start/pause/resume/end/timer command cases return FAILED at :407 because session state travels separately; this does not establish a session API defect. Per-action authorization, actual execution, retries and physical outcomes remain unverified. Do not execute power or kiosk operations on the developer machine.

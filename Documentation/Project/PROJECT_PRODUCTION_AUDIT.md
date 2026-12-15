@@ -10,7 +10,7 @@ The source is materially hardened for a single-server, two-PC LAN deployment, bu
 
 | Area | Status | Evidence |
 |---|---|---|
-| Server binding | FIXED BUT NOT PHYSICALLY VERIFIED | Production accepts only explicit HTTPS Kestrel endpoints. `Install-Server.ps1` writes `https://0.0.0.0:<ServerPort>` using `Deployment/Templates/appsettings.template.json`. |
+| Server binding | FIXED BUT NOT PHYSICALLY VERIFIED | Production accepts only explicit HTTPS Kestrel endpoints. `Install-Server.ps1` writes `https://0.0.0.0:<ServerPort>` using `Scripts/Deployment/Templates/appsettings.template.json`. |
 | First administrator | FIXED AND AUTOMATED-TESTED | The only setup path is the elevated interactive `GamingCafe.Api.exe --provision-first-admin` command. It uses BCrypt, a one-time marker, and a PostgreSQL advisory transaction lock. |
 | Device lifecycle | FIXED AND AUTOMATED-TESTED | Registration, approval, challenge/login, active credential validation, revocation, and SignalR revalidation are implemented. |
 | Presence | FIXED AND AUTOMATED-TESTED | Persisted heartbeat state, not connection-cache disconnects, determines online state. The dashboard now uses the validated `heartbeat_timeout_seconds` setting rather than a fixed 15 seconds. |

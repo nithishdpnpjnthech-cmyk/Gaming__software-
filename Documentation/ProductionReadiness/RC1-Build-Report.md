@@ -13,9 +13,9 @@
 | Step | Command | Exit Code | Status | Notes |
 | :--- | :--- | :---: | :---: | :--- |
 | **Solution Release Build** | `dotnet build GamingCafe.slnx -c Release -m:1` | `1` | **PARTIAL / FAILED** | All 4 `src/` projects (`Shared`, `Api`, `ClientAgent`, `AgentSetup`) and 3 test projects succeeded (`0` errors). **`GamingCafe.Api.Tests` failed** (`CS0117`: `StartSessionRequestDto` missing `CustomerId` at `SessionPricingAndLifecycleTests.cs(511,13)`). Source kept unchanged per policy. |
-| **Server Publish (`win-x64`)** | `dotnet publish backend/GamingCafeApi/GamingCafe.Api.csproj -c Release -r win-x64 --self-contained true` | `0` | **PASS** (Runtime `BLOCKED` on PostgreSQL) | Published to `Release/RC1/Server/`. Stripped dev `appsettings.json`, `.http`, and `.pdb`s; added `appsettings.template.json`. |
-| **Client Agent Publish (`win-x64`)** | `dotnet publish client/GamingCafeClientAgent/GamingCafe.ClientAgent.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true` | `0` | **PASS** | Published single-file `GamingCafe.ClientAgent.exe` (73.40 MB) to `Release/RC1/Client/Agent/`. |
-| **Agent Setup Publish (`win-x64`)** | `dotnet publish client/GamingCafeAgentSetup/GamingCafe.AgentSetup.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true` | `0` | **PASS** | Published single-file `GamingCafeAgentSetup-x64.exe` (206.74 MB) to `Release/RC1/Client/Setup/`. |
+| **Server Publish (`win-x64`)** | `dotnet publish Backend/GamingCafe.Api.csproj -c Release -r win-x64 --self-contained true` | `0` | **PASS** (Runtime `BLOCKED` on PostgreSQL) | Published to `Release/RC1/Server/`. Stripped dev `appsettings.json`, `.http`, and `.pdb`s; added `appsettings.template.json`. |
+| **Client Agent Publish (`win-x64`)** | `dotnet publish Client/Agent/GamingCafe.ClientAgent.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true` | `0` | **PASS** | Published single-file `GamingCafe.ClientAgent.exe` (73.40 MB) to `Release/RC1/Client/Agent/`. |
+| **Agent Setup Publish (`win-x64`)** | `dotnet publish Client/Setup/GamingCafe.AgentSetup.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true` | `0` | **PASS** | Published single-file `GamingCafeAgentSetup-x64.exe` (206.74 MB) to `Release/RC1/Client/Setup/`. |
 | **Kiosk Publish** | N/A | N/A | **NOT AVAILABLE** | Independent `GamingCafe.Kiosk` project does not exist; documented in `Release/RC1/Kiosk/NOT-AVAILABLE.md`. |
 | **Frontend Production Build** | `npm run build` (`tsc && vite build`) | `0` | **PASS** | Built `index.html`, `index-CWZPtfMn.css` (23.52 kB), `index-dda2ASQW.js` (374.03 kB) in 6.59s to `Release/RC1/AdminDashboard/dist/`. |
 | **RC1 Integrity Verification** | `Release\RC1\Scripts\Verify-Release.ps1` | `0` | **PASS** | Confirmed all binaries, templates, DB scripts, zero `.pdb` files, and zero packaged secrets. |
@@ -40,10 +40,10 @@
 
 | Test Project | Executed | Passed | Failed | Skipped | Exit Code | Notes |
 | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| `Tests/ClientTests` | Yes | 6 | 0 | 0 | `0` | In-process unit tests |
-| `Tests/SecurityTests` | Yes | 12 | 0 | 0 | `0` | In-process / BCL tests |
-| `Tests/IntegrationTests` | Yes | 2 | 0 | 0 | `0` | InMemoryDatabase only |
-| `Tests/BackendTests` | No | — | — | — | `1` (Build) | Build failed (`CS0117` missing `CustomerId` on `StartSessionRequestDto`) |
+| `Client/Tests` | Yes | 6 | 0 | 0 | `0` | In-process unit tests |
+| `Backend/Tests/SecurityTests` | Yes | 12 | 0 | 0 | `0` | In-process / BCL tests |
+| `Backend/Tests/IntegrationTests` | Yes | 2 | 0 | 0 | `0` | InMemoryDatabase only |
+| `Backend/Tests/BackendTests` | No | — | — | — | `1` (Build) | Build failed (`CS0117` missing `CustomerId` on `StartSessionRequestDto`) |
 
 *Physical-PC LAN Tests*: **NOT TESTED** (pending installation on physical hardware).
 

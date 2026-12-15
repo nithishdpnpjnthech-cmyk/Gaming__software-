@@ -1,0 +1,13 @@
+# GCMS source audit and development work allocation
+
+Audit date: 14 December 2026. The supplied baseline is inventoried and traced to available source; some detailed behaviors remain unverified. “Needs verification” is not a failure or a claim of completion. Automated and physical acceptance are separate. No application changes were made.
+
+Repository: `C:\Users\Roope\OneDrive\Desktop\Gamingcafe1\Gaming__software-`; branch `Dev-roo`; HEAD `f70c54d87f5b514c71b3f0f8a72752cc6926944f`. At start: 235 status entries, including 168 untracked, six stashes, no unmerged paths. Source-only SHA-256 `25FDB0CFC06F1314DF523FE0FE365C0505446DB27395978A57927853443D06CA` over 993 Git-tracked/unignored paths, excluding generated audit directory and report; ignored files, including actual .env files, are excluded. This scope differs from a release build output exclusion. RC9 manifest fingerprint `9D05D79AC34DA81309031F50338870386D04FBF56CCE8ECEFD226BB61689F52F`. The two differ, so this is not the RC9 source snapshot.
+
+Baseline inventory: 79 unique IDs; BLOCKED — EXTERNAL DEPENDENCY: 7, EXCLUDED FROM BUILD: 1, IMPLEMENTED — BUG FOUND: 4, IMPLEMENTED — TESTING PENDING: 25, NEEDS VERIFICATION: 5, PARTIALLY IMPLEMENTED: 37. These are baseline-ID counts, not complete product scope or a percentage. The original 78-section master prompt was not located and its full inventory cannot be asserted.
+
+RC9 is latest packaged candidate found; Setup file version 1.0.2.9, SHA-256 `7B97B70215E4BE7E383D90307FA4AD0EA736BDCF1EFEA642762A5B416A15C406`, Authenticode NotSigned. RC10 notes describe source changes and tests pending; no RC10 package was found. RC8 notes report historical 249/249 PostgreSQL tests and RC8 package exists; neither establishes current results. Latest actual binary or physical verification was not independently identified. Thirty migration source files were counted; the experimental membership migration is excluded from the default build, leaving 29 in the RC9 manifest.
+
+P0: self-service extension approves time before wallet debit; failure path explicitly retains time and asks for counter payment. Failed unlock recovery exists but no current live physical proof establishes money and workstation safety. Unsigned artifacts and physical acceptance remain open. Do not use with paying customers.
+
+Further source review confirmed that analytics hard-codes wallet top-up and cash-wallet inflow to zero, and registration distinguishes already-used usernames and mobile numbers. RC9 checksum verification: 963 of 963 listed paths match; this establishes integrity against that manifest, not authenticity or secret absence.
