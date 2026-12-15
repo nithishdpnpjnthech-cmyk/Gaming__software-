@@ -24,7 +24,11 @@ param(
     [switch]$ProvisionMaintenanceCredential,
     # A registered PC whose server endpoint changed (new IP, hostname or port) is moved to it with the Agent's
     # --set-endpoint command, keeping its device identity and approval. Without this switch the old endpoint is kept.
-    [switch]$MigrateEndpoint
+    [switch]$MigrateEndpoint,
+    # SHA-256 fingerprints of the code-signing certificates whose signed client updates this PC may install remotely. They are
+    # added to TrustedUpdateSignerSha256 in agent_config.json (existing pins are kept). Only the public certificate hash is
+    # given here; the signing key never leaves the build machine. Without a pin the Agent refuses every remote update.
+    [string[]]$TrustedUpdateSignerSha256 = @()
 )
 
 function Get-ClientEndpointChange {
@@ -615,6 +619,23 @@ if ($endpointChange.Registered -and $endpointChange.Changed) {
     $configurationTouched = $true
     $newConfig | Set-Content -LiteralPath $configPath -Encoding UTF8
     Write-Host "[OK] Wrote $configPath -> ${scheme}://${ServerHost}:${ServerPort}" -ForegroundColor Green
+}
+
+# 3b. Pin the signers whose client updates this PC accepts (public certificate hashes only; existing pins are kept)
+$signerPins = @($TrustedUpdateSignerSha256 | ForEach-Object { ([string]$_).Trim().Replace(':', '').Replace(' ', '').ToUpperInvariant() } | Where-Object { $_ })
+foreach ($pin in $signerPins) {
+    if ($pin -notmatch '^[0-9A-F]{64}$') { throw "TrustedUpdateSignerSha256 must contain SHA-256 certificate hashes (64 hexadecimal characters). Rejected: '$pin'." }
+}
+if ($signerPins.Count -gt 0) {
+    $configJson = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json -ErrorAction Stop
+    $current = @()
+    if ($configJson.PSObject.Properties['TrustedUpdateSignerSha256']) { $current = @($configJson.TrustedUpdateSignerSha256 | Where-Object { $_ }) }
+    $merged = @($current + $signerPins | ForEach-Object { ([string]$_).ToUpperInvariant() } | Select-Object -Unique)
+    if ($configJson.PSObject.Properties['TrustedUpdateSignerSha256']) { $configJson.TrustedUpdateSignerSha256 = $merged }
+    else { $configJson | Add-Member -NotePropertyName TrustedUpdateSignerSha256 -NotePropertyValue $merged }
+    $configurationTouched = $true
+    ($configJson | ConvertTo-Json -Depth 6) | Set-Content -LiteralPath $configPath -Encoding UTF8
+    Write-Host "[OK] Remote updates are accepted only from $($merged.Count) pinned signer(s)." -ForegroundColor Green
 }
 
 # 4. Harden directory ACLs (Users: ReadAndExecute on LockScreen, no Write; Admins/SYSTEM: FullControl)

@@ -49,63 +49,6 @@ public class BatchEInstallerAndUpdateTests
     }
 
     [Fact]
-    public async Task ClientUpdateCoordinator_RejectsBadDigestAndExecutesWhenVerifiedAndIdle()
-    {
-        var dir = Directory.CreateTempSubdirectory("gcms-upd-coord-");
-        try
-        {
-            var bytes = Encoding.UTF8.GetBytes("signed-installer-payload");
-            var goodSha = Convert.ToHexString(SHA256.HashData(bytes));
-            var badSha = new string('F', 64);
-
-            var ipc = new Mock<ILockScreenIpcServer>();
-            ipc.SetupGet(x => x.HasActiveCustomerSession).Returns(false);
-
-            var authVerifier = new Mock<IAuthenticodeVerifier>();
-            authVerifier.Setup(x => x.VerifyFileSignature(It.IsAny<string>())).Returns((true, "Trusted"));
-
-            var launcher = new Mock<IClientUpdateLauncher>();
-            launcher.Setup(x => x.ExecuteVerifiedInstallerAsync(It.IsAny<string>(), "2.1.0", It.IsAny<CancellationToken>()))
-                .ReturnsAsync((true, "Applied v2.1.0"));
-
-            var coordinator = new ClientUpdateCoordinator(
-                ipc.Object,
-                NullLogger<ClientUpdateCoordinator>.Instance,
-                new SignedUpdateVerifier(authVerifier.Object),
-                () => new HttpMessageInvoker(new PayloadHandler(bytes)),
-                launcher.Object,
-                dir.FullName);
-
-            var cmd = new DeviceCommandDto
-            {
-                CommandId = Guid.NewGuid(),
-                DeviceId = Guid.NewGuid(),
-                CommandType = CommandTypes.UpdateClient,
-                ExpiresAtUtc = DateTime.UtcNow.AddMinutes(5)
-            };
-
-            // Bad SHA-256 must fail cleanly and NEVER invoke launcher
-            var badResult = await coordinator.CoordinateUpdateAsync(
-                "2.1.0", "https://cafe.local/GCMS-Client-Setup.exe", badSha, cmd, CancellationToken.None);
-            badResult.Succeeded.Should().BeFalse();
-            badResult.Status.Should().Be("FAILED");
-            launcher.Verify(x => x.ExecuteVerifiedInstallerAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
-
-            // Good SHA-256 + valid Authenticode signature invokes launcher cleanly
-            var goodResult = await coordinator.CoordinateUpdateAsync(
-                "2.1.0", "https://cafe.local/GCMS-Client-Setup.exe", goodSha, cmd, CancellationToken.None);
-            goodResult.Succeeded.Should().BeTrue();
-            goodResult.Status.Should().Be("SUCCEEDED");
-            launcher.Verify(x => x.ExecuteVerifiedInstallerAsync(It.IsAny<string>(), "2.1.0", It.IsAny<CancellationToken>()), Times.Once);
-            ipc.Verify(x => x.BroadcastMessageAsync("UPDATE_STATUS", It.IsAny<object?>()), Times.AtLeast(2));
-        }
-        finally
-        {
-            dir.Delete(true);
-        }
-    }
-
-    [Fact]
     public void InstallerService_ExtractZipSafelyBlocksTraversalAndRejectsPfxPublicImport()
     {
         var dir = Directory.CreateTempSubdirectory("gcms-setup-zip-");

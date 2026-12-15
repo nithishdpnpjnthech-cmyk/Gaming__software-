@@ -1,5 +1,49 @@
 # GCMS remote command latency report
 
+## Update of 15 December 2026 (maintenance, update and queue work)
+
+Measured on the development PC against an isolated server and a fresh test database, with a **simulated gaming PC** over the local loopback. **These are not measurements from PC-04 or from two physical PCs.** Network time and the time Windows takes to act come on top. The live database and the live server were not touched.
+
+Server leg, 100 repeats (30 for maintenance), milliseconds:
+
+| Command | Stage | p50 | p95 | p99 | Lost |
+|---|---|---|---|---|---|
+| Refresh status | Admin request answered | 59 | 80 | 95 | 0 |
+| Refresh status | Delivered to agent | 55 | 74 | 89 | 0 |
+| Refresh status | Outcome on admin screen | 137 | 170 | 211 | 0 |
+| Lock | Outcome on admin screen | 102 | 134 | 171 | 0 |
+| Player message | Admin request answered | 40 | 55 | 68 | 0 |
+| Player message | Delivered to agent | 33 | 54 | 85 | 0 |
+| Player message | Outcome on admin screen | 94 | 136 | 162 | 0 |
+| Enter maintenance | Outcome on admin screen | 60 | 102 | 133 | 0 |
+| Exit maintenance | Outcome on admin screen | 57 | 67 | 69 | 0 |
+| Queued command | Delivered after reconnect (10 repeats) | 21 | 36 | 36 | 0 |
+| Extension request | Shown to admin (30 repeats) | 28 | 56 | 182 | 0 |
+
+Compared with the earlier run in this report the server leg is the same within normal variation (Lock outcome p95 90 ms before, 134 ms now; this run had the machine busy with a parallel build and test run). Every number is far inside the targets.
+
+| Target | Target | Measured on the server leg |
+|---|---|---|
+| Lightweight command finished and shown | 2 s at p95 | 170 ms or less, plus the Agent's own time (under 50 ms) |
+| Player message visible | 2 s | p99 162 ms |
+| Maintenance transition | 3 s | Enter p99 133 ms, Exit p99 69 ms, **plus the Lock Screen change on the PC, which was not measured on hardware** |
+| Admin screen refresh after the outcome | 1 s | Included in the outcome times above |
+
+New behaviour measured in the same run:
+
+- A second Enter maintenance for a PC already in maintenance was refused with HTTP 409 in **30 of 30** attempts.
+- Update client without a stored release is refused at dispatch with a plain message (HTTP 400).
+- All the other commands (Get status, Lock, Unlock, Player message, Launch game, Close app, Refresh configuration, Enter/Exit maintenance, Sleep, Hibernate, Shutdown, Restart) reached SUCCEEDED on the simulated PC. Wake was only DISPATCHED, as before (a Wake-on-LAN packet has no reply).
+- No command was lost, and no receipt was refused.
+
+Polling was not made more aggressive. The dashboard still refreshes on the server's push events plus its existing slow poll.
+
+**Not measured:** end-to-end time on a real PC (Lock Screen change, Windows power action, update download over the LAN). *Awaiting physical confirmation on PC-04.*
+
+---
+
+## Earlier report (14 to 15 December 2026)
+
 Measured 15 December 2026 on the development PC. **These are not measurements from two physical PCs.** The gaming PC was simulated, everything ran over the local loopback, and no Windows action was carried out. Network time and the time Windows takes to act come on top.
 
 ## Summary

@@ -1,8 +1,7 @@
-﻿<Application x:Class="GamingCafe.AgentSetup.App"
+<Application x:Class="GamingCafe.AgentSetup.App"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-             xmlns:local="clr-namespace:GamingCafe.AgentSetup"
-             StartupUri="MainWindow.xaml">
+             xmlns:local="clr-namespace:GamingCafe.AgentSetup">
     <Application.Resources>
          
     </Application.Resources>

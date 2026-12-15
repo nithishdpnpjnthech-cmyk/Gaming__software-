@@ -568,4 +568,47 @@ describe('Remote Commands', () => {
     fireEvent.change(screen.getByLabelText('Filter table'), { target: { value: 'PC Maintenance' } });
     expect(await screen.findByText('Maintenance mode')).toBeInTheDocument();
   });
+
+  it('sends a client update only from the list of stored releases, without a typed address or hash', async () => {
+    const releases = [
+      { version: '1.0.2.14', fileName: 'GamingCafe.ClientSetup.exe', sha256: 'AB'.repeat(32), sizeBytes: 52_000_000, signed: true, approvedSigner: true,
+        eligible: true, signerSubject: 'CN=Cafe Publisher', blocker: null, uploadedAtUtc: new Date().toISOString() },
+      { version: '1.0.2.13', fileName: 'GamingCafe.ClientSetup.exe', sha256: 'CD'.repeat(32), sizeBytes: 51_000_000, signed: false, approvedSigner: false,
+        eligible: false, blocker: 'The package is not code-signed, so gaming PCs will refuse it.', uploadedAtUtc: new Date().toISOString() },
+    ];
+    const get = vi.mocked(apiClient.get).getMockImplementation()!;
+    vi.mocked(apiClient.get).mockImplementation((path, options) => path === '/client-updates/packages'
+      ? Promise.resolve({ data: releases }) : get(path, options));
+    vi.mocked(apiClient.post).mockResolvedValue({ data: { ...queued, commandType: 'UPDATE_CLIENT', commandStatus: 'DISPATCHED' } });
+    renderCommands();
+    const button = await screen.findByRole('button', { name: /^Update client/ });
+    await waitFor(() => expect(button).toBeEnabled());
+    fireEvent.click(button);
+    const dialog = within(await screen.findByRole('dialog', { name: 'Update client' }));
+    expect(dialog.queryByLabelText(/HTTPS URL/)).not.toBeInTheDocument();
+    expect(dialog.queryByLabelText(/SHA-256/)).not.toBeInTheDocument();
+    const choice = await dialog.findByLabelText('Client release');
+    await waitFor(() => expect(dialog.getByRole('option', { name: /1\.0\.2\.14/ })).toBeInTheDocument());
+    expect(dialog.getByRole('option', { name: /1\.0\.2\.13/ })).toBeDisabled();
+    // Staff and managers see the list but cannot upload; only the owner can.
+    expect(dialog.queryByLabelText(/Upload a client release/)).not.toBeInTheDocument();
+    fireEvent.change(choice, { target: { value: '1.0.2.14' } });
+    fireEvent.click(dialog.getByRole('button', { name: 'Confirm dispatch' }));
+    await waitFor(() => expect(apiClient.post).toHaveBeenCalledTimes(1));
+    const [path, body] = vi.mocked(apiClient.post).mock.calls[0] as [string, { commandType: string; payloadJson: string }];
+    expect(path).toBe(singlePath);
+    expect(body.commandType).toBe('UPDATE_CLIENT');
+    expect(JSON.parse(body.payloadJson)).toEqual({ packageVersion: '1.0.2.14' });
+  });
+
+  it('does not offer Enter maintenance twice for a PC that is already in maintenance', async () => {
+    const get = vi.mocked(apiClient.get).getMockImplementation()!;
+    vi.mocked(apiClient.get).mockImplementation((path, options) => path === '/devices'
+      ? Promise.resolve({ data: [{ ...first, isMaintenance: true }, second, pending] }) : get(path, options));
+    renderCommands();
+    const enter = await screen.findByRole('button', { name: /^Enter maintenance/ });
+    await waitFor(() => expect(enter).toBeDisabled());
+    expect(screen.getByRole('button', { name: /^Exit maintenance/ })).toBeEnabled();
+    expect(enter).toHaveAttribute('title', expect.stringMatching(/already in maintenance/));
+  });
 });

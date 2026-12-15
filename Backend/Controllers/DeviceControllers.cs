@@ -758,7 +758,8 @@ public class DeviceCommandsController : ControllerBase
         }
         catch (InvalidOperationException ex) when (
             ex.Message.Contains("session", StringComparison.OrdinalIgnoreCase) ||
-            ex.Message.Contains("already pending", StringComparison.OrdinalIgnoreCase))
+            ex.Message.Contains("already pending", StringComparison.OrdinalIgnoreCase) ||
+            ex.Message.Contains("already in maintenance", StringComparison.OrdinalIgnoreCase))
         {
             return Conflict(new { message = ex.Message });
         }

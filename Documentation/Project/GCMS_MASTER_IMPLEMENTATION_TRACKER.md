@@ -286,6 +286,13 @@ RC10 was never built. Full account: `GCMS_SESSION_PAYMENT_SIGNIN_FIXES.md`.
 - Also fixed: restart proof, command conflicts, maintenance rules, Lock Screen launch, focus, layout and message handling, reconnect delay, Agent keep-alive, dashboard extension and lock information. See `Documentation/Project/ReleaseNotes/1.0.2-rc13.md`.
 - **Not done:** physical two-PC verification; code signing; Update client (needs a signing certificate); "Request staff" sends nothing; remote maintenance is not restored after an Agent restart and the dashboard can show Maintenance after the PC relocks; a long command delays the next one on the same PC.
 
+## 4i. PC-04 live check, maintenance fix and secure client update, rc14 (15 Dec 2026)
+- PC-04 runs RC12; its Maintenance record had no end time and seven "successful" Enter commands in 11 minutes; its Update client failed with HTTP 404 on a hand-typed address. See `Documentation/GCMS_MAINTENANCE_MODE_FIX_REPORT.md`.
+- FIXED in code and automated tests: Lock Screen confirmation, maintenance lease (1 min to 4 h, default 30 min), duplicate Enter refused, dashboard button disabled; server package hosting and owner-only upload; dashboard release list instead of typed URL and hash; Agent update pipeline with after-restart verification (version, service, Lock Screen); unattended Setup upgrade; signer pinning from a trusted signed Setup; update progress channel. See `Documentation/GCMS_CLIENT_UPDATE_TEST_REPORT.md`.
+- Automated: server 484, security 29, PostgreSQL integration 275, Client 602 (+4 skipped), dashboard 529, PowerShell script tests 25 files. Latency on a simulated PC: `Documentation/GCMS_REMOTE_COMMAND_LATENCY_REPORT.md`.
+- Release 1.0.2-rc14 built, **unsigned**. Nothing committed or pushed.
+- **NOT done / needs you:** a code-signing certificate (none exists, remote update is impossible without it); install the new Setup on PC-04 by hand once; restart the server; press Exit maintenance for PC-04; every physical test on PC-04 is **awaiting physical confirmation** (`Documentation/GCMS_PC04_LIVE_TEST_REPORT.docx`, `GCMS_CLIENT_ADMIN_REGRESSION_STATUS.xlsx`). The dashboard does not yet draw update stage names in "Commands in progress" (they are recorded and pushed). A Setup started by the Agent service has not been seen to survive the service stopping on a real PC.
+
 ## 5. Next planned order (dependencies first)
 
 **Milestone 3 (wallet-paid sessions from the gaming PC): done 13 Dec 2026 (rc7).**

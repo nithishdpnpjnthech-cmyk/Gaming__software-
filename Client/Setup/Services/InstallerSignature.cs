@@ -34,6 +34,26 @@ internal static class InstallerSignature
         return IsFileSignatureTrusted(path, out reason);
     }
 
+    /// <summary>
+    /// The SHA-256 of the certificate that signed this installer, but only when Windows already trusts that signature on
+    /// this PC. It is what lets a PC pin "updates signed by the publisher of the installer I was installed from"; an
+    /// unsigned or untrusted installer yields null, so no signer is ever pinned on the strength of an unverified file.
+    /// </summary>
+    public static string? TrustedOwnSignerSha256()
+    {
+        var path = Environment.ProcessPath;
+        if (string.IsNullOrEmpty(path) || !IsFileSignatureTrusted(path, out _)) return null;
+        try
+        {
+#pragma warning disable SYSLIB0057 // The signer certificate is read from a file whose signature WinVerifyTrust has just accepted.
+            using var certificate = new System.Security.Cryptography.X509Certificates.X509Certificate2(
+                System.Security.Cryptography.X509Certificates.X509Certificate.CreateFromSignedFile(path));
+#pragma warning restore SYSLIB0057
+            return certificate.GetCertHashString(System.Security.Cryptography.HashAlgorithmName.SHA256);
+        }
+        catch (System.Security.Cryptography.CryptographicException) { return null; }
+    }
+
     internal static bool IsFileSignatureTrusted(string path, out string reason)
     {
         if (!OperatingSystem.IsWindows() || !File.Exists(path)) { reason = "The installer file could not be checked."; return false; }

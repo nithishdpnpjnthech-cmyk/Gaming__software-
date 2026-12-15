@@ -46,6 +46,29 @@ public static class CommandTypes
     public static readonly string[] SessionLifecycleNames = [StartSession, PauseSession, ResumeSession, EndSession, UpdateSessionTimer];
 }
 
+/// <summary>The stages of a remote Client update, in order. The Agent reports each; the dashboard shows the latest.</summary>
+public static class UpdatePhases
+{
+    public const string Requested = "REQUESTED";
+    public const string EligibilityVerified = "ELIGIBILITY_VERIFIED";
+    public const string Downloading = "DOWNLOADING";
+    public const string DownloadCompleted = "DOWNLOAD_COMPLETED";
+    public const string PackageVerified = "PACKAGE_VERIFIED";
+    public const string InstallStarted = "INSTALL_STARTED";
+    public const string AgentReconnected = "AGENT_RECONNECTED";
+    public const string VersionVerified = "VERSION_VERIFIED";
+    public const string ServiceHealthVerified = "SERVICE_HEALTH_VERIFIED";
+    public const string LockScreenVerified = "LOCKSCREEN_VERIFIED";
+    public const string Completed = "COMPLETED";
+    public const string Failed = "FAILED";
+
+    public static readonly string[] All =
+    [
+        Requested, EligibilityVerified, Downloading, DownloadCompleted, PackageVerified, InstallStarted,
+        AgentReconnected, VersionVerified, ServiceHealthVerified, LockScreenVerified, Completed, Failed
+    ];
+}
+
 public static class SessionStatuses
 {
     public const string Created = "CREATED";

@@ -109,7 +109,14 @@ try
     builder.Services.AddSingleton(sp => new GamingCafe.ClientAgent.Updates.SignedUpdateVerifier(
         new GamingCafe.ClientAgent.Updates.WindowsAuthenticodeVerifier(
             () => sp.GetRequiredService<IAgentConfigurationStore>().Config.TrustedUpdateSignerSha256)));
+    builder.Services.AddSingleton(_ => new GamingCafe.ClientAgent.Updates.ClientUpdateStateStore(
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "GamingCafe")));
+    builder.Services.AddSingleton<GamingCafe.ClientAgent.Updates.UpdateProgress>();
+    builder.Services.AddSingleton<GamingCafe.ClientAgent.Updates.IUpdateProgress>(sp => sp.GetRequiredService<GamingCafe.ClientAgent.Updates.UpdateProgress>());
+    builder.Services.AddSingleton<GamingCafe.ClientAgent.Updates.IClientUpdateLauncher, GamingCafe.ClientAgent.Updates.ClientUpdateLauncher>();
     builder.Services.AddSingleton<GamingCafe.ClientAgent.Updates.ClientUpdateCoordinator>();
+    builder.Services.AddSingleton<GamingCafe.ClientAgent.Updates.UpdateResumeService>();
+    builder.Services.AddHostedService(sp => sp.GetRequiredService<GamingCafe.ClientAgent.Updates.UpdateResumeService>());
     builder.Services.AddSingleton<GamingCafe.ClientAgent.Commands.ICommandExecutionExtensions, GamingCafe.ClientAgent.Commands.CommandExecutionExtensions>();
     builder.Services.AddSingleton<ICommandExecutor, CommandExecutor>();
     builder.Services.AddSingleton<CommandJournal>();

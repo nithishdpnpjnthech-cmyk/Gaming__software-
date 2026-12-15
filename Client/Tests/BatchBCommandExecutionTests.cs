@@ -116,6 +116,12 @@ public class BatchBCommandExecutionTests
             CommandType = CommandTypes.EnterMaintenance, Reason = "Driver update", ExpiresAtUtc = DateTime.UtcNow.AddMinutes(2)
         });
         enterAck.Status.Should().Be("SUCCEEDED");
+        using (var entered = System.Text.Json.JsonDocument.Parse(enterAck.ResultPayload!))
+        {
+            entered.RootElement.GetProperty("confirmedByLockScreen").GetBoolean().Should().BeTrue();
+            entered.RootElement.GetProperty("expiresAtUtc").GetDateTimeOffset().Should().BeAfter(DateTimeOffset.UtcNow,
+                "the server needs the lease end so that maintenance cannot last forever");
+        }
         await Task.Delay(100);
         stateMachine.UiState.Should().Be(CompanionUiState.Maintenance);
 

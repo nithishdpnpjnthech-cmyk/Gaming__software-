@@ -39,7 +39,8 @@ public sealed class CommandRouterService(
     CommandJournal commandJournal,
     ICommandExecutor commandExecutor,
     IApiClient apiClient,
-    ILogger<CommandRouterService> logger) : ICommandRouterService
+    ILogger<CommandRouterService> logger,
+    Updates.UpdateResumeService? updateResume = null) : ICommandRouterService
 {
     public async Task HandleCommandAsync(
         HubConnection connection,
@@ -50,6 +51,12 @@ public sealed class CommandRouterService(
     {
         logger.LogInformation("Received command {CommandId}: {CommandType} ({Reason})",
             command.CommandId, command.CommandType, command.Reason ?? "no reason");
+
+        if (updateResume?.IsPending(command.CommandId) == true)
+        {
+            logger.LogInformation("Command {CommandId} is a client update that was running when this Agent restarted; its result is being verified, not repeated.", command.CommandId);
+            return;
+        }
 
         try
         {
