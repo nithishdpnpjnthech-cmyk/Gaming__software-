@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>GCMS Admin – Full Design Reference v6</title>
+<style>
+:root{
+ --bg:#0a0a0c;--surface:#111115;--raised:#17171c;--hover:#1d1d23;--border:#25252d;--border2:#31313b;
+ --ink:#f5f5f7;--ink2:#c4c4cc;--muted:#8a8a95;
+ --primary:#e11d2e;--primary-h:#ff3045;--primary-bg:rgba(225,29,46,.12);
+ --ok:#22c55e;--warn:#f59e0b;--bad:#ff6978;--info:#8a8a95;
+ --r:8px;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+body{font:13.5px/1.5 Inter,"Segoe UI",system-ui,sans-serif;background:var(--bg);color:var(--ink);display:grid;grid-template-columns:232px 1fr;min-height:100vh;-webkit-font-smoothing:antialiased}
+h1,h2,h3,.num,.brand{font-family:Rajdhani,Inter,sans-serif}
+svg{width:16px;height:16px;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex:none}
+/* sidebar */
+aside{background:var(--surface);border-right:1px solid var(--border);display:flex;flex-direction:column;position:sticky;top:0;height:100vh}
+.brand{display:flex;align-items:center;gap:10px;padding:16px 18px;font-size:19px;font-weight:700;letter-spacing:.04em;border-bottom:1px solid var(--border)}
+.brand i{width:26px;height:26px;border-radius:7px;background:var(--primary);display:grid;place-items:center;font-style:normal;font-size:15px}
+.brand small{display:block;font:500 10px Inter;letter-spacing:.14em;color:var(--muted);text-transform:uppercase;margin-top:-4px}
+nav{flex:1;overflow:auto;padding:10px 10px}
+.g{font-size:10.5px;font-weight:600;letter-spacing:.12em;text-transform:uppercase;color:var(--muted);padding:16px 10px 6px}
+nav a{display:flex;align-items:center;gap:10px;padding:7px 10px;border-radius:6px;color:var(--ink2);cursor:pointer;position:relative}
+nav a:hover{background:var(--hover);color:var(--ink)}
+nav a.on{background:var(--primary-bg);color:#fff}
+nav a.on:before{content:"";position:absolute;left:-10px;top:7px;bottom:7px;width:3px;border-radius:0 3px 3px 0;background:var(--primary)}
+nav a.on svg{color:var(--primary-h)}
+nav a em{margin-left:auto;font-style:normal;font-size:11px;background:var(--primary);color:#fff;border-radius:9px;padding:0 6px;font-weight:600}
+.me{border-top:1px solid var(--border);padding:12px 16px;display:flex;gap:10px;align-items:center}
+.av{width:30px;height:30px;border-radius:50%;background:var(--raised);border:1px solid var(--border2);display:grid;place-items:center;font-weight:600;font-size:12px}
+.me small{display:block;color:var(--muted);font-size:11px}
+/* topbar */
+.wrap{min-width:0;display:flex;flex-direction:column}
+.bar{display:flex;align-items:center;gap:10px;padding:0 28px;height:58px;border-bottom:1px solid var(--border);background:var(--surface);position:sticky;top:0;z-index:5}
+.crumb{color:var(--muted)}.crumb b{color:var(--ink);font-weight:600}
+.sp{flex:1}
+.search{display:flex;align-items:center;gap:8px;background:var(--bg);border:1px solid var(--border);border-radius:var(--r);padding:0 10px;height:34px;width:300px;color:var(--muted)}
+kbd{font:11px Inter;border:1px solid var(--border2);border-radius:4px;padding:0 5px;margin-left:auto;color:var(--muted)}
+.shift{display:flex;align-items:center;gap:8px;color:var(--ink2);padding:0 6px}
+.dot{width:7px;height:7px;border-radius:50%;background:var(--c,var(--ok));display:inline-block}
+.btn{display:inline-flex;align-items:center;gap:7px;height:34px;padding:0 14px;border-radius:var(--r);border:1px solid var(--border2);background:var(--raised);color:var(--ink);font:500 13px Inter;cursor:pointer;white-space:nowrap}
+.btn:hover{background:var(--hover);border-color:#44444f}
+.btn.pri{background:var(--primary);border-color:var(--primary);color:#fff}.btn.pri:hover{background:var(--primary-h)}
+.btn.dng{color:var(--bad);border-color:rgba(255,105,120,.35);background:transparent}.btn.dng:hover{background:rgba(255,105,120,.1)}
+.btn.sm{height:28px;padding:0 10px;font-size:12px}.btn.ico{width:34px;padding:0;justify-content:center}.btn.ghost{background:transparent;border-color:transparent;color:var(--ink2)}
+main{padding:24px 28px 48px;max-width:1500px;width:100%}
+.head{display:flex;align-items:flex-end;justify-content:space-between;margin-bottom:20px;gap:12px}
+.head h1{font-size:26px;font-weight:700;letter-spacing:.01em;line-height:1.1}.head p{color:var(--muted);margin-top:2px}
+.card{background:var(--surface);border:1px solid var(--border);border-radius:12px;margin-bottom:16px}
+.card>.ch{display:flex;align-items:center;justify-content:space-between;padding:14px 18px;border-bottom:1px solid var(--border)}
+.card>.ch h2{font-size:15px;font-weight:600;letter-spacing:.03em;text-transform:uppercase}
+.cb{padding:18px}.cb.np{padding:0}
+.kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:16px;margin-bottom:16px}
+.kpi{padding:16px 18px;margin:0}.kpi .l{color:var(--muted);font-size:12px;display:flex;justify-content:space-between;text-transform:uppercase;letter-spacing:.08em}
+.kpi .num{font-size:32px;font-weight:700;line-height:1.15;margin:6px 0 2px}.kpi .d{font-size:12px;color:var(--muted);display:flex;gap:8px;align-items:center}
+.up{color:var(--ok)}.dn{color:var(--bad)}.kpi svg.spark{width:100%;height:34px;margin-top:8px;stroke:var(--primary-h);stroke-width:1.6}
+.g2{display:grid;grid-template-columns:minmax(0,1.7fr) minmax(0,1fr);gap:16px}.g3{display:grid;grid-template-columns:repeat(3,1fr);gap:16px}
+.tabs{display:flex;gap:2px;border-bottom:1px solid var(--border);padding:0 18px}.tabs button{background:none;border:0;color:var(--muted);padding:12px 14px;font:500 13px Inter;cursor:pointer;border-bottom:2px solid transparent;margin-bottom:-1px}.tabs button.on{color:#fff;border-color:var(--primary)}
+table{width:100%;border-collapse:collapse}th{text-align:left;font:600 11px Inter;letter-spacing:.09em;text-transform:uppercase;color:var(--muted);padding:10px 18px;border-bottom:1px solid var(--border);background:rgba(255,255,255,.015)}
+td{padding:12px 18px;border-bottom:1px solid var(--border)}tr:last-child td{border-bottom:0}tbody tr:hover{background:var(--hover)}td.r,th.r{text-align:right}.acts{display:flex;gap:6px;justify-content:flex-end}
+.tag{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--ink2)}
+.tagb{font-size:11px;font-weight:600;padding:1px 8px;border-radius:5px;border:1px solid var(--border2);color:var(--ink2);letter-spacing:.04em}
+/* floor */
+.zone{margin-bottom:18px}.zone h3{font-size:12px;letter-spacing:.12em;text-transform:uppercase;color:var(--muted);margin-bottom:8px;display:flex;justify-content:space-between;font-weight:600}
+.seats{display:grid;grid-template-columns:repeat(auto-fill,minmax(112px,1fr));gap:10px}
+.seat{background:var(--raised);border:1px solid var(--border);border-left:3px solid var(--c);border-radius:8px;padding:9px 11px;cursor:pointer;transition:.12s}
+.seat:hover{border-color:var(--border2);border-left-color:var(--c);background:var(--hover)}.seat.sel{box-shadow:0 0 0 1px var(--primary);background:var(--primary-bg)}
+.seat .t{display:flex;justify-content:space-between;align-items:center;font:600 14px Rajdhani}.seat small{display:block;color:var(--muted);font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.free{--c:var(--ok)}.busy{--c:var(--primary)}.low{--c:var(--warn)}.off{--c:#52525b}.lock{--c:#8a8a95}
+.legend{display:flex;gap:16px;color:var(--muted);font-size:12px}.legend span{display:flex;gap:6px;align-items:center}
+.kv{display:flex;justify-content:space-between;padding:9px 0;border-bottom:1px solid var(--border)}.kv span{color:var(--muted)}.kv:last-of-type{border:0}
+.pa{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:16px}.pa .btn{width:100%;justify-content:center}.pa .full{grid-column:1/3}
+.phead{display:flex;justify-content:space-between;align-items:center;margin-bottom:6px}.phead h3{font-size:22px}
+/* pos */
+.menu{display:grid;grid-template-columns:repeat(auto-fill,minmax(128px,1fr));gap:10px;padding:18px}
+.item{background:var(--raised);border:1px solid var(--border);border-radius:9px;padding:12px;cursor:pointer}.item:hover{border-color:var(--primary)}.item b{font-weight:600;display:block}.item small{color:var(--muted)}
+.item .p{font:600 16px Rajdhani;margin-top:6px}
+.chips{display:flex;gap:6px;padding:14px 18px 0}.chip{border:1px solid var(--border2);background:transparent;color:var(--ink2);border-radius:20px;padding:4px 12px;font:500 12px Inter;cursor:pointer}.chip.on{background:var(--primary-bg);border-color:var(--primary);color:#fff}
+select,input{height:34px;background:var(--bg);border:1px solid var(--border2);border-radius:var(--r);color:var(--ink);padding:0 10px;font:inherit}
+.bar8{height:6px;border-radius:3px;background:var(--raised);overflow:hidden}.bar8 i{display:block;height:100%;background:var(--primary)}
+.lockp{background:radial-gradient(ellipse at 30% 20%,#2a0508,#0a0a0c 70%);border:1px solid var(--border);border-radius:12px;padding:44px 20px;text-align:center}
+.lockp h3{font-size:30px;margin:10px 0 18px}.lockp input{width:240px;text-align:center}
+.sw{width:34px;height:20px;border-radius:10px;background:var(--primary);position:relative;display:inline-block}.sw:after{content:"";position:absolute;right:3px;top:3px;width:14px;height:14px;border-radius:50%;background:#fff}
+.view{display:none}.view.on{display:block}
+.note{padding:10px 18px;color:var(--muted);font-size:12px;border-top:1px solid var(--border)}
+@media(max-width:1000px){body{grid-template-columns:1fr}aside{position:static;height:auto}.kpis,.g2,.g3{grid-template-columns:1fr}.search{display:none}}
+</style></head><body>
+<aside>
+ <div class="brand"><i>G</i><div>GCMS<small>Gaming Cafe</small></div></div>
+ <nav id="nav"></nav>
+ <div class="me"><div class="av">JA</div><div>Jagadeshwaran<small>Owner · Morning shift</small></div></div>
+</aside>
+<div class="wrap">
+ <div class="bar">
+  <div class="crumb">GCMS / <b id="crumb">Overview</b></div><div class="sp"></div>
+  <div class="search"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4-4"/></svg>Search station, member, invoice<kbd>Ctrl K</kbd></div>
+  <div class="shift"><span class="dot"></span>Shift open</div>
+  <button class="btn ico ghost" title="Notifications"><svg viewBox="0 0 24 24"><path d="M6 8a6 6 0 0112 0c0 7 3 9 3 9H3s3-2 3-9M10 21h4"/></svg></button>
+  <button class="btn"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>Booking</button>
+  <button class="btn"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>Order</button>
+  <button class="btn pri"><svg viewBox="0 0 24 24"><path d="M6 4l14 8-14 8z"/></svg>Start session</button>
+ </div>
+ <main>
+
+ <section class="view on" id="dash">
+  <div class="head"><div><h1>Overview</h1><p>Friday, 10 December · live data</p></div><button class="btn"><svg viewBox="0 0 24 24"><path d="M12 3v12m0 0l-4-4m4 4l4-4M4 21h16"/></svg>Export</button><button class="btn"><svg viewBox="0 0 24 24"><path d="M3 3h7v9H3zM14 3h7v5h-7zM14 12h7v9h-7zM3 16h7v5H3z"/></svg>Customize widgets</button></div>
+  <div class="kpis">
+   <div class="card kpi"><div class="l">Revenue today</div><div class="num">₹18,420</div><div class="d"><span class="up">+12.4%</span> vs yesterday</div><svg class="spark" viewBox="0 0 100 30" preserveAspectRatio="none"><path d="M0 24 L14 20 L28 22 L42 14 L56 16 L70 9 L84 11 L100 3"/></svg></div>
+   <div class="card kpi"><div class="l">Occupancy</div><div class="num">18 / 30</div><div class="d"><span class="up">60%</span> seats in use</div><svg class="spark" viewBox="0 0 100 30" preserveAspectRatio="none"><path d="M0 20 L14 22 L28 15 L42 17 L56 10 L70 12 L84 7 L100 9"/></svg></div>
+   <div class="card kpi"><div class="l">Food &amp; beverage</div><div class="num">₹4,150</div><div class="d"><span class="up">+6.1%</span> vs yesterday</div><svg class="spark" viewBox="0 0 100 30" preserveAspectRatio="none"><path d="M0 18 L14 21 L28 17 L42 19 L56 13 L70 15 L84 10 L100 12"/></svg></div>
+   <div class="card kpi"><div class="l">Needs attention</div><div class="num">3</div><div class="d"><span class="dn">2 low balance</span> · 1 offline</div><svg class="spark" viewBox="0 0 100 30" preserveAspectRatio="none"><path d="M0 8 L14 10 L28 6 L42 12 L56 9 L70 18 L84 14 L100 20"/></svg></div>
+  </div>
+  <div class="g2">
+   <div class="card"><div class="ch"><h2>Revenue · last 7 days</h2><div class="legend"><span><i class="dot" style="--c:var(--primary)"></i>Sessions</span><span><i class="dot" style="--c:#52525b"></i>F&amp;B</span></div></div>
+    <div class="cb"><svg viewBox="0 0 600 200" style="width:100%;height:200px;stroke-width:1" preserveAspectRatio="none">
+     <g stroke="#25252d"><path d="M0 40H600M0 90H600M0 140H600M0 190H600"/></g>
+     <path d="M0 150 L100 125 L200 135 L300 90 L400 60 L500 30 L600 80" stroke="#e11d2e" stroke-width="2.2"/>
+     <path d="M0 150 L100 125 L200 135 L300 90 L400 60 L500 30 L600 80 L600 200 L0 200Z" fill="rgba(225,29,46,.10)" stroke="none"/>
+     <path d="M0 180 L100 172 L200 175 L300 160 L400 150 L500 140 L600 158" stroke="#71717a" stroke-width="1.6"/></svg>
+     <div style="display:flex;justify-content:space-between;color:var(--muted);font-size:12px;margin-top:6px"><span>Sat</span><span>Sun</span><span>Mon</span><span>Tue</span><span>Wed</span><span>Thu</span><span>Fri</span></div></div></div>
+   <div class="card"><div class="ch"><h2>Zone usage</h2></div><div class="cb" id="zu"></div></div>
+  </div>
+  <div class="g3"><div class="card"><div class="ch"><h2>PC map</h2><button class="btn sm ghost" onclick="document.querySelector('#nav a[data-v=floor]').click()">Open floor</button></div><div class="cb"><div id="mm" style="display:grid;grid-template-columns:repeat(8,1fr);gap:6px"></div></div></div><div class="card"><div class="ch"><h2>Shift</h2><span class="tag"><i class="dot"></i>Open</span></div><div class="cb"><div class="kv"><span>Cashier</span><b>Anita</b></div><div class="kv"><span>Started</span><b>09:00</b></div><div class="kv"><span>Cash in drawer</span><b>₹14,940</b></div><div class="pa"><button class="btn full">Shift handover</button></div></div></div><div class="card"><div class="ch"><h2>Upcoming bookings</h2></div><div class="cb"><div class="kv"><span>18:00 Team Phoenix</span><b>5 PCs</b></div><div class="kv"><span>19:30 Divya S</span><b>PS5-02</b></div><div class="kv"><span>21:00 Rahul M</span><b>VIP-03</b></div></div></div></div>
+  <div class="card"><div class="ch"><h2>Needs attention</h2><button class="btn sm ghost">View all</button></div><table><tbody>
+   <tr><td><span class="tag"><i class="dot" style="--c:var(--bad)"></i>PC-04</span></td><td>Offline for 12 minutes</td><td class="r"><div class="acts"><button class="btn sm">Diagnose</button><button class="btn sm pri">Wake on LAN</button></div></td></tr>
+   <tr><td><span class="tag"><i class="dot" style="--c:var(--warn)"></i>Arjun K</span></td><td>Wallet balance ₹20</td><td class="r"><div class="acts"><button class="btn sm pri">Top up</button></div></td></tr>
+   <tr><td><span class="tag"><i class="dot" style="--c:var(--warn)"></i>PC-07</span></td><td>Session ends in 4 minutes</td><td class="r"><div class="acts"><button class="btn sm pri">Extend</button></div></td></tr></tbody></table></div>
+ </section>
+
+ <section class="view" id="floor">
+  <div class="head"><div><h1>Live floor</h1><p>30 stations · 18 in use</p></div><div class="legend"><span><i class="dot" style="--c:var(--ok)"></i>Available</span><span><i class="dot" style="--c:var(--primary)"></i>In use</span><span><i class="dot" style="--c:var(--warn)"></i>Ending soon</span><span><i class="dot" style="--c:#8a8a95"></i>Locked</span><span><i class="dot" style="--c:#52525b"></i>Offline</span></div></div>
+  <div class="g2"><div class="card"><div class="cb" id="fl"></div></div><div class="card" style="align-self:start"><div class="cb" id="side"></div></div></div>
+ </section>
+
+ <section class="view" id="sess">
+  <div class="head"><div><h1>Sessions</h1><p>Active and recent</p></div><button class="btn pri"><svg viewBox="0 0 24 24"><path d="M6 4l14 8-14 8z"/></svg>Start session</button></div>
+  <div class="card"><div class="tabs"><button class="on">Active <b>4</b></button><button>Ended</button><button>Session manager</button></div>
+  <table><thead><tr><th>Station</th><th>Customer</th><th>Started</th><th>Time left</th><th>Amount</th><th>Status</th><th class="r">Actions</th></tr></thead><tbody>
+  <tr><td><b>VIP-02</b></td><td>Arjun K</td><td>10:05</td><td>00:42</td><td>₹320</td><td><span class="tag"><i class="dot" style="--c:var(--primary)"></i>In use</span></td><td class="r"><div class="acts"><button class="btn sm">Extend</button><button class="btn sm">Pause</button><button class="btn sm dng">End</button></div></td></tr>
+  <tr><td><b>PC-07</b></td><td>Guest</td><td>10:40</td><td>00:04</td><td>₹80</td><td><span class="tag"><i class="dot" style="--c:var(--warn)"></i>Ending soon</span></td><td class="r"><div class="acts"><button class="btn sm pri">Extend</button><button class="btn sm">Pause</button><button class="btn sm dng">End</button></div></td></tr>
+  <tr><td><b>PS5-01</b></td><td>Divya S</td><td>09:30</td><td>01:10</td><td>₹450</td><td><span class="tag"><i class="dot" style="--c:var(--primary)"></i>In use</span></td><td class="r"><div class="acts"><button class="btn sm">Extend</button><button class="btn sm">Pause</button><button class="btn sm dng">End</button></div></td></tr></tbody></table></div>
+ </section>
+
+ <section class="view" id="book">
+  <div class="head"><div><h1>Bookings</h1><p>Today's reservations</p></div><button class="btn pri"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>New booking</button></div>
+  <div class="card"><div class="ch"><h2>Timeline</h2><div class="chips" style="padding:0"><button class="chip on" onclick="bk(0,this)">Grid</button><button class="chip" onclick="bk(1,this)">Agenda</button></div></div><div class="cb" id="bgrid"></div></div>
+  <div class="card" id="bagenda" style="display:none"><table><thead><tr><th>Time</th><th>Customer</th><th>Seats</th><th>Duration</th><th>Deposit</th><th class="r">Actions</th></tr></thead><tbody>
+  <tr><td>18:00</td><td>Team Phoenix</td><td>PC-01 to PC-05</td><td>3 h</td><td>₹500</td><td class="r"><div class="acts"><button class="btn sm pri">Check in</button><button class="btn sm dng">Cancel</button></div></td></tr>
+  <tr><td>19:30</td><td>Divya S</td><td>PS5-02</td><td>2 h</td><td>None</td><td class="r"><div class="acts"><button class="btn sm pri">Check in</button><button class="btn sm dng">Cancel</button></div></td></tr></tbody></table></div>
+ </section>
+
+ <section class="view" id="pos">
+  <div class="head"><div><h1>Billing &amp; POS</h1><p>Sell items and settle session bills</p></div></div>
+  <div class="g2"><div class="card"><div class="chips"><button class="chip on">All</button><button class="chip">Drinks</button><button class="chip">Snacks</button><button class="chip">Time packs</button><button class="chip">Merch</button></div><div class="menu" id="menu"></div></div>
+  <div class="card" style="align-self:start"><div class="ch"><h2>Current bill</h2></div><div class="cb">
+   <select style="width:100%;margin-bottom:12px"><option>Arjun K · VIP-02</option><option>Walk-in customer</option></select>
+   <div id="cart" style="min-height:96px"></div>
+   <div class="kv"><span>Subtotal</span><b id="sub">₹0</b></div><div class="kv"><span>GST 18%</span><b id="gst">₹0</b></div><div class="kv"><span>Total</span><b class="num" id="tot" style="font-size:24px">₹0</b></div>
+   <div class="pa"><button class="btn">Add to session</button><button class="btn">Pay from wallet</button><button class="btn pri full">Pay &amp; print invoice</button><button class="btn dng full" onclick="cart={};draw()">Clear bill</button></div></div></div></div>
+ </section>
+
+ <section class="view" id="price">
+  <div class="head"><div><h1>Pricing &amp; offers</h1><p>Rates by zone and time of day</p></div><button class="btn pri"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>New plan</button></div>
+  <div class="card"><div class="ch"><h2>Rate plans</h2></div><table><thead><tr><th>Zone</th><th>Weekday</th><th>Weekend</th><th>Night 11pm–6am</th><th>Member discount</th><th></th></tr></thead><tbody>
+  <tr><td><b>Gaming PC</b></td><td>₹60 / h</td><td>₹80 / h</td><td>₹50 / h</td><td>10%</td><td class="r"><button class="btn sm">Edit</button></td></tr>
+  <tr><td><b>VIP</b></td><td>₹120 / h</td><td>₹150 / h</td><td>₹100 / h</td><td>15%</td><td class="r"><button class="btn sm">Edit</button></td></tr>
+  <tr><td><b>Console</b></td><td>₹100 / h</td><td>₹130 / h</td><td>₹90 / h</td><td>10%</td><td class="r"><button class="btn sm">Edit</button></td></tr></tbody></table></div>
+  <div class="g3"><div class="card cb"><b>3 hour pack</b><div class="num" style="font-size:26px">₹150</div><span style="color:var(--muted)">Save 17%</span></div><div class="card cb"><b>Night Owl</b><div class="num" style="font-size:26px">₹399</div><span style="color:var(--muted)">11pm to 6am</span></div><div class="card cb"><b>Happy hour</b><div class="num" style="font-size:26px">-20%</div><span style="color:var(--muted)">2pm to 5pm</span></div></div>
+ </section>
+
+ <section class="view" id="mem">
+  <div class="head"><div><h1>Members</h1><p>Wallets and loyalty</p></div><button class="btn pri"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>Add member</button></div>
+  <div class="card"><table><thead><tr><th>Name</th><th>Tier</th><th>Wallet</th><th>Points</th><th>Last visit</th><th class="r">Actions</th></tr></thead><tbody>
+  <tr><td><b>Arjun K</b></td><td><span class="tagb" style="color:var(--warn)">GOLD</span></td><td>₹20</td><td>1,240</td><td>Today</td><td class="r"><div class="acts"><button class="btn sm pri">Top up</button><button class="btn sm">Profile</button></div></td></tr>
+  <tr><td><b>Divya S</b></td><td><span class="tagb">SILVER</span></td><td>₹640</td><td>420</td><td>Today</td><td class="r"><div class="acts"><button class="btn sm pri">Top up</button><button class="btn sm">Profile</button></div></td></tr>
+  <tr><td><b>Rahul M</b></td><td><span class="tagb">BASIC</span></td><td>₹110</td><td>90</td><td>3 days ago</td><td class="r"><div class="acts"><button class="btn sm pri">Top up</button><button class="btn sm">Profile</button></div></td></tr></tbody></table></div>
+ </section>
+
+ <section class="view" id="tour">
+  <div class="head"><div><h1>Tournaments</h1><p>Upcoming events</p></div><button class="btn pri"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>Create tournament</button></div>
+  <div class="g3">
+  <div class="card cb"><h3 style="font-size:20px">Valorant 5v5</h3><p style="color:var(--muted);margin:2px 0 12px">Sat 7:00 pm · ₹200 entry</p><div class="bar8"><i style="width:75%"></i></div><div class="kv" style="border:0"><span>Teams</span><b>12 / 16</b></div><button class="btn sm">Manage</button></div>
+  <div class="card cb"><h3 style="font-size:20px">FIFA 1v1</h3><p style="color:var(--muted);margin:2px 0 12px">Sun 4:00 pm · ₹100 entry</p><div class="bar8"><i style="width:68%"></i></div><div class="kv" style="border:0"><span>Players</span><b>22 / 32</b></div><button class="btn sm">Manage</button></div>
+  <div class="card cb"><h3 style="font-size:20px">Tekken 8</h3><p style="color:var(--muted);margin:2px 0 12px">Next Fri · ₹150 entry</p><div class="bar8"><i style="width:38%"></i></div><div class="kv" style="border:0"><span>Players</span><b>6 / 16</b></div><button class="btn sm">Manage</button></div></div>
+ </section>
+
+ <section class="view" id="lockv">
+  <div class="head"><div><h1>Lock screen &amp; client</h1><p>What customers see on every station</p></div></div>
+  <div class="g2"><div class="card cb"><div class="lockp"><div style="color:var(--muted);font-size:12px;letter-spacing:.14em">PC-02 · GCMS GAMING CAFE</div><h3>Station locked</h3><input placeholder="Member ID or phone"><br><br><button class="btn pri">Log in</button> <button class="btn">Guest session</button><div style="margin-top:20px;font-size:12px;color:var(--muted)">Staff: tech user login opens the Windows desktop</div></div></div>
+  <div class="card" style="align-self:start"><div class="ch"><h2>Client settings</h2></div><div class="cb">
+   <div class="kv"><span>Lock background</span><button class="btn sm">Change image</button></div><div class="kv"><span>Lock during Windows update</span><i class="sw"></i></div><div class="kv"><span>Block Windows Explorer</span><i class="sw"></i></div><div class="kv"><span>Tech user login (staff)</span><i class="sw"></i></div><div class="kv"><span>Auto-lock when session ends</span><i class="sw"></i></div>
+   <div class="pa"><button class="btn">Lock all</button><button class="btn">Unlock all</button><button class="btn dng full">Restart all idle PCs</button></div></div></div></div>
+ </section>
+
+ <section class="view" id="inv">
+  <div class="head"><div><h1>Inventory &amp; maintenance</h1><p>Stock and equipment care</p></div></div>
+  <div class="g2"><div class="card"><div class="ch"><h2>Stock</h2></div><table><thead><tr><th>Item</th><th>In stock</th><th>Reorder at</th><th class="r"></th></tr></thead><tbody><tr><td>Cola 300 ml</td><td>48</td><td>20</td><td class="r"><button class="btn sm">Restock</button></td></tr><tr><td>Chips</td><td><span class="dn">9 · low</span></td><td>15</td><td class="r"><button class="btn sm pri">Restock</button></td></tr></tbody></table></div>
+  <div class="card"><div class="ch"><h2>Maintenance</h2></div><div class="cb"><div class="kv"><span>PC-05 · dust cleaning</span><span class="tag"><i class="dot" style="--c:var(--warn)"></i>Due in 2 days</span></div><div class="kv"><span>PS5-01 · controller check</span><span class="tag"><i class="dot"></i>OK</span></div></div></div></div>
+ </section>
+ <p style="color:var(--muted);font-size:12px;margin-top:10px">Design reference with sample data. Not connected to the GCMS backend.</p>
+ </main>
+</div>
+<script>
+const $=s=>document.querySelector(s),$$=s=>[...document.querySelectorAll(s)];
+const I={dash:'<path d="M3 3h7v9H3zM14 3h7v5h-7zM14 12h7v9h-7zM3 16h7v5H3z"/>',floor:'<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/>',sess:'<circle cx="12" cy="13" r="8"/><path d="M12 9v4l3 2M9 2h6"/>',book:'<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M8 3v4M16 3v4M3 10h18"/>',pos:'<path d="M6 2l-2 4v14h16V6l-2-4zM4 6h16M9 10a3 3 0 006 0"/>',price:'<path d="M20 12l-8 8-9-9V3h8zM7.5 7.5h.01"/>',mem:'<circle cx="9" cy="8" r="4"/><path d="M2 21a7 7 0 0114 0M17 3a4 4 0 010 8M22 21a7 7 0 00-5-6.7"/>',tour:'<path d="M8 21h8M12 17v4M7 4h10v5a5 5 0 01-10 0zM17 5h3v2a3 3 0 01-3 3M7 5H4v2a3 3 0 003 3"/>',lockv:'<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 018 0v4"/>',inv:'<path d="M21 8l-9-5-9 5v8l9 5 9-5zM3 8l9 5 9-5M12 13v8"/>'};
+Object.assign(I,{cash:'<rect x="2" y="6" width="20" height="12" rx="2"/><circle cx="12" cy="12" r="2.5"/>',dev:'<path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"/><path d="M9 12l2 2 4-4"/>',food:'<path d="M5 3v8a3 3 0 003 3v7M8 3v6M11 3v8a3 3 0 01-3 3M17 3c-2 2-2 6 0 8v10"/>',game:'<rect x="2" y="7" width="20" height="10" rx="4"/><path d="M7 10v4M5 12h4M16 11h.01M18 13h.01"/>',rep:'<path d="M4 20V10M10 20V4M16 20v-8M22 20H2"/>',exp:'<path d="M6 2h12v20l-3-2-3 2-3-2-3 2zM9 8h6M9 12h6"/>',staff:'<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0116 0"/>',sec:'<path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"/>',set:'<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M19 5l-2 2M7 17l-2 2"/>',offr:'<path d="M3 11l9-8 9 8M5 10v10h14V10M9 20v-6h6v6"/>',note:'<path d="M6 8a6 6 0 0112 0c0 7 3 9 3 9H3s3-2 3-9M10 21h4"/>',bell:'<path d="M6 8a6 6 0 0112 0c0 7 3 9 3 9H3s3-2 3-9M10 21h4"/>',help:'<circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 015 .5c0 1.5-2.5 2-2.5 3.5M12 17h.01"/>'});
+const dot=c=>`<span class="tag"><i class="dot" style="--c:var(--${c})"></i>`;
+const A=(...b)=>`<div class="acts">${b.map(([t,k])=>`<button class="btn sm ${k||''}">${t}</button>`).join('')}</div>`;
+const PAGES={
+cash:{t:'Cash drawer',s:'Shift cash and payouts',p:'Close shift',tabs:['Today','Shift handover','History'],k:[['Opening float','₹5,000'],['Cash in','₹11,240'],['Cash out','₹1,300'],['Expected in drawer','₹14,940']],h:['Time','Type','Note','Amount','By'],r:[['10:12','Cash in','Session VIP-02','₹320','Anita'],['11:40','Payout','Milk purchase','−₹250','Anita'],['12:05','Cash in','POS #1042','₹480','Anita']]},
+dev:{t:'Devices',s:'Approve stations and send remote commands',p:'Approve selected',tabs:['Approval','Remote commands','Command history'],h:['Station','Hostname','IP','Agent','Last seen','Status','Actions'],r:[['PC-02','GCMS-PC02','192.168.29.50','v1.4.2','Just now',dot('ok')+'Approved</span>',A(['Lock'],['Unlock'],['Restart','dng'])],['PC-09','GCMS-PC09','192.168.29.61','v1.4.2','2 min ago',dot('warn')+'Pending</span>',A(['Approve','pri'],['Reject','dng'])],['PC-04','GCMS-PC04','192.168.29.52','v1.4.1','12 min ago',dot('bad')+'Offline</span>',A(['Wake on LAN','pri'],['Diagnose'])]]},
+food:{t:'Food & beverage',s:'Menu and orders',p:'Take order',tabs:['Orders','Menu','Stock'],k:[['Orders today','47'],['Sales','₹4,150'],['Open orders','3'],['Low stock','2']],h:['Order','Station','Items','Total','Status','Actions'],r:[['#1042','VIP-02','Cola, Burger','₹160',dot('warn')+'Preparing</span>',A(['Ready','pri'],['Cancel','dng'])],['#1043','PC-05','Maggi','₹70',dot('ok')+'Delivered</span>',A(['Invoice'])]]},
+game:{t:'Games library',s:'Installed titles per zone',p:'Add game',tabs:['All','PC','Console'],h:['Title','Platform','Zone','Players','Status','Actions'],r:[['Valorant','PC','Gaming PCs','Online',dot('ok')+'Installed</span>',A(['Edit'],['Remove','dng'])],['FIFA 24','PS5','Consoles','1–4',dot('ok')+'Installed</span>',A(['Edit'],['Remove','dng'])],['GTA V','PC','VIP','1',dot('warn')+'Update pending</span>',A(['Update','pri'])]]},
+offr:{t:'Offers',s:'Discounts and promotions',p:'New offer',tabs:['Active','Scheduled','Expired'],h:['Offer','Rule','Valid','Used','Status','Actions'],r:[['Happy hour','−20% · 2–5 pm','Daily','128',dot('ok')+'Active</span>',A(['Edit'],['Pause'])],['Night Owl','₹399 · 11pm–6am','Daily','64',dot('ok')+'Active</span>',A(['Edit'],['Pause'])]]},
+rep:{t:'Reports',s:'Revenue and usage',p:'Export',tabs:['Revenue','Usage','Staff','Taxes'],k:[['This month','₹4.8 L'],['Avg per day','₹16,000'],['Peak hour','8–10 pm'],['GST collected','₹73,000']],h:['Date','Sessions','F&B','Total','GST'],r:[['09 Dec','64','₹3,900','₹17,200','₹2,620'],['08 Dec','58','₹3,100','₹15,400','₹2,350'],['07 Dec','81','₹5,200','₹21,900','₹3,340']]},
+exp:{t:'Expenses',s:'Cafe spending',p:'Add expense',tabs:['All','Rent','Supplies','Salary'],k:[['This month','₹1.9 L'],['Largest','Rent'],['Pending','2'],['Budget used','64%']],h:['Date','Category','Note','Amount','By','Actions'],r:[['09 Dec','Supplies','Cola crate','₹1,200','Anita',A(['Edit'],['Delete','dng'])],['01 Dec','Rent','December','₹60,000','Owner',A(['Edit'],['Delete','dng'])]]},
+staff:{t:'Staff & roles',s:'Accounts and permissions',p:'Add staff',tabs:['Staff','Roles & permissions'],h:['Name','Role','Last login','Status','Actions'],r:[['Jagadeshwaran','Owner','Today',dot('ok')+'Active</span>',A(['Edit'])],['Anita','Cashier','Today',dot('ok')+'Active</span>',A(['Edit'],['Disable','dng'])],['Ravi','Manager','2 days ago',dot('ok')+'Active</span>',A(['Edit'],['Disable','dng'])]]},
+sec:{t:'Security & audit',s:'Policies, events and audit trail',p:'Export log',tabs:['Audit logs','Security events','Policies','Backup'],h:['Time','User','Action','Target','Result'],r:[['12:41','Anita','Unlock','PC-02',dot('ok')+'Success</span>'],['12:30','Owner','Change rate','VIP',dot('ok')+'Success</span>'],['12:02','Unknown','Failed login','Admin',dot('bad')+'Blocked</span>']]},
+set:{t:'Settings',s:'Cafe configuration',p:'Save changes',tabs:['General','Tax (GST)','Receipts','Integrations']},
+note:{t:'Notifications',s:'Alerts from the floor',p:'Mark all read',tabs:['All','Unread'],h:['Time','Message','Type','Actions'],r:[['12:44','PC-04 went offline','Device',A(['Open','pri'])],['12:30','Arjun K wallet below ₹50','Billing',A(['Top up','pri'])]]},
+help:{t:'Help',s:'Guides and support',p:'Contact support',tabs:['Guides','Shortcuts']}};
+Object.entries(PAGES).forEach(([id,p])=>{const s=document.createElement('section');s.className='view';s.id=id;
+const kp=p.k?`<div class="kpis">${p.k.map(([l,v])=>`<div class="card kpi"><div class="l">${l}</div><div class="num">${v}</div></div>`).join('')}</div>`:'';
+const body=p.h?`<table><thead><tr>${p.h.map((h,i)=>`<th${i==p.h.length-1&&/Actions/.test(h)?' class="r"':''}>${h}</th>`).join('')}</tr></thead><tbody>${p.r.map(r=>'<tr>'+r.map((c,i)=>`<td${i==r.length-1&&/^<div class="acts"/.test(c)?' class="r"':''}>${c}</td>`).join('')+'</tr>').join('')}</tbody></table>`
+:id=='set'?`<div class="cb"><div class="g2" style="gap:24px"><div><div class="kv"><span>Cafe name</span><input value="GCMS Gaming Cafe"></div><div class="kv"><span>Currency</span><input value="INR ₹" style="width:120px"></div><div class="kv"><span>GST rate</span><input value="18%" style="width:120px"></div><div class="kv"><span>Quote validity (minutes)</span><input value="10" style="width:120px"></div></div><div><div class="kv"><span>Auto-lock on session end</span><i class="sw"></i></div><div class="kv"><span>Print receipt automatically</span><i class="sw"></i></div><div class="kv"><span>Low balance alert below</span><input value="₹50" style="width:120px"></div></div></div></div>`
+:`<div class="cb"><div class="g3"><div class="item"><b>Start a session</b><small>Seat, customer, rate</small></div><div class="item"><b>Set up a new PC</b><small>Install, approve, lock screen</small></div><div class="item"><b>Close the shift</b><small>Cash drawer and reports</small></div></div></div>`;
+s.innerHTML=`<div class="head"><div><h1>${p.t}</h1><p>${p.s}</p></div><button class="btn pri">${p.p}</button></div>${kp}<div class="card"><div class="tabs">${p.tabs.map((t,i)=>`<button class="${i?'':'on'}">${t}</button>`).join('')}</div>${body}</div>`;
+document.querySelector('main').insertBefore(s,document.querySelector('main>p'))});
+const bks=[['PC-01',18,3,'Team Phoenix'],['PC-02',18,3,'Team Phoenix'],['PC-03',18,3,'Team Phoenix'],['PC-04',18,3,'Team Phoenix'],['PC-05',18,3,'Team Phoenix'],['PS5-02',19.5,2,'Divya S'],['VIP-03',21,2,'Rahul M'],['SIM-01',16,1.5,'Kiran']];
+const brow=['PC-01','PC-02','PC-03','PC-04','PC-05','PS5-02','VIP-03','SIM-01'];
+$('#bgrid').innerHTML='<div style="display:grid;grid-template-columns:70px repeat(12,1fr);font-size:11px;color:var(--muted)"><div></div>'+[...Array(12)].map((_,i)=>'<div style="border-left:1px solid var(--border);padding-left:4px">'+(12+i)+':00</div>').join('')+'</div>'+brow.map(r=>{const b=bks.find(x=>x[0]==r);return '<div style="display:grid;grid-template-columns:70px 1fr;align-items:center;border-top:1px solid var(--border);height:34px"><b style="font:600 13px Rajdhani">'+r+'</b><div style="position:relative;height:100%">'+(b?'<div style="position:absolute;top:6px;bottom:6px;left:'+((b[1]-12)/12*100)+'%;width:'+(b[2]/12*100)+'%;background:var(--primary-bg);border:1px solid var(--primary);border-radius:6px;padding:0 8px;font-size:11.5px;line-height:20px;white-space:nowrap;overflow:hidden">'+b[3]+'</div>':'')+'</div></div>'}).join('');
+function bk(n,el){[...el.parentNode.children].forEach(c=>c.classList.remove('on'));el.classList.add('on');$('#bgrid').parentNode.style.display=n?'none':'';$('#bagenda').style.display=n?'':'none'}
+const NAV=[["Operations",[["dash","Overview"],["floor","Live floor"],["sess","Sessions",3],["book","Bookings"],["dev","Devices",1]]],["Sales",[["pos","Billing & POS"],["food","Food & beverage"],["price","Pricing"],["offr","Offers"],["cash","Cash drawer"]]],["Customers",[["mem","Members"],["tour","Tournaments"],["game","Games library"]]],["Business",[["rep","Reports"],["exp","Expenses"]]],["Admin",[["staff","Staff & roles"],["sec","Security & audit"],["set","Settings"],["note","Notifications"],["help","Help"]]]];
+$('#nav').innerHTML=NAV.map(([g,l])=>`<div class="g">${g}</div>`+l.map(([k,n,b])=>`<a data-v="${k}" class="${k=='dash'?'on':''}"><svg viewBox="0 0 24 24">${I[k]}</svg>${n}${b?`<em>${b}</em>`:''}</a>`).join('')).join('');
+$$('#nav a').forEach(a=>a.onclick=()=>{$$('#nav a').forEach(x=>x.classList.remove('on'));a.classList.add('on');$$('.view').forEach(v=>v.classList.remove('on'));$('#'+a.dataset.v).classList.add('on');$('#crumb').textContent=a.textContent.replace(/\d+$/,'').trim()});
+$('#zu').innerHTML=[["VIP lounge",3,4],["Gaming PCs",9,16],["Consoles",4,6],["Sim racing",1,4]].map(([n,a,b])=>`<div class="kv" style="border:0;padding-bottom:4px"><span style="color:var(--ink2)">${n}</span><b>${a} / ${b}</b></div><div class="bar8"><i style="width:${a/b*100}%"></i></div>`).join('<div style="height:8px"></div>');
+const zones={"VIP lounge":[["VIP-01","free"],["VIP-02","busy","Arjun K","00:42"],["VIP-03","busy","Rahul M","01:20"],["VIP-04","free"]],"Gaming PCs":[["PC-01","busy","Sana","00:55"],["PC-02","lock"],["PC-03","busy","Guest","00:30"],["PC-04","off"],["PC-05","busy","Vikram","02:10"],["PC-06","free"],["PC-07","low","Guest","00:04"],["PC-08","busy","Meera","00:50"]],"Consoles & sim":[["PS5-01","busy","Divya S","01:10"],["PS5-02","free"],["XBX-01","free"],["SIM-01","busy","Kiran","00:35"]]};
+const names={free:'Available',busy:'In use',low:'Ending soon',off:'Offline',lock:'Locked'};
+for(const[z,s]of Object.entries(zones)){const d=document.createElement('div');d.className='zone';d.innerHTML=`<h3><span>${z}</span><span>${s.filter(x=>x[1]=='busy'||x[1]=='low').length} / ${s.length}</span></h3><div class="seats"></div>`;s.forEach(x=>{const e=document.createElement('div');e.className='seat '+x[1];e.innerHTML=`<div class="t">${x[0]}<i class="dot" style="--c:var(--c)"></i></div><small>${x[2]?x[2]+' · '+x[3]:names[x[1]]}</small>`;e.onclick=()=>pick(e,x);d.lastChild.appendChild(e)});$('#fl').appendChild(d)}
+function pick(el,x){$$('.seat').forEach(s=>s.classList.remove('sel'));el.classList.add('sel');const k=x[1];
+const b=k=='free'||k=='lock'?'<button class="btn pri full">Start session</button><button class="btn">Reserve</button><button class="btn">'+(k=='lock'?'Unlock':'Lock')+'</button><button class="btn">Restart</button><button class="btn">Tech login</button>'
+:k=='off'?'<button class="btn pri full">Wake on LAN</button><button class="btn full">Run diagnostics</button>'
+:'<button class="btn pri full">Extend time</button><button class="btn">Pause</button><button class="btn">Add order</button><button class="btn">Transfer seat</button><button class="btn">Message</button><button class="btn dng full">End session</button>';
+$('#side').innerHTML=`<div class="phead"><h3>${x[0]}</h3><span class="tag"><i class="dot" style="--c:var(--${{free:'ok',busy:'primary',low:'warn',off:'muted',lock:'muted'}[k]})"></i>${names[k]}</span></div>
+<div class="kv"><span>Customer</span><b>${x[2]||'None'}</b></div><div class="kv"><span>Time left</span><b>${x[3]||'None'}</b></div><div class="kv"><span>Rate</span><b>₹60 / hr</b></div><div class="kv"><span>Specs</span><b>RTX 4070 · 240 Hz</b></div><div class="pa">${b}</div>`}
+pick($('.seat.busy'),zones["VIP lounge"][1]);
+const items=[["Cola",40],["Water",20],["Coffee",60],["Chips",30],["Burger",120],["Maggi",70],["1 h pack",60],["3 h pack",150]];let cart={};
+$('#menu').innerHTML=items.map((i,n)=>`<div class="item" onclick="add(${n})"><b>${i[0]}</b><div class="p">₹${i[1]}</div></div>`).join('');
+function add(n){cart[n]=(cart[n]||0)+1;draw()}
+function draw(){let s=0;$('#cart').innerHTML=Object.entries(cart).map(([n,q])=>{s+=items[n][1]*q;return`<div class="kv"><span style="color:var(--ink)">${items[n][0]} × ${q}</span><b>₹${items[n][1]*q}</b></div>`}).join('')||'<div style="color:var(--muted);padding:8px 0">Select items to add them here.</div>';
+$('#sub').textContent='₹'+s;$('#gst').textContent='₹'+Math.round(s*.18);$('#tot').textContent='₹'+Math.round(s*1.18)}draw();
+$('#mm').innerHTML=Object.values(zones).flat().concat([['PC-09','free'],['PC-10','busy'],['PC-11','free'],['PC-12','busy']]).map(x=>'<div class="seat '+x[1]+'" style="padding:6px 4px;text-align:center;border-left-width:1px;border-top:3px solid var(--c)" title="'+x[0]+'"><div style="font:600 11px Rajdhani">'+x[0].replace(/^[A-Z]+-/,'')+'</div></div>').join('');
+</script></body></html>
