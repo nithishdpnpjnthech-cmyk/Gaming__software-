@@ -3,7 +3,8 @@ import { verifySessionAction } from "../../../../../src/services/session-actions
 import { apiClient } from "../../../../../src/services/api";
 import { arenaApi, bookingsApi } from "../../../services/modulesApi";
 import { useSessionAction } from "../../../services/live";
-import { useState, type MouseEvent } from "react";
+import { useEffect, useRef, useState, type MouseEvent } from "react";
+import { Search } from "lucide-react";
 import { useNavigate, useParams } from "react-router-dom";
 import {
   FormField,
@@ -68,6 +69,19 @@ export function Floor({ data }: { data: Cafe }) {
     window.matchMedia("(max-width: 680px)").matches ? "Cards" : "Floor Plan",
   );
   const [status, setStatus] = useState<Status | "All">("All");
+  const [query, setQuery] = useState("");
+  const searchRef = useRef<HTMLInputElement>(null);
+  // "/" jumps to the station search, like most dashboards.
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (event.key !== "/" || target?.closest("input, textarea, select, [contenteditable]")) return;
+      event.preventDefault();
+      searchRef.current?.focus();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
   const [slot, setSlot] = useState("");
   const [hours, setHours] = useState(1);
   const [extra, setExtra] = useState<string[]>([]);
@@ -183,7 +197,29 @@ export function Floor({ data }: { data: Cafe }) {
   };
   // Every floor station is a registered Windows PC, so there is no type filter.
   const typed = items;
-  const visible = typed.filter((s) => status === "All" || s.status === status);
+  const needle = query.trim().toLowerCase();
+  const visible = typed.filter(
+    (s) =>
+      (status === "All" || s.status === status) &&
+      (!needle ||
+        stationLabel(s).toLowerCase().includes(needle) ||
+        (s.member?.name ?? "").toLowerCase().includes(needle)),
+  );
+  // Things an operator should look at first, with the stations behind each one.
+  const inUse = items.filter((s) => s.status === "In Use").length;
+  const occupancy = items.length ? Math.round((inUse / items.length) * 100) : 0;
+  const attention = [
+    {
+      key: "ending",
+      tone: "warn",
+      label: "ending within 5 min",
+      ids: items
+        .filter((s) => s.session && s.session.state !== "Paused" && s.remaining > 0 && s.remaining <= 5 * 60_000)
+        .map((s) => s.id),
+    },
+    { key: "late", tone: "warn", label: "heartbeat late", ids: items.filter((s) => s.late).map((s) => s.id) },
+    { key: "offline", tone: "bad", label: "offline", ids: items.filter((s) => s.status === "Offline").map((s) => s.id) },
+  ].filter((group) => group.ids.length);
   function clear() {
     setExtra([]);
     setId("");
@@ -265,7 +301,7 @@ export function Floor({ data }: { data: Cafe }) {
     <div className="arena-page stack">
       <PageHeading
         title="Live floor map"
-        description="Live stations and sessions from the server."
+        description={`Live from the server · ${inUse} of ${items.length} stations in use`}
         actions={
           canEditLayout && !editing && (
             <button className="secondary" onClick={() => setEditing(true)}>
@@ -288,45 +324,60 @@ export function Floor({ data }: { data: Cafe }) {
             className="panel arena-toolbar stack"
             aria-label="Floor controls"
           >
-            <div className="row spread">
-              <div
-                className="row arena-live-stats"
-                aria-label="Live station counts"
-              >
-                {statuses.map((state) => (
-                  <span key={state} data-state={state}>
-                    <i /> {state}{" "}
-                    <strong>
-                      {
-                        data.stations.filter(
-                          (s) => floorStatus(data, s.id, "", 1) === state,
-                        ).length
-                      }
-                    </strong>
-                  </span>
-                ))}
+            <div className="row spread arena-toolbar-top">
+              <div className="arena-occupancy" role="group" aria-label="Occupancy">
+                <strong>{occupancy}%</strong>
+                <span>
+                  {inUse} of {items.length} stations in use
+                </span>
+                <progress
+                  value={inUse}
+                  max={Math.max(1, items.length)}
+                  aria-label="Stations in use"
+                />
               </div>
-              <div className="row arena-chips" aria-label="View mode">
-                {viewNames.map((value) => (
-                  <button
-                    key={value}
-                    className="secondary"
-                    aria-pressed={view === value}
-                    onClick={() => setView(value)}
-                  >
-                    {value}
-                  </button>
-                ))}
+              <div className="row arena-tools">
+                <label className="arena-search">
+                  <Search size={15} aria-hidden="true" />
+                  <input
+                    ref={searchRef}
+                    type="search"
+                    value={query}
+                    placeholder="Find station or player  ( / )"
+                    aria-label="Find a station"
+                    onChange={(e) => setQuery(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Escape") setQuery("");
+                    }}
+                  />
+                </label>
+                <div className="row arena-chips" aria-label="View mode">
+                  {viewNames.map((value) => (
+                    <button
+                      key={value}
+                      className="secondary"
+                      aria-pressed={view === value}
+                      onClick={() => setView(value)}
+                    >
+                      {value}
+                    </button>
+                  ))}
+                </div>
               </div>
             </div>
-            <div className="row arena-chips" aria-label="Station status filter">
+            <div
+              className="row arena-chips arena-status-chips"
+              aria-label="Station status filter"
+            >
               {(["All", ...statuses] as const).map((value) => (
                 <button
                   key={value}
                   className="secondary"
+                  data-state={value === "All" ? undefined : value}
                   aria-pressed={status === value}
                   onClick={() => setStatus(value)}
                 >
+                  {value !== "All" && <i aria-hidden="true" />}
                   {value === "All" ? "All statuses" : value}{" "}
                   <span>
                     {value === "All"
@@ -336,6 +387,31 @@ export function Floor({ data }: { data: Cafe }) {
                 </button>
               ))}
             </div>
+            {attention.length > 0 && (
+              <div
+                className="row arena-attention"
+                role="status"
+                aria-label="Needs attention"
+              >
+                <strong>Needs attention</strong>
+                {attention.map((group) => (
+                  <button
+                    key={group.key}
+                    className="secondary"
+                    data-tone={group.tone}
+                    title={group.ids.join(", ")}
+                    onClick={() => {
+                      setStatus("All");
+                      setQuery("");
+                      setExtra([]);
+                      setId(group.ids[0]);
+                    }}
+                  >
+                    <b>{group.ids.length}</b> {group.label}
+                  </button>
+                ))}
+              </div>
+            )}
           </section>
           <div className="arena-main">
             <div className="arena-primary stack">

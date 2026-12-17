@@ -55,6 +55,7 @@ function Furniture({ item }: { item: ArenaStation }) {
           rx="6"
           strokeDasharray={item.status === "Reserved" ? "5 3" : undefined}
         />
+        <rect className="arena-rgb" x="13" y="39" width="74" height="2" rx="1" />
         <rect
           className="arena-monitor"
           x="33"
@@ -63,7 +64,9 @@ function Furniture({ item }: { item: ArenaStation }) {
           height="8"
           rx="2"
         />
+        <rect className="arena-screen" x="35" y="12.4" width="30" height="5" rx="1" />
         <path className="arena-keyboard" d="M40 27h20m-16 5h12" />
+        <rect className="arena-mouse" x="68" y="25" width="5" height="8" rx="2.5" />
         <circle className="arena-chair" cx="50" cy="55" r="11" />
         <path className="arena-back" d="M38 58a12 12 0 0 0 24 0" />
         {item.status === "In Use" && (

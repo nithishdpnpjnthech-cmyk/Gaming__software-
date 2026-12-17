@@ -24,6 +24,7 @@ public partial class MainWindow : Window
     private readonly SessionWarningScheduler _warnings = new();
     private TimerSettingsDto _timerSettings = new();
     private GlobalHotkey? _hotkey;
+    private KeyboardLockdownHook? _keyboardHook;
     private bool _hudHiddenByPlayer;
     private Guid _hudSessionId;
     private int? _shownWarningMinutes;
@@ -99,6 +100,10 @@ public partial class MainWindow : Window
         };
         Loaded += (_, _) =>
         {
+            // Win key, Alt+Tab, Alt+F4 ... are swallowed only while the screen is locked/expired (see KeyboardLockdownPolicy).
+            _keyboardHook = new KeyboardLockdownHook();
+            if (!_keyboardHook.Install())
+                CompanionDiagnostics.Record("Keyboard", "the keyboard lock-down hook could not be installed; the Windows keys stay available");
             RefreshUi();
             if (_stateMachine.IsIpcConnected)
                 _ = SendKioskObservationAsync();
@@ -109,6 +114,7 @@ public partial class MainWindow : Window
             var previousState = _stateMachine.UiState;
             _stateMachine.TickOneSecond();
             RefreshFoodPeriodically();
+            _keyboardHook?.Tick();
             RefreshUi();
             if (previousState == CompanionUiState.Active && _stateMachine.UiState == CompanionUiState.Expired)
                 _ = SendKioskObservationAsync();
@@ -292,6 +298,7 @@ public partial class MainWindow : Window
     private void RefreshUi()
     {
         var presentation = _viewModel.ResolvePresentation(_stateMachine);
+        if (_keyboardHook != null) _keyboardHook.Enforce = KeyboardLockdownPolicy.IsEnforcing(_stateMachine.UiState);
 
         TxtCafeBrand.Text = _viewModel.CafeName;
         TxtClock.Text = DateTime.Now.ToString("HH:mm");
@@ -917,6 +924,7 @@ public partial class MainWindow : Window
 
         _countdownTimer.Stop();
         _hotkey?.Dispose();
+        _keyboardHook?.Dispose();
         _notificationWindow?.Close();
         _quickHudWindow?.Close();
         _multiMonitor.Dispose();

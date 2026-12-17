@@ -710,3 +710,288 @@
 .arena-states dd[data-connection="Online"] { color: var(--available, #22c55e); }
 .arena-states dd[data-connection="Heartbeat late"] { color: #facc15; }
 .arena-states dd[data-connection="Offline"] { color: var(--muted); }
+
+/* Advanced toolbar: occupancy, search, one status filter row, attention strip. */
+.arena-toolbar-top {
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+.arena-occupancy {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  grid-template-areas: "pct text" "bar bar";
+  align-items: baseline;
+  column-gap: 10px;
+  row-gap: 5px;
+  min-width: 230px;
+}
+.arena-occupancy strong {
+  grid-area: pct;
+  font: 700 2rem/1 Rajdhani, Inter, sans-serif;
+  letter-spacing: 0.02em;
+}
+.arena-occupancy span {
+  grid-area: text;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+.arena-occupancy progress {
+  grid-area: bar;
+  height: 5px;
+  border-radius: 3px;
+}
+.arena-tools {
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.arena-search {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 34px;
+  padding: 0 11px;
+  border: 1px solid var(--border);
+  border-radius: 99px;
+  background: var(--canvas);
+  color: var(--muted);
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+.arena-search:focus-within {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary) 20%, transparent);
+  color: var(--ink);
+}
+.arena-search input {
+  border: 0;
+  background: transparent;
+  outline: 0;
+  box-shadow: none;
+  min-height: 0;
+  padding: 0;
+  width: 15.5rem;
+  max-width: 100%;
+  color: var(--ink);
+}
+.arena-status-chips button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  transition: border-color 0.15s, background 0.15s, translate 0.15s;
+}
+.arena-status-chips button:hover {
+  translate: 0 -1px;
+}
+.arena-status-chips button i {
+  display: inline-block;
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 50%;
+  background: var(--station-color, var(--muted));
+}
+.arena-status-chips button[data-state="In Use"] i {
+  animation: arena-live-dot 1.8s infinite;
+}
+.arena-status-chips button span {
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+  color: var(--ink);
+}
+.arena-attention {
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+  padding-top: 10px;
+  border-top: 1px dashed var(--border);
+}
+.arena-attention > strong {
+  font-size: 0.72rem;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.arena-attention button {
+  min-height: 30px;
+  padding: 3px 12px;
+  border-radius: 99px;
+  font-size: 0.78rem;
+}
+.arena-attention button b {
+  font: 700 1rem Rajdhani, Inter, sans-serif;
+  margin-right: 3px;
+}
+.arena-attention button[data-tone="warn"] {
+  border-color: #f59e0b88;
+  color: #fbbf24;
+}
+.arena-attention button[data-tone="bad"] {
+  border-color: #ff697888;
+  color: var(--danger);
+}
+@keyframes arena-live-dot {
+  0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--station-color) 60%, transparent); }
+  70% { box-shadow: 0 0 0 6px transparent; }
+  100% { box-shadow: 0 0 0 0 transparent; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .arena-status-chips button i { animation: none; }
+  .arena-status-chips button:hover { translate: none; }
+}
+
+/* ---- Realistic floor: ambient background motion, floor texture, live screens ---- */
+.arena-blueprint {
+  position: relative;
+  isolation: isolate;
+}
+.arena-blueprint::before,
+.arena-blueprint::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  z-index: 0;
+}
+/* Slow drifting neon light pools, like RGB wash on the walls. */
+.arena-blueprint::before {
+  background:
+    radial-gradient(420px 260px at 18% 22%, #e11d2e26, transparent 70%),
+    radial-gradient(380px 240px at 82% 28%, #7c3aed1f, transparent 70%),
+    radial-gradient(460px 280px at 50% 90%, #0ea5e91a, transparent 70%);
+  background-size: 140% 140%;
+  animation: arena-ambient 22s ease-in-out infinite alternate;
+}
+/* A thin scan line that sweeps down the floor every few seconds. */
+.arena-blueprint::after {
+  background: linear-gradient(
+    180deg,
+    transparent 0,
+    transparent 46%,
+    #e11d2e12 49%,
+    #ff304530 50%,
+    #e11d2e12 51%,
+    transparent 54%,
+    transparent 100%
+  );
+  background-size: 100% 300%;
+  animation: arena-scan 9s linear infinite;
+  mix-blend-mode: screen;
+}
+.arena-plan-viewport {
+  z-index: 1;
+}
+@keyframes arena-ambient {
+  0% { background-position: 0% 0%; }
+  50% { background-position: 100% 40%; }
+  100% { background-position: 30% 100%; }
+}
+@keyframes arena-scan {
+  from { background-position: 0 100%; }
+  to { background-position: 0 -200%; }
+}
+/* Carpet / tile texture on each room floor. */
+.arena-room {
+  background:
+    linear-gradient(45deg, #ffffff06 25%, transparent 25% 75%, #ffffff06 75%) 0 0 / 14px 14px,
+    linear-gradient(45deg, #ffffff06 25%, transparent 25% 75%, #ffffff06 75%) 7px 7px / 14px 14px,
+    linear-gradient(144deg, #250b0f, var(--surface) 58%);
+  transition: box-shadow 0.4s, border-color 0.4s;
+}
+/* A room with players in it breathes with a soft red glow. */
+.arena-room:has([data-state="In Use"]) {
+  border-color: color-mix(in srgb, var(--primary) 85%, var(--border));
+  animation: arena-room-breathe 4.5s ease-in-out infinite;
+}
+@keyframes arena-room-breathe {
+  0%, 100% { box-shadow: inset 0 0 18px #0009, 0 0 12px #e11d2e22; }
+  50% { box-shadow: inset 0 0 26px #0009, 0 0 26px #e11d2e55; }
+}
+/* Desk details: live monitor, RGB strip, mouse, swivelling chair. */
+.arena-screen {
+  fill: #0b0f14;
+  transition: fill 0.4s;
+}
+.arena-rgb {
+  fill: transparent;
+}
+.arena-mouse {
+  fill: #2b2b33;
+  stroke: #8a8a95;
+  stroke-width: 0.8;
+}
+.arena-desk-button[data-state="Available"] .arena-screen {
+  fill: #0f3b24;
+  animation: arena-idle 3.2s ease-in-out infinite;
+}
+.arena-desk-button[data-state="Available"] .arena-rgb {
+  fill: #22c55e;
+  opacity: 0.55;
+}
+.arena-desk-button[data-state="In Use"] .arena-screen {
+  animation: arena-screen 5s ease-in-out infinite alternate;
+  filter: drop-shadow(0 0 3px #60a5fa);
+}
+.arena-desk-button[data-state="In Use"] .arena-rgb {
+  animation: arena-rgb 6s linear infinite;
+  filter: drop-shadow(0 0 3px currentColor);
+}
+.arena-desk-button[data-state="In Use"] .arena-keyboard {
+  stroke: #e11d2e;
+  animation: arena-keys 1.4s ease-in-out infinite;
+}
+.arena-desk-button[data-state="In Use"] .arena-chair,
+.arena-desk-button[data-state="In Use"] .arena-back {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: arena-sway 7s ease-in-out infinite;
+}
+.arena-desk-button[data-state="Reserved"] .arena-screen {
+  fill: #5a3a05;
+  animation: arena-idle 1.6s ease-in-out infinite;
+}
+.arena-desk-button[data-state="Reserved"] .arena-rgb {
+  fill: #f59e0b;
+  opacity: 0.6;
+}
+.arena-desk-button[data-state="Maintenance"] .arena-screen,
+.arena-desk-button[data-state="Offline"] .arena-screen {
+  fill: #0a0a0c;
+}
+@keyframes arena-screen {
+  0% { fill: #1e3a8a; }
+  35% { fill: #6d28d9; }
+  70% { fill: #0e7490; }
+  100% { fill: #be123c; }
+}
+@keyframes arena-rgb {
+  0% { fill: #ff2d55; color: #ff2d55; }
+  25% { fill: #f59e0b; color: #f59e0b; }
+  50% { fill: #22d3ee; color: #22d3ee; }
+  75% { fill: #a855f7; color: #a855f7; }
+  100% { fill: #ff2d55; color: #ff2d55; }
+}
+@keyframes arena-idle {
+  50% { opacity: 0.45; }
+}
+@keyframes arena-keys {
+  50% { stroke: #ff6978; }
+}
+@keyframes arena-sway {
+  0%, 100% { transform: rotate(-4deg); }
+  50% { transform: rotate(4deg); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .arena-blueprint::before,
+  .arena-blueprint::after,
+  .arena-room,
+  .arena-screen,
+  .arena-rgb,
+  .arena-keyboard,
+  .arena-chair,
+  .arena-back,
+  .arena-desk-button .arena-screen,
+  .arena-desk-button .arena-rgb {
+    animation: none !important;
+  }
+}
