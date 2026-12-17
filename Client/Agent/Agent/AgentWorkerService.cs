@@ -616,6 +616,11 @@ public class AgentWorkerService : BackgroundService
                 await HandleCommandAsync(cmd, () => ExecuteOrdinaryCommandAsync(cmd));
                 return;
             }
+            // A customer who starts a session at this PC gets the UNLOCK command and the session notification at the same
+            // moment. The command used to win the gate below, so the Lock Screen had no entitlement yet and rejected the
+            // unlock ("A current entitled session ... required"), which cancelled and refunded the session. Publish the
+            // authoritative session first. This must happen before the gate is taken: the session snapshot needs it too.
+            await EnsureSessionEntitlementBeforeUnlockAsync(connection, ct);
             // Take the same gate before entering the journal for both lock
             // and unlock, so newer play can never be unlocked ahead of an
             // old completion lock that is already executing on this Agent.
@@ -1099,6 +1104,25 @@ public class AgentWorkerService : BackgroundService
 
     internal static bool ShouldReconcileNotification(Guid? deviceId, ClientSessionNotificationDto? notification) =>
         SessionSyncService.ShouldReconcileNotificationStatic(deviceId, notification);
+
+    internal static readonly TimeSpan UnlockEntitlementWait = TimeSpan.FromSeconds(3);
+
+    /// <summary>
+    /// Makes sure the Lock Screen already holds the paid session's entitlement before an UNLOCK command runs. Does nothing
+    /// when it does (staff start, repeat unlock). Otherwise it pulls the authoritative session snapshot and waits briefly for
+    /// the session notification's own recovery. If the server has no active session, the unlock proceeds and fails as before.
+    /// </summary>
+    private async Task EnsureSessionEntitlementBeforeUnlockAsync(HubConnection connection, CancellationToken ct)
+    {
+        if (_ipcServer.HasActiveCustomerSession) return;
+        try { await RecoverSessionAsync(connection, ct); }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex) { _logger.LogDebug(ex, "Could not refresh the session before the unlock command."); }
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        while (!_ipcServer.HasActiveCustomerSession &&
+               System.Diagnostics.Stopwatch.GetElapsedTime(started) < UnlockEntitlementWait)
+            await Task.Delay(100, ct);
+    }
 
     private async Task RecoverSessionAsync(HubConnection connection, CancellationToken ct)
     {
